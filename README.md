@@ -7,20 +7,21 @@
 - 方法原理、系统架构、工程收益与应用风险
 - 原论文关键架构图
 
-## 周报
+## 日报与周报
 
+- [2026-09-14｜今日增量：无新提交](digests/2026-09-14/README.md)
 - [2026-09-13｜最近一周搜广推论文速递](digests/2026-09-13/README.md)
 - [2026-09-06｜上一周搜广推论文速递](digests/2026-09-06/README.md)
 - [2026-08-30｜再上一周搜广推论文速递](digests/2026-08-30/README.md)
 
 ## Skill
 
-生成这些周报所用的完整 Codex Skill 已保存在 [`skill/daily-arxiv-digest/`](skill/daily-arxiv-digest/SKILL.md)。
+生成这些报告所用的完整 Codex Skill 已保存在 [`skill/daily-arxiv-digest/`](skill/daily-arxiv-digest/SKILL.md)。
 
 - [`SKILL.md`](skill/daily-arxiv-digest/SKILL.md)：主流程与验收要求
 - [`references/`](skill/daily-arxiv-digest/references/)：运行说明、选题规则和单篇解读规范
 - [`scripts/arxiv_digest.py`](skill/daily-arxiv-digest/scripts/arxiv_digest.py)：抓取、正文解析、裁图、组装与状态管理
-- [`tests/`](skill/daily-arxiv-digest/tests/)：结构化信息卡、长文和插图校验测试
+- [`tests/`](skill/daily-arxiv-digest/tests/)：元数据、公式渲染与组装契约测试
 
 依赖安装与具体命令见 [`references/running.md`](skill/daily-arxiv-digest/references/running.md)。
 
