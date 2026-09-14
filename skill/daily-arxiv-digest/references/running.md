@@ -11,7 +11,9 @@ python .agents/skills/daily-arxiv-digest/scripts/arxiv_digest.py assemble --prep
 python .agents/skills/daily-arxiv-digest/scripts/arxiv_digest.py --workspace "<工作区>" finish --prepared "<运行目录>/prepared.json" --selected "<运行目录>/selected.json" --digest "<assemble 返回的日报路径>"
 ```
 
-`check` 只检查依赖，不检查报告。优先使用已满足依赖的项目 Python 环境（本仓库为 `.venv/Scripts/python.exe`）；缺少依赖时参考 `scripts/requirements.txt`。`extract-figure` 的页码从 1 开始，`--clip` 是 PDF 页面坐标中的 `左,上,右,下`；应先渲染并查看整页，再确定裁剪范围。命令会把图片来源写入论文 manifest。`assemble` 校验八个非空章节、精确标题、方向行、插图文件及禁止的内部标记；`finish` 还会核对日报是否对应当前报告和入选顺序，再推进状态水位。
+`check` 只检查依赖，不检查报告。优先使用已满足依赖的项目 Python 环境（本仓库为 `.venv/Scripts/python.exe`）；缺少依赖时参考 `scripts/requirements.txt`。`extract-figure` 的页码从 1 开始，`--clip` 是 PDF 页面坐标中的 `左,上,右,下`；应先渲染并查看整页，再确定裁剪范围。命令会把图片来源写入论文 manifest。
+
+每篇入选论文需要两个同名输入：`reviews/<完整版本ID>.json` 保存机构、细分方向、关键词和原摘要翻译，`reviews/<完整版本ID>.md` 只保存八节正文。`assemble` 从 `prepared.json` 取得精确标题、版本链接和作者，渲染统一信息卡，再分别校验元数据、正文结构、数学公式和图片。`finish` 还会核对日报是否对应当前输入和入选顺序，再推进状态水位。
 
 首次默认回看 72 小时；之后从上次成功窗口末尾回退 6 小时抓取，按完整版本 ID 去重。窗口依据 `published`（首次提交时间），并非公告日；不会专门检索旧论文的新修订。当前没有任意历史日期参数，指定日期补跑需要先扩展窗口接口，不能用当前窗口冒充历史日期。当天多次 `prepare` 共用日期目录，会覆盖 `prepared.json`；已有运行待继续时复用该 prepared，明确要求重新抓取时才重新 prepare，并重新生成其余产物。
 

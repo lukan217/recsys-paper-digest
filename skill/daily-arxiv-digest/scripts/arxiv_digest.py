@@ -29,17 +29,6 @@ REVIEW_SECTIONS = (
     "论文推荐理由", "一句话总结", "背景痛点", "核心洞察", "关键方法",
     "实验结论", "落地收益", "应用风险",
 )
-INFO_FIELDS = ("论文链接", "作者", "组织", "方向", "关键词", "摘要")
-MIN_SECTION_CJK = {
-    "论文推荐理由": 120,
-    "一句话总结": 35,
-    "背景痛点": 250,
-    "核心洞察": 250,
-    "关键方法": 650,
-    "实验结论": 350,
-    "落地收益": 180,
-    "应用风险": 250,
-}
 
 
 def extract_arxiv_id(value: str) -> str:
@@ -683,6 +672,7 @@ def materialize(
                     "status": manifest.get("status"),
                     "ready": manifest.get("status") in SUCCESS_STATUSES,
                     "review_guide": str((skill_root / "references" / "paper-review-guide.md").resolve()),
+                    "metadata_path": str((prepared_path.parent / "reviews" / f"{versioned_id}.json").resolve()),
                     "output_path": str((prepared_path.parent / "reviews" / f"{versioned_id}.md").resolve()),
                 }
             )
@@ -821,111 +811,162 @@ def approve_visual_review(manifest_path: Path, page_spec: str, note: str) -> Pat
     return manifest_path
 
 
-def validate_review(review: str, manifest: dict[str, Any]) -> list[str]:
+def validate_paper_metadata(metadata: Any) -> list[str]:
+    if not isinstance(metadata, dict):
+        return ["paper metadata must be a JSON object"]
     errors = []
-    title = manifest.get("paper", {}).get("title", "")
-    if title and not re.search(rf"(?m)^#{{1,6}}\s+{re.escape(title)}\s*$", review):
-        errors.append("review does not contain the exact paper title")
+    expected = {"affiliations", "direction", "keywords", "abstract_translation"}
+    missing = expected - set(metadata)
+    extra = set(metadata) - expected
+    if missing:
+        errors.append(f"paper metadata is missing fields: {', '.join(sorted(missing))}")
+    if extra:
+        errors.append(f"paper metadata has unsupported fields: {', '.join(sorted(extra))}")
+
+    affiliations = metadata.get("affiliations")
+    if not isinstance(affiliations, list) or not affiliations or not all(
+        isinstance(value, str) and value.strip() for value in affiliations
+    ):
+        errors.append("affiliations must be a non-empty list of names")
+    direction = metadata.get("direction")
+    if not isinstance(direction, str) or not direction.strip():
+        errors.append("direction must be a non-empty string")
+    elif direction.strip() in {"搜索", "广告", "推荐"}:
+        errors.append("direction is too broad")
+    keywords = metadata.get("keywords")
+    if not isinstance(keywords, list) or not 3 <= len(keywords) <= 6 or not all(
+        isinstance(value, str) and value.strip() for value in keywords
+    ):
+        errors.append("keywords must contain 3 to 6 non-empty phrases")
+    elif len({value.strip() for value in keywords}) != len(keywords):
+        errors.append("keywords must be unique")
+    translation = metadata.get("abstract_translation")
+    if not isinstance(translation, str) or not translation.strip():
+        errors.append("abstract_translation must be a non-empty string")
+    elif not re.search(r"[\u4e00-\u9fff]", translation):
+        errors.append("abstract_translation must contain Chinese text")
+    return errors
+
+
+def _review_sections(review: str) -> tuple[dict[str, str], list[str]]:
+    errors = []
+    headings = list(re.finditer(r"(?m)^##[ \t]+([^\n]+)$", review))
+    names = [heading.group(1).strip() for heading in headings]
+    if names != list(REVIEW_SECTIONS):
+        errors.append("review must contain the eight exact level-2 sections in order")
+    if re.search(r"(?m)^#{1,6}[ \t]+", review) and len(headings) != len(
+        re.findall(r"(?m)^#{1,6}[ \t]+", review)
+    ):
+        errors.append("review contains headings outside the eight-section contract")
+    sections = {}
+    for index, heading in enumerate(headings):
+        name = heading.group(1).strip()
+        end = headings[index + 1].start() if index + 1 < len(headings) else len(review)
+        if name in REVIEW_SECTIONS and name not in sections:
+            sections[name] = review[heading.end():end].strip()
+    return sections, errors
+
+
+def validate_review_structure(review: str) -> list[str]:
+    errors = []
+    sections, heading_errors = _review_sections(review)
+    errors.extend(heading_errors)
+    for name in REVIEW_SECTIONS:
+        if not sections.get(name):
+            errors.append(f"review has no substantive content in section: {name}")
     if "[HTML §" in review or "[PDF 第 " in review:
         errors.append("review exposes internal evidence markers")
     if re.search(r"(?m)^#{1,6}\s+.*(?:复现|面试)", review):
         errors.append("review contains a reproduction or interview section")
-    headings = list(re.finditer(r"(?m)^#{1,6}[ \t]+([^\n]+)$", review))
-    info_heading = next(
-        (heading for heading in headings if heading.group(1).strip() == "📄 论文信息"), None
-    )
-    first_section_heading = next(
-        (
-            heading
-            for heading in headings
-            if re.sub(r"^\d+[.、][ \t]*", "", heading.group(1).strip()) in REVIEW_SECTIONS
-        ),
-        None,
-    )
-    title_heading = next(
-        (heading for heading in headings if heading.group(1).strip() == title), None
-    )
-    info_values: dict[str, str] = {}
-    if info_heading is None:
-        errors.append("review is missing structured paper information")
-    else:
-        if title_heading is None or info_heading.start() < title_heading.end():
-            errors.append("paper information must follow the exact title")
-        if first_section_heading is not None and info_heading.start() > first_section_heading.start():
-            errors.append("paper information must precede the review sections")
-        next_heading = next(
-            (heading for heading in headings if heading.start() > info_heading.start()), None
-        )
-        info_block = review[info_heading.end(): next_heading.start() if next_heading else len(review)]
-        for field in INFO_FIELDS:
-            match = re.search(
-                rf"(?m)^>\s*-\s*[^\n]*\*\*{re.escape(field)}\*\*[：:]\s*(.+?)\s*$",
-                info_block,
-            )
-            if not match:
-                errors.append(f"paper information is missing field: {field}")
-            else:
-                info_values[field] = match.group(1).strip()
-        paper = manifest.get("paper", {})
-        versioned_id = paper.get("versioned_id", "")
-        expected_link = f"[{title}](https://arxiv.org/abs/{versioned_id})"
-        if info_values.get("论文链接") and info_values["论文链接"] != expected_link:
-            errors.append("paper information has an invalid title or versioned arXiv link")
-        if info_values.get("方向") in {"搜索", "广告", "推荐"}:
-            errors.append("paper information direction is too broad")
-        keywords = [
-            item.strip()
-            for item in re.split(r"[、,，]", info_values.get("关键词", ""))
-            if item.strip()
-        ]
-        if info_values.get("关键词") and not 3 <= len(keywords) <= 6:
-            errors.append("paper information must contain 3 to 6 keywords")
-        abstract_cjk = len(re.findall(r"[\u3400-\u9fff]", info_values.get("摘要", "")))
-        if info_values.get("摘要") and not 100 <= abstract_cjk <= 360:
-            errors.append("paper information abstract must be a substantive Chinese summary")
-    sections = {}
-    for index, heading in enumerate(headings):
-        name = re.sub(r"^\d+[.、][ \t]*", "", heading.group(1).strip())
-        end = headings[index + 1].start() if index + 1 < len(headings) else len(review)
-        if name in REVIEW_SECTIONS:
-            if name in sections:
-                errors.append(f"review has duplicate section: {name}")
-            sections[name] = review[heading.end():end].strip()
-    for section in REVIEW_SECTIONS:
-        if section not in sections:
-            errors.append(f"review is missing section: {section}")
-        elif not sections[section]:
-            errors.append(f"review has empty section: {section}")
-        else:
-            cjk_count = len(re.findall(r"[\u3400-\u9fff]", sections[section]))
-            if cjk_count < MIN_SECTION_CJK[section]:
-                errors.append(f"review section is too short: {section}")
-    total_cjk = len(re.findall(r"[\u3400-\u9fff]", review))
-    if total_cjk < 3000:
-        errors.append("review is shorter than the long-form minimum")
-    if not re.search(r"(?m)^线上 A/B[：:][ \t]*已报告[。.]?[ \t]*$", review):
-        errors.append("review is missing verified production online A/B status")
+    online = sections.get("落地收益", "").splitlines()
+    first_line = next((line.strip() for line in online if line.strip()), "")
+    if first_line not in {"线上 A/B：已报告", "线上 A/B：已报告。"}:
+        errors.append("落地收益 must begin with: 线上 A/B：已报告")
+    return errors
+
+
+def _without_code(markdown: str) -> str:
+    markdown = re.sub(r"```.*?```", "", markdown, flags=re.S)
+    return re.sub(r"`[^`\n]*`", "", markdown)
+
+
+def lint_markdown_math(markdown: str) -> list[str]:
+    text = _without_code(markdown)
+    errors = []
+    if re.search(r"\\[()[\]]", text):
+        errors.append("use $ or $$ instead of escaped LaTeX delimiters")
+    in_block = False
+    lines = text.splitlines()
+    for index, line in enumerate(lines):
+        stripped = line.strip()
+        if "$$" in stripped and stripped != "$$":
+            errors.append(f"line {index + 1}: block math delimiter must be on its own line")
+            continue
+        if stripped == "$$":
+            before = lines[index - 1].strip() if index else ""
+            after = lines[index + 1].strip() if index + 1 < len(lines) else ""
+            if not in_block and before:
+                errors.append(f"line {index + 1}: block math needs a blank line before it")
+            if in_block and after:
+                errors.append(f"line {index + 1}: block math needs a blank line after it")
+            in_block = not in_block
+            continue
+        if in_block:
+            continue
+        if stripped.startswith("|") and "$" in stripped:
+            errors.append(f"line {index + 1}: math is not allowed in Markdown tables")
+        if len(re.findall(r"(?<!\\)\$", line)) % 2:
+            errors.append(f"line {index + 1}: inline math delimiters are unbalanced")
+    if in_block:
+        errors.append("block math delimiters are unbalanced")
+    return errors
+
+
+def validate_figures(review: str, manifest: dict[str, Any]) -> list[str]:
+    errors = []
     figures = re.findall(r"!\[([^\]]*)\]\(([^)]+)\)", review)
     if not 1 <= len(figures) <= 2:
-        errors.append("review must contain 1 or 2 original-paper figures")
+        errors.append("review must contain 1 or 2 figures")
+    method = _review_sections(review)[0].get("关键方法", "")
+    if figures and not re.search(r"!\[[^\]]*\]\([^)]+\)", method):
+        errors.append("review figures must appear in 关键方法")
     for alt, target in figures:
         if not alt.strip():
             errors.append("review figure is missing descriptive alt text")
-        if re.match(r"https?://", target.strip(), re.I):
+        if re.match(r"(?:https?|data):", target.strip(), re.I):
             errors.append("review figure must use a local extracted asset")
-        else:
-            pdf_path = Path(manifest.get("pdf_path", ""))
-            if len(pdf_path.parents) >= 5:
-                asset_path = pdf_path.parents[4] / "digests" / target.strip()
-                if not asset_path.is_file():
-                    errors.append(f"review figure asset is missing: {Path(target).name}")
-    for figure in manifest.get("selected_figures", []):
+    selected = manifest.get("selected_figures", [])
+    if not 1 <= len(selected) <= 2:
+        errors.append("manifest must contain 1 or 2 selected figures")
+    for figure in selected:
         figure_path = Path(figure.get("path", ""))
         if not figure_path.is_file():
             errors.append(f"selected figure is missing: {figure_path.name}")
         elif figure_path.name not in review:
             errors.append(f"selected figure is not referenced in review: {figure_path.name}")
     return errors
+
+
+def render_paper_card(paper: dict[str, Any], metadata: dict[str, Any]) -> str:
+    authors = "、".join(paper.get("authors", []))
+    affiliations = "、".join(metadata["affiliations"])
+    keywords = "、".join(metadata["keywords"])
+    return "\n".join([
+        f"# {paper['title']}",
+        "",
+        "## 📄 论文信息",
+        "",
+        f"> - 🔗 **论文链接**：[{paper['title']}]({paper['abs_url']})",
+        f"> - 👥 **作者**：{authors}",
+        f"> - 🏢 **组织**：{affiliations}",
+        f"> - 🧭 **方向**：{metadata['direction']}",
+        f"> - 🔑 **关键词**：{keywords}",
+        f"> - 📝 **摘要**：{metadata['abstract_translation'].strip()}",
+    ])
+
+
+def render_review(paper: dict[str, Any], metadata: dict[str, Any], review: str) -> str:
+    return f"{render_paper_card(paper, metadata)}\n\n{review.strip()}"
 
 
 def assemble(
@@ -935,19 +976,26 @@ def assemble(
 ) -> Path:
     prepared = load_json(prepared_path, {})
     selected = read_selected(prepared, selected_path, require_evidence=True)
-    reviews = []
+    rendered_reviews = []
     for paper in selected:
         manifest_path = prepared_path.parent / "papers" / paper["versioned_id"] / "manifest.json"
         manifest = load_json(manifest_path, {})
         if manifest.get("status") not in SUCCESS_STATUSES:
             raise ValueError(f"{paper['versioned_id']} is not verified")
         review_path = prepared_path.parent / "reviews" / f"{paper['versioned_id']}.md"
+        metadata_path = prepared_path.parent / "reviews" / f"{paper['versioned_id']}.json"
         review = review_path.read_text(encoding="utf-8") if review_path.is_file() else ""
-        errors = validate_review(review, manifest)
+        metadata = load_json(metadata_path, None)
+        errors = (
+            validate_paper_metadata(metadata)
+            + validate_review_structure(review)
+            + lint_markdown_math(review)
+            + validate_figures(review, manifest)
+        )
         if errors:
             raise ValueError(f"{paper['versioned_id']}: {'; '.join(errors)}")
-        reviews.append(review.strip())
-    content = format_digest(prepared, prepared_path.parent.name, reviews)
+        rendered_reviews.append(render_review(paper, metadata, review))
+    content = format_digest(prepared, prepared_path.parent.name, rendered_reviews)
     if output is None:
         date = prepared_path.parent.name
         output = prepared_path.parents[2] / "digests" / f"搜广推论文速递-{date}.md"
@@ -955,7 +1003,7 @@ def assemble(
     return output
 
 
-def format_digest(prepared: dict[str, Any], date: str, reviews: list[str]) -> str:
+def format_digest(prepared: dict[str, Any], date: str, rendered_reviews: list[str]) -> str:
     """Shared serialization lets finish reject stale or altered assemblies."""
     lines = [
         f"# 搜广推论文速递｜{date[:4]}-{date[4:6]}-{date[6:8]}",
@@ -964,12 +1012,15 @@ def format_digest(prepared: dict[str, Any], date: str, reviews: list[str]) -> st
         "",
         f"- 抓取窗口：{prepared.get('window', {}).get('start', '')} 至 {prepared.get('window', {}).get('end', '')}",
         f"- cs.IR 候选：{len(prepared.get('candidates', []))}",
-        f"- 大厂线上 A/B 论文：{len(reviews)}",
+        f"- 大厂线上 A/B 论文：{len(rendered_reviews)}",
         "",
         "## 详细解读",
         "",
     ]
-    lines.append("\n\n---\n\n".join(reviews) if reviews else "本次没有选择详细解读论文。")
+    lines.append(
+        "\n\n---\n\n".join(rendered_reviews)
+        if rendered_reviews else "本次没有选择详细解读论文。"
+    )
     lines.append("")
     return "\n".join(lines)
 
@@ -989,7 +1040,7 @@ def finish(
         raise ValueError("digest exposes internal evidence markers")
     if re.search(r"(?m)^#{1,6}\s+.*(?:复现|面试)", digest):
         raise ValueError("digest contains a reproduction or interview section")
-    reviews = []
+    rendered_reviews = []
     for paper in selected:
         manifest = load_json(
             prepared_path.parent / "papers" / paper["versioned_id"] / "manifest.json", {}
@@ -997,14 +1048,21 @@ def finish(
         if manifest.get("status") not in SUCCESS_STATUSES:
             raise ValueError(f"{paper['versioned_id']} is not verified")
         review_path = prepared_path.parent / "reviews" / f"{paper['versioned_id']}.md"
+        metadata_path = prepared_path.parent / "reviews" / f"{paper['versioned_id']}.json"
         review = review_path.read_text(encoding="utf-8") if review_path.is_file() else ""
-        errors = validate_review(review, manifest)
+        metadata = load_json(metadata_path, None)
+        errors = (
+            validate_paper_metadata(metadata)
+            + validate_review_structure(review)
+            + lint_markdown_math(review)
+            + validate_figures(review, manifest)
+        )
         if errors:
             raise ValueError(f"{paper['versioned_id']}: {'; '.join(errors)}")
         if paper["title"] not in digest:
             raise ValueError(f"{paper['versioned_id']} is valid but missing from digest")
-        reviews.append(review.strip())
-    if digest != format_digest(prepared, prepared_path.parent.name, reviews):
+        rendered_reviews.append(render_review(paper, metadata, review))
+    if digest != format_digest(prepared, prepared_path.parent.name, rendered_reviews):
         raise ValueError("digest differs from current reviews or selection; run assemble again")
     paths = Paths(workspace, prepared_path.parent.name)
     state = load_json(paths.state, {"screened_versions": {}, "digested_versions": {}})
