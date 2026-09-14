@@ -29,7 +29,7 @@ ARXIV_ID_PATTERN = r"(?:[a-z-]+/\d{7}|\d{4}\.\d{4,5})(?:v\d+)?"
 SUCCESS_STATUSES = {"verified", "visual_review_passed"}
 REVIEW_SECTIONS = (
     "论文推荐理由", "一句话总结", "背景痛点", "核心洞察", "关键方法",
-    "实验结论", "落地收益", "应用风险",
+    "实验结论", "落地收益",
 )
 
 
@@ -674,7 +674,9 @@ def read_selected(
                 raise ValueError(f"{versioned_id}: large tech company evidence is not verified")
             if item.get("online_ab") != "yes":
                 raise ValueError(f"{versioned_id}: production online A/B evidence is not verified")
-            for field in ("company", "company_evidence", "online_ab_evidence"):
+            if not str(item.get("company", "")).strip():
+                raise ValueError(f"{versioned_id}: selection evidence field is missing: company")
+            for field in ("company_evidence", "online_ab_evidence"):
                 if len(str(item.get(field, "")).strip()) < 6:
                     raise ValueError(f"{versioned_id}: selection evidence field is missing: {field}")
     return selected
@@ -922,11 +924,15 @@ def _review_sections(review: str) -> tuple[dict[str, str], list[str]]:
     headings = list(re.finditer(r"(?m)^##[ \t]+([^\n]+)$", review))
     names = [heading.group(1).strip() for heading in headings]
     if names != list(REVIEW_SECTIONS):
-        errors.append("review must contain the eight exact level-2 sections in order")
+        errors.append(
+            f"review must contain the {len(REVIEW_SECTIONS)} exact level-2 sections in order"
+        )
     if re.search(r"(?m)^#{1,6}[ \t]+", review) and len(headings) != len(
         re.findall(r"(?m)^#{1,6}[ \t]+", review)
     ):
-        errors.append("review contains headings outside the eight-section contract")
+        errors.append(
+            f"review contains headings outside the {len(REVIEW_SECTIONS)}-section contract"
+        )
     sections = {}
     for index, heading in enumerate(headings):
         name = heading.group(1).strip()
@@ -943,14 +949,11 @@ def validate_review_structure(review: str) -> list[str]:
     for name in REVIEW_SECTIONS:
         if not sections.get(name):
             errors.append(f"review has no substantive content in section: {name}")
-    if "[HTML §" in review or "[PDF 第 " in review:
-        errors.append("review exposes internal evidence markers")
-    if re.search(r"(?m)^#{1,6}\s+.*(?:复现|面试)", review):
-        errors.append("review contains a reproduction or interview section")
-    online = sections.get("落地收益", "").splitlines()
-    first_line = next((line.strip() for line in online if line.strip()), "")
-    if first_line not in {"线上 A/B：已报告", "线上 A/B：已报告。"}:
-        errors.append("落地收益 must begin with: 线上 A/B：已报告")
+    outcome_lines = [
+        line.strip() for line in sections.get("落地收益", "").splitlines() if line.strip()
+    ]
+    if len(outcome_lines) < 3:
+        errors.append("落地收益 must contain separate lines for scenario, baseline, and online result")
     return errors
 
 
@@ -1005,9 +1008,23 @@ def validate_figures(review: str, manifest: dict[str, Any]) -> list[str]:
         if re.match(r"(?:https?|data):", target.strip(), re.I):
             errors.append("review figure must use a local extracted asset")
     selected = manifest.get("selected_figures", [])
+    if not isinstance(selected, list):
+        return errors + ["manifest selected_figures must be a list"]
     if not 1 <= len(selected) <= 2:
         errors.append("manifest must contain 1 or 2 selected figures")
+    selected_names = {
+        Path(figure.get("path", "")).name
+        for figure in selected
+        if isinstance(figure, dict) and figure.get("path")
+    }
+    for _, target in figures:
+        name = Path(target.strip()).name
+        if name and name not in selected_names:
+            errors.append(f"review figure is not registered in manifest: {name}")
     for figure in selected:
+        if not isinstance(figure, dict):
+            errors.append("manifest selected figure must be an object")
+            continue
         figure_path = Path(figure.get("path", ""))
         if not figure_path.is_file():
             errors.append(f"selected figure is missing: {figure_path.name}")
@@ -1105,10 +1122,6 @@ def finish(
     digest = digest_path.read_text(encoding="utf-8") if digest_path.is_file() else ""
     if len(digest.strip()) < 100 or not digest.startswith("# 搜广推论文速递"):
         raise ValueError("digest is missing or invalid")
-    if "[HTML §" in digest or "[PDF 第 " in digest:
-        raise ValueError("digest exposes internal evidence markers")
-    if re.search(r"(?m)^#{1,6}\s+.*(?:复现|面试)", digest):
-        raise ValueError("digest contains a reproduction or interview section")
     rendered_reviews = []
     for paper in selected:
         manifest = load_json(

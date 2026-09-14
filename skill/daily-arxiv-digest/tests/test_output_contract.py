@@ -1,4 +1,5 @@
 import importlib.util
+import json
 from pathlib import Path
 import sys
 import tempfile
@@ -34,8 +35,7 @@ def review(method_body: str = "方法以用户序列为输入，并输出用于�
         "核心洞察": "兴趣是否存在与兴趣表示本身应当联合学习。",
         "关键方法": method_body,
         "实验结论": "主结果、消融和效率实验分别支持准确率与查询成本主张。",
-        "落地收益": "线上 A/B：已报告\n\n生产流量实验设置了对照组。",
-        "应用风险": "收益依赖行为密度，冷启动用户仍需单独处理。",
+        "落地收益": "落地场景：生产推荐流量。\n\n对比基线：现网多兴趣召回模型。\n\n线上实验收益：点击率提升 1.2%。",
     }
     return "\n\n".join(f"## {name}\n\n{bodies[name]}" for name in digest.REVIEW_SECTIONS)
 
@@ -54,6 +54,26 @@ class PaperMetadataTests(unittest.TestCase):
             "paper metadata has unsupported fields: summary",
             digest.validate_paper_metadata(value),
         )
+
+    def test_short_company_name_is_valid_selection_evidence(self):
+        prepared = {"candidates": [{**PAPER, "arxiv_id": "2609.12345"}]}
+        payload = {
+            "paper_ids": [PAPER["versioned_id"]],
+            "evidence": {
+                PAPER["versioned_id"]: {
+                    "large_tech_company": "yes",
+                    "company": "美团",
+                    "company_evidence": "PDF 首页标注美团",
+                    "online_ab": "yes",
+                    "online_ab_evidence": "正文报告生产流量对照实验",
+                }
+            },
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            selected_path = Path(directory) / "selected.json"
+            selected_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            selected = digest.read_selected(prepared, selected_path, require_evidence=True)
+        self.assertEqual([PAPER["versioned_id"]], [paper["versioned_id"] for paper in selected])
 
 
 class MarkdownMathTests(unittest.TestCase):
@@ -88,7 +108,29 @@ class ReviewAssemblyTests(unittest.TestCase):
     def test_information_card_is_not_allowed_in_review_source(self):
         body = "## 📄 论文信息\n\n手写信息卡。\n\n" + review()
         errors = digest.validate_review_structure(body)
-        self.assertTrue(any("eight exact level-2 sections" in error for error in errors))
+        self.assertTrue(any("7 exact level-2 sections" in error for error in errors))
+
+    def test_landing_outcome_requires_three_distinct_lines(self):
+        body = review().replace(
+            "落地场景：生产推荐流量。\n\n对比基线：现网多兴趣召回模型。\n\n线上实验收益：点击率提升 1.2%。",
+            "线上 A/B：已报告",
+        )
+        errors = digest.validate_review_structure(body)
+        self.assertTrue(any("scenario, baseline, and online result" in error for error in errors))
+
+    def test_unregistered_local_figure_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            registered = Path(directory) / "architecture.png"
+            unregistered = Path(directory) / "result.png"
+            registered.write_bytes(b"png")
+            unregistered.write_bytes(b"png")
+            body = review(
+                f"![架构图]({registered})\n\n![结果图]({unregistered})\n\n图示说明。"
+            )
+            errors = digest.validate_figures(
+                body, {"selected_figures": [{"path": str(registered)}]}
+            )
+        self.assertTrue(any("not registered in manifest" in error for error in errors))
 
 
 if __name__ == "__main__":

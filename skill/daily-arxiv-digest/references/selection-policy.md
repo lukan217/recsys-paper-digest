@@ -15,7 +15,7 @@
 - **线上 A/B**：正文明确描述生产流量上的 control/treatment 或 A/B/online experiment，并报告线上业务指标变化。离线 AUC、CTR/CVR 指标名、公开工业数据集、simulation 和 online inference 都不算线上 A/B。
 - 对两项证据分别记录 `yes`（核实）、`no`（已检查但未找到符合定义的报告）或 `unclear`（无法判断）及原文位置。只有两项均为 `yes` 才入选；任一项为 `no` 或 `unclear` 都不进入日报。可读材料不足导致的 `unclear` 需先补查或保留待核实状态，不能当作已完成筛选。
 
-最终 `selected.json` 使用以下结构；`large_tech_company` 与 `online_ab` 必须都是 `yes`，四个说明字段必须有实质内容：
+最终 `selected.json` 使用以下结构；`large_tech_company` 与 `online_ab` 必须都是 `yes`，`company`、`company_evidence` 和 `online_ab_evidence` 必须有实质内容：
 
 ```json
 {

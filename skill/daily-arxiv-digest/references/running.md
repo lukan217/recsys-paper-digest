@@ -1,19 +1,19 @@
 # 运行说明
 
-从仓库根目录运行以下命令；`<工作区>` 使用仓库根目录绝对路径，`<运行目录>` 使用 `prepare` 返回的 `prepared.json` 所在目录。独立迁移 Skill 时，用其 `scripts/arxiv_digest.py` 绝对路径替换命令中的脚本路径。路径包含空格时保留引号。
+`<Skill目录>` 使用当前 Skill 的绝对路径，`<Skill脚本>` 为其中的 `scripts/arxiv_digest.py`；`<工作区>` 使用保存运行数据的仓库根目录绝对路径；`<运行目录>` 使用 `prepare` 返回的 `prepared.json` 所在目录。路径包含空格时保留引号。
 
 ```text
-python .agents/skills/daily-arxiv-digest/scripts/arxiv_digest.py --workspace "<工作区>" check
-python .agents/skills/daily-arxiv-digest/scripts/arxiv_digest.py --workspace "<工作区>" prepare
-python .agents/skills/daily-arxiv-digest/scripts/arxiv_digest.py materialize --prepared "<运行目录>/prepared.json" --shortlist "<运行目录>/shortlist.json"
-python .agents/skills/daily-arxiv-digest/scripts/arxiv_digest.py extract-figure --manifest "<manifest.json>" --page 4 --clip "90,80,522,452" --output "<日报目录>/assets/<日期>/<论文ID>-architecture.png" --caption "实际图名"
-python .agents/skills/daily-arxiv-digest/scripts/arxiv_digest.py assemble --prepared "<运行目录>/prepared.json" --selected "<运行目录>/selected.json"
-python .agents/skills/daily-arxiv-digest/scripts/arxiv_digest.py --workspace "<工作区>" finish --prepared "<运行目录>/prepared.json" --selected "<运行目录>/selected.json" --digest "<assemble 返回的日报路径>"
+python "<Skill脚本>" --workspace "<工作区>" check
+python "<Skill脚本>" --workspace "<工作区>" prepare
+python "<Skill脚本>" materialize --prepared "<运行目录>/prepared.json" --shortlist "<运行目录>/shortlist.json"
+python "<Skill脚本>" extract-figure --manifest "<manifest.json>" --page 4 --clip "90,80,522,452" --output "<日报目录>/assets/<日期>/<论文ID>-architecture.png" --caption "实际图名"
+python "<Skill脚本>" assemble --prepared "<运行目录>/prepared.json" --selected "<运行目录>/selected.json"
+python "<Skill脚本>" --workspace "<工作区>" finish --prepared "<运行目录>/prepared.json" --selected "<运行目录>/selected.json" --digest "<assemble 返回的日报路径>"
 ```
 
-`check` 只检查依赖，不检查报告。优先使用已满足依赖的项目 Python 环境（本仓库为 `.venv/Scripts/python.exe`）；缺少依赖时参考 `scripts/requirements.txt`。`extract-figure` 的页码从 1 开始，`--clip` 是 PDF 页面坐标中的 `左,上,右,下`；应先渲染并查看整页，再确定裁剪范围。命令会把图片来源写入论文 manifest。
+`check` 只检查依赖，不检查报告。优先使用已满足依赖的项目 Python 环境；缺少依赖时参考 `scripts/requirements.txt`。`extract-figure` 的页码从 1 开始，`--clip` 是 PDF 页面坐标中的 `左,上,右,下`；应先渲染并查看整页，再确定裁剪范围。命令会把图片来源写入论文 manifest。
 
-每篇入选论文需要两个同名输入：`reviews/<完整版本ID>.json` 保存机构、细分方向、关键词和原摘要翻译，`reviews/<完整版本ID>.md` 只保存八节正文。`assemble` 从 `prepared.json` 取得精确标题、版本链接和作者，渲染统一信息卡，再分别校验元数据、正文结构、数学公式和图片。`finish` 还会核对日报是否对应当前输入和入选顺序，再推进状态水位。
+每篇入选论文需要两个同名输入：`reviews/<完整版本ID>.json` 保存机构、细分方向、关键词和原摘要翻译，`reviews/<完整版本ID>.md` 只保存七节正文。`assemble` 从 `prepared.json` 取得精确标题、版本链接和作者，渲染统一信息卡，再分别校验元数据、正文结构、数学公式和图片。`finish` 还会核对日报是否对应当前输入和入选顺序，再推进状态水位。
 
 `prepare` 优先读取 `https://rss.arxiv.org/rss/cs.IR`。RSS 提供当前公告批次的版本 ID、标题、作者、摘要、分类和公告类型；日常流程保留 `new` 与 `cross`，忽略修订。请求跨度不超过 30 小时、Feed 构建时间覆盖窗口时直接使用 RSS；空 Feed 仅在窗口全部属于 Feed 声明的跳过日期时直接确认为空，否则转入 API。
 
@@ -30,12 +30,12 @@ API 端点都失败时，脚本只在官方最近提交页能够证明最新批�
 PDF 回退的 `awaiting_visual_review` 不可直接汇总。先渲染首页、关键方法页和核心实验页（至少 3 页，短论文全部页面）；`--pages` 只接受逗号分隔的页码，不使用范围写法。页码按实际论文选择，以下仅为示例：
 
 ```text
-python .agents/skills/daily-arxiv-digest/scripts/arxiv_digest.py render-pages --manifest "<manifest.json>" --pages "1,4,7"
-python .agents/skills/daily-arxiv-digest/scripts/arxiv_digest.py approve-visual-review --manifest "<manifest.json>" --checked-pages "1,4,7" --note "实际查看图片后填写核对结论，涵盖方法、公式和关键实验表格"
+python "<Skill脚本>" render-pages --manifest "<manifest.json>" --pages "1,4,7"
+python "<Skill脚本>" approve-visual-review --manifest "<manifest.json>" --checked-pages "1,4,7" --note "实际查看图片后填写核对结论，涵盖方法、公式和关键实验表格"
 ```
 
 必须实际查看渲染图片后才记录通过，不能只检查文件存在。`needs_manual_review` 不能直接批准：先解决版本、正文完整性或转换质量问题。HTML 正文通过自动校验时可直接阅读，但企业归属仍需核对 PDF 首页；发现公式或表格异常时也应渲染对应页核对。
 
 ## 维护校验
 
-修改脚本后，从仓库根目录运行 `python -m unittest discover -s tests -v`。结构、筛选规则或 CLI 改动需同步更新本 Skill 及相应测试；无需为了验证 Skill 修改而抓取一次实时日报或推进实际运行状态。
+修改脚本后运行 `python -m unittest discover -s "<Skill目录>/tests" -v`。结构、筛选规则或 CLI 改动需同步更新本 Skill 及相应测试；无需为了验证 Skill 修改而抓取一次实时日报或推进实际运行状态。
