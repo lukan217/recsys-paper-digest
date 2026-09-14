@@ -6,6 +6,7 @@ import argparse
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from difflib import SequenceMatcher
+from email.utils import parsedate_to_datetime
 import hashlib
 import json
 import os
@@ -22,6 +23,7 @@ CATEGORY = "cs.IR"
 API_ENDPOINTS = ("https://export.arxiv.org/api/query", "https://arxiv.org/api/query")
 RECENT_LIST_URL = "https://arxiv.org/list/cs.IR/recent?skip=0&show=25"
 RSS_URL = "https://rss.arxiv.org/rss/cs.IR"
+RSS_MAX_WINDOW = timedelta(hours=30)
 USER_AGENT = "daily-arxiv-digest/2.0 (personal research digest)"
 ARXIV_ID_PATTERN = r"(?:[a-z-]+/\d{7}|\d{4}\.\d{4,5})(?:v\d+)?"
 SUCCESS_STATUSES = {"verified", "visual_review_passed"}
@@ -161,6 +163,65 @@ def parse_atom(payload: bytes) -> list[dict[str, Any]]:
     return papers
 
 
+def parse_rss(payload: bytes) -> tuple[list[dict[str, Any]], datetime, set[str]]:
+    root = ET.fromstring(payload)
+    channel = root.find("channel")
+    if channel is None:
+        raise ValueError("RSS feed has no channel")
+    build_text = channel.findtext("lastBuildDate", default="").strip()
+    try:
+        build_time = parsedate_to_datetime(build_text).astimezone(UTC)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("RSS feed has no valid build time") from exc
+    skipped = {
+        (node.text or "").strip().lower()
+        for node in channel.findall("./skipDays/day")
+        if (node.text or "").strip()
+    }
+    namespace = {
+        "arxiv": "http://arxiv.org/schemas/atom",
+        "dc": "http://purl.org/dc/elements/1.1/",
+    }
+    papers = []
+    for item in channel.findall("item"):
+        description = item.findtext("description", default="")
+        match = re.match(
+            rf"\s*arXiv:({ARXIV_ID_PATTERN})\s+Announce Type:\s*([^\s]+)\s+Abstract:\s*(.*)",
+            description,
+            flags=re.I | re.S,
+        )
+        if not match:
+            raise ValueError("RSS item has an unsupported description")
+        versioned_id, announce_type, abstract = match.groups()
+        published = parsedate_to_datetime(
+            item.findtext("pubDate", default="")
+        ).astimezone(UTC)
+        categories = [
+            (node.text or "").strip()
+            for node in item.findall("category")
+            if (node.text or "").strip()
+        ]
+        creator = item.findtext("dc:creator", default="", namespaces=namespace)
+        papers.append(
+            {
+                "arxiv_id": base_arxiv_id(versioned_id),
+                "versioned_id": versioned_id,
+                "title": " ".join(item.findtext("title", default="").split()),
+                "abstract": " ".join(abstract.split()),
+                "authors": [name.strip() for name in creator.split(",") if name.strip()],
+                "published": published.isoformat(),
+                "updated": published.isoformat(),
+                "primary_category": "",
+                "categories": categories,
+                "announce_type": announce_type.lower(),
+                "abs_url": f"https://arxiv.org/abs/{versioned_id}",
+                "pdf_url": f"https://arxiv.org/pdf/{versioned_id}",
+                "html_url": f"https://arxiv.org/html/{versioned_id}",
+            }
+        )
+    return papers, build_time, skipped
+
+
 def determine_window(
     state: dict[str, Any], now: datetime, initial_hours: int, overlap_hours: int
 ) -> tuple[datetime, datetime]:
@@ -178,9 +239,25 @@ def fetch_window(
     max_pages: int,
     primary_only: bool,
 ) -> tuple[list[dict[str, Any]], list[str]]:
-    scheduled_empty_source = certify_empty_window_from_rss(start, end)
-    if scheduled_empty_source:
-        return [], [scheduled_empty_source]
+    rss_failure = ""
+    if not primary_only and end - start <= RSS_MAX_WINDOW:
+        try:
+            payload, rss_url, _ = request_bytes(RSS_URL, attempts=2)
+            rss_papers, build_time, skipped = parse_rss(payload)
+            fresh = end - RSS_MAX_WINDOW <= build_time <= end + timedelta(hours=6)
+            if fresh:
+                included = [
+                    paper for paper in rss_papers
+                    if paper["announce_type"] in {"new", "cross"}
+                    and start <= parse_time(paper["published"]) <= end
+                ]
+                if rss_papers or window_uses_only_skipped_days(start, end, skipped):
+                    return included, [rss_url]
+                rss_failure = "RSS feed is empty outside declared skipped days"
+            else:
+                rss_failure = "RSS feed does not cover the requested window"
+        except Exception as exc:
+            rss_failure = str(exc)
     collected: dict[str, dict[str, Any]] = {}
     sources: list[str] = []
     crossed_start = False
@@ -226,10 +303,12 @@ def fetch_window(
         if len(entries) < page_size:
             crossed_start = True
             break
-        time.sleep(1)
+        time.sleep(3)
     if not crossed_start:
         raise RuntimeError("pagination safety limit reached before the start of the window")
     papers = sorted(collected.values(), key=lambda item: item["published"], reverse=True)
+    if rss_failure:
+        sources.insert(0, f"RSS unavailable: {rss_failure}")
     return papers, sources
 
 
@@ -261,26 +340,16 @@ def certify_empty_window_from_recent_listing(start: datetime) -> str:
     return final_url if latest < start.astimezone(UTC).date() else ""
 
 
-def certify_empty_window_from_rss(start: datetime, end: datetime) -> str:
-    """Use an empty official feed only when the whole window is on skipped days."""
-    try:
-        payload, final_url, content_type = request_bytes(RSS_URL, attempts=2)
-        root = ET.fromstring(payload)
-    except (RuntimeError, ET.ParseError):
-        return ""
-    if "xml" not in content_type.lower() or root.findall("./channel/item"):
-        return ""
-    skipped = {
-        (node.text or "").strip().lower()
-        for node in root.findall("./channel/skipDays/day")
-    }
+def window_uses_only_skipped_days(
+    start: datetime, end: datetime, skipped: set[str]
+) -> bool:
     day = start.astimezone(UTC).date()
     last_day = end.astimezone(UTC).date()
     while day <= last_day:
         if day.strftime("%A").lower() not in skipped:
-            return ""
+            return False
         day += timedelta(days=1)
-    return final_url
+    return True
 
 
 @dataclass
