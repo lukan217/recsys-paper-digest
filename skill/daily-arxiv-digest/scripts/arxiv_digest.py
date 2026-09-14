@@ -1,0 +1,1142 @@
+"""Platform-neutral deterministic pipeline for a daily arXiv cs.IR digest."""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from difflib import SequenceMatcher
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import tempfile
+import time
+from typing import Any, Iterable
+import xml.etree.ElementTree as ET
+
+UTC = timezone.utc
+SHANGHAI = timezone(timedelta(hours=8), name="Asia/Shanghai")
+CATEGORY = "cs.IR"
+API_ENDPOINTS = ("https://export.arxiv.org/api/query", "https://arxiv.org/api/query")
+RECENT_LIST_URL = "https://arxiv.org/list/cs.IR/recent?skip=0&show=25"
+RSS_URL = "https://rss.arxiv.org/rss/cs.IR"
+USER_AGENT = "daily-arxiv-digest/2.0 (personal research digest)"
+ARXIV_ID_PATTERN = r"(?:[a-z-]+/\d{7}|\d{4}\.\d{4,5})(?:v\d+)?"
+SUCCESS_STATUSES = {"verified", "visual_review_passed"}
+REVIEW_SECTIONS = (
+    "论文推荐理由", "一句话总结", "背景痛点", "核心洞察", "关键方法",
+    "实验结论", "落地收益", "应用风险",
+)
+INFO_FIELDS = ("论文链接", "作者", "组织", "方向", "关键词", "摘要")
+MIN_SECTION_CJK = {
+    "论文推荐理由": 120,
+    "一句话总结": 35,
+    "背景痛点": 250,
+    "核心洞察": 250,
+    "关键方法": 650,
+    "实验结论": 350,
+    "落地收益": 180,
+    "应用风险": 250,
+}
+
+
+def extract_arxiv_id(value: str) -> str:
+    match = re.search(ARXIV_ID_PATTERN, value or "", re.I)
+    return match.group(0) if match else ""
+
+
+def base_arxiv_id(value: str) -> str:
+    return re.sub(r"v\d+$", "", extract_arxiv_id(value), flags=re.I)
+
+
+def normalize_text(value: str) -> str:
+    return " ".join(re.findall(r"[a-z0-9]+", (value or "").lower()))
+
+
+def title_similarity(left: str, right: str) -> float:
+    a, b = normalize_text(left), normalize_text(right)
+    if not a or not b:
+        return 0.0
+    if a in b or b in a:
+        return 1.0
+    sequence = SequenceMatcher(None, a, b).ratio()
+    aw, bw = set(a.split()), set(b.split())
+    return max(sequence, len(aw & bw) / max(1, len(aw | bw)))
+
+
+def source_coverage(expected: str, actual: str) -> float:
+    expected_words = set(normalize_text(expected).split())
+    actual_words = set(normalize_text(actual).split())
+    return len(expected_words & actual_words) / max(1, len(expected_words))
+
+
+def parse_time(value: str) -> datetime | None:
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return parsed.replace(tzinfo=parsed.tzinfo or UTC).astimezone(UTC)
+    except (ValueError, AttributeError):
+        return None
+
+
+def atomic_write_bytes(path: Path, content: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile("wb", dir=path.parent, delete=False) as handle:
+        handle.write(content)
+        temporary = Path(handle.name)
+    os.replace(temporary, path)
+
+
+def atomic_write_text(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False) as handle:
+        handle.write(content)
+        temporary = Path(handle.name)
+    os.replace(temporary, path)
+
+
+def atomic_write_json(path: Path, value: Any) -> None:
+    atomic_write_text(path, json.dumps(value, ensure_ascii=False, indent=2) + "\n")
+
+
+def load_json(path: Path, default: Any) -> Any:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, OSError, json.JSONDecodeError):
+        return default
+
+
+def request_bytes(
+    url: str, *, params: dict[str, Any] | None = None, attempts: int = 3
+) -> tuple[bytes, str, str]:
+    import requests
+
+    last_error: Exception | None = None
+    for attempt in range(attempts):
+        try:
+            response = requests.get(
+                url,
+                params=params,
+                headers={"User-Agent": USER_AGENT, "Accept": "*/*"},
+                timeout=(15, 90),
+                allow_redirects=True,
+            )
+            if response.status_code in {429, 503} and attempt + 1 < attempts:
+                delay = int(response.headers.get("Retry-After", 2 ** attempt))
+                time.sleep(min(delay, 30))
+                continue
+            response.raise_for_status()
+            return response.content, response.url, response.headers.get("content-type", "")
+        except requests.RequestException as exc:
+            last_error = exc
+            if attempt + 1 < attempts:
+                time.sleep(2 ** attempt)
+    raise RuntimeError(f"request failed: {url}: {last_error}")
+
+
+def parse_atom(payload: bytes) -> list[dict[str, Any]]:
+    root = ET.fromstring(payload)
+    ns = {"a": "http://www.w3.org/2005/Atom", "x": "http://arxiv.org/schemas/atom"}
+    papers: list[dict[str, Any]] = []
+    for entry in root.findall("a:entry", ns):
+        abs_url = (entry.findtext("a:id", default="", namespaces=ns) or "").strip()
+        versioned_id = extract_arxiv_id(abs_url)
+        if not versioned_id:
+            continue
+        links = {
+            node.get("type", ""): node.get("href", "")
+            for node in entry.findall("a:link", ns)
+        }
+        primary = entry.find("x:primary_category", ns)
+        categories = [node.get("term", "") for node in entry.findall("a:category", ns)]
+        papers.append(
+            {
+                "arxiv_id": base_arxiv_id(versioned_id),
+                "versioned_id": versioned_id,
+                "title": " ".join((entry.findtext("a:title", default="", namespaces=ns) or "").split()),
+                "abstract": " ".join((entry.findtext("a:summary", default="", namespaces=ns) or "").split()),
+                "authors": [
+                    " ".join((node.findtext("a:name", default="", namespaces=ns) or "").split())
+                    for node in entry.findall("a:author", ns)
+                ],
+                "published": entry.findtext("a:published", default="", namespaces=ns),
+                "updated": entry.findtext("a:updated", default="", namespaces=ns),
+                "primary_category": primary.get("term", "") if primary is not None else "",
+                "categories": categories,
+                "abs_url": f"https://arxiv.org/abs/{versioned_id}",
+                "pdf_url": links.get("application/pdf") or f"https://arxiv.org/pdf/{versioned_id}",
+                "html_url": f"https://arxiv.org/html/{versioned_id}",
+            }
+        )
+    return papers
+
+
+def determine_window(
+    state: dict[str, Any], now: datetime, initial_hours: int, overlap_hours: int
+) -> tuple[datetime, datetime]:
+    end = now.astimezone(UTC)
+    previous = parse_time(state.get("last_success_at", ""))
+    start = previous - timedelta(hours=overlap_hours) if previous else end - timedelta(hours=initial_hours)
+    return start, end
+
+
+def fetch_window(
+    start: datetime,
+    end: datetime,
+    *,
+    page_size: int,
+    max_pages: int,
+    primary_only: bool,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    scheduled_empty_source = certify_empty_window_from_rss(start, end)
+    if scheduled_empty_source:
+        return [], [scheduled_empty_source]
+    collected: dict[str, dict[str, Any]] = {}
+    sources: list[str] = []
+    crossed_start = False
+    for page in range(max_pages):
+        params = {
+            "search_query": f"cat:{CATEGORY}",
+            "start": page * page_size,
+            "max_results": page_size,
+            "sortBy": "submittedDate",
+            "sortOrder": "descending",
+        }
+        failures = []
+        entries: list[dict[str, Any]] = []
+        for endpoint in API_ENDPOINTS:
+            try:
+                payload, final_url, _ = request_bytes(endpoint, params=params)
+                entries = parse_atom(payload)
+                sources.append(final_url)
+                break
+            except Exception as exc:
+                failures.append(str(exc))
+        if not entries:
+            if failures:
+                empty_source = certify_empty_window_from_recent_listing(start)
+                if empty_source:
+                    sources.append(empty_source)
+                    return [], sources
+                raise RuntimeError("arXiv API endpoints failed: " + " | ".join(failures))
+            crossed_start = True
+            break
+        oldest: datetime | None = None
+        for paper in entries:
+            published = parse_time(paper["published"])
+            if published:
+                oldest = published if oldest is None else min(oldest, published)
+            if published and start <= published <= end:
+                if not primary_only or paper["primary_category"] == CATEGORY:
+                    if CATEGORY in paper["categories"]:
+                        collected[paper["versioned_id"]] = paper
+        if oldest and oldest < start:
+            crossed_start = True
+            break
+        if len(entries) < page_size:
+            crossed_start = True
+            break
+        time.sleep(1)
+    if not crossed_start:
+        raise RuntimeError("pagination safety limit reached before the start of the window")
+    papers = sorted(collected.values(), key=lambda item: item["published"], reverse=True)
+    return papers, sources
+
+
+def certify_empty_window_from_recent_listing(start: datetime) -> str:
+    """Return the official listing URL only when it safely proves an empty window.
+
+    The listing lacks abstracts and exact submission timestamps, so it must never
+    be used to synthesize candidates. It is only a conservative empty-batch
+    fallback when the newest displayed announcement date is before the UTC date
+    on which the requested window starts.
+    """
+    from bs4 import BeautifulSoup
+
+    try:
+        payload, final_url, content_type = request_bytes(RECENT_LIST_URL, attempts=2)
+    except RuntimeError:
+        return ""
+    if "html" not in content_type.lower():
+        return ""
+    soup = BeautifulSoup(payload, "html.parser")
+    heading = next(
+        (node.get_text(" ", strip=True) for node in soup.select("h3") if "showing" in node.get_text()),
+        "",
+    )
+    match = re.search(r"(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun),\s+\d{1,2}\s+[A-Z][a-z]{2}\s+\d{4}", heading)
+    if not match:
+        return ""
+    latest = datetime.strptime(match.group(0), "%a, %d %b %Y").date()
+    return final_url if latest < start.astimezone(UTC).date() else ""
+
+
+def certify_empty_window_from_rss(start: datetime, end: datetime) -> str:
+    """Use an empty official feed only when the whole window is on skipped days."""
+    try:
+        payload, final_url, content_type = request_bytes(RSS_URL, attempts=2)
+        root = ET.fromstring(payload)
+    except (RuntimeError, ET.ParseError):
+        return ""
+    if "xml" not in content_type.lower() or root.findall("./channel/item"):
+        return ""
+    skipped = {
+        (node.text or "").strip().lower()
+        for node in root.findall("./channel/skipDays/day")
+    }
+    day = start.astimezone(UTC).date()
+    last_day = end.astimezone(UTC).date()
+    while day <= last_day:
+        if day.strftime("%A").lower() not in skipped:
+            return ""
+        day += timedelta(days=1)
+    return final_url
+
+
+@dataclass
+class Paths:
+    workspace: Path
+    run_date: str
+
+    @property
+    def base(self) -> Path:
+        return self.workspace / "data" / "arxiv-digest"
+
+    @property
+    def state(self) -> Path:
+        return self.base / "state" / "state.json"
+
+    @property
+    def run_dir(self) -> Path:
+        return self.base / "runs" / self.run_date
+
+    @property
+    def prepared(self) -> Path:
+        return self.run_dir / "prepared.json"
+
+    @property
+    def digest(self) -> Path:
+        return self.base / "digests" / f"搜广推论文速递-{self.run_date}.md"
+
+
+def prepare(
+    workspace: Path,
+    *,
+    initial_hours: int,
+    overlap_hours: int,
+    page_size: int,
+    max_pages: int,
+    primary_only: bool,
+    now: datetime | None = None,
+) -> Path:
+    now = (now or datetime.now(UTC)).astimezone(UTC)
+    paths = Paths(workspace, now.astimezone(SHANGHAI).strftime("%Y%m%d"))
+    state = load_json(paths.state, {"screened_versions": {}, "digested_versions": {}})
+    start, end = determine_window(state, now, initial_hours, overlap_hours)
+    fetched, sources = fetch_window(
+        start, end, page_size=page_size, max_pages=max_pages, primary_only=primary_only
+    )
+    screened = state.get("screened_versions", {})
+    candidates = [paper for paper in fetched if paper["versioned_id"] not in screened]
+    payload = {
+        "schema_version": 2,
+        "status": "prepared",
+        "category": CATEGORY,
+        "primary_only": primary_only,
+        "generated_at": now.isoformat(),
+        "window": {"start": start.isoformat(), "end": end.isoformat()},
+        "sources": sources,
+        "counts": {"fetched_in_window": len(fetched), "new_candidates": len(candidates)},
+        "candidates": candidates,
+    }
+    atomic_write_json(paths.prepared, payload)
+    return paths.prepared
+
+
+def html_to_markdown(paper: dict[str, Any], output_dir: Path) -> dict[str, Any] | None:
+    from bs4 import BeautifulSoup
+    from markdownify import markdownify
+
+    try:
+        payload, final_url, content_type = request_bytes(paper["html_url"], attempts=2)
+    except RuntimeError:
+        return None
+    if "html" not in content_type.lower() or b"<html" not in payload[:1200].lower():
+        return None
+    soup = BeautifulSoup(payload, "html.parser")
+    page_text = soup.get_text(" ", strip=True)
+    found_id = extract_arxiv_id(
+        (re.search(rf"arXiv:({ARXIV_ID_PATTERN})", page_text, re.I) or ["", ""])[1]
+    )
+    title_node = soup.select_one("h1.ltx_title_document") or soup.find("h1")
+    detected_title = title_node.get_text(" ", strip=True) if title_node else ""
+    detected_title = re.sub(r"^Title:\s*", "", detected_title, flags=re.I)
+    abstract_node = soup.select_one(".ltx_abstract")
+    detected_abstract = abstract_node.get_text(" ", strip=True) if abstract_node else ""
+    article = soup.select_one("article") or soup.select_one("main")
+    if article is None:
+        return None
+    warnings = len(soup.select(".ltx_ERROR, .ltx_missing, .ltx_note_error"))
+    warnings += len(re.findall(r"conversion (?:error|failed)", page_text, re.I))
+    markdown = markdownify(str(article), heading_style="ATX", bullets="-")
+    markdown = re.sub(r"\n{4,}", "\n\n\n", markdown).strip()
+    checks = {
+        "expected_versioned_id": paper["versioned_id"],
+        "detected_versioned_id": found_id,
+        "version_match": found_id.lower() == paper["versioned_id"].lower(),
+        "title_similarity": round(title_similarity(paper["title"], detected_title), 4),
+        "abstract_coverage": round(source_coverage(paper["abstract"], detected_abstract), 4),
+        "characters": len(markdown),
+        "conversion_warning_count": warnings,
+    }
+    ok = (
+        checks["version_match"]
+        and checks["title_similarity"] >= 0.82
+        and checks["abstract_coverage"] >= 0.65
+        and len(markdown) >= 4000
+        and warnings == 0
+    )
+    path = output_dir / ("paper.md" if ok else "paper-html-unverified.md")
+    atomic_write_text(
+        path,
+        f"<!-- source: {final_url}; arXiv: {paper['versioned_id']} -->\n\n{markdown}\n",
+    )
+    return {
+        "method": "arxiv_html",
+        "status": "verified" if ok else "needs_manual_review",
+        "markdown_path": str(path.resolve()),
+        "source_url": final_url,
+        "checks": checks,
+    }
+
+
+def detect_multicolumn(document: Any) -> list[int]:
+    result = []
+    for index, page in enumerate(document):
+        width = page.rect.width
+        blocks = [
+            block
+            for block in page.get_text("blocks")
+            if len(block) > 4 and len(str(block[4]).strip()) > 40
+        ]
+        left = sum(1 for block in blocks if block[2] < width * 0.58)
+        right = sum(1 for block in blocks if block[0] > width * 0.42)
+        if left >= 2 and right >= 2:
+            result.append(index + 1)
+    return result
+
+
+def pdf_to_markdown(paper: dict[str, Any], output_dir: Path) -> dict[str, Any]:
+    import pymupdf
+    import pymupdf4llm
+
+    urls = [paper["pdf_url"], f"https://export.arxiv.org/pdf/{paper['versioned_id']}"]
+    payload = b""
+    final_url = ""
+    errors = []
+    for url in dict.fromkeys(urls):
+        try:
+            payload, final_url, _ = request_bytes(url, attempts=2)
+            if payload.startswith(b"%PDF"):
+                break
+            errors.append(f"{url}: not a PDF")
+            payload = b""
+        except RuntimeError as exc:
+            errors.append(str(exc))
+    if not payload:
+        raise RuntimeError("PDF endpoints failed: " + " | ".join(errors))
+
+    pdf_path = output_dir / f"{paper['versioned_id']}.pdf"
+    atomic_write_bytes(pdf_path, payload)
+    document = pymupdf.open(pdf_path)
+    if document.page_count < 2:
+        document.close()
+        raise RuntimeError("unexpected PDF page count")
+    first_pages_text = "\n".join(
+        document[index].get_text("text") for index in range(min(2, document.page_count))
+    )
+    url_id = extract_arxiv_id(final_url)
+    preview = output_dir / "page-1.png"
+    document[0].get_pixmap(matrix=pymupdf.Matrix(1.5, 1.5), alpha=False).save(preview)
+    chunks = pymupdf4llm.to_markdown(document, page_chunks=True, show_progress=False)
+    pages = []
+    page_lengths = []
+    for index, chunk in enumerate(chunks, start=1):
+        text = (chunk.get("text", "") if isinstance(chunk, dict) else str(chunk)).strip()
+        page_lengths.append(len(text))
+        pages.append(f"# PDF 第 {index} 页\n\n{text}")
+    markdown = "\n\n---\n\n".join(pages) + "\n"
+    nonempty_lines = [line for line in markdown.splitlines() if line.strip()]
+    replacement_ratio = markdown.count("�") / max(1, len(markdown))
+    short_line_ratio = sum(len(line.strip()) < 8 for line in nonempty_lines) / max(
+        1, len(nonempty_lines)
+    )
+    checks = {
+        "expected_versioned_id": paper["versioned_id"],
+        "final_url_versioned_id": url_id,
+        "version_match": url_id.lower() == paper["versioned_id"].lower(),
+        "pdf_sha256": hashlib.sha256(payload).hexdigest(),
+        "page_count": document.page_count,
+        "title_similarity": round(title_similarity(paper["title"], first_pages_text[:7000]), 4),
+        "abstract_coverage": round(source_coverage(paper["abstract"], first_pages_text), 4),
+        "characters": len(markdown),
+        "minimum_page_characters": min(page_lengths, default=0),
+        "replacement_character_ratio": round(replacement_ratio, 6),
+        "short_line_ratio": round(short_line_ratio, 4),
+        "detected_multicolumn_pages": detect_multicolumn(document),
+    }
+    ok = (
+        checks["version_match"]
+        and checks["title_similarity"] >= 0.50
+        and checks["abstract_coverage"] >= 0.45
+        and len(markdown) >= 4000
+        and min(page_lengths, default=0) >= 80
+        and replacement_ratio < 0.002
+        and short_line_ratio < 0.55
+    )
+    markdown_path = output_dir / "paper.md"
+    atomic_write_text(markdown_path, markdown)
+    document.close()
+    return {
+        "method": "pdf_pymupdf4llm",
+        "status": "awaiting_visual_review" if ok else "needs_manual_review",
+        "markdown_path": str(markdown_path.resolve()),
+        "pdf_path": str(pdf_path.resolve()),
+        "preview_paths": [str(preview.resolve())],
+        "source_url": final_url,
+        "checks": checks,
+    }
+
+
+def collect_industry_signals(paper: dict[str, Any], output_dir: Path, result: dict[str, Any]) -> dict[str, Any]:
+    """Collect evidence for later agent review; do not make the industry decision here."""
+    import pymupdf
+
+    pdf_path = Path(result.get("pdf_path", ""))
+    if not pdf_path.is_file():
+        payload = b""
+        final_url = ""
+        for url in (paper["pdf_url"], f"https://export.arxiv.org/pdf/{paper['versioned_id']}"):
+            try:
+                candidate, candidate_url, _ = request_bytes(url, attempts=2)
+                if candidate.startswith(b"%PDF"):
+                    payload, final_url = candidate, candidate_url
+                    break
+            except RuntimeError:
+                continue
+        if not payload:
+            return {"status": "unavailable", "error": "PDF first page unavailable"}
+        pdf_path = output_dir / f"{paper['versioned_id']}.pdf"
+        atomic_write_bytes(pdf_path, payload)
+    else:
+        final_url = result.get("source_url", "")
+
+    document = pymupdf.open(pdf_path)
+    first_page = document[0].get_text("text", sort=True) if document.page_count else ""
+    document.close()
+    # HTML-first materialization also downloads a PDF for evidence review.
+    # Persist it on the manifest so render-pages can use the same local file.
+    result["pdf_path"] = str(pdf_path.resolve())
+    first_page_path = output_dir / "first-page.txt"
+    atomic_write_text(first_page_path, first_page.strip() + "\n")
+    emails = sorted(set(re.findall(r"[A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,}", first_page, re.I)))
+    domains = sorted({email.rsplit("@", 1)[1].lower() for email in emails})
+    ignored_local_parts = {"permissions", "copyright", "rights", "support"}
+    author_emails = [
+        email for email in emails
+        if email.split("@", 1)[0].lower() not in ignored_local_parts
+    ]
+
+    markdown_path = Path(result.get("markdown_path", ""))
+    body = markdown_path.read_text(encoding="utf-8") if markdown_path.is_file() else ""
+    body = re.split(r"(?im)^#{1,3}\s+(?:references|bibliography)\b", body, maxsplit=1)[0]
+    pattern = re.compile(
+        r"(?i)online\s+(?:a\s*/?\s*b\s+tests?|experiments?)|"
+        r"a\s*/?\s*b\s+tests?|production\s+(?:traffic|system|deployment)|"
+        r"live\s+traffic|deployed\s+(?:in|to)\s+production"
+    )
+    snippets = []
+    for match in pattern.finditer(body):
+        snippet = re.sub(r"\s+", " ", body[max(0, match.start() - 220):match.end() + 420]).strip()
+        if snippet not in snippets:
+            snippets.append(snippet)
+        if len(snippets) >= 8:
+            break
+    return {
+        "status": "ready",
+        "pdf_url": final_url or paper["pdf_url"],
+        "first_page_path": str(first_page_path.resolve()),
+        "emails": emails,
+        "email_domains": domains,
+        "likely_author_emails": author_emails,
+        "likely_author_email_domains": sorted(
+            {email.rsplit("@", 1)[1].lower() for email in author_emails}
+        ),
+        "online_ab_candidate_snippets": snippets,
+    }
+
+
+def resolve_selected(prepared: dict[str, Any], requested: Iterable[str]) -> list[dict[str, Any]]:
+    by_version = {paper["versioned_id"].lower(): paper for paper in prepared.get("candidates", [])}
+    by_base: dict[str, list[dict[str, Any]]] = {}
+    for paper in prepared.get("candidates", []):
+        by_base.setdefault(paper["arxiv_id"].lower(), []).append(paper)
+    selected = []
+    for value in requested:
+        paper_id = extract_arxiv_id(value).lower()
+        if paper_id in by_version:
+            selected.append(by_version[paper_id])
+        elif paper_id in by_base and len(by_base[paper_id]) == 1:
+            selected.append(by_base[paper_id][0])
+        else:
+            raise ValueError(f"paper is not an unambiguous candidate: {value}")
+    unique = {paper["versioned_id"]: paper for paper in selected}
+    return list(unique.values())
+
+
+def read_selected(
+    prepared: dict[str, Any], selected_path: Path, *, require_evidence: bool = False,
+) -> list[dict[str, Any]]:
+    payload = load_json(selected_path, {})
+    values = payload.get("paper_ids")
+    if not isinstance(values, list) or any(not isinstance(value, str) for value in values):
+        raise ValueError("selected.json must contain a paper_ids list")
+    selected = resolve_selected(prepared, values)
+    if require_evidence:
+        evidence = payload.get("evidence", {})
+        if not isinstance(evidence, dict):
+            raise ValueError("selected.json evidence must be an object")
+        for paper in selected:
+            versioned_id = paper["versioned_id"]
+            item = evidence.get(versioned_id)
+            if not isinstance(item, dict):
+                raise ValueError(f"{versioned_id}: selected evidence is missing")
+            if item.get("large_tech_company") != "yes":
+                raise ValueError(f"{versioned_id}: large tech company evidence is not verified")
+            if item.get("online_ab") != "yes":
+                raise ValueError(f"{versioned_id}: production online A/B evidence is not verified")
+            for field in ("company", "company_evidence", "online_ab_evidence"):
+                if len(str(item.get(field, "")).strip()) < 6:
+                    raise ValueError(f"{versioned_id}: selection evidence field is missing: {field}")
+    return selected
+
+
+def materialize(
+    prepared_path: Path,
+    skill_root: Path,
+    selected_path: Path,
+) -> Path:
+    prepared = load_json(prepared_path, {})
+    selected = read_selected(prepared, selected_path)
+    index_path = prepared_path.parent / "materialized.json"
+    # This index describes the current shortlist, not every paper ever
+    # materialized in the run directory. Keeping stale entries here can leak a
+    # previous shortlist into downstream selection and review.
+    indexed: dict[str, dict[str, Any]] = {}
+    for paper in selected:
+        output_dir = prepared_path.parent / "papers" / paper["versioned_id"]
+        output_dir.mkdir(parents=True, exist_ok=True)
+        manifest = output_dir / "manifest.json"
+        result = reusable_materialization(manifest, paper)
+        if result is None:
+            try:
+                result = html_to_markdown(paper, output_dir)
+                if result is None or result["status"] != "verified":
+                    html_attempt = result
+                    result = pdf_to_markdown(paper, output_dir)
+                    if html_attempt:
+                        result["html_attempt"] = html_attempt
+            except Exception as exc:
+                result = {"method": "unavailable", "status": "needs_manual_review", "error": str(exc)}
+            result["paper"] = paper
+            try:
+                result["industry_signals"] = collect_industry_signals(paper, output_dir, result)
+            except Exception as exc:
+                result["industry_signals"] = {"status": "unavailable", "error": str(exc)}
+        atomic_write_json(manifest, result)
+        indexed[paper["versioned_id"]] = {
+            "versioned_id": paper["versioned_id"],
+            "manifest_path": str(manifest.resolve()),
+            "status": result["status"],
+            "method": result["method"],
+        }
+    atomic_write_json(
+        index_path,
+        {"generated_at": datetime.now(UTC).isoformat(), "papers": list(indexed.values())},
+    )
+    orders = []
+    selected_ids = {paper["versioned_id"] for paper in selected}
+    for item in indexed.values():
+        if item["versioned_id"] not in selected_ids:
+            continue
+        manifest = load_json(Path(item["manifest_path"]), {})
+        if manifest.get("status") in {"verified", "awaiting_visual_review", "visual_review_passed"}:
+            versioned_id = item["versioned_id"]
+            orders.append(
+                {
+                    "versioned_id": versioned_id,
+                    "title": manifest.get("paper", {}).get("title", ""),
+                    "manifest_path": item["manifest_path"],
+                    "markdown_path": manifest.get("markdown_path", ""),
+                    "preview_paths": manifest.get("preview_paths", []),
+                    "status": manifest.get("status"),
+                    "ready": manifest.get("status") in SUCCESS_STATUSES,
+                    "review_guide": str((skill_root / "references" / "paper-review-guide.md").resolve()),
+                    "output_path": str((prepared_path.parent / "reviews" / f"{versioned_id}.md").resolve()),
+                }
+            )
+    orders_path = prepared_path.parent / "work-orders.json"
+    atomic_write_json(orders_path, {"papers": orders})
+    return index_path
+
+
+def reusable_materialization(manifest_path: Path, paper: dict[str, Any]) -> dict[str, Any] | None:
+    """Reuse complete artifacts for the exact paper version during a rerun."""
+    manifest = load_json(manifest_path, {})
+    if manifest.get("paper", {}).get("versioned_id") != paper.get("versioned_id"):
+        return None
+    if manifest.get("status") not in {
+        "verified", "awaiting_visual_review", "visual_review_passed",
+    }:
+        return None
+    markdown_path = Path(manifest.get("markdown_path", ""))
+    signals = manifest.get("industry_signals", {})
+    first_page_path = Path(signals.get("first_page_path", ""))
+    if not markdown_path.is_file() or signals.get("status") != "ready" or not first_page_path.is_file():
+        return None
+    manifest["paper"] = paper
+    manifest["reused_at"] = datetime.now(UTC).isoformat()
+    return manifest
+
+
+def render_pages(manifest_path: Path, page_spec: str) -> list[Path]:
+    import pymupdf
+
+    manifest = load_json(manifest_path, {})
+    pdf_path = Path(manifest.get("pdf_path", ""))
+    if not pdf_path.is_file():
+        raise ValueError("manifest has no readable PDF")
+    document = pymupdf.open(pdf_path)
+    pages = sorted({int(value) for value in re.findall(r"\d+", page_spec)})
+    if not pages or any(page < 1 or page > document.page_count for page in pages):
+        document.close()
+        raise ValueError("invalid page selection")
+    outputs = []
+    for page in pages:
+        path = manifest_path.parent / f"page-{page}.png"
+        document[page - 1].get_pixmap(matrix=pymupdf.Matrix(1.5, 1.5), alpha=False).save(path)
+        outputs.append(path.resolve())
+    document.close()
+    manifest["preview_paths"] = sorted(
+        {str(Path(value).resolve()) for value in manifest.get("preview_paths", [])} | {str(path) for path in outputs}
+    )
+    atomic_write_json(manifest_path, manifest)
+    return outputs
+
+
+def extract_figure(
+    manifest_path: Path,
+    page_number: int,
+    clip_spec: str,
+    output_path: Path,
+    caption: str,
+) -> Path:
+    """Render a visually selected PDF region and record its source in the manifest."""
+    import pymupdf
+
+    manifest = load_json(manifest_path, {})
+    pdf_path = Path(manifest.get("pdf_path", ""))
+    if not pdf_path.is_file():
+        raise ValueError("manifest has no readable PDF")
+    if len(caption.strip()) < 4:
+        raise ValueError("figure caption is too short")
+    try:
+        coordinates = [float(value.strip()) for value in clip_spec.split(",")]
+    except ValueError as exc:
+        raise ValueError("clip must contain four comma-separated PDF coordinates") from exc
+    if len(coordinates) != 4:
+        raise ValueError("clip must contain four comma-separated PDF coordinates")
+
+    document = pymupdf.open(pdf_path)
+    try:
+        if page_number < 1 or page_number > document.page_count:
+            raise ValueError("invalid figure page")
+        page = document[page_number - 1]
+        clip = pymupdf.Rect(*coordinates)
+        if clip.is_empty or clip.is_infinite or not page.rect.contains(clip):
+            raise ValueError("figure clip is outside the PDF page")
+        output_path = output_path.resolve()
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        page.get_pixmap(matrix=pymupdf.Matrix(3, 3), clip=clip, alpha=False).save(output_path)
+    finally:
+        document.close()
+
+    figure = {
+        "path": str(output_path),
+        "page": page_number,
+        "clip": coordinates,
+        "caption": caption.strip(),
+        "source": f"PDF Figure on page {page_number}",
+    }
+    existing = [
+        item for item in manifest.get("selected_figures", [])
+        if Path(item.get("path", "")).resolve() != output_path
+    ]
+    manifest["selected_figures"] = existing + [figure]
+    atomic_write_json(manifest_path, manifest)
+    return output_path
+
+
+def approve_visual_review(manifest_path: Path, page_spec: str, note: str) -> Path:
+    manifest = load_json(manifest_path, {})
+    if manifest.get("status") != "awaiting_visual_review":
+        raise ValueError(f"manifest cannot be approved from status {manifest.get('status')}")
+    pages = sorted({int(value) for value in re.findall(r"\d+", page_spec)})
+    page_count = int(manifest.get("checks", {}).get("page_count", 0))
+    required_count = min(3, page_count)
+    if 1 not in pages or len(pages) < required_count:
+        raise ValueError(f"review page 1 and at least {required_count - 1} additional pages")
+    missing = [page for page in pages if not (manifest_path.parent / f"page-{page}.png").is_file()]
+    if missing:
+        raise ValueError(f"rendered pages are missing: {missing}")
+    if len(note.strip()) < 12:
+        raise ValueError("visual review note is too short")
+    manifest["status"] = "visual_review_passed"
+    manifest["visual_review"] = {
+        "checked_at": datetime.now(UTC).isoformat(),
+        "checked_pages": pages,
+        "note": note.strip(),
+    }
+    atomic_write_json(manifest_path, manifest)
+    orders_path = manifest_path.parents[2] / "work-orders.json"
+    if orders_path.is_file():
+        orders = load_json(orders_path, {"papers": []})
+        versioned_id = manifest.get("paper", {}).get("versioned_id")
+        for order in orders.get("papers", []):
+            if order.get("versioned_id") == versioned_id:
+                order["status"] = "visual_review_passed"
+                order["ready"] = True
+        atomic_write_json(orders_path, orders)
+    return manifest_path
+
+
+def validate_review(review: str, manifest: dict[str, Any]) -> list[str]:
+    errors = []
+    title = manifest.get("paper", {}).get("title", "")
+    if title and not re.search(rf"(?m)^#{{1,6}}\s+{re.escape(title)}\s*$", review):
+        errors.append("review does not contain the exact paper title")
+    if "[HTML §" in review or "[PDF 第 " in review:
+        errors.append("review exposes internal evidence markers")
+    if re.search(r"(?m)^#{1,6}\s+.*(?:复现|面试)", review):
+        errors.append("review contains a reproduction or interview section")
+    headings = list(re.finditer(r"(?m)^#{1,6}[ \t]+([^\n]+)$", review))
+    info_heading = next(
+        (heading for heading in headings if heading.group(1).strip() == "📄 论文信息"), None
+    )
+    first_section_heading = next(
+        (
+            heading
+            for heading in headings
+            if re.sub(r"^\d+[.、][ \t]*", "", heading.group(1).strip()) in REVIEW_SECTIONS
+        ),
+        None,
+    )
+    title_heading = next(
+        (heading for heading in headings if heading.group(1).strip() == title), None
+    )
+    info_values: dict[str, str] = {}
+    if info_heading is None:
+        errors.append("review is missing structured paper information")
+    else:
+        if title_heading is None or info_heading.start() < title_heading.end():
+            errors.append("paper information must follow the exact title")
+        if first_section_heading is not None and info_heading.start() > first_section_heading.start():
+            errors.append("paper information must precede the review sections")
+        next_heading = next(
+            (heading for heading in headings if heading.start() > info_heading.start()), None
+        )
+        info_block = review[info_heading.end(): next_heading.start() if next_heading else len(review)]
+        for field in INFO_FIELDS:
+            match = re.search(
+                rf"(?m)^>\s*-\s*[^\n]*\*\*{re.escape(field)}\*\*[：:]\s*(.+?)\s*$",
+                info_block,
+            )
+            if not match:
+                errors.append(f"paper information is missing field: {field}")
+            else:
+                info_values[field] = match.group(1).strip()
+        paper = manifest.get("paper", {})
+        versioned_id = paper.get("versioned_id", "")
+        expected_link = f"[{title}](https://arxiv.org/abs/{versioned_id})"
+        if info_values.get("论文链接") and info_values["论文链接"] != expected_link:
+            errors.append("paper information has an invalid title or versioned arXiv link")
+        if info_values.get("方向") in {"搜索", "广告", "推荐"}:
+            errors.append("paper information direction is too broad")
+        keywords = [
+            item.strip()
+            for item in re.split(r"[、,，]", info_values.get("关键词", ""))
+            if item.strip()
+        ]
+        if info_values.get("关键词") and not 3 <= len(keywords) <= 6:
+            errors.append("paper information must contain 3 to 6 keywords")
+        abstract_cjk = len(re.findall(r"[\u3400-\u9fff]", info_values.get("摘要", "")))
+        if info_values.get("摘要") and not 100 <= abstract_cjk <= 360:
+            errors.append("paper information abstract must be a substantive Chinese summary")
+    sections = {}
+    for index, heading in enumerate(headings):
+        name = re.sub(r"^\d+[.、][ \t]*", "", heading.group(1).strip())
+        end = headings[index + 1].start() if index + 1 < len(headings) else len(review)
+        if name in REVIEW_SECTIONS:
+            if name in sections:
+                errors.append(f"review has duplicate section: {name}")
+            sections[name] = review[heading.end():end].strip()
+    for section in REVIEW_SECTIONS:
+        if section not in sections:
+            errors.append(f"review is missing section: {section}")
+        elif not sections[section]:
+            errors.append(f"review has empty section: {section}")
+        else:
+            cjk_count = len(re.findall(r"[\u3400-\u9fff]", sections[section]))
+            if cjk_count < MIN_SECTION_CJK[section]:
+                errors.append(f"review section is too short: {section}")
+    total_cjk = len(re.findall(r"[\u3400-\u9fff]", review))
+    if total_cjk < 3000:
+        errors.append("review is shorter than the long-form minimum")
+    if not re.search(r"(?m)^线上 A/B[：:][ \t]*已报告[。.]?[ \t]*$", review):
+        errors.append("review is missing verified production online A/B status")
+    figures = re.findall(r"!\[([^\]]*)\]\(([^)]+)\)", review)
+    if not 1 <= len(figures) <= 2:
+        errors.append("review must contain 1 or 2 original-paper figures")
+    for alt, target in figures:
+        if not alt.strip():
+            errors.append("review figure is missing descriptive alt text")
+        if re.match(r"https?://", target.strip(), re.I):
+            errors.append("review figure must use a local extracted asset")
+        else:
+            pdf_path = Path(manifest.get("pdf_path", ""))
+            if len(pdf_path.parents) >= 5:
+                asset_path = pdf_path.parents[4] / "digests" / target.strip()
+                if not asset_path.is_file():
+                    errors.append(f"review figure asset is missing: {Path(target).name}")
+    for figure in manifest.get("selected_figures", []):
+        figure_path = Path(figure.get("path", ""))
+        if not figure_path.is_file():
+            errors.append(f"selected figure is missing: {figure_path.name}")
+        elif figure_path.name not in review:
+            errors.append(f"selected figure is not referenced in review: {figure_path.name}")
+    return errors
+
+
+def assemble(
+    prepared_path: Path,
+    output: Path | None,
+    selected_path: Path,
+) -> Path:
+    prepared = load_json(prepared_path, {})
+    selected = read_selected(prepared, selected_path, require_evidence=True)
+    reviews = []
+    for paper in selected:
+        manifest_path = prepared_path.parent / "papers" / paper["versioned_id"] / "manifest.json"
+        manifest = load_json(manifest_path, {})
+        if manifest.get("status") not in SUCCESS_STATUSES:
+            raise ValueError(f"{paper['versioned_id']} is not verified")
+        review_path = prepared_path.parent / "reviews" / f"{paper['versioned_id']}.md"
+        review = review_path.read_text(encoding="utf-8") if review_path.is_file() else ""
+        errors = validate_review(review, manifest)
+        if errors:
+            raise ValueError(f"{paper['versioned_id']}: {'; '.join(errors)}")
+        reviews.append(review.strip())
+    content = format_digest(prepared, prepared_path.parent.name, reviews)
+    if output is None:
+        date = prepared_path.parent.name
+        output = prepared_path.parents[2] / "digests" / f"搜广推论文速递-{date}.md"
+    atomic_write_text(output, content)
+    return output
+
+
+def format_digest(prepared: dict[str, Any], date: str, reviews: list[str]) -> str:
+    """Shared serialization lets finish reject stale or altered assemblies."""
+    lines = [
+        f"# 搜广推论文速递｜{date[:4]}-{date[4:6]}-{date[6:8]}",
+        "",
+        "## 今日概览",
+        "",
+        f"- 抓取窗口：{prepared.get('window', {}).get('start', '')} 至 {prepared.get('window', {}).get('end', '')}",
+        f"- cs.IR 候选：{len(prepared.get('candidates', []))}",
+        f"- 大厂线上 A/B 论文：{len(reviews)}",
+        "",
+        "## 详细解读",
+        "",
+    ]
+    lines.append("\n\n---\n\n".join(reviews) if reviews else "本次没有选择详细解读论文。")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def finish(
+    workspace: Path,
+    prepared_path: Path,
+    digest_path: Path,
+    selected_path: Path,
+) -> Path:
+    prepared = load_json(prepared_path, {})
+    selected = read_selected(prepared, selected_path, require_evidence=True)
+    digest = digest_path.read_text(encoding="utf-8") if digest_path.is_file() else ""
+    if len(digest.strip()) < 100 or not digest.startswith("# 搜广推论文速递"):
+        raise ValueError("digest is missing or invalid")
+    if "[HTML §" in digest or "[PDF 第 " in digest:
+        raise ValueError("digest exposes internal evidence markers")
+    if re.search(r"(?m)^#{1,6}\s+.*(?:复现|面试)", digest):
+        raise ValueError("digest contains a reproduction or interview section")
+    reviews = []
+    for paper in selected:
+        manifest = load_json(
+            prepared_path.parent / "papers" / paper["versioned_id"] / "manifest.json", {}
+        )
+        if manifest.get("status") not in SUCCESS_STATUSES:
+            raise ValueError(f"{paper['versioned_id']} is not verified")
+        review_path = prepared_path.parent / "reviews" / f"{paper['versioned_id']}.md"
+        review = review_path.read_text(encoding="utf-8") if review_path.is_file() else ""
+        errors = validate_review(review, manifest)
+        if errors:
+            raise ValueError(f"{paper['versioned_id']}: {'; '.join(errors)}")
+        if paper["title"] not in digest:
+            raise ValueError(f"{paper['versioned_id']} is valid but missing from digest")
+        reviews.append(review.strip())
+    if digest != format_digest(prepared, prepared_path.parent.name, reviews):
+        raise ValueError("digest differs from current reviews or selection; run assemble again")
+    paths = Paths(workspace, prepared_path.parent.name)
+    state = load_json(paths.state, {"screened_versions": {}, "digested_versions": {}})
+    completed_at = datetime.now(UTC).isoformat()
+    for paper in prepared.get("candidates", []):
+        state.setdefault("screened_versions", {})[paper["versioned_id"]] = {
+            "title": paper["title"],
+            "screened_at": completed_at,
+        }
+    for paper in selected:
+        state.setdefault("digested_versions", {})[paper["versioned_id"]] = {
+            "title": paper["title"],
+            "completed_at": completed_at,
+            "digest": str(digest_path.resolve()),
+        }
+    selected_ids = {paper["versioned_id"] for paper in selected}
+    current_digest = str(digest_path.resolve())
+    for versioned_id, record in list(state.get("digested_versions", {}).items()):
+        if versioned_id not in selected_ids and record.get("digest") == current_digest:
+            del state["digested_versions"][versioned_id]
+    prepared_end = parse_time(prepared.get("window", {}).get("end", ""))
+    existing_end = parse_time(state.get("last_success_at", ""))
+    if prepared_end or existing_end:
+        state["last_success_at"] = max(
+            value for value in (prepared_end, existing_end) if value is not None
+        ).isoformat()
+    state["updated_at"] = completed_at
+    atomic_write_json(paths.state, state)
+    run_manifest = {
+        "status": "success",
+        "finished_at": completed_at,
+        "category": CATEGORY,
+        "counts": {
+            "screened": len(prepared.get("candidates", [])),
+            "digested": len(selected),
+        },
+        "selected_versions": [paper["versioned_id"] for paper in selected],
+        "digest_path": str(digest_path.resolve()),
+    }
+    run_path = prepared_path.parent / "run.json"
+    atomic_write_json(run_path, run_manifest)
+    return run_path
+
+
+def check_environment() -> dict[str, Any]:
+    import importlib.util
+
+    modules = ["requests", "bs4", "markdownify", "pymupdf", "pymupdf4llm"]
+    missing = [name for name in modules if importlib.util.find_spec(name) is None]
+    return {"ok": not missing, "missing_modules": missing, "category": CATEGORY}
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Prepare and validate a daily arXiv cs.IR digest")
+    parser.add_argument("--workspace", type=Path, default=Path.cwd())
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("check")
+    prepare_parser = sub.add_parser("prepare")
+    prepare_parser.add_argument("--initial-hours", type=int, default=72)
+    prepare_parser.add_argument("--overlap-hours", type=int, default=6)
+    prepare_parser.add_argument("--page-size", type=int, default=100)
+    prepare_parser.add_argument("--max-pages", type=int, default=20)
+    prepare_parser.add_argument("--primary-only", action="store_true")
+    materialize_parser = sub.add_parser("materialize")
+    materialize_parser.add_argument("--prepared", type=Path, required=True)
+    materialize_parser.add_argument("--shortlist", type=Path, required=True)
+    render_parser = sub.add_parser("render-pages")
+    render_parser.add_argument("--manifest", type=Path, required=True)
+    render_parser.add_argument("--pages", required=True)
+    figure_parser = sub.add_parser("extract-figure")
+    figure_parser.add_argument("--manifest", type=Path, required=True)
+    figure_parser.add_argument("--page", type=int, required=True)
+    figure_parser.add_argument("--clip", required=True)
+    figure_parser.add_argument("--output", type=Path, required=True)
+    figure_parser.add_argument("--caption", required=True)
+    approve_parser = sub.add_parser("approve-visual-review")
+    approve_parser.add_argument("--manifest", type=Path, required=True)
+    approve_parser.add_argument("--checked-pages", required=True)
+    approve_parser.add_argument("--note", required=True)
+    assemble_parser = sub.add_parser("assemble")
+    assemble_parser.add_argument("--prepared", type=Path, required=True)
+    assemble_parser.add_argument("--selected", type=Path, required=True)
+    assemble_parser.add_argument("--output", type=Path)
+    finish_parser = sub.add_parser("finish")
+    finish_parser.add_argument("--prepared", type=Path, required=True)
+    finish_parser.add_argument("--digest", type=Path, required=True)
+    finish_parser.add_argument("--selected", type=Path, required=True)
+    return parser
+
+
+def main() -> int:
+    args = build_parser().parse_args()
+    workspace = args.workspace.resolve()
+    skill_root = Path(__file__).resolve().parent.parent
+    if args.command == "check":
+        result = check_environment()
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0 if result["ok"] else 2
+    if args.command == "prepare":
+        result = prepare(
+            workspace,
+            initial_hours=args.initial_hours,
+            overlap_hours=args.overlap_hours,
+            page_size=args.page_size,
+            max_pages=args.max_pages,
+            primary_only=args.primary_only,
+        )
+    elif args.command == "materialize":
+        result = materialize(
+            args.prepared.resolve(), skill_root, args.shortlist.resolve(),
+        )
+    elif args.command == "render-pages":
+        print("\n".join(str(path) for path in render_pages(args.manifest.resolve(), args.pages)))
+        return 0
+    elif args.command == "extract-figure":
+        result = extract_figure(
+            args.manifest.resolve(), args.page, args.clip, args.output, args.caption,
+        )
+    elif args.command == "approve-visual-review":
+        result = approve_visual_review(args.manifest.resolve(), args.checked_pages, args.note)
+    elif args.command == "assemble":
+        result = assemble(
+            args.prepared.resolve(), args.output.resolve() if args.output else None,
+            args.selected.resolve(),
+        )
+    else:
+        result = finish(
+            workspace, args.prepared.resolve(), args.digest.resolve(), args.selected.resolve(),
+        )
+    print(result)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
