@@ -6,6 +6,14 @@
 - cs.IR 候选：11
 - 大厂线上 A/B 论文：3
 
+### 入选论文概览
+
+| 论文 | 组织 | 方向 | 关键词 |
+| --- | --- | --- | --- |
+| [One-Step Retrieval Framework for Real-Time Sponsored Search Ads Using Hierarchical Text Representations](https://arxiv.org/abs/2609.18296v1) | Tencent | 搜索广告召回与生成式检索 | 生成式广告召回、层级文本表示、动态约束解码、DPO、一阶段检索 |
+| [Single-Token Expected-Value Scoring for Cold-Start Candidate Ranking](https://arxiv.org/abs/2609.18188v1) | Indeed, Inc. | 招聘搜索与候选人排序 | 单 token 打分、期望分数、序数回归、冷启动排序、小语言模型 |
+| [LIGE-GR: A Smooth Leap from Ranking to Generative Recommendation in the LLM Era](https://arxiv.org/abs/2609.18148v1) | Meta Platforms, Inc. | 短视频推荐精排与列表级生成 | 列表级推荐、上下文感知排序、价值模型、序列解码、生成式推荐 |
+
 ## 详细解读
 
 # One-Step Retrieval Framework for Real-Time Sponsored Search Ads Using Hierarchical Text Representations

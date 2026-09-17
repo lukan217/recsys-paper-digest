@@ -13,7 +13,7 @@ python "<Skill脚本>" --workspace "<工作区>" finish --prepared "<运行目�
 
 `check` 只检查依赖，不检查报告。优先使用已满足依赖的项目 Python 环境；缺少依赖时参考 `scripts/requirements.txt`。`extract-figure` 的页码从 1 开始，`--clip` 是 PDF 页面坐标中的 `左,上,右,下`；应先渲染并查看整页，再确定裁剪范围。命令会把图片来源写入论文 manifest。
 
-每篇入选论文需要两个同名输入：`reviews/<完整版本ID>.json` 保存机构、细分方向、关键词和原摘要翻译，`reviews/<完整版本ID>.md` 只保存七节正文。`assemble` 从 `prepared.json` 取得精确标题、版本链接和作者，渲染统一信息卡，再分别校验元数据、正文结构、数学公式和图片。`finish` 还会核对日报是否对应当前输入和入选顺序，再推进状态水位。
+每篇入选论文需要两个同名输入：`reviews/<完整版本ID>.json` 保存机构、细分方向、关键词和原摘要翻译，`reviews/<完整版本ID>.md` 只保存七节正文。`assemble` 从 `prepared.json` 取得精确标题、版本链接和作者，在日报开头生成含标题链接、组织、方向和关键词的概览表，并渲染统一信息卡，再分别校验元数据、正文结构、数学公式和图片。`finish` 还会核对日报是否对应当前输入和入选顺序，再推进状态水位。
 
 `prepare` 优先读取 `https://rss.arxiv.org/rss/cs.IR`。RSS 提供当前公告批次的版本 ID、标题、作者、摘要、分类和公告类型；日常流程保留 `new` 与 `cross`，忽略修订。请求跨度不超过 30 小时、Feed 构建时间覆盖窗口时直接使用 RSS；空 Feed 仅在窗口全部属于 Feed 声明的跳过日期时直接确认为空，否则转入 API。
 

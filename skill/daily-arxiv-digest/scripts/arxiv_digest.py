@@ -1055,6 +1055,21 @@ def render_review(paper: dict[str, Any], metadata: dict[str, Any], review: str) 
     return f"{render_paper_card(paper, metadata)}\n\n{review.strip()}"
 
 
+def escape_markdown_table_cell(value: Any) -> str:
+    return "<br>".join(str(value).splitlines()).replace("|", r"\|")
+
+
+def render_overview_row(paper: dict[str, Any], metadata: dict[str, Any]) -> str:
+    title = escape_markdown_table_cell(paper["title"])
+    affiliations = escape_markdown_table_cell("、".join(metadata["affiliations"]))
+    direction = escape_markdown_table_cell(metadata["direction"])
+    keywords = escape_markdown_table_cell("、".join(metadata["keywords"]))
+    return (
+        f"| [{title}]({paper['abs_url']}) | {affiliations} | "
+        f"{direction} | {keywords} |"
+    )
+
+
 def assemble(
     prepared_path: Path,
     output: Path | None,
@@ -1062,6 +1077,7 @@ def assemble(
 ) -> Path:
     prepared = load_json(prepared_path, {})
     selected = read_selected(prepared, selected_path, require_evidence=True)
+    overview_rows = []
     rendered_reviews = []
     for paper in selected:
         manifest_path = prepared_path.parent / "papers" / paper["versioned_id"] / "manifest.json"
@@ -1080,8 +1096,14 @@ def assemble(
         )
         if errors:
             raise ValueError(f"{paper['versioned_id']}: {'; '.join(errors)}")
+        overview_rows.append(render_overview_row(paper, metadata))
         rendered_reviews.append(render_review(paper, metadata, review))
-    content = format_digest(prepared, prepared_path.parent.name, rendered_reviews)
+    content = format_digest(
+        prepared,
+        prepared_path.parent.name,
+        overview_rows,
+        rendered_reviews,
+    )
     if output is None:
         date = prepared_path.parent.name
         output = prepared_path.parents[2] / "digests" / f"搜广推论文速递-{date}.md"
@@ -1089,7 +1111,12 @@ def assemble(
     return output
 
 
-def format_digest(prepared: dict[str, Any], date: str, rendered_reviews: list[str]) -> str:
+def format_digest(
+    prepared: dict[str, Any],
+    date: str,
+    overview_rows: list[str],
+    rendered_reviews: list[str],
+) -> str:
     """Shared serialization lets finish reject stale or altered assemblies."""
     lines = [
         f"# 搜广推论文速递｜{date[:4]}-{date[4:6]}-{date[6:8]}",
@@ -1099,17 +1126,23 @@ def format_digest(prepared: dict[str, Any], date: str, rendered_reviews: list[st
         f"- 抓取窗口：{prepared.get('window', {}).get('start', '')} 至 {prepared.get('window', {}).get('end', '')}",
         f"- cs.IR 候选：{len(prepared.get('candidates', []))}",
         f"- 大厂线上 A/B 论文：{len(rendered_reviews)}",
-        "",
-        "## 详细解读",
-        "",
     ]
+    if overview_rows:
+        lines.extend([
+            "",
+            "### 入选论文概览",
+            "",
+            "| 论文 | 组织 | 方向 | 关键词 |",
+            "| --- | --- | --- | --- |",
+            *overview_rows,
+        ])
+    lines.extend(["", "## 详细解读", ""])
     lines.append(
         "\n\n---\n\n".join(rendered_reviews)
         if rendered_reviews else "本次没有选择详细解读论文。"
     )
     lines.append("")
     return "\n".join(lines)
-
 
 def finish(
     workspace: Path,
@@ -1122,6 +1155,7 @@ def finish(
     digest = digest_path.read_text(encoding="utf-8") if digest_path.is_file() else ""
     if len(digest.strip()) < 100 or not digest.startswith("# 搜广推论文速递"):
         raise ValueError("digest is missing or invalid")
+    overview_rows = []
     rendered_reviews = []
     for paper in selected:
         manifest = load_json(
@@ -1143,8 +1177,14 @@ def finish(
             raise ValueError(f"{paper['versioned_id']}: {'; '.join(errors)}")
         if paper["title"] not in digest:
             raise ValueError(f"{paper['versioned_id']} is valid but missing from digest")
+        overview_rows.append(render_overview_row(paper, metadata))
         rendered_reviews.append(render_review(paper, metadata, review))
-    if digest != format_digest(prepared, prepared_path.parent.name, rendered_reviews):
+    if digest != format_digest(
+        prepared,
+        prepared_path.parent.name,
+        overview_rows,
+        rendered_reviews,
+    ):
         raise ValueError("digest differs from current reviews or selection; run assemble again")
     paths = Paths(workspace, prepared_path.parent.name)
     state = load_json(paths.state, {"screened_versions": {}, "digested_versions": {}})

@@ -48,6 +48,20 @@ class PaperMetadataTests(unittest.TestCase):
         self.assertIn(PAPER["abs_url"], card)
         self.assertIn(METADATA["abstract_translation"], card)
 
+    def test_overview_row_contains_link_and_compact_metadata(self):
+        row = digest.render_overview_row(PAPER, METADATA)
+        self.assertIn(f"[{PAPER['title']}]({PAPER['abs_url']})", row)
+        self.assertIn(METADATA["affiliations"][0], row)
+        self.assertIn(METADATA["direction"], row)
+        self.assertIn("、".join(METADATA["keywords"]), row)
+
+    def test_overview_row_escapes_markdown_table_delimiters(self):
+        paper = {**PAPER, "title": "Ranking | Retrieval"}
+        metadata = {**METADATA, "direction": "召回 | 排序"}
+        row = digest.render_overview_row(paper, metadata)
+        self.assertIn(r"Ranking \| Retrieval", row)
+        self.assertIn(r"召回 \| 排序", row)
+
     def test_metadata_rejects_summary_side_channels(self):
         value = {**METADATA, "summary": "解读者总结"}
         self.assertIn(
