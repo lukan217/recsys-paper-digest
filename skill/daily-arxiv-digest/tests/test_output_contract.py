@@ -4,6 +4,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from PIL import Image
 
 
 SCRIPT = Path(__file__).parents[1] / "scripts" / "arxiv_digest.py"
@@ -106,10 +107,16 @@ class MarkdownMathTests(unittest.TestCase):
 
 
 class ReviewAssemblyTests(unittest.TestCase):
+    def test_nested_method_headings_are_allowed(self):
+        self.assertEqual([], digest.validate_review_structure(review("### 训练\n\n训练细节。\n\n### 服务\n\n服务细节。")))
+
+    def test_top_level_heading_is_rejected(self):
+        self.assertTrue(digest.validate_review_structure("# 手写标题\n\n" + review()))
+
     def test_review_contract_and_local_figure(self):
         with tempfile.TemporaryDirectory() as directory:
             figure = Path(directory) / "architecture.png"
-            figure.write_bytes(b"png")
+            Image.new("RGB", (8, 8), "white").save(figure)
             body = review(
                 "先看整体数据流。\n\n"
                 f"![集合预测与动态检索架构]({figure})\n\n"

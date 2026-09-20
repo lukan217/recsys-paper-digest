@@ -61,7 +61,7 @@ class RssParsingTests(unittest.TestCase):
         self.assertEqual("We study a production recommender system.", papers[0]["abstract"])
         self.assertEqual(["Alice Zhang", "Bo Li"], papers[0]["authors"])
 
-    def test_long_window_skips_rss_and_uses_api(self):
+    def test_long_window_requires_api_when_batch_continuity_is_unknown(self):
         calls = []
 
         def request(url, **kwargs):
@@ -75,8 +75,8 @@ class RssParsingTests(unittest.TestCase):
                 start, end, page_size=100, max_pages=2, primary_only=False
             )
         self.assertEqual([], papers)
-        self.assertNotIn(digest.RSS_URL, calls)
-        self.assertEqual(digest.API_ENDPOINTS[0], calls[0])
+        self.assertIn(digest.RSS_URL, calls)
+        self.assertIn(digest.API_ENDPOINTS[0], calls)
 
     def test_empty_weekday_feed_falls_back_to_api(self):
         empty_rss = RSS_ITEM.replace(RSS_ITEM[RSS_ITEM.index(b"    <item>"):RSS_ITEM.index(b"    </item>") + 12], b"")

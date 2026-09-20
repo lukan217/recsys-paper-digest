@@ -23,7 +23,6 @@ CATEGORY = "cs.IR"
 API_ENDPOINTS = ("https://export.arxiv.org/api/query", "https://arxiv.org/api/query")
 RECENT_LIST_URL = "https://arxiv.org/list/cs.IR/recent?skip=0&show=25"
 RSS_URL = "https://rss.arxiv.org/rss/cs.IR"
-RSS_MAX_WINDOW = timedelta(hours=30)
 USER_AGENT = "daily-arxiv-digest/2.0 (personal research digest)"
 ARXIV_ID_PATTERN = r"(?:[a-z-]+/\d{7}|\d{4}\.\d{4,5})(?:v\d+)?"
 SUCCESS_STATUSES = {"verified", "visual_review_passed"}
@@ -238,28 +237,48 @@ def fetch_window(
     page_size: int,
     max_pages: int,
     primary_only: bool,
+    previous_rss_batch: str = "",
+    coverage: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     rss_failure = ""
-    if not primary_only and end - start <= RSS_MAX_WINDOW:
+    rss_included = []
+    if not primary_only:
         try:
             payload, rss_url, _ = request_bytes(RSS_URL, attempts=2)
             rss_papers, build_time, skipped = parse_rss(payload)
-            fresh = end - RSS_MAX_WINDOW <= build_time <= end + timedelta(hours=6)
+            # A recent timestamp alone does not establish batch continuity.
+            previous = parse_time(previous_rss_batch)
+            fresh = end - timedelta(hours=6) <= build_time <= end
+            contiguous = bool(previous and previous < build_time and (
+                build_time - previous <= timedelta(hours=26)
+                or (build_time.date() - previous.date()).days >= 2 and window_uses_only_skipped_days(
+                    previous + timedelta(days=1), build_time - timedelta(days=1), skipped
+                )
+            ))
+            short_window = build_time - timedelta(hours=24) <= start <= build_time
             if fresh:
-                included = [
+                rss_included = [
                     paper for paper in rss_papers
                     if paper["announce_type"] in {"new", "cross"}
                     and start <= parse_time(paper["published"]) <= end
                 ]
-                if rss_papers or window_uses_only_skipped_days(start, end, skipped):
-                    return included, [rss_url]
-                rss_failure = "RSS feed is empty outside declared skipped days"
+                if coverage is not None:
+                    coverage["rss_batch"] = build_time.isoformat()
+                if (contiguous or short_window) and rss_papers:
+                    if coverage is not None:
+                        coverage.update(basis="announcement_batch", status="covered")
+                    return rss_included, [rss_url]
+                rss_failure = "RSS batch continuity is unproved or feed is empty"
+            elif previous == build_time and window_uses_only_skipped_days(start, end, skipped):
+                if coverage is not None:
+                    coverage.update(basis="announcement_batch", status="covered", rss_batch=build_time.isoformat())
+                return [], [rss_url]
             else:
                 rss_failure = "RSS feed does not cover the requested window"
         except Exception as exc:
             rss_failure = str(exc)
-    collected: dict[str, dict[str, Any]] = {}
-    sources: list[str] = []
+    collected: dict[str, dict[str, Any]] = {p["versioned_id"]: p for p in rss_included}
+    sources: list[str] = [RSS_URL] if rss_included else []
     crossed_start = False
     for page in range(max_pages):
         params = {
@@ -284,7 +303,9 @@ def fetch_window(
                 empty_source = certify_empty_window_from_recent_listing(start)
                 if empty_source:
                     sources.append(empty_source)
-                    return [], sources
+                    if coverage is not None:
+                        coverage.update(basis="recent_listing", status="covered")
+                    return list(collected.values()), sources
                 raise RuntimeError("arXiv API endpoints failed: " + " | ".join(failures))
             crossed_start = True
             break
@@ -309,6 +330,9 @@ def fetch_window(
     papers = sorted(collected.values(), key=lambda item: item["published"], reverse=True)
     if rss_failure:
         sources.insert(0, f"RSS unavailable: {rss_failure}")
+    if coverage is not None:
+        coverage.update(basis="submission_window", status="limited",
+                        note="API uses first submission time; historical cross-list announcements are not certified.")
     return papers, sources
 
 
@@ -392,11 +416,18 @@ def prepare(
     paths = Paths(workspace, now.astimezone(SHANGHAI).strftime("%Y%m%d"))
     state = load_json(paths.state, {"screened_versions": {}, "digested_versions": {}})
     start, end = determine_window(state, now, initial_hours, overlap_hours)
+    if paths.prepared.exists():
+        raise ValueError("run already exists; reuse its prepared.json or use an isolated workspace")
+    coverage: dict[str, Any] = {}
     fetched, sources = fetch_window(
-        start, end, page_size=page_size, max_pages=max_pages, primary_only=primary_only
+        start, end, page_size=page_size, max_pages=max_pages, primary_only=primary_only,
+        previous_rss_batch=state.get("last_rss_batch", ""), coverage=coverage,
     )
     screened = state.get("screened_versions", {})
-    candidates = [paper for paper in fetched if paper["versioned_id"] not in screened]
+    pending = state.get("pending_versions", {})
+    merged = {key: item["paper"] for key, item in pending.items()}
+    merged.update({paper["versioned_id"]: paper for paper in fetched if paper["versioned_id"] not in screened})
+    candidates = list(merged.values())
     payload = {
         "schema_version": 2,
         "status": "prepared",
@@ -405,6 +436,8 @@ def prepare(
         "generated_at": now.isoformat(),
         "window": {"start": start.isoformat(), "end": end.isoformat()},
         "sources": sources,
+        "coverage": coverage,
+        "script_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         "counts": {"fetched_in_window": len(fetched), "new_candidates": len(candidates)},
         "candidates": candidates,
     }
@@ -927,11 +960,11 @@ def _review_sections(review: str) -> tuple[dict[str, str], list[str]]:
         errors.append(
             f"review must contain the {len(REVIEW_SECTIONS)} exact level-2 sections in order"
         )
-    if re.search(r"(?m)^#{1,6}[ \t]+", review) and len(headings) != len(
-        re.findall(r"(?m)^#{1,6}[ \t]+", review)
+    if re.search(r"(?m)^#[ \t]+|^#{5,}[ \t]+", review) or (
+        headings and review[:headings[0].start()].strip()
     ):
         errors.append(
-            f"review contains headings outside the {len(REVIEW_SECTIONS)}-section contract"
+            "review supports only level-2 sections and nested level-3/4 headings"
         )
     sections = {}
     for index, heading in enumerate(headings):
@@ -1030,7 +1063,50 @@ def validate_figures(review: str, manifest: dict[str, Any]) -> list[str]:
             errors.append(f"selected figure is missing: {figure_path.name}")
         elif figure_path.name not in review:
             errors.append(f"selected figure is not referenced in review: {figure_path.name}")
+        else:
+            try:
+                from PIL import Image
+                with Image.open(figure_path) as img:
+                    img.verify()
+                with Image.open(figure_path) as img:
+                    img.load()
+            except Exception as exc:
+                errors.append(f"selected figure cannot be decoded: {figure_path.name}: {exc}")
     return errors
+
+
+def validate_asset_paths(review: str, manifest: dict[str, Any], digest_dir: Path) -> list[str]:
+    """Check actual Markdown targets, not merely matching basenames."""
+    registered = {Path(item["path"]).resolve() for item in manifest.get("selected_figures", [])}
+    errors = []
+    for target in re.findall(r"!\[[^\]]*\]\(([^)]+)\)", review):
+        path = Path(target)
+        if path.is_absolute() or ".." in path.parts:
+            errors.append(f"figure must be a repository-relative asset: {target}")
+            continue
+        resolved = (digest_dir / path).resolve()
+        if resolved not in registered or not resolved.is_file():
+            errors.append(f"figure target does not resolve to registered asset: {target}")
+    return errors
+
+
+def read_screening(prepared: dict[str, Any], selected_path: Path) -> dict[str, Any]:
+    payload = load_json(selected_path, {})
+    decisions = payload.get("decisions", {})
+    ids = {p["versioned_id"] for p in prepared.get("candidates", [])}
+    if not isinstance(decisions, dict) or set(decisions) != ids:
+        raise ValueError("decisions must cover every candidate exactly once; missing decisions cannot count as screened")
+    accepted = set(payload.get("paper_ids", []))
+    for key, item in decisions.items():
+        if not isinstance(item, dict) or item.get("status") not in {"selected", "excluded", "pending"}:
+            raise ValueError(f"{key}: invalid screening status")
+        if item.get("stage") not in {"abstract", "fulltext"} or not str(item.get("reason", "")).strip():
+            raise ValueError(f"{key}: screening stage and reason are required")
+        if item["status"] == "selected" and item["stage"] != "fulltext":
+            raise ValueError(f"{key}: selected paper must be reviewed in full text")
+        if (item["status"] == "selected") != (key in accepted):
+            raise ValueError(f"{key}: decisions and paper_ids disagree")
+    return decisions
 
 
 def render_paper_card(paper: dict[str, Any], metadata: dict[str, Any]) -> str:
@@ -1077,6 +1153,9 @@ def assemble(
 ) -> Path:
     prepared = load_json(prepared_path, {})
     selected = read_selected(prepared, selected_path, require_evidence=True)
+    decisions = read_screening(prepared, selected_path)
+    if output is None:
+        output = prepared_path.parents[2] / "digests" / f"搜广推论文速递-{prepared_path.parent.name}.md"
     overview_rows = []
     rendered_reviews = []
     for paper in selected:
@@ -1093,6 +1172,7 @@ def assemble(
             + validate_review_structure(review)
             + lint_markdown_math(review)
             + validate_figures(review, manifest)
+            + validate_asset_paths(review, manifest, output.parent)
         )
         if errors:
             raise ValueError(f"{paper['versioned_id']}: {'; '.join(errors)}")
@@ -1103,10 +1183,8 @@ def assemble(
         prepared_path.parent.name,
         overview_rows,
         rendered_reviews,
+        decisions,
     )
-    if output is None:
-        date = prepared_path.parent.name
-        output = prepared_path.parents[2] / "digests" / f"搜广推论文速递-{date}.md"
     atomic_write_text(output, content)
     return output
 
@@ -1116,6 +1194,7 @@ def format_digest(
     date: str,
     overview_rows: list[str],
     rendered_reviews: list[str],
+    decisions: dict[str, Any] | None = None,
 ) -> str:
     """Shared serialization lets finish reject stale or altered assemblies."""
     lines = [
@@ -1127,6 +1206,14 @@ def format_digest(
         f"- cs.IR 候选：{len(prepared.get('candidates', []))}",
         f"- 大厂线上 A/B 论文：{len(rendered_reviews)}",
     ]
+    if decisions is not None:
+        pending = sum(item["status"] == "pending" for item in decisions.values())
+        lines.append(f"- 待核实：{pending}（不计为已完成筛选）")
+    coverage = prepared.get("coverage", {})
+    if coverage.get("status") == "limited":
+        lines.extend(["", "> 覆盖说明：本次来源未认证历史 cross-list 公告完整性；入选结论仅针对已取得的候选。"])
+    if prepared.get("replay"):
+        lines.extend(["", "> 历史候选回放预览，未发布，也未推进正式运行状态。"])
     if overview_rows:
         lines.extend([
             "",
@@ -1149,9 +1236,11 @@ def finish(
     prepared_path: Path,
     digest_path: Path,
     selected_path: Path,
+    *, preview: bool = False,
 ) -> Path:
     prepared = load_json(prepared_path, {})
     selected = read_selected(prepared, selected_path, require_evidence=True)
+    decisions = read_screening(prepared, selected_path)
     digest = digest_path.read_text(encoding="utf-8") if digest_path.is_file() else ""
     if len(digest.strip()) < 100 or not digest.startswith("# 搜广推论文速递"):
         raise ValueError("digest is missing or invalid")
@@ -1172,6 +1261,7 @@ def finish(
             + validate_review_structure(review)
             + lint_markdown_math(review)
             + validate_figures(review, manifest)
+            + validate_asset_paths(review, manifest, digest_path.parent)
         )
         if errors:
             raise ValueError(f"{paper['versioned_id']}: {'; '.join(errors)}")
@@ -1184,15 +1274,37 @@ def finish(
         prepared_path.parent.name,
         overview_rows,
         rendered_reviews,
+        decisions,
     ):
         raise ValueError("digest differs from current reviews or selection; run assemble again")
     paths = Paths(workspace, prepared_path.parent.name)
     state = load_json(paths.state, {"screened_versions": {}, "digested_versions": {}})
     completed_at = datetime.now(UTC).isoformat()
+    if preview:
+        report = prepared_path.parent / "preview-run.json"
+        atomic_write_json(report, {
+            "status": "validated_preview", "published": False, "state_updated": False,
+            "selected_versions": [p["versioned_id"] for p in selected],
+            "counts": {status: sum(d["status"] == status for d in decisions.values())
+                       for status in ("selected", "excluded", "pending")},
+            "script_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+            "digest_sha256": hashlib.sha256(digest_path.read_bytes()).hexdigest(),
+            "checked_at": completed_at,
+        })
+        return report
     for paper in prepared.get("candidates", []):
+        decision = decisions[paper["versioned_id"]]
+        if decision["status"] == "pending":
+            state.setdefault("screened_versions", {}).pop(paper["versioned_id"], None)
+            state.setdefault("pending_versions", {})[paper["versioned_id"]] = {
+                "paper": paper, "decision": decision, "last_attempt_at": completed_at,
+            }
+            continue
+        state.setdefault("pending_versions", {}).pop(paper["versioned_id"], None)
         state.setdefault("screened_versions", {})[paper["versioned_id"]] = {
             "title": paper["title"],
             "screened_at": completed_at,
+            "decision": decision,
         }
     for paper in selected:
         state.setdefault("digested_versions", {})[paper["versioned_id"]] = {
@@ -1212,9 +1324,14 @@ def finish(
             value for value in (prepared_end, existing_end) if value is not None
         ).isoformat()
     state["updated_at"] = completed_at
+    rss_batch = prepared.get("coverage", {}).get("rss_batch")
+    if rss_batch and parse_time(rss_batch):
+        old_batch = parse_time(state.get("last_rss_batch", ""))
+        if not old_batch or parse_time(rss_batch) > old_batch:
+            state["last_rss_batch"] = rss_batch
     atomic_write_json(paths.state, state)
     run_manifest = {
-        "status": "success",
+        "status": "partial" if any(d["status"] == "pending" for d in decisions.values()) else "success",
         "finished_at": completed_at,
         "category": CATEGORY,
         "counts": {
@@ -1232,7 +1349,7 @@ def finish(
 def check_environment() -> dict[str, Any]:
     import importlib.util
 
-    modules = ["requests", "bs4", "markdownify", "pymupdf", "pymupdf4llm"]
+    modules = ["requests", "bs4", "markdownify", "pymupdf", "pymupdf4llm", "PIL"]
     missing = [name for name in modules if importlib.util.find_spec(name) is None]
     return {"ok": not missing, "missing_modules": missing, "category": CATEGORY}
 
@@ -1272,6 +1389,7 @@ def build_parser() -> argparse.ArgumentParser:
     finish_parser.add_argument("--prepared", type=Path, required=True)
     finish_parser.add_argument("--digest", type=Path, required=True)
     finish_parser.add_argument("--selected", type=Path, required=True)
+    finish_parser.add_argument("--preview", action="store_true", help="Validate without updating incremental state or claiming publication")
     return parser
 
 
@@ -1313,6 +1431,7 @@ def main() -> int:
     else:
         result = finish(
             workspace, args.prepared.resolve(), args.digest.resolve(), args.selected.resolve(),
+            preview=args.preview,
         )
     print(result)
     return 0
