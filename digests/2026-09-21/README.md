@@ -191,7 +191,7 @@ Base builder 先物化共同基线；各 worker 在独立环境中继承它，�
 两组结束后，确定性程序检查：是否都成功，是否来自批准的共同基线，实际参数和固定数据是否匹配协议，实现的差异是否恰好等于授权 treatment，以及不应受 treatment 影响的阶段是否具有等价产物。所需证据缺失就拒绝，不能依赖 Agent 的自报数字补齐。原文公式 3 将准入写成：
 
 $$
-\mathcal{A}(c,t;R)=\mathbb{1}[\operatorname{Verify}_{R}(c,t)]\cdot\mathbb{1}[\operatorname{Review}_{R}(c,t)].
+\mathcal{A}(c,t;R)=\mathbb{1}[\mathrm{Verify}_{R}(c,t)]\cdot\mathbb{1}[\mathrm{Review}_{R}(c,t)].
 $$
 
 这里 $c,t$ 为两组，$R$ 为已批准协议；前一项是基于产物的程序验证，后一项是人类对指标语义和例外的审核。只有二者都通过，比较才进入证据账本。它不是可被高分抵消缺项的加权打分：缺证据、错误 evaluator、未授权差异都应直接阻断（§4.2、§4.7）。

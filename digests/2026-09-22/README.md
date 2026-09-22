@@ -74,7 +74,7 @@ Netflix 用探索日志上的逆倾向加权、位置对齐和 Leave-One-Out 反
 §3.1 使用自归一化逆倾向评分 SNIPS。为保留原文符号，$m(a_{j,\pi_e},a_{j,\pi_0})$ 表示目标策略与日志策略动作的匹配程度：
 
 $$
-\operatorname{SNIPS}=\frac{\sum_{j=1}^{N}r_j\,m(a_{j,\pi_e},a_{j,\pi_0})/\pi_0(a_j\mid x_j)}{\sum_{j=1}^{N}m(a_{j,\pi_e},a_{j,\pi_0})/\pi_0(a_j\mid x_j)}.
+\mathrm{SNIPS}=\frac{\sum_{j=1}^{N}r_j\,m(a_{j,\pi_e},a_{j,\pi_0})/\pi_0(a_j\mid x_j)}{\sum_{j=1}^{N}m(a_{j,\pi_e},a_{j,\pi_0})/\pi_0(a_j\mid x_j)}.
 $$
 
 低概率但匹配目标动作的样本获得更大权重，分母再归一化，使估计不直接被样本曝光量主导。精确匹配可令 $m$ 为 0/1；使用柔性匹配时则是在覆盖、方差与偏差之间折中。原文讨论了精确匹配的无偏性质，但自归一化与截断后的有限样本估计不能笼统视为严格无偏（§3.1；附录 §6.2.2 对 Hájek 的说明）。
@@ -88,7 +88,7 @@ $$
 原文公式 1 将增量定义为各位置上原探索策略与删除策略的 SNIPS 之差：
 
 $$
-\sum_{k=1}^{K}w_k\left(\operatorname{SNIPS}_{\mathrm{Exploration},k}-\operatorname{SNIPS}_{\mathrm{Leave\text{-}One\text{-}Out},k}\right).
+\sum_{k=1}^{K}w_k\left(\mathrm{SNIPS}_{\mathrm{Exploration},k}-\mathrm{SNIPS}_{\mathrm{Leave\text{-}One\text{-}Out},k}\right).
 $$
 
 这个差衡量替代发生后的净损失，而非目标内容自己的 CTR。比如仅作理解示意：某内容获得了点击，但次优内容也很可能获得点击，则它的原始互动可以很高，增量仍然较小。实现中将记录概率的第 10 百分位作为下限以减小极端逆概率权重；这是降低方差的设计，可能引入截断偏差（§3.2）。
@@ -102,7 +102,7 @@ $$
 对于内容创作者，完整重放“删除内容后整个级联会发生什么”成本过高，作者转而分解全局值（§3.3，公式 2）：
 
 $$
-\operatorname{Incrementality}(i)=\operatorname{Irreplaceability}(i)\cdot\operatorname{Universality}(i).
+\mathrm{Incrementality}(i)=\mathrm{Irreplaceability}(i)\cdot\mathrm{Universality}(i).
 $$
 
 Irreplaceability 是内容 $i$ 具有候选资格时的条件增量；Universality 是全部样本中它具有候选资格的比例（附录 §6.2.4）。资格不等于已经曝光，也不等于曝光概率。将二者分开能辨认“在适用人群中有价值但覆盖窄”和“覆盖广但容易替代”，而不需要先把所有低曝光内容判断为低质量。
@@ -114,7 +114,7 @@ Irreplaceability 是内容 $i$ 具有候选资格时的条件增量；Universali
 用于实际 row 验证的是更稳定的 Hájek 形式：
 
 $$
-\operatorname{Irreplaceability}_{\mathrm{Hajek}}(i)=\frac{\sum_{j\in\mathcal{E}_i}T_jr_j/\pi_j}{\sum_{j\in\mathcal{E}_i}T_j/\pi_j}-\frac{\sum_{j\in\mathcal{E}_i}(1-T_j)r_j/(1-\pi_j)}{\sum_{j\in\mathcal{E}_i}(1-T_j)/(1-\pi_j)}.
+\mathrm{Irreplaceability}_{\mathrm{Hajek}}(i)=\frac{\sum_{j\in\mathcal{E}_i}T_jr_j/\pi_j}{\sum_{j\in\mathcal{E}_i}T_j/\pi_j}-\frac{\sum_{j\in\mathcal{E}_i}(1-T_j)r_j/(1-\pi_j)}{\sum_{j\in\mathcal{E}_i}(1-T_j)/(1-\pi_j)}.
 $$
 
 其中 $\mathcal E_i$ 仅包含内容具有候选资格的样本。前半项是经过逆概率校正的出现组平均 reward，后半项是不出现组的对应平均；各自归一化提高异质概率下的稳定性，代价是有限样本偏差。它依赖同一候选资格条件下的选择概率与结果日志，不能拿任意历史“出现/没出现”两组直接比较后就称为因果估计（附录 §6.2.2）。

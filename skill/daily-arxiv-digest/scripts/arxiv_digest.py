@@ -998,6 +998,11 @@ def _without_code(markdown: str) -> str:
 def lint_markdown_math(markdown: str) -> list[str]:
     text = _without_code(markdown)
     errors = []
+    for match in re.finditer(r"\\operatorname\b", text):
+        line_number = text.count("\n", 0, match.start()) + 1
+        errors.append(
+            f"line {line_number}: \\operatorname is not allowed by GitHub; use \\mathrm for fixed names"
+        )
     if re.search(r"\\[()[\]]", text):
         errors.append("use $ or $$ instead of escaped LaTeX delimiters")
     in_block = False

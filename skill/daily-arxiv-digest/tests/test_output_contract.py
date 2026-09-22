@@ -105,6 +105,15 @@ class MarkdownMathTests(unittest.TestCase):
         errors = digest.lint_markdown_math("| 指标 | $AUC$ |")
         self.assertTrue(any("tables" in error for error in errors))
 
+    def test_github_rejected_operatorname_fails(self):
+        errors = digest.lint_markdown_math(
+            "$$\n\\operatorname{SNIPS}=1\n$$"
+        )
+        self.assertTrue(any("operatorname" in error for error in errors))
+        self.assertEqual(
+            [], digest.lint_markdown_math("$$\n\\mathrm{SNIPS}=1\n$$")
+        )
+
 
 class ReviewAssemblyTests(unittest.TestCase):
     def test_nested_method_headings_are_allowed(self):
