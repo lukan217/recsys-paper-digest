@@ -52,6 +52,13 @@ def title_similarity(left: str, right: str) -> float:
     a, b = normalize_text(left), normalize_text(right)
     if not a or not b:
         return 0.0
+    # PDF line wrapping may split a title word: RECOMMEN-\nDATION.
+    # Accept an exact normalized title after joining only line-end hyphens;
+    # retain the original comparison for genuine hyphenated compounds.
+    joined = [normalize_text(re.sub(r"(?<=[A-Za-z])[-\u00ad][ \t]*\r?\n[ \t]*(?=[A-Za-z])", "", x))
+              for x in (left, right)]
+    if joined[0] and joined[1] and (joined[0] in joined[1] or joined[1] in joined[0]):
+        return 1.0
     if a in b or b in a:
         return 1.0
     sequence = SequenceMatcher(None, a, b).ratio()
@@ -884,10 +891,17 @@ def extract_figure(
 
 def approve_visual_review(manifest_path: Path, page_spec: str, note: str) -> Path:
     manifest = load_json(manifest_path, {})
-    if manifest.get("status") != "awaiting_visual_review":
+    if manifest.get("status") not in SUCCESS_STATUSES | {"awaiting_visual_review"}:
         raise ValueError(f"manifest cannot be approved from status {manifest.get('status')}")
     pages = sorted({int(value) for value in re.findall(r"\d+", page_spec)})
-    page_count = int(manifest.get("checks", {}).get("page_count", 0))
+    # Verified HTML still needs PDF/figure visual checks. Its HTML checks have
+    # no page_count, so validate pages against the actual local PDF for both paths.
+    import pymupdf
+    pdf_path = Path(manifest.get("pdf_path", ""))
+    if not pdf_path.is_file():
+        raise ValueError("visual review requires the current local PDF")
+    with pymupdf.open(pdf_path) as document:
+        page_count = document.page_count
     required = {1} | {int(x["page"]) for x in manifest.get("selected_figures", [])}
     if not required.issubset(pages) or any(p < 1 or p > page_count for p in pages):
         raise ValueError("Review page 1 and all selected figure pages; use actual evidence pages")
@@ -900,6 +914,8 @@ def approve_visual_review(manifest_path: Path, page_spec: str, note: str) -> Pat
     manifest["visual_review"] = {
         "checked_at": datetime.now(UTC).isoformat(),
         "checked_pages": pages,
+        "pdf_page_count": page_count,
+        "pdf_sha256": hashlib.sha256(pdf_path.read_bytes()).hexdigest(),
         "note": note.strip(),
     }
     atomic_write_json(manifest_path, manifest)

@@ -5,7 +5,7 @@
 ## 启动
 
 ```text
-python "<脚本>" release --expect-version 3.0.0 --expect-fingerprint "<任务固定的fingerprint>"
+python "<脚本>" release --expect-version 3.0.1 --expect-fingerprint "<任务固定的fingerprint>"
 python "<脚本>" check
 python "<脚本>" --workspace "<工作区>" status
 python "<脚本>" --workspace "<工作区>" prepare
@@ -36,6 +36,8 @@ python "<脚本>" approve-visual-review --manifest "<manifest.json>" --checked-p
 ```
 
 页码从 1 开始，逗号分隔；clip 是 PDF 的左、上、右、下坐标。查看首页、实际引用的关键公式/实验表格及裁图页；页数服从证据位置，不机械凑三页。上例页码仅为示例。批准说明覆盖实际引用的内容；不能只检查图片文件存在。`needs_manual_review` 必须先解决身份、版本或提取质量问题。
+
+`approve-visual-review` 同时接受已验证 HTML 与等待视觉复核的 PDF 路径，页数以当前本地 PDF 为准，并记录 PDF 哈希。PDF 标题比对支持换行连字符导致的断词；其他身份不符仍须核查，不能跳过。
 
 ## 来源覆盖
 
