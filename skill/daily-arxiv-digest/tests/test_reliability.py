@@ -19,14 +19,29 @@ PAPER = {"arxiv_id": "2609.00001", "versioned_id": "2609.00001v1", "title": "Pen
 
 class ScreeningTests(unittest.TestCase):
     def setup_run(self, root, status="pending"):
-        run = root / "data/arxiv-digest/runs/20260918"
+        run = root / "runtime/runs/20260918"
         run.mkdir(parents=True)
         prepared = {"candidates": [PAPER], "window": {"start": "2026-09-17T00:00:00+00:00", "end": "2026-09-18T05:00:00+00:00"}}
-        selected = {"paper_ids": [], "decisions": {PAPER["versioned_id"]: {"status": status, "stage": "abstract", "reason": "Full text unavailable"}}}
+        state = d.new_state()
+        d.atomic_write_json(d.Paths(root, "20260918").state, state)
+        skill = d.release_identity(SCRIPT.parent.parent)
+        prepared.update(schema_version=3, state_sha256=d.json_hash(state), coverage={"status": "covered"},
+                        skill={"version": skill["version"], "fingerprint": skill["fingerprint"]})
+        d.atomic_write_json(run / "state-before.json", state)
+        selected = {"paper_ids": [], "decisions": {PAPER["versioned_id"]: {"status": status, "stage": "abstract", "reason": "Full text unavailable" if status == "pending" else "Task is off-topic", "gate": "off_topic"}}}
         d.atomic_write_json(run / "prepared.json", prepared)
         d.atomic_write_json(run / "selected.json", selected)
         d.atomic_write_text(run / "digest.md", d.format_digest(prepared, "20260918", [], [], selected["decisions"]))
         return run, prepared
+
+    def receipt(self, root, run):
+        path = d.publication_manifest(root, run / "prepared.json", run / "selected.json", run / "digest.md")
+        manifest = d.load_json(path, {})
+        commit = "a" * 40
+        tree = {"commit_sha": commit, "tree": [{**x, "type": "blob"} for x in manifest["files"]]}
+        receipt = run / "receipt.json"
+        d.atomic_write_json(receipt, d.verify_publication(root, manifest, tree, commit))
+        return receipt
 
     def test_missing_decision_blocks_finish_and_state_creation(self):
         with tempfile.TemporaryDirectory() as td:
@@ -34,12 +49,12 @@ class ScreeningTests(unittest.TestCase):
             d.atomic_write_json(run / "selected.json", {"paper_ids": []})
             with self.assertRaisesRegex(ValueError, "every candidate"):
                 d.finish(root, run / "prepared.json", run / "digest.md", run / "selected.json")
-            self.assertFalse(d.Paths(root, "20260918").state.exists())
+            self.assertEqual({}, d.read_state(d.Paths(root, "20260918").state)["completed_runs"])
 
     def test_pending_is_not_screened_and_survives_outside_next_window(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td); run, _ = self.setup_run(root)
-            result = d.finish(root, run / "prepared.json", run / "digest.md", run / "selected.json")
+            result = d.finish(root, run / "prepared.json", run / "digest.md", run / "selected.json", receipt_path=self.receipt(root, run))
             state = d.load_json(d.Paths(root, "20260918").state, {})
             self.assertNotIn(PAPER["versioned_id"], state["screened_versions"])
             self.assertEqual("partial", d.load_json(result, {})["status"])
@@ -50,14 +65,14 @@ class ScreeningTests(unittest.TestCase):
     def test_excluded_is_screened(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td); run, _ = self.setup_run(root, "excluded")
-            d.finish(root, run / "prepared.json", run / "digest.md", run / "selected.json")
+            d.finish(root, run / "prepared.json", run / "digest.md", run / "selected.json", receipt_path=self.receipt(root, run))
             self.assertIn(PAPER["versioned_id"], d.load_json(d.Paths(root, "20260918").state, {})["screened_versions"])
 
     def test_preview_never_changes_existing_state(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td); run, _ = self.setup_run(root)
             state_path = d.Paths(root, "20260918").state
-            d.atomic_write_json(state_path, {"sentinel": "keep"})
+            d.atomic_write_json(state_path, {**d.new_state(), "sentinel": "keep"})
             before = state_path.read_bytes()
             result = d.finish(root, run / "prepared.json", run / "digest.md", run / "selected.json", preview=True)
             self.assertEqual(before, state_path.read_bytes())

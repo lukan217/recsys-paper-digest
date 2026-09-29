@@ -38,7 +38,7 @@ def review(method_body: str = "方法以用户序列为输入，并输出用于�
         "实验结论": "主结果、消融和效率实验分别支持准确率与查询成本主张。",
         "落地收益": "落地场景：生产推荐流量。\n\n对比基线：现网多兴趣召回模型。\n\n线上实验收益：点击率提升 1.2%。",
     }
-    return "\n\n".join(f"## {name}\n\n{bodies[name]}" for name in digest.REVIEW_SECTIONS)
+    return "\n\n".join(f"## {name}\n\n{bodies[name]}" for name in bodies)
 
 
 class PaperMetadataTests(unittest.TestCase):
@@ -138,15 +138,11 @@ class ReviewAssemblyTests(unittest.TestCase):
     def test_information_card_is_not_allowed_in_review_source(self):
         body = "## 📄 论文信息\n\n手写信息卡。\n\n" + review()
         errors = digest.validate_review_structure(body)
-        self.assertTrue(any("7 exact level-2 sections" in error for error in errors))
+        self.assertTrue(any("information card" in error for error in errors))
 
-    def test_landing_outcome_requires_three_distinct_lines(self):
-        body = review().replace(
-            "落地场景：生产推荐流量。\n\n对比基线：现网多兴趣召回模型。\n\n线上实验收益：点击率提升 1.2%。",
-            "线上 A/B：已报告",
-        )
-        errors = digest.validate_review_structure(body)
-        self.assertTrue(any("scenario, baseline, and online result" in error for error in errors))
+    def test_merged_evidence_paragraph_is_allowed(self):
+        body = review().replace("\n\n对比基线", " 对比基线").replace("\n\n线上实验收益", " 线上实验收益")
+        self.assertEqual([], digest.validate_review_structure(body))
 
     def test_unregistered_local_figure_is_rejected(self):
         with tempfile.TemporaryDirectory() as directory:

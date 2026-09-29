@@ -12,10 +12,18 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
+import subprocess
+import sys
 import tempfile
 import time
 from typing import Any, Iterable
 import xml.etree.ElementTree as ET
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from state_store import (VERSION, SCHEMA, blob_sha, json_hash, new_state, read_state,
+                         release_identity, make_publication_manifest, verify_publication,
+                         require_receipt, repository_path, validate_state)
 
 UTC = timezone.utc
 SHANGHAI = timezone(timedelta(hours=8), name="Asia/Shanghai")
@@ -23,14 +31,9 @@ CATEGORY = "cs.IR"
 API_ENDPOINTS = ("https://export.arxiv.org/api/query", "https://arxiv.org/api/query")
 RECENT_LIST_URL = "https://arxiv.org/list/cs.IR/recent?skip=0&show=25"
 RSS_URL = "https://rss.arxiv.org/rss/cs.IR"
-USER_AGENT = "daily-arxiv-digest/2.0 (personal research digest)"
+USER_AGENT = "daily-arxiv-digest/3.0 (personal research digest)"
 ARXIV_ID_PATTERN = r"(?:[a-z-]+/\d{7}|\d{4}\.\d{4,5})(?:v\d+)?"
 SUCCESS_STATUSES = {"verified", "visual_review_passed"}
-REVIEW_SECTIONS = (
-    "论文推荐理由", "一句话总结", "背景痛点", "核心洞察", "关键方法",
-    "实验结论", "落地收益",
-)
-
 
 def extract_arxiv_id(value: str) -> str:
     match = re.search(ARXIV_ID_PATTERN, value or "", re.I)
@@ -93,8 +96,10 @@ def atomic_write_json(path: Path, value: Any) -> None:
 def load_json(path: Path, default: Any) -> Any:
     try:
         return json.loads(path.read_text(encoding="utf-8"))
-    except (FileNotFoundError, OSError, json.JSONDecodeError):
+    except FileNotFoundError:
         return default
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Cannot read JSON {path}: {exc}") from exc
 
 
 def request_bytes(
@@ -113,8 +118,15 @@ def request_bytes(
                 allow_redirects=True,
             )
             if response.status_code in {429, 503} and attempt + 1 < attempts:
-                delay = int(response.headers.get("Retry-After", 2 ** attempt))
-                time.sleep(min(delay, 30))
+                retry_after = response.headers.get("Retry-After", "")
+                try:
+                    delay = float(retry_after)
+                except ValueError:
+                    try:
+                        delay = (parsedate_to_datetime(retry_after) - datetime.now(UTC)).total_seconds()
+                    except (TypeError, ValueError):
+                        delay = 3 * 2 ** attempt
+                time.sleep(min(max(delay, 3), 30))
                 continue
             response.raise_for_status()
             return response.content, response.url, response.headers.get("content-type", "")
@@ -225,7 +237,7 @@ def determine_window(
     state: dict[str, Any], now: datetime, initial_hours: int, overlap_hours: int
 ) -> tuple[datetime, datetime]:
     end = now.astimezone(UTC)
-    previous = parse_time(state.get("last_success_at", ""))
+    previous = parse_time(state.get("last_discovery_at", ""))
     start = previous - timedelta(hours=overlap_hours) if previous else end - timedelta(hours=initial_hours)
     return start, end
 
@@ -239,16 +251,20 @@ def fetch_window(
     primary_only: bool,
     previous_rss_batch: str = "",
     coverage: dict[str, Any] | None = None,
+    snapshot_dir: Path | None = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     rss_failure = ""
     rss_included = []
     if not primary_only:
         try:
             payload, rss_url, _ = request_bytes(RSS_URL, attempts=2)
+            if snapshot_dir is not None:
+                atomic_write_bytes(snapshot_dir / "rss.xml", payload)
             rss_papers, build_time, skipped = parse_rss(payload)
             # A recent timestamp alone does not establish batch continuity.
             previous = parse_time(previous_rss_batch)
-            fresh = end - timedelta(hours=6) <= build_time <= end
+            # Batch identity, not a six-hour age cutoff, controls daily discovery.
+            fresh = build_time <= end and build_time.date() == end.date()
             contiguous = bool(previous and previous < build_time and (
                 build_time - previous <= timedelta(hours=26)
                 or (build_time.date() - previous.date()).days >= 2 and window_uses_only_skipped_days(
@@ -260,11 +276,12 @@ def fetch_window(
                 rss_included = [
                     paper for paper in rss_papers
                     if paper["announce_type"] in {"new", "cross"}
-                    and start <= parse_time(paper["published"]) <= end
+                    and parse_time(paper["published"]) <= end
                 ]
                 if coverage is not None:
                     coverage["rss_batch"] = build_time.isoformat()
-                if (contiguous or short_window) and rss_papers:
+                    coverage["rss_batch_complete"] = bool(rss_papers)
+                if (contiguous or short_window or previous == build_time) and rss_papers:
                     if coverage is not None:
                         coverage.update(basis="announcement_batch", status="covered")
                     return rss_included, [rss_url]
@@ -293,6 +310,8 @@ def fetch_window(
         for endpoint in API_ENDPOINTS:
             try:
                 payload, final_url, _ = request_bytes(endpoint, params=params)
+                if snapshot_dir is not None:
+                    atomic_write_bytes(snapshot_dir / f"api-{page:03d}.xml", payload)
                 entries = parse_atom(payload)
                 sources.append(final_url)
                 break
@@ -383,11 +402,11 @@ class Paths:
 
     @property
     def base(self) -> Path:
-        return self.workspace / "data" / "arxiv-digest"
+        return self.workspace / "runtime"
 
     @property
     def state(self) -> Path:
-        return self.base / "state" / "state.json"
+        return self.base / "state.json"
 
     @property
     def run_dir(self) -> Path:
@@ -399,7 +418,7 @@ class Paths:
 
     @property
     def digest(self) -> Path:
-        return self.base / "digests" / f"搜广推论文速递-{self.run_date}.md"
+        return self.workspace / "digests" / f"{self.run_date[:4]}-{self.run_date[4:6]}-{self.run_date[6:8]}" / "README.md"
 
 
 def prepare(
@@ -414,7 +433,8 @@ def prepare(
 ) -> Path:
     now = (now or datetime.now(UTC)).astimezone(UTC)
     paths = Paths(workspace, now.astimezone(SHANGHAI).strftime("%Y%m%d"))
-    state = load_json(paths.state, {"screened_versions": {}, "digested_versions": {}})
+    state = read_state(paths.state)
+    skill = release_identity(Path(__file__).resolve().parent.parent)
     start, end = determine_window(state, now, initial_hours, overlap_hours)
     if paths.prepared.exists():
         raise ValueError("run already exists; reuse its prepared.json or use an isolated workspace")
@@ -422,14 +442,17 @@ def prepare(
     fetched, sources = fetch_window(
         start, end, page_size=page_size, max_pages=max_pages, primary_only=primary_only,
         previous_rss_batch=state.get("last_rss_batch", ""), coverage=coverage,
+        snapshot_dir=paths.run_dir / "sources",
     )
     screened = state.get("screened_versions", {})
     pending = state.get("pending_versions", {})
     merged = {key: item["paper"] for key, item in pending.items()}
-    merged.update({paper["versioned_id"]: paper for paper in fetched if paper["versioned_id"] not in screened})
+    delivered = state["digested_versions"]
+    merged.update({paper["versioned_id"]: paper for paper in fetched
+                   if paper["versioned_id"] not in screened and paper["versioned_id"] not in delivered})
     candidates = list(merged.values())
     payload = {
-        "schema_version": 2,
+        "schema_version": SCHEMA,
         "status": "prepared",
         "category": CATEGORY,
         "primary_only": primary_only,
@@ -437,10 +460,14 @@ def prepare(
         "window": {"start": start.isoformat(), "end": end.isoformat()},
         "sources": sources,
         "coverage": coverage,
+        "open_coverage_gaps": state["coverage_gaps"],
+        "state_sha256": json_hash(state),
+        "skill": {"version": skill["version"], "fingerprint": skill["fingerprint"]},
         "script_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         "counts": {"fetched_in_window": len(fetched), "new_candidates": len(candidates)},
         "candidates": candidates,
     }
+    atomic_write_json(paths.run_dir / "state-before.json", state)
     atomic_write_json(paths.prepared, payload)
     return paths.prepared
 
@@ -502,127 +529,100 @@ def html_to_markdown(paper: dict[str, Any], output_dir: Path) -> dict[str, Any] 
     }
 
 
-def detect_multicolumn(document: Any) -> list[int]:
-    result = []
-    for index, page in enumerate(document):
-        width = page.rect.width
-        blocks = [
-            block
-            for block in page.get_text("blocks")
-            if len(block) > 4 and len(str(block[4]).strip()) > 40
-        ]
-        left = sum(1 for block in blocks if block[2] < width * 0.58)
-        right = sum(1 for block in blocks if block[0] > width * 0.42)
-        if left >= 2 and right >= 2:
-            result.append(index + 1)
-    return result
+def ensure_pdf(paper: dict[str, Any], output_dir: Path) -> Path:
+    import pymupdf
+    path = output_dir / f"{paper['versioned_id']}.pdf"
+    if not path.is_file():
+        errors = []
+        for url in dict.fromkeys((paper["pdf_url"], f"https://export.arxiv.org/pdf/{paper['versioned_id']}")):
+            try:
+                payload, final_url, _ = request_bytes(url, attempts=2)
+                if not payload.startswith(b"%PDF") or extract_arxiv_id(final_url) != paper["versioned_id"]:
+                    raise ValueError("PDF response or exact version mismatch")
+                atomic_write_bytes(path, payload)
+                break
+            except (RuntimeError, ValueError) as exc:
+                errors.append(str(exc))
+        else:
+            raise RuntimeError("PDF unavailable: " + " | ".join(errors))
+    with pymupdf.open(path) as doc:
+        if not doc.page_count or title_similarity(paper["title"], doc[0].get_text()[:7000]) < 0.5:
+            raise ValueError("PDF identity check failed")
+    return path
+
+
+def extract_pdf_text(pdf_path: Path) -> tuple[list[str], str]:
+    import pymupdf
+    # Poppler reads local bytes; fallback stays inside PyMuPDF, without layout/OCR services.
+    if shutil.which("pdftotext"):
+        result = subprocess.run(["pdftotext", "-layout", "-enc", "UTF-8", str(pdf_path), "-"],
+                                capture_output=True, text=True, timeout=90)
+        if result.returncode == 0:
+            pages = result.stdout.split("\f")
+            if pages and not pages[-1].strip():
+                pages.pop()
+            return pages, "pdf_poppler"
+    with pymupdf.open(pdf_path) as doc:
+        return [page.get_text("text", sort=True) for page in doc], "pdf_pymupdf_text"
+
+
+def screen_candidates(prepared_path: Path, shortlist_path: Path) -> Path:
+    prepared = load_json(prepared_path, {})
+    rows = []
+    for paper in read_selected(prepared, shortlist_path):
+        directory = prepared_path.parent / "papers" / paper["versioned_id"]
+        directory.mkdir(parents=True, exist_ok=True)
+        result = {"paper": paper}
+        try:
+            pdf = ensure_pdf(paper, directory)
+            pages, method = extract_pdf_text(pdf)
+            text = "\n\n".join(f"# PDF 第 {i} 页\n\n{x}" for i, x in enumerate(pages, 1))
+            atomic_write_text(directory / "screening.txt", text)
+            result.update(status="available", method=method, pdf_path=str(pdf),
+                          markdown_path=str(directory / "screening.txt"),
+                          pdf_sha256=hashlib.sha256(pdf.read_bytes()).hexdigest())
+            result["industry_signals"] = collect_industry_signals(paper, directory, result)
+            result["sources"] = {
+                name: {"path": (directory / name).relative_to(prepared_path.parent).as_posix(),
+                       "sha256": hashlib.sha256((directory / name).read_bytes()).hexdigest()}
+                for name in ("first-page.txt", "screening.txt")}
+        except Exception as exc:
+            result.update(status="unavailable", error=str(exc))
+        atomic_write_json(directory / "screening.json", result)
+        rows.append({"versioned_id": paper["versioned_id"], "status": result["status"],
+                     "screening_path": str(directory / "screening.json")})
+    path = prepared_path.parent / "screening-index.json"
+    atomic_write_json(path, {"papers": rows})
+    return path
 
 
 def pdf_to_markdown(paper: dict[str, Any], output_dir: Path) -> dict[str, Any]:
     import pymupdf
-    import pymupdf4llm
-
-    urls = [paper["pdf_url"], f"https://export.arxiv.org/pdf/{paper['versioned_id']}"]
-    payload = b""
-    final_url = ""
-    errors = []
-    for url in dict.fromkeys(urls):
-        try:
-            payload, final_url, _ = request_bytes(url, attempts=2)
-            if payload.startswith(b"%PDF"):
-                break
-            errors.append(f"{url}: not a PDF")
-            payload = b""
-        except RuntimeError as exc:
-            errors.append(str(exc))
-    if not payload:
-        raise RuntimeError("PDF endpoints failed: " + " | ".join(errors))
-
-    pdf_path = output_dir / f"{paper['versioned_id']}.pdf"
-    atomic_write_bytes(pdf_path, payload)
-    document = pymupdf.open(pdf_path)
-    if document.page_count < 2:
-        document.close()
-        raise RuntimeError("unexpected PDF page count")
-    first_pages_text = "\n".join(
-        document[index].get_text("text") for index in range(min(2, document.page_count))
-    )
-    url_id = extract_arxiv_id(final_url)
-    preview = output_dir / "page-1.png"
-    document[0].get_pixmap(matrix=pymupdf.Matrix(1.5, 1.5), alpha=False).save(preview)
-    chunks = pymupdf4llm.to_markdown(document, page_chunks=True, show_progress=False)
-    pages = []
-    page_lengths = []
-    for index, chunk in enumerate(chunks, start=1):
-        text = (chunk.get("text", "") if isinstance(chunk, dict) else str(chunk)).strip()
-        page_lengths.append(len(text))
-        pages.append(f"# PDF 第 {index} 页\n\n{text}")
-    markdown = "\n\n---\n\n".join(pages) + "\n"
-    nonempty_lines = [line for line in markdown.splitlines() if line.strip()]
-    replacement_ratio = markdown.count("�") / max(1, len(markdown))
-    short_line_ratio = sum(len(line.strip()) < 8 for line in nonempty_lines) / max(
-        1, len(nonempty_lines)
-    )
-    checks = {
-        "expected_versioned_id": paper["versioned_id"],
-        "final_url_versioned_id": url_id,
-        "version_match": url_id.lower() == paper["versioned_id"].lower(),
-        "pdf_sha256": hashlib.sha256(payload).hexdigest(),
-        "page_count": document.page_count,
-        "title_similarity": round(title_similarity(paper["title"], first_pages_text[:7000]), 4),
-        "abstract_coverage": round(source_coverage(paper["abstract"], first_pages_text), 4),
-        "characters": len(markdown),
-        "minimum_page_characters": min(page_lengths, default=0),
-        "replacement_character_ratio": round(replacement_ratio, 6),
-        "short_line_ratio": round(short_line_ratio, 4),
-        "detected_multicolumn_pages": detect_multicolumn(document),
-    }
-    ok = (
-        checks["version_match"]
-        and checks["title_similarity"] >= 0.50
-        and checks["abstract_coverage"] >= 0.45
-        and len(markdown) >= 4000
-        and min(page_lengths, default=0) >= 80
-        and replacement_ratio < 0.002
-        and short_line_ratio < 0.55
-    )
+    pdf_path = ensure_pdf(paper, output_dir)
+    pages, method = extract_pdf_text(pdf_path)
+    markdown = "\n\n---\n\n".join(f"# PDF 第 {i} 页\n\n{x.strip()}" for i, x in enumerate(pages, 1))
+    with pymupdf.open(pdf_path) as doc:
+        preview = output_dir / "page-1.png"
+        doc[0].get_pixmap(matrix=pymupdf.Matrix(1.5, 1.5), alpha=False).save(preview)
+        checks = {"expected_versioned_id": paper["versioned_id"], "version_match": True,
+                  "pdf_sha256": hashlib.sha256(pdf_path.read_bytes()).hexdigest(),
+                  "page_count": doc.page_count, "characters": len(markdown),
+                  "abstract_coverage": source_coverage(paper["abstract"], " ".join(pages[:2])),
+                  "replacement_character_ratio": markdown.count("�") / max(1, len(markdown))}
+    ok = len(pages) == checks["page_count"] and checks["abstract_coverage"] >= 0.45 and checks["replacement_character_ratio"] < 0.002 and len(markdown) >= 1000
     markdown_path = output_dir / "paper.md"
-    atomic_write_text(markdown_path, markdown)
-    document.close()
-    return {
-        "method": "pdf_pymupdf4llm",
-        "status": "awaiting_visual_review" if ok else "needs_manual_review",
-        "markdown_path": str(markdown_path.resolve()),
-        "pdf_path": str(pdf_path.resolve()),
-        "preview_paths": [str(preview.resolve())],
-        "source_url": final_url,
-        "checks": checks,
-    }
+    atomic_write_text(markdown_path, markdown + "\n")
+    return {"method": method, "status": "awaiting_visual_review" if ok else "needs_manual_review",
+            "markdown_path": str(markdown_path.resolve()), "pdf_path": str(pdf_path.resolve()),
+            "preview_paths": [str(preview.resolve())], "source_url": paper["pdf_url"], "checks": checks}
 
 
 def collect_industry_signals(paper: dict[str, Any], output_dir: Path, result: dict[str, Any]) -> dict[str, Any]:
     """Collect evidence for later agent review; do not make the industry decision here."""
     import pymupdf
 
-    pdf_path = Path(result.get("pdf_path", ""))
-    if not pdf_path.is_file():
-        payload = b""
-        final_url = ""
-        for url in (paper["pdf_url"], f"https://export.arxiv.org/pdf/{paper['versioned_id']}"):
-            try:
-                candidate, candidate_url, _ = request_bytes(url, attempts=2)
-                if candidate.startswith(b"%PDF"):
-                    payload, final_url = candidate, candidate_url
-                    break
-            except RuntimeError:
-                continue
-        if not payload:
-            return {"status": "unavailable", "error": "PDF first page unavailable"}
-        pdf_path = output_dir / f"{paper['versioned_id']}.pdf"
-        atomic_write_bytes(pdf_path, payload)
-    else:
-        final_url = result.get("source_url", "")
-
+    pdf_path = ensure_pdf(paper, output_dir)
+    final_url = paper["pdf_url"]
     document = pymupdf.open(pdf_path)
     first_page = document[0].get_text("text", sort=True) if document.page_count else ""
     document.close()
@@ -888,9 +888,9 @@ def approve_visual_review(manifest_path: Path, page_spec: str, note: str) -> Pat
         raise ValueError(f"manifest cannot be approved from status {manifest.get('status')}")
     pages = sorted({int(value) for value in re.findall(r"\d+", page_spec)})
     page_count = int(manifest.get("checks", {}).get("page_count", 0))
-    required_count = min(3, page_count)
-    if 1 not in pages or len(pages) < required_count:
-        raise ValueError(f"review page 1 and at least {required_count - 1} additional pages")
+    required = {1} | {int(x["page"]) for x in manifest.get("selected_figures", [])}
+    if not required.issubset(pages) or any(p < 1 or p > page_count for p in pages):
+        raise ValueError("Review page 1 and all selected figure pages; use actual evidence pages")
     missing = [page for page in pages if not (manifest_path.parent / f"page-{page}.png").is_file()]
     if missing:
         raise ValueError(f"rendered pages are missing: {missing}")
@@ -952,41 +952,14 @@ def validate_paper_metadata(metadata: Any) -> list[str]:
     return errors
 
 
-def _review_sections(review: str) -> tuple[dict[str, str], list[str]]:
-    errors = []
-    headings = list(re.finditer(r"(?m)^##[ \t]+([^\n]+)$", review))
-    names = [heading.group(1).strip() for heading in headings]
-    if names != list(REVIEW_SECTIONS):
-        errors.append(
-            f"review must contain the {len(REVIEW_SECTIONS)} exact level-2 sections in order"
-        )
-    if re.search(r"(?m)^#[ \t]+|^#{5,}[ \t]+", review) or (
-        headings and review[:headings[0].start()].strip()
-    ):
-        errors.append(
-            "review supports only level-2 sections and nested level-3/4 headings"
-        )
-    sections = {}
-    for index, heading in enumerate(headings):
-        name = heading.group(1).strip()
-        end = headings[index + 1].start() if index + 1 < len(headings) else len(review)
-        if name in REVIEW_SECTIONS and name not in sections:
-            sections[name] = review[heading.end():end].strip()
-    return sections, errors
-
-
 def validate_review_structure(review: str) -> list[str]:
     errors = []
-    sections, heading_errors = _review_sections(review)
-    errors.extend(heading_errors)
-    for name in REVIEW_SECTIONS:
-        if not sections.get(name):
-            errors.append(f"review has no substantive content in section: {name}")
-    outcome_lines = [
-        line.strip() for line in sections.get("落地收益", "").splitlines() if line.strip()
-    ]
-    if len(outcome_lines) < 3:
-        errors.append("落地收益 must contain separate lines for scenario, baseline, and online result")
+    if not review.strip():
+        errors.append("review is empty")
+    if re.search(r"(?m)^#[ \t]+", review):
+        errors.append("title comes from metadata; do not repeat a level-1 heading")
+    if "## 📄 论文信息" in review:
+        errors.append("information card comes from metadata; do not handwrite it")
     return errors
 
 
@@ -1001,7 +974,7 @@ def lint_markdown_math(markdown: str) -> list[str]:
     for match in re.finditer(r"\\operatorname\b", text):
         line_number = text.count("\n", 0, match.start()) + 1
         errors.append(
-            f"line {line_number}: \\operatorname is not allowed by GitHub; use \\mathrm for fixed names"
+            f"line {line_number}: \\operatorname is outside the digest compatibility profile; use \\mathrm for fixed names"
         )
     if re.search(r"\\[()[\]]", text):
         errors.append("use $ or $$ instead of escaped LaTeX delimiters")
@@ -1029,17 +1002,40 @@ def lint_markdown_math(markdown: str) -> list[str]:
             errors.append(f"line {index + 1}: inline math delimiters are unbalanced")
     if in_block:
         errors.append("block math delimiters are unbalanced")
+    if not errors:
+        expressions = []
+        without_blocks = text
+        for match in re.finditer(r"(?ms)^\s*\$\$\s*$\n(.*?)^\s*\$\$\s*$", text):
+            expressions.append({"tex": match.group(1), "display": True})
+            without_blocks = without_blocks.replace(match.group(0), "")
+        for match in re.finditer(r"(?<!\\)\$([^$\n]+?)(?<!\\)\$", without_blocks):
+            expressions.append({"tex": match.group(1), "display": False})
+        if expressions:
+            errors.extend(validate_math_syntax(expressions))
     return errors
+
+
+def validate_math_syntax(expressions: list[dict[str, Any]]) -> list[str]:
+    node = os.environ.get("CODEX_PRIMARY_RUNTIME_NODE") or shutil.which("node")
+    if not node:
+        return ["Node/KaTeX unavailable: cannot certify formula syntax"]
+    try:
+        result = subprocess.run([node, str(Path(__file__).with_name("validate_math.cjs"))],
+                                input=json.dumps(expressions), text=True, capture_output=True, timeout=20)
+        if result.returncode not in (0, 1):
+            return [result.stderr.strip() or "math parser unavailable"]
+        return json.loads(result.stdout)["errors"]
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        return [f"math parser failed: {exc}"]
 
 
 def validate_figures(review: str, manifest: dict[str, Any]) -> list[str]:
     errors = []
     figures = re.findall(r"!\[([^\]]*)\]\(([^)]+)\)", review)
-    if not 1 <= len(figures) <= 2:
-        errors.append("review must contain 1 or 2 figures")
-    method = _review_sections(review)[0].get("关键方法", "")
-    if figures and not re.search(r"!\[[^\]]*\]\([^)]+\)", method):
-        errors.append("review figures must appear in 关键方法")
+    if len(figures) > 2:
+        errors.append("review supports at most 2 useful figures")
+    if not figures and not str(manifest.get("figure_omission_reason", "")).strip():
+        errors.append("no figure: record figure_omission_reason in manifest")
     for alt, target in figures:
         if not alt.strip():
             errors.append("review figure is missing descriptive alt text")
@@ -1048,8 +1044,8 @@ def validate_figures(review: str, manifest: dict[str, Any]) -> list[str]:
     selected = manifest.get("selected_figures", [])
     if not isinstance(selected, list):
         return errors + ["manifest selected_figures must be a list"]
-    if not 1 <= len(selected) <= 2:
-        errors.append("manifest must contain 1 or 2 selected figures")
+    if len(selected) != len(figures):
+        errors.append("manifest and review figure counts differ")
     selected_names = {
         Path(figure.get("path", "")).name
         for figure in selected
@@ -1111,6 +1107,24 @@ def read_screening(prepared: dict[str, Any], selected_path: Path) -> dict[str, A
             raise ValueError(f"{key}: selected paper must be reviewed in full text")
         if (item["status"] == "selected") != (key in accepted):
             raise ValueError(f"{key}: decisions and paper_ids disagree")
+        if item["status"] == "excluded":
+            if item["stage"] == "abstract":
+                if item.get("gate") != "off_topic":
+                    raise ValueError(f"{key}: abstract exclusion is only allowed for off_topic")
+            else:
+                gate = item.get("gate")
+                source = item.get("source", {})
+                readable = item.get("read_status")
+                if gate not in {"company", "online_ab"} or readable not in {"available", "partial"}:
+                    raise ValueError(f"{key}: fulltext exclusion requires a readable gate source; otherwise pending")
+                if readable == "partial" and gate != "company":
+                    raise ValueError(f"{key}: incomplete experiment text cannot establish no online A/B")
+                source_path = (selected_path.parent / source.get("path", "")).resolve()
+                allowed_root = (selected_path.parent / "papers" / key).resolve()
+                if not source_path.is_relative_to(allowed_root) or not source_path.is_file() or not source.get("locator"):
+                    raise ValueError(f"{key}: exclusion requires an existing, paper-specific source and locator")
+                if source.get("sha256") != hashlib.sha256(source_path.read_bytes()).hexdigest():
+                    raise ValueError(f"{key}: exclusion source hash missing or mismatched")
     return decisions
 
 
@@ -1151,228 +1165,358 @@ def render_overview_row(paper: dict[str, Any], metadata: dict[str, Any]) -> str:
     )
 
 
-def assemble(
-    prepared_path: Path,
-    output: Path | None,
-    selected_path: Path,
-) -> Path:
+def validated_inputs(prepared_path: Path, selected_path: Path, digest_dir: Path):
     prepared = load_json(prepared_path, {})
     selected = read_selected(prepared, selected_path, require_evidence=True)
     decisions = read_screening(prepared, selected_path)
-    if output is None:
-        output = prepared_path.parents[2] / "digests" / f"搜广推论文速递-{prepared_path.parent.name}.md"
-    overview_rows = []
-    rendered_reviews = []
+    rows, reviews = [], []
     for paper in selected:
-        manifest_path = prepared_path.parent / "papers" / paper["versioned_id"] / "manifest.json"
-        manifest = load_json(manifest_path, {})
+        key = paper["versioned_id"]
+        manifest = load_json(prepared_path.parent / "papers" / key / "manifest.json", {})
         if manifest.get("status") not in SUCCESS_STATUSES:
-            raise ValueError(f"{paper['versioned_id']} is not verified")
-        review_path = prepared_path.parent / "reviews" / f"{paper['versioned_id']}.md"
-        metadata_path = prepared_path.parent / "reviews" / f"{paper['versioned_id']}.json"
+            raise ValueError(f"{key} is not verified")
+        review_path = prepared_path.parent / "reviews" / f"{key}.md"
+        metadata = load_json(prepared_path.parent / "reviews" / f"{key}.json", None)
         review = review_path.read_text(encoding="utf-8") if review_path.is_file() else ""
-        metadata = load_json(metadata_path, None)
-        errors = (
-            validate_paper_metadata(metadata)
-            + validate_review_structure(review)
-            + lint_markdown_math(review)
-            + validate_figures(review, manifest)
-            + validate_asset_paths(review, manifest, output.parent)
-        )
+        errors = (validate_paper_metadata(metadata) + validate_review_structure(review)
+                  + lint_markdown_math(review) + validate_figures(review, manifest)
+                  + validate_asset_paths(review, manifest, digest_dir))
         if errors:
-            raise ValueError(f"{paper['versioned_id']}: {'; '.join(errors)}")
-        overview_rows.append(render_overview_row(paper, metadata))
-        rendered_reviews.append(render_review(paper, metadata, review))
-    content = format_digest(
-        prepared,
-        prepared_path.parent.name,
-        overview_rows,
-        rendered_reviews,
-        decisions,
-    )
-    atomic_write_text(output, content)
+            raise ValueError(f"{key}: {'; '.join(errors)}")
+        card = render_paper_card(paper, metadata)
+        if errors := lint_markdown_math(card):
+            raise ValueError(f"{key} information card: {'; '.join(errors)}")
+        rows.append(render_overview_row(paper, metadata))
+        reviews.append(render_review(paper, metadata, review))
+    return prepared, selected, decisions, rows, reviews
+
+
+def assemble(prepared_path: Path, output: Path | None, selected_path: Path) -> Path:
+    if output is None:
+        output = Paths(prepared_path.parents[3], prepared_path.parent.name).digest
+    prepared, _, decisions, rows, reviews = validated_inputs(prepared_path, selected_path, output.parent)
+    atomic_write_text(output, format_digest(prepared, prepared_path.parent.name, rows, reviews, decisions))
+    lines = [f"# {prepared_path.parent.name} 来源覆盖与筛选记录", "",
+             f"- 来源覆盖：{prepared.get('coverage', {}).get('status', 'unknown')}",
+             f"- 历史未补齐缺口：{len(prepared.get('open_coverage_gaps', []))}",
+             f"- Skill：{prepared.get('skill', {}).get('version', 'unknown')}", ""]
+    evidence = load_json(selected_path, {}).get("evidence", {})
+    for paper in prepared.get("candidates", []):
+        key = paper["versioned_id"]; item = decisions[key]
+        lines += [f"- `{key}`｜{item['status']}｜{item['reason']}"]
+        if item.get("source"):
+            lines += [f"  - 证据位置：{item['source']['locator']}"]
+        if key in evidence:
+            lines += [f"  - 机构：{evidence[key].get('company_evidence', '')}",
+                      f"  - 线上实验：{evidence[key].get('online_ab_evidence', '')}"]
+    atomic_write_text(output.parent / "SCREENING.md", "\n".join(lines) + "\n")
     return output
 
 
-def format_digest(
-    prepared: dict[str, Any],
-    date: str,
-    overview_rows: list[str],
-    rendered_reviews: list[str],
-    decisions: dict[str, Any] | None = None,
-) -> str:
-    """Shared serialization lets finish reject stale or altered assemblies."""
-    lines = [
-        f"# 搜广推论文速递｜{date[:4]}-{date[4:6]}-{date[6:8]}",
-        "",
-        "## 今日概览",
-        "",
-        f"- 抓取窗口：{prepared.get('window', {}).get('start', '')} 至 {prepared.get('window', {}).get('end', '')}",
-        f"- cs.IR 候选：{len(prepared.get('candidates', []))}",
-        f"- 大厂线上 A/B 论文：{len(rendered_reviews)}",
-    ]
+def format_digest(prepared: dict[str, Any], date: str, overview_rows: list[str],
+                  rendered_reviews: list[str], decisions: dict[str, Any] | None = None) -> str:
+    lines = [f"# 搜广推论文速递｜{date[:4]}-{date[4:6]}-{date[6:8]}", "", "## 今日概览", "",
+             f"- 抓取窗口：{prepared.get('window', {}).get('start', '')} 至 {prepared.get('window', {}).get('end', '')}",
+             f"- cs.IR 候选：{len(prepared.get('candidates', []))}",
+             f"- 大厂线上 A/B 论文：{len(rendered_reviews)}"]
     if decisions is not None:
-        pending = sum(item["status"] == "pending" for item in decisions.values())
-        lines.append(f"- 待核实：{pending}（不计为已完成筛选）")
-    coverage = prepared.get("coverage", {})
-    if coverage.get("status") == "limited":
-        lines.extend(["", "> 覆盖说明：本次来源未认证历史 cross-list 公告完整性；入选结论仅针对已取得的候选。"])
+        lines.append(f"- 待核实：{sum(x['status'] == 'pending' for x in decisions.values())}（保留重试）")
+    if prepared.get("coverage", {}).get("status") != "covered":
+        lines += ["", "> 覆盖说明：本次未认证公告完整性；入选结论仅针对已取得的候选，缺口保留补查。"]
+    if prepared.get("open_coverage_gaps"):
+        lines += ["", f"> 历史尚有 {len(prepared['open_coverage_gaps'])} 个公告覆盖缺口。"]
     if prepared.get("replay"):
-        lines.extend(["", "> 历史候选回放预览，未发布，也未推进正式运行状态。"])
+        lines += ["", "> 历史快照回放预览，不发布、不推进正式状态；不证明快照外的召回完整性。"]
     if overview_rows:
-        lines.extend([
-            "",
-            "### 入选论文概览",
-            "",
-            "| 论文 | 组织 | 方向 | 关键词 |",
-            "| --- | --- | --- | --- |",
-            *overview_rows,
-        ])
-    lines.extend(["", "## 详细解读", ""])
-    lines.append(
-        "\n\n---\n\n".join(rendered_reviews)
-        if rendered_reviews else "本次没有选择详细解读论文。"
-    )
-    lines.append("")
+        lines += ["", "### 入选论文概览", "", "| 论文 | 组织 | 方向 | 关键词 |",
+                  "| --- | --- | --- | --- |", *overview_rows]
+    lines += ["", "## 详细解读", "",
+              "\n\n---\n\n".join(rendered_reviews) if rendered_reviews else "本次没有选择详细解读论文。", ""]
     return "\n".join(lines)
 
-def finish(
-    workspace: Path,
-    prepared_path: Path,
-    digest_path: Path,
-    selected_path: Path,
-    *, preview: bool = False,
-) -> Path:
-    prepared = load_json(prepared_path, {})
-    selected = read_selected(prepared, selected_path, require_evidence=True)
-    decisions = read_screening(prepared, selected_path)
-    digest = digest_path.read_text(encoding="utf-8") if digest_path.is_file() else ""
-    if len(digest.strip()) < 100 or not digest.startswith("# 搜广推论文速递"):
-        raise ValueError("digest is missing or invalid")
-    overview_rows = []
-    rendered_reviews = []
+
+def publication_manifest(workspace: Path, prepared_path: Path, selected_path: Path, digest_path: Path) -> Path:
+    prepared, selected, decisions, rows, reviews = validated_inputs(prepared_path, selected_path, digest_path.parent)
+    if prepared.get("replay"):
+        raise ValueError("A replay is preview-only")
+    if digest_path.read_text(encoding="utf-8") != format_digest(prepared, prepared_path.parent.name, rows, reviews, decisions):
+        raise ValueError("Digest changed or is stale; assemble again before publication")
+    paths = [digest_path, prepared_path, selected_path, prepared_path.parent / "state-before.json"]
+    for optional in (workspace / "README.md", digest_path.parent / "SCREENING.md"):
+        if optional.is_file():
+            paths.append(optional)
+    for folder in ("sources", "reviews"):
+        paths += [p for p in (prepared_path.parent / folder).glob("*") if p.is_file()]
     for paper in selected:
-        manifest = load_json(
-            prepared_path.parent / "papers" / paper["versioned_id"] / "manifest.json", {}
-        )
-        if manifest.get("status") not in SUCCESS_STATUSES:
-            raise ValueError(f"{paper['versioned_id']} is not verified")
-        review_path = prepared_path.parent / "reviews" / f"{paper['versioned_id']}.md"
-        metadata_path = prepared_path.parent / "reviews" / f"{paper['versioned_id']}.json"
-        review = review_path.read_text(encoding="utf-8") if review_path.is_file() else ""
-        metadata = load_json(metadata_path, None)
-        errors = (
-            validate_paper_metadata(metadata)
-            + validate_review_structure(review)
-            + lint_markdown_math(review)
-            + validate_figures(review, manifest)
-            + validate_asset_paths(review, manifest, digest_path.parent)
-        )
-        if errors:
-            raise ValueError(f"{paper['versioned_id']}: {'; '.join(errors)}")
-        if paper["title"] not in digest:
-            raise ValueError(f"{paper['versioned_id']} is valid but missing from digest")
-        overview_rows.append(render_overview_row(paper, metadata))
-        rendered_reviews.append(render_review(paper, metadata, review))
-    if digest != format_digest(
-        prepared,
-        prepared_path.parent.name,
-        overview_rows,
-        rendered_reviews,
-        decisions,
-    ):
-        raise ValueError("digest differs from current reviews or selection; run assemble again")
+        paper_dir = prepared_path.parent / "papers" / paper["versioned_id"]
+        manifest = load_json(paper_dir / "manifest.json", {})
+        paths += [Path(x["path"]) for x in manifest.get("selected_figures", [])]
+        evidence = {key: manifest[key] for key in ("status", "checks", "visual_review", "source_url", "figure_omission_reason")
+                    if key in manifest}
+        evidence["versioned_id"] = paper["versioned_id"]
+        evidence["selected_figures"] = [{**x, "path": repository_path(Path(x["path"]), workspace)}
+                                        for x in manifest.get("selected_figures", [])]
+        atomic_write_json(paper_dir / "review-evidence.json", evidence)
+        paths.append(paper_dir / "review-evidence.json")
+    # Preserve source text for auditable exclusions without uploading every PDF.
+    for decision in load_json(selected_path, {}).get("decisions", {}).values():
+        if decision.get("source"):
+            paths.append(prepared_path.parent / decision["source"]["path"])
+    value = make_publication_manifest(workspace, digest_path, paths, prepared_path.parent.name, prepared.get("skill", {}))
+    path = prepared_path.parent / "publication-manifest.json"
+    atomic_write_json(path, value)
+    return path
+
+
+def restore_review_evidence(workspace: Path, prepared_path: Path, selected_path: Path) -> Path:
+    prepared = load_json(prepared_path, {})
+    publication = load_json(prepared_path.parent / "publication-manifest.json", {})
+    files = {x["path"]: x for x in publication.get("files", [])}
+    for paper in read_selected(prepared, selected_path, require_evidence=True):
+        directory = prepared_path.parent / "papers" / paper["versioned_id"]
+        path = directory / "review-evidence.json"
+        expected = files.get(repository_path(path, workspace), {})
+        data = path.read_bytes()
+        if expected.get("sha") != blob_sha(data) or expected.get("size") != len(data):
+            raise ValueError("Review evidence differs from the published manifest")
+        evidence = json.loads(data)
+        if evidence.get("versioned_id") != paper["versioned_id"] or evidence.get("status") not in SUCCESS_STATUSES:
+            raise ValueError("Invalid prior review evidence")
+        for figure in evidence.get("selected_figures", []):
+            target = workspace / figure["path"]
+            if repository_path(target, workspace) != figure["path"]:
+                raise ValueError("Unsafe evidence asset path")
+            figure["path"] = str(target.resolve())
+        atomic_write_json(directory / "manifest.json", {**evidence, "paper": paper, "restored_from_verified_run": True})
+    return prepared_path.parent
+
+
+def finish(workspace: Path, prepared_path: Path, digest_path: Path, selected_path: Path,
+           *, preview: bool = False, receipt_path: Path | None = None) -> Path:
+    prepared, selected, decisions, rows, reviews = validated_inputs(prepared_path, selected_path, digest_path.parent)
+    expected = format_digest(prepared, prepared_path.parent.name, rows, reviews, decisions)
+    if not digest_path.is_file() or digest_path.read_text(encoding="utf-8") != expected:
+        raise ValueError("digest differs from current inputs; run assemble again")
+    skill = release_identity(Path(__file__).resolve().parent.parent)
+    identity = {"version": skill["version"], "fingerprint": skill["fingerprint"]}
+    if prepared.get("skill") != identity:
+        raise ValueError("Run uses another skill release; replay in isolation instead of mixing versions")
     paths = Paths(workspace, prepared_path.parent.name)
-    state = load_json(paths.state, {"screened_versions": {}, "digested_versions": {}})
+    state = read_state(paths.state)
     completed_at = datetime.now(UTC).isoformat()
+    pending = [key for key, item in decisions.items() if item["status"] == "pending"]
+    counts = {status: sum(d["status"] == status for d in decisions.values())
+              for status in ("selected", "excluded", "pending")}
     if preview:
         report = prepared_path.parent / "preview-run.json"
-        atomic_write_json(report, {
-            "status": "validated_preview", "published": False, "state_updated": False,
-            "selected_versions": [p["versioned_id"] for p in selected],
-            "counts": {status: sum(d["status"] == status for d in decisions.values())
-                       for status in ("selected", "excluded", "pending")},
-            "script_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
-            "digest_sha256": hashlib.sha256(digest_path.read_bytes()).hexdigest(),
-            "checked_at": completed_at,
-        })
+        atomic_write_json(report, {"status": "validated_preview", "published": False, "state_updated": False,
+                                  "selected_versions": [p["versioned_id"] for p in selected], "counts": counts,
+                                  "coverage": prepared.get("coverage", {}), "skill": identity,
+                                  "digest_sha256": hashlib.sha256(digest_path.read_bytes()).hexdigest(),
+                                  "checked_at": completed_at})
         return report
+    if prepared.get("replay"):
+        raise ValueError("Replay can only finish with --preview")
+    if receipt_path is None:
+        raise ValueError("finish requires --receipt after remote publication verification")
+    manifest_path = prepared_path.parent / "publication-manifest.json"
+    manifest = load_json(manifest_path, {})
+    receipt = load_json(receipt_path, {})
+    require_receipt(workspace, manifest, receipt)
+    if manifest.get("digest_path") != repository_path(digest_path, workspace):
+        raise ValueError("Receipt is for another digest")
+    run_id = prepared_path.parent.name
+    existing_run = state["completed_runs"].get(run_id)
+    if existing_run:
+        if existing_run.get("publication_manifest_sha256") != json_hash(manifest):
+            raise ValueError("This run was already committed with different inputs")
+        run_path = prepared_path.parent / "run.json"
+        atomic_write_json(run_path, existing_run)
+        return run_path
+    if prepared.get("state_sha256") != json_hash(state):
+        raise ValueError("Persistent state changed since prepare; reconcile before committing this run")
     for paper in prepared.get("candidates", []):
-        decision = decisions[paper["versioned_id"]]
+        key = paper["versioned_id"]; decision = decisions[key]
         if decision["status"] == "pending":
-            state.setdefault("screened_versions", {}).pop(paper["versioned_id"], None)
-            state.setdefault("pending_versions", {})[paper["versioned_id"]] = {
-                "paper": paper, "decision": decision, "last_attempt_at": completed_at,
-            }
-            continue
-        state.setdefault("pending_versions", {}).pop(paper["versioned_id"], None)
-        state.setdefault("screened_versions", {})[paper["versioned_id"]] = {
-            "title": paper["title"],
-            "screened_at": completed_at,
-            "decision": decision,
-        }
+            state["screened_versions"].pop(key, None)
+            previous = state["pending_versions"].get(key, {})
+            state["pending_versions"][key] = {"paper": paper, "decision": decision,
+                "last_attempt_at": completed_at, "attempts": previous.get("attempts", 0) + 1}
+        else:
+            state["pending_versions"].pop(key, None)
+            state["screened_versions"][key] = {"title": paper["title"], "screened_at": completed_at,
+                                               "decision": decision, "run_id": run_id}
     for paper in selected:
-        state.setdefault("digested_versions", {})[paper["versioned_id"]] = {
-            "title": paper["title"],
-            "completed_at": completed_at,
-            "digest": str(digest_path.resolve()),
-        }
-    selected_ids = {paper["versioned_id"] for paper in selected}
-    current_digest = str(digest_path.resolve())
-    for versioned_id, record in list(state.get("digested_versions", {}).items()):
-        if versioned_id not in selected_ids and record.get("digest") == current_digest:
-            del state["digested_versions"][versioned_id]
-    prepared_end = parse_time(prepared.get("window", {}).get("end", ""))
-    existing_end = parse_time(state.get("last_success_at", ""))
-    if prepared_end or existing_end:
-        state["last_success_at"] = max(
-            value for value in (prepared_end, existing_end) if value is not None
-        ).isoformat()
+        state["digested_versions"][paper["versioned_id"]] = {"title": paper["title"], "completed_at": completed_at,
+            "digest": repository_path(digest_path, workspace), "commit": receipt["commit"]}
+    window = prepared.get("window", {})
+    if not parse_time(window.get("start", "")) or not parse_time(window.get("end", "")):
+        raise ValueError("Run has no valid discovery window")
+    coverage = prepared.get("coverage", {})
+    if coverage.get("status") != "covered":
+        gap = {"start": window["start"], "end": window["end"],
+               "reason": coverage.get("note", "announcement coverage not certified"), "run_id": run_id}
+        gap["id"] = json_hash({k: gap[k] for k in ("start", "end")})[:16]
+        if not any(x["id"] == gap["id"] for x in state["coverage_gaps"]):
+            state["coverage_gaps"].append(gap)
+    end = parse_time(window["end"])
+    old = parse_time(state.get("last_discovery_at", ""))
+    state["last_discovery_at"] = max(end, old or end).isoformat()
+    if coverage.get("status") == "covered" and not state["coverage_gaps"]:
+        state["last_covered_at"] = state["last_discovery_at"]
+    rss_batch = parse_time(coverage.get("rss_batch", ""))
+    if rss_batch and coverage.get("rss_batch_complete"):
+        previous = parse_time(state.get("last_rss_batch", ""))
+        state["last_rss_batch"] = max(rss_batch, previous or rss_batch).isoformat()
+    coverage_status = "covered" if coverage.get("status") == "covered" and not state["coverage_gaps"] else "limited"
+    run = {"status": "success" if not pending and coverage_status == "covered" else "partial",
+           "publication_status": "verified", "screening_status": "pending" if pending else "complete",
+           "coverage_status": coverage_status, "coverage": coverage, "open_coverage_gaps": state["coverage_gaps"],
+           "finished_at": completed_at, "category": CATEGORY, "skill": identity, "counts": counts,
+           "selected_versions": [p["versioned_id"] for p in selected], "digest_path": manifest["digest_path"],
+           "publication_commit": receipt["commit"], "publication_manifest_sha256": json_hash(manifest)}
+    state["completed_runs"][run_id] = run
     state["updated_at"] = completed_at
-    rss_batch = prepared.get("coverage", {}).get("rss_batch")
-    if rss_batch and parse_time(rss_batch):
-        old_batch = parse_time(state.get("last_rss_batch", ""))
-        if not old_batch or parse_time(rss_batch) > old_batch:
-            state["last_rss_batch"] = rss_batch
-    atomic_write_json(paths.state, state)
-    run_manifest = {
-        "status": "partial" if any(d["status"] == "pending" for d in decisions.values()) else "success",
-        "finished_at": completed_at,
-        "category": CATEGORY,
-        "counts": {
-            "screened": len(prepared.get("candidates", [])),
-            "digested": len(selected),
-        },
-        "selected_versions": [paper["versioned_id"] for paper in selected],
-        "digest_path": str(digest_path.resolve()),
-    }
     run_path = prepared_path.parent / "run.json"
-    atomic_write_json(run_path, run_manifest)
+    atomic_write_json(run_path, run)
+    atomic_write_json(paths.state, state)
     return run_path
+
+
+def replay_snapshot(workspace: Path, snapshot: Path, run_date: str) -> Path:
+    datetime.strptime(run_date, "%Y%m%d")
+    prepared = load_json(snapshot, None)
+    if not isinstance(prepared, dict) or not isinstance(prepared.get("candidates"), list):
+        raise ValueError("Replay needs an actual saved prepared.json, not a hand-built historical date")
+    for paper in prepared["candidates"]:
+        if not re.fullmatch(r"(?:[a-z-]+/\d{7}|\d{4}\.\d{4,5})v\d+", paper.get("versioned_id", "")) or not paper.get("abstract"):
+            raise ValueError("Snapshot must preserve exact version IDs and original abstracts")
+    paths = Paths(workspace, run_date)
+    if paths.prepared.exists():
+        raise ValueError("Replay run already exists; choose an isolated workspace")
+    state = read_state(paths.state)
+    skill = release_identity(Path(__file__).resolve().parent.parent)
+    prepared.update(replay=True, schema_version=SCHEMA, state_sha256=json_hash(state),
+                    snapshot_sha256=hashlib.sha256(snapshot.read_bytes()).hexdigest(),
+                    skill={"version": skill["version"], "fingerprint": skill["fingerprint"]})
+    atomic_write_json(paths.run_dir / "state-before.json", state)
+    atomic_write_json(paths.prepared, prepared)
+    return paths.prepared
 
 
 def check_environment() -> dict[str, Any]:
     import importlib.util
 
-    modules = ["requests", "bs4", "markdownify", "pymupdf", "pymupdf4llm", "PIL"]
+    modules = ["requests", "bs4", "markdownify", "pymupdf", "PIL"]
     missing = [name for name in modules if importlib.util.find_spec(name) is None]
-    return {"ok": not missing, "missing_modules": missing, "category": CATEGORY}
+    math_errors = validate_math_syntax([])
+    return {"ok": not missing and not math_errors, "missing_modules": missing,
+            "math_errors": math_errors, "pdf_text_backend": "poppler" if shutil.which("pdftotext") else "pymupdf_text",
+            "category": CATEGORY, "version": VERSION}
+
+
+def init_state(workspace: Path, published_index: Path | None, new_history: bool) -> Path:
+    path = Paths(workspace, "").state
+    if path.exists():
+        raise ValueError("State already exists; never initialize over it")
+    if not published_index and not new_history:
+        raise ValueError("Explicitly choose --published-index or --new-history")
+    state = new_state()
+    if published_index:
+        index = load_json(published_index, None)
+        if not isinstance(index, dict) or not isinstance(index.get("papers"), dict):
+            raise ValueError("Published index needs a papers object with exact version IDs")
+        for key, item in index["papers"].items():
+            if not re.fullmatch(r"(?:[a-z-]+/\d{7}|\d{4}\.\d{4,5})v\d+", key) or not item.get("digest"):
+                raise ValueError("Invalid published index entry")
+            state["digested_versions"][key] = item
+        state["migration"] = {"mode": "published_only", "source_sha256": json_hash(index),
+                              "screening_history": "unknown", "coverage_history": "unknown"}
+        if index.get("last_discovery_at"):
+            if not parse_time(index["last_discovery_at"]):
+                raise ValueError("Invalid discovery checkpoint")
+            state["last_discovery_at"] = index["last_discovery_at"]
+        state["coverage_gaps"] = index.get("coverage_gaps", [])
+    else:
+        state["migration"] = {"mode": "new_history", "coverage_history": "unknown"}
+    atomic_write_json(path, validate_state(state))
+    return path
+
+
+def repair_coverage(workspace: Path, gap_id: str, snapshots: list[Path]) -> Path:
+    state_path = Paths(workspace, "").state
+    state = read_state(state_path)
+    gap = next((g for g in state["coverage_gaps"] if g["id"] == gap_id), None)
+    if not gap:
+        raise ValueError("Unknown coverage gap")
+    batches, papers, evidence = {}, {}, []
+    skipped = None
+    for source in snapshots:
+        raw = source.read_bytes()
+        items, build, skip = parse_rss(raw)
+        if not items:
+            raise ValueError("An empty RSS snapshot does not certify a batch")
+        skipped = skip if skipped is None else skipped & skip
+        date = build.date()
+        ids = {x["versioned_id"] for x in items}
+        if date in batches and batches[date] != ids:
+            raise ValueError("Conflicting snapshots for one batch date")
+        batches[date] = ids
+        papers.update({x["versioned_id"]: x for x in items if x["announce_type"] in {"new", "cross"}})
+        evidence.append({"batch": build.isoformat(), "sha256": hashlib.sha256(raw).hexdigest()})
+    day = parse_time(gap["start"]).date(); end = parse_time(gap["end"]).date()
+    while day <= end:
+        if day.strftime("%A").lower() not in (skipped or set()) and day not in batches:
+            raise ValueError(f"No complete official announcement snapshot for {day}")
+        day += timedelta(days=1)
+    for key, paper in papers.items():
+        if key not in state["screened_versions"] and key not in state["digested_versions"]:
+            state["pending_versions"].setdefault(key, {"paper": paper,
+                "decision": {"status": "pending", "stage": "abstract", "reason": "Recovered from announcement gap"}})
+    directory = workspace / "runtime" / "coverage-repairs" / gap_id
+    for i, source in enumerate(snapshots):
+        atomic_write_bytes(directory / f"rss-{i:03d}.xml", source.read_bytes())
+    atomic_write_json(directory / "evidence.json", {"gap": gap, "snapshots": evidence, "recovered": sorted(papers)})
+    state["coverage_gaps"] = [g for g in state["coverage_gaps"] if g["id"] != gap_id]
+    state.setdefault("coverage_repairs", {})[gap_id] = {"evidence": repository_path(directory / "evidence.json", workspace),
+                                                        "snapshot_hashes": evidence}
+    atomic_write_json(state_path, state)
+    return state_path
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Prepare and validate a daily arXiv cs.IR digest")
+    parser = argparse.ArgumentParser(description="Prepare, review and publish a resumable arXiv cs.IR digest")
     parser.add_argument("--workspace", type=Path, default=Path.cwd())
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("check")
+    release = sub.add_parser("release")
+    release.add_argument("--write", action="store_true", help="Maintainers only: record hashes after all edits")
+    release.add_argument("--expect-version")
+    release.add_argument("--expect-fingerprint")
+    initial = sub.add_parser("init-state")
+    group = initial.add_mutually_exclusive_group(required=True)
+    group.add_argument("--published-index", type=Path)
+    group.add_argument("--new-history", action="store_true")
+    sub.add_parser("status")
     prepare_parser = sub.add_parser("prepare")
     prepare_parser.add_argument("--initial-hours", type=int, default=72)
     prepare_parser.add_argument("--overlap-hours", type=int, default=6)
     prepare_parser.add_argument("--page-size", type=int, default=100)
     prepare_parser.add_argument("--max-pages", type=int, default=20)
     prepare_parser.add_argument("--primary-only", action="store_true")
-    materialize_parser = sub.add_parser("materialize")
-    materialize_parser.add_argument("--prepared", type=Path, required=True)
-    materialize_parser.add_argument("--shortlist", type=Path, required=True)
+    replay = sub.add_parser("replay")
+    replay.add_argument("--snapshot", type=Path, required=True)
+    replay.add_argument("--run-date", required=True)
+    repair = sub.add_parser("repair-coverage")
+    repair.add_argument("--gap-id", required=True)
+    repair.add_argument("--snapshots", type=Path, nargs="+", required=True)
+    for name in ("screen", "materialize"):
+        cmd = sub.add_parser(name)
+        cmd.add_argument("--prepared", type=Path, required=True)
+        cmd.add_argument("--shortlist", type=Path, required=True)
+    restore = sub.add_parser("restore-review-evidence")
+    restore.add_argument("--prepared", type=Path, required=True)
+    restore.add_argument("--selected", type=Path, required=True)
     render_parser = sub.add_parser("render-pages")
     render_parser.add_argument("--manifest", type=Path, required=True)
     render_parser.add_argument("--pages", required=True)
@@ -1390,11 +1534,19 @@ def build_parser() -> argparse.ArgumentParser:
     assemble_parser.add_argument("--prepared", type=Path, required=True)
     assemble_parser.add_argument("--selected", type=Path, required=True)
     assemble_parser.add_argument("--output", type=Path)
-    finish_parser = sub.add_parser("finish")
-    finish_parser.add_argument("--prepared", type=Path, required=True)
-    finish_parser.add_argument("--digest", type=Path, required=True)
-    finish_parser.add_argument("--selected", type=Path, required=True)
-    finish_parser.add_argument("--preview", action="store_true", help="Validate without updating incremental state or claiming publication")
+    for name in ("publication-manifest", "finish"):
+        cmd = sub.add_parser(name)
+        cmd.add_argument("--prepared", type=Path, required=True)
+        cmd.add_argument("--digest", type=Path, required=True)
+        cmd.add_argument("--selected", type=Path, required=True)
+        if name == "finish":
+            cmd.add_argument("--preview", action="store_true")
+            cmd.add_argument("--receipt", type=Path)
+    verify = sub.add_parser("verify-publication")
+    verify.add_argument("--manifest", type=Path, required=True)
+    verify.add_argument("--remote-tree", type=Path, required=True)
+    verify.add_argument("--commit", required=True)
+    verify.add_argument("--output", type=Path, required=True)
     return parser
 
 
@@ -1406,38 +1558,55 @@ def main() -> int:
         result = check_environment()
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0 if result["ok"] else 2
-    if args.command == "prepare":
-        result = prepare(
-            workspace,
-            initial_hours=args.initial_hours,
-            overlap_hours=args.overlap_hours,
-            page_size=args.page_size,
-            max_pages=args.max_pages,
-            primary_only=args.primary_only,
-        )
+    if args.command == "release":
+        value = release_identity(skill_root, verify=not args.write)
+        if args.write:
+            atomic_write_json(skill_root / "release.json", value)
+        if args.expect_version and value["version"] != args.expect_version or args.expect_fingerprint and value["fingerprint"] != args.expect_fingerprint:
+            raise ValueError("Loaded skill does not match required release")
+        print(json.dumps({k: v for k, v in value.items() if k != "files"}))
+        return 0
+    if args.command == "init-state":
+        result = init_state(workspace, args.published_index, args.new_history)
+    elif args.command == "status":
+        state = read_state(Paths(workspace, "").state)
+        print(json.dumps({"schema_version": state["schema_version"],
+            "last_discovery_at": state.get("last_discovery_at"), "last_rss_batch": state.get("last_rss_batch"),
+            "last_covered_at": state.get("last_covered_at"), "open_gaps": len(state["coverage_gaps"]),
+            "pending": len(state["pending_versions"]), "digested": len(state["digested_versions"]),
+            "migration": state.get("migration")}, ensure_ascii=False))
+        return 0
+    elif args.command == "prepare":
+        result = prepare(workspace, initial_hours=args.initial_hours, overlap_hours=args.overlap_hours,
+                         page_size=args.page_size, max_pages=args.max_pages, primary_only=args.primary_only)
+    elif args.command == "replay":
+        result = replay_snapshot(workspace, args.snapshot.resolve(), args.run_date)
+    elif args.command == "repair-coverage":
+        result = repair_coverage(workspace, args.gap_id, args.snapshots)
+    elif args.command == "screen":
+        result = screen_candidates(args.prepared.resolve(), args.shortlist.resolve())
     elif args.command == "materialize":
-        result = materialize(
-            args.prepared.resolve(), skill_root, args.shortlist.resolve(),
-        )
+        result = materialize(args.prepared.resolve(), skill_root, args.shortlist.resolve())
+    elif args.command == "restore-review-evidence":
+        result = restore_review_evidence(workspace, args.prepared.resolve(), args.selected.resolve())
     elif args.command == "render-pages":
         print("\n".join(str(path) for path in render_pages(args.manifest.resolve(), args.pages)))
         return 0
     elif args.command == "extract-figure":
-        result = extract_figure(
-            args.manifest.resolve(), args.page, args.clip, args.output, args.caption,
-        )
+        result = extract_figure(args.manifest.resolve(), args.page, args.clip, args.output, args.caption)
     elif args.command == "approve-visual-review":
         result = approve_visual_review(args.manifest.resolve(), args.checked_pages, args.note)
     elif args.command == "assemble":
-        result = assemble(
-            args.prepared.resolve(), args.output.resolve() if args.output else None,
-            args.selected.resolve(),
-        )
+        result = assemble(args.prepared.resolve(), args.output.resolve() if args.output else None, args.selected.resolve())
+    elif args.command == "publication-manifest":
+        result = publication_manifest(workspace, args.prepared.resolve(), args.selected.resolve(), args.digest.resolve())
+    elif args.command == "verify-publication":
+        value = verify_publication(workspace, load_json(args.manifest, {}), load_json(args.remote_tree, {}), args.commit)
+        atomic_write_json(args.output, value)
+        result = args.output
     else:
-        result = finish(
-            workspace, args.prepared.resolve(), args.digest.resolve(), args.selected.resolve(),
-            preview=args.preview,
-        )
+        result = finish(workspace, args.prepared.resolve(), args.digest.resolve(), args.selected.resolve(),
+                        preview=args.preview, receipt_path=args.receipt.resolve() if args.receipt else None)
     print(result)
     return 0
 

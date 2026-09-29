@@ -1,51 +1,60 @@
-# 运行说明
+# 运行与状态
 
-`<Skill目录>` 使用当前 Skill 的绝对路径，`<Skill脚本>` 为其中的 `scripts/arxiv_digest.py`；`<工作区>` 使用保存运行数据的仓库根目录绝对路径；`<运行目录>` 使用 `prepare` 返回的 `prepared.json` 所在目录。路径包含空格时保留引号。
+所有命令以当前 skill 内 `scripts/arxiv_digest.py` 为 `<脚本>`；`<工作区>` 是本次恢复的仓库根目录，不能依赖另一对话的本地路径。运行目录为 `runtime/runs/YYYYMMDD/`；日报为 `digests/YYYY-MM-DD/README.md`。
 
-```text
-python "<Skill脚本>" --workspace "<工作区>" check
-python "<Skill脚本>" --workspace "<工作区>" prepare
-python "<Skill脚本>" materialize --prepared "<运行目录>/prepared.json" --shortlist "<运行目录>/shortlist.json"
-python "<Skill脚本>" extract-figure --manifest "<manifest.json>" --page 4 --clip "90,80,522,452" --output "<日报目录>/assets/<日期>/<论文ID>-architecture.png" --caption "实际图名"
-python "<Skill脚本>" assemble --prepared "<运行目录>/prepared.json" --selected "<运行目录>/selected.json"
-python "<Skill脚本>" --workspace "<工作区>" finish --prepared "<运行目录>/prepared.json" --selected "<运行目录>/selected.json" --digest "<assemble 返回的日报路径>"
-```
-
-`check` 只检查依赖，不检查报告。优先使用已满足依赖的项目 Python 环境；缺少依赖时参考 `scripts/requirements.txt`。`extract-figure` 的页码从 1 开始，`--clip` 是 PDF 页面坐标中的 `左,上,右,下`；应先渲染并查看整页，再确定裁剪范围。命令会把图片来源写入论文 manifest。
-
-每篇入选论文需要两个同名输入：`reviews/<完整版本ID>.json` 保存机构、细分方向、关键词和原摘要翻译，`reviews/<完整版本ID>.md` 只保存七节正文。`assemble` 从 `prepared.json` 取得精确标题、版本链接和作者，在日报开头生成含标题链接、组织、方向和关键词的概览表，并渲染统一信息卡，再分别校验元数据、正文结构、数学公式和图片。`finish` 还会核对日报是否对应当前输入和入选顺序，再推进状态水位。
-
-`prepare` 优先读取 `https://rss.arxiv.org/rss/cs.IR`。RSS 提供当前公告批次的版本 ID、标题、作者、摘要、分类和公告类型；日常流程保留 `new` 与 `cross`，忽略修订。Feed 构建时间须在执行前 6 小时内，且窗口至多覆盖当前单批次（24 小时）或已保存的 `last_rss_batch` 与新批次连续；跨周末仅按 Feed 明确声明的跳过日桥接。有 6 小时重叠造成的 30 小时多几分钟不再直接跳过 RSS。旧批次、未知缺口或空 Feed 不自动证明无新论文，转入 API。只有已知批次且整个窗口均为声明跳过日才可确认空批次。
-
-首次默认回看 72 小时；之后从上次成功窗口末尾回退 6 小时。首次运行、历史补跑、`--primary-only` 或 RSS 无法完整覆盖窗口时使用 API。API 分页请求至少间隔 3 秒，并按完整版本 ID 去重。RSS 的 `published` 表示公告时间；API 的 `published` 表示首次提交时间，因此报告中的窗口含义以 `prepared.json` 记录的数据源为准。当前没有任意历史日期参数，指定日期补跑需要先扩展窗口接口，不能用当前窗口冒充历史日期。当天已存在 `prepared.json` 时拒绝覆盖；继续使用既有快照，重新抓取使用新的隔离工作区。历史回跑使用保存的同日候选和相同版本原文，不拿当前 Feed 冒充历史公告。
-
-历史公告批次与 `published` 自然日并不等价，特别是 cross-list 论文。重跑公告批次时应先取得该公告页的完整论文 ID，再通过 API 的 `id_list` 获取元数据，或使用由同一 API 保存且覆盖该批次的原始快照。历史批次执行 `finish` 只登记筛选与日报，不会把已有成功水位倒退。
-
-重跑同一完整版本时，`materialize` 会复用运行目录中版本一致且正文、首页证据均完整的材料；材料缺失、版本不一致或状态不可用时重新获取。复用材料不等于复用筛选决定或单篇解读，后两者仍按当前规则重新核对。
-
-API 端点都失败时，脚本只在官方最近提交页能够证明最新批次严格早于窗口起始日期时回退为空批次。最近提交页不含完整摘要和精确提交时间，不能用来拼造候选；无法证明为空时保持失败，待数据源恢复后重试。
-
-## PDF 视觉复核
-
-PDF 回退的 `awaiting_visual_review` 不可直接汇总。先渲染首页、关键方法页和核心实验页（至少 3 页，短论文全部页面）；`--pages` 只接受逗号分隔的页码，不使用范围写法。页码按实际论文选择，以下仅为示例：
+## 启动
 
 ```text
-python "<Skill脚本>" render-pages --manifest "<manifest.json>" --pages "1,4,7"
-python "<Skill脚本>" approve-visual-review --manifest "<manifest.json>" --checked-pages "1,4,7" --note "实际查看图片后填写核对结论，涵盖方法、公式和关键实验表格"
+python "<脚本>" release --expect-version 3.0.0 --expect-fingerprint "<任务固定的fingerprint>"
+python "<脚本>" check
+python "<脚本>" --workspace "<工作区>" status
+python "<脚本>" --workspace "<工作区>" prepare
 ```
 
-必须实际查看渲染图片后才记录通过，不能只检查文件存在。`needs_manual_review` 不能直接批准：先解决版本、正文完整性或转换质量问题。HTML 正文通过自动校验时可直接阅读，但企业归属仍需核对 PDF 首页；发现公式或表格异常时也应渲染对应页核对。
+依赖见 `scripts/requirements.txt`。PDF 提取优先系统 `pdftotext`，缺失时用 PyMuPDF 文本提取；不导入 pymupdf4llm 或额外布局服务。公式语法使用 Node 与锁定版本的 KaTeX；若运行环境没有，使用 `scripts/package.json` 和 lockfile 安装到工作区的依赖目录，设置 `DIGEST_NODE_MODULES` 指向其 node_modules；也支持 `CODEX_PRIMARY_RUNTIME_NODE_MODULES`。缺少解析器不能宣称公式通过。
 
-## 维护校验
+`release` 核对源码与 release.json；只允许维护者在修改并验证源码后执行 `release --write`。日常运行不得重写清单以绕过版本不符。
 
-修改脚本后运行 `python -m unittest discover -s "<Skill目录>/tests" -v`。结构、筛选规则或 CLI 改动需同步更新本 Skill 及相应测试；无需为了验证 Skill 修改而抓取一次实时日报或推进实际运行状态。
+`prepare` 要求已有 schema 3 状态。只在明确首次建立历史时使用 `init-state --new-history`；只有已发布报告可恢复时，用 `init-state --published-index <索引.json>`，索引为 `{"papers":{"完整版本ID":{"title":"...","digest":"digests/日期/README.md"}}}`，可带有从来源核实的 `last_discovery_at` 和 `coverage_gaps`。这只恢复已交付去重，历史排除与覆盖仍为 unknown。不能用旧日报推断已筛选全量候选。
 
-## 状态、试跑与版本
+## 日常处理
 
-任务宿主负责在启动前恢复持久化状态，成功后保存状态；无状态时明确报告首次运行，不从旧文章猜测已筛选列表。启动记录实际 skill 来源及 commit，脚本记录自身 SHA-256；本地安装版与 GitHub 副本不一致时不默默混用。
+```text
+python "<脚本>" screen --prepared "<运行目录>/prepared.json" --shortlist "<运行目录>/shortlist.json"
+python "<脚本>" materialize --prepared "<运行目录>/prepared.json" --shortlist "<运行目录>/selected.json"
+python "<脚本>" assemble --prepared "<运行目录>/prepared.json" --selected "<运行目录>/selected.json"
+```
 
-`finish` 要求全部候选都有 decisions；pending 不写入 screened_versions，而随原元数据进入 pending_versions 并在下次 prepare 合并重试。已知候选可完成交付但存在 pending 时 run 状态为 partial。API 兜底在 coverage 中标记 submission_window/limited，不能声称完整公告覆盖；这轮尚未实现历史 cross-list 公告补齐。历史快照回放也只能证明保存候选上的行为。
+`shortlist.json` 为 `{"paper_ids":["完整版本ID"]}`。`screen` 下载当前版本 PDF 并提取首页、按页全文及候选 A/B 片段，输出各论文的 `screening.json` 和 source hash。先查看首页归属和实验部分；片段无匹配不能证明没有 A/B。材料质量不足则补看 PDF 页面或保留 pending。无需对明显不满足门槛者深读方法和转换整篇 HTML。
 
-候选修改与历史对照使用独立工作区，执行 `finish --preview` 写 preview-run.json：只验证、不写 state.json、不声称已发布。GitHub 上传及远端哈希检查仍由任务 prompt 管理；未获批准不推送、不更新定时任务，不把本地校验等同发布成功。
+`materialize` 只对入选论文优先取官方 HTML，回退已缓存 PDF。正文版本、标题、摘要匹配后才能使用；PDF 提取结果须视觉核对后批准。重跑复用同版本原始材料，不复用旧筛选决定。复用检查不通过时重新取原文。
 
-图片必须真实可解码；assemble/finish 会按最终日报目录解析图片相对路径，并核对实际文件与 manifest 一致。搬移历史材料时，应在隔离副本中同步调整 manifest 的本地路径，不能改原始证据。完整快照、候选改动和验证报告一起保存，便于人工批准后再发布。
+```text
+python "<脚本>" render-pages --manifest "<manifest.json>" --pages "1,4,7"
+python "<脚本>" extract-figure --manifest "<manifest.json>" --page 4 --clip "90,80,522,452" --output "<日报目录>/assets/<论文ID>-architecture.png" --caption "实际图名"
+python "<脚本>" approve-visual-review --manifest "<manifest.json>" --checked-pages "1,4,7" --note "实际查看后的核对结论"
+```
+
+页码从 1 开始，逗号分隔；clip 是 PDF 的左、上、右、下坐标。查看首页、实际引用的关键公式/实验表格及裁图页；页数服从证据位置，不机械凑三页。上例页码仅为示例。批准说明覆盖实际引用的内容；不能只检查图片文件存在。`needs_manual_review` 必须先解决身份、版本或提取质量问题。
+
+## 来源覆盖
+
+RSS 按 `lastBuildDate` 公告批次接续，保留 new/cross，忽略 replace。当天晚些时候运行不因超过六小时而绕过有效批次；跨周末仅按 feed 声明跳过日连接。当前批次的全部条目先保留，再按版本去重，不用首次提交时间截掉新 cross-list。
+
+首次默认 72 小时，之后从 `last_discovery_at` 回退 6 小时。RSS 批次接续无法确认时 API 补查；API `published` 是首次提交时间，coverage 必须为 limited，不能替代公告完整性认证。原始 RSS/API 响应保存到本次 sources。API 不可用时，最近公告页只允许保守证明空窗，不能拼造候选。
+
+状态分别保存发现进度 `last_discovery_at`、完整覆盖进度 `last_covered_at`、已取得的完整当前 RSS 批次 `last_rss_batch` 和 `coverage_gaps`。有限覆盖可以继续发现下一批，但旧缺口一直保留，整体状态为 partial。pending 与完整候选元数据跨窗口重试。
+
+`repair-coverage --gap-id <id> --snapshots <rss.xml...>` 只接受来自官方、已保存的完整 RSS 批次，逐日核对缺口，保存原始证据，并把新发现版本加入 pending。API 或手工拼出的 ID 列表不能清除公告缺口。缺少历史快照就保留缺口，不反复重跑同一 API 冒充补齐。修复后的状态和 `runtime/coverage-repairs/` 必须一同持久保存。
+
+## 回放与维护
+
+```text
+python "<脚本>" --workspace "<隔离工作区>" init-state --new-history
+python "<脚本>" --workspace "<隔离工作区>" replay --snapshot "<保存的prepared.json>" --run-date YYYYMMDD
+python "<脚本>" --workspace "<隔离工作区>" finish --prepared "<回放prepared.json>" --selected "<selected.json>" --digest "<日报路径>" --preview
+```
+
+回放只使用保存的候选、原始摘要和同版本原文，不用当前 feed 冒充历史。它能验证相同候选上的筛选与解读，不能证明快照外召回。回放禁止正式 finish 和发布。同日已有 prepared 时恢复该快照；若需独立试验，用新隔离工作区。
+
+源码修改后更新相应测试并运行 `python -m unittest discover -s <Skill目录>/tests -v`。用纯离线 fixture 验证状态接续、有限覆盖、发布中断和来源错误；不需要为维护测试发布真实日报。
