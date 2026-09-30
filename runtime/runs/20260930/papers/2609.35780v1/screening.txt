@@ -1,0 +1,648 @@
+# PDF 第 1 页
+
+                                          TSG Suggester: Tree-Structured Knowledge-Graph
+                                                Retrieval for Troubleshooting Guide
+                                           Recommendation in Cloud Incident Management
+                                                   Shawn Pan                       PavanUttej Ravva                       Walt Williams                         CJ Barberan
+                                                  Microsoft                            Microsoft                            Microsoft                            Microsoft
+                                               Cambridge, USA                       Redmond, USA                        Sunnyvale, USA                       Cambridge, USA
+                                           shawnpan@microsoft.com                pravva@microsoft.com              walwilliams@microsoft.com            cjbarberan@microsoft.com
+
+                                                  Nutan Sahoo                           Ziran Min                          David Gross                         Irene Shaffer
+arXiv:2609.35780v1 [cs.IR] 4 Aug 2026
+
+
+
+
+                                                  Microsoft                            Microsoft                           Microsoft                             Microsoft
+                                               Cambridge, USA                       Cambridge, USA                      Redmond, USA                         Cambridge, USA
+                                          nutansahoo@microsoft.com              ziranmin@microsoft.com             davidgross@microsoft.com            irene.shaffer@microsoft.com
+
+
+                                           Abstract—On-call engineers in large-scale cloud services work                                    I. Introduction
+                                        under intense time pressure, yet locating the correct Trou-
+                                        bleshooting Guide (TSG) for an incident remains a largely
+                                                                                                                     Large-scale cloud services generate incidents continuously.
+                                        manual, keyword-driven process—and prior empirical work                   When one fires, an on-call engineer (OCE) is paged and
+                                        finds that guide search consumes a substantial fraction of total          enters a race: identify what is broken, determine why, and
+                                        mitigation time. We present TSG Suggester, a retrieval system that        restore service. The institutional answer to that race is the
+                                        recommends relevant TSGs directly from an incident description.           Troubleshooting Guide (TSG)—a document that encodes, for
+                                        We evaluate five retrieval strategies —Text-Only RAG, Image-
+                                        Augmented RAG, RAPTOR, Tree-Structured Retrieval, and
+                                                                                                                  a known class of failure, the symptoms that identify it, the
+                                        our proposed Tree + Knowledge Graph (Tree + KG)—on 314                    diagnostic queries that confirm it, the mitigation steps that
+                                        real-world incidents spanning 112 unique TSGs drawn from                  resolve it, and the escalation path when they do not. A mature
+                                        18 service teams on a production incident-management system.              service accumulates hundreds of these. They are the difference
+                                        Tree + KG converts each guide into a tree that preserves its native       between a fifteen-minute mitigation and a three-hour one.
+                                        section hierarchy, attaches LLM-generated problem abstractions
+                                                                                                                     The problem is finding the right one. Empirical study of
+                                        to internal nodes to bridge the solution-oriented language of
+                                        guides and the problem-oriented language of incidents, extracts a         production incident handling shows that engineers spend a
+                                        per-guide entity knowledge graph, and fuses embedding similarity          substantial fraction of total mitigation time simply locating the
+                                        with entity-level matching at query time. Tree + KG attains               applicable guide [1], and broader studies of cloud incident re-
+                                        54.78% Top-1 and 82.48% Top-5 accuracy, leading every baseline            sponse confirm that time-to-mitigate is dominated by diagnosis
+                                        at every cutoff, with a +8.58-point Top-1 gain over text-only
+                                                                                                                  rather than by the mechanics of the fix itself [2]. Every minute
+                                        RAG. Two findings are of independent interest. First, structural
+                                        alignment dominates: methods that preserve or rebuild document            spent searching is a minute of customer impact.
+                                        structure beat flat chunking where precise discrimination matters.
+                                        Second, and contrary to our initial hypothesis, multimodal
+                                                                                                                  A. Why TSG Retrieval Is Hard
+                                        enrichment actively hurts—captioning guide screenshots and                         Three properties make guide retrieval substantially harder
+                                        injecting the captions costs 22.64 Top-5 points relative to the                 than generic document search.
+                                        text-only baseline, because generic captions dilute embeddings                     The problem/solution vocabulary gap. TSGs are written
+                                        rather than sharpening them. We report error analyses for both
+                                        results and give concrete deployment guidance.                                  by the engineers who solved a problem, in the language of
+                                                                                                                        the solution: “run the following query against the throttling
+                                           Index Terms—Troubleshooting guides, incident management,
+                                                                                                                        table,” “check the regional failover state,” “restart the ingestion
+                                        knowledge graphs, retrieval-augmented generation, structure-
+                                        aware retrieval, multimodal document understanding, AIOps                       workers   in the affected scale unit.” Incidents arrive in the
+                                                                                                                        language of the symptom: “P95 latency elevated in region X,”
+                                                                                                                        “customers reporting 503s on sign-in.” These two vocabularies
+                                                                                                                        can share almost no surface tokens while describing the same
+                                                                                                                        failure. Keyword search fails here by construction, and dense
+                                           All authors are with the Microsoft AI Development Acceleration Program       retrieval fails more subtly—the embeddings are genuinely far
+                                        (MAIDAP).                                                                       apart because the texts are genuinely about different things,
+                                           Product, service, and internal-system identifiers are generalized throughout one about a symptom and one about a procedure.
+                                        this manuscript. No verbatim guide, incident, or customer content appears
+                                        anywhere in the paper, and all reported figures are corpus-level aggregates        Embedding dilution in long, multi-topic documents. A
+                                        released under the controls described in Section VI.                            mature TSG is long and covers several distinct sub-problems: a
+
+
+# PDF 第 2 页
+
+root section, then branches for each variant of the failure, each          guides, image-augmented retrieval falls 22.64 Top-5 points
+with its own diagnostics and mitigations. Averaging that into              below the text-only baseline. We provide an error analysis
+a single document embedding produces a vector that is close                identifying three distinct causes and argue this is a property
+to everything and decisive about nothing. Chunking helps, but              of the retrieval stage specifically, not of multimodal
+fixed-size chunking cuts across the document’s own logical                 understanding in general.
+boundaries, splitting a diagnostic step from the symptom it              • Deployment guidance grounded in the results: return five
+diagnoses.                                                                 candidates rather than one, invest the one-time offline KG
+   Near-duplicate guides. Guides are authored independently                construction cost, and use the system’s own similarity
+by teams that do not read each other’s documentation. Reposi-              structure to find and consolidate near-duplicate guides.
+tories therefore accumulate guides that address overlapping or
+                                                                                  II. Background and Problem Setting
+nearly identical problems, which confuses retrieval systems for
+exactly the same reason it confuses engineers.                        A. Anatomy of a Troubleshooting Guide
+                                                                               A TSG in our corpus is a semi-structured document, authored
+B. Our Approach
+                                                                            in Markdown or HTML by the owning service team, with a
+    We present TSG Suggester, which returns a ranked list of recognizable internal shape: a problem statement, a symptom
+semantically relevant TSGs for a given incident. Our central list, a set of diagnostic steps (typically telemetry queries with
+design commitment is that document structure is signal, and expected outputs), mitigation procedures, and an escalation
+that the right structure is the one the author already wrote section. That shape is expressed as headings and nesting, and
+rather than one imposed post hoc by clustering.                             it is the closest thing the corpus has to a schema.
+    Concretely, Tree + KG parses each guide into a JSON tree                   Guides also contain a significant amount of non-textual
+that mirrors its native section hierarchy; generates, for every content: screenshots of dashboards in a failing state, architecture
+internal node, an LLM problem abstraction—a restatement of and call-flow diagrams, and pasted visualizations of query
+what problem that subtree solves and under what conditions it output. Roughly speaking, these images exist because the author
+triggers—which converts solution-oriented text into problem- found them faster to paste than to describe, which is precisely
+oriented text that lands in the same embedding neighborhood why they often carry information the surrounding prose does
+as incident descriptions; extracts a per-guide knowledge graph not. This is what motivated our image-augmented branch, and
+of entities (services, error codes, tools) and typed relations; Section VIII-C reports what happened when we tested it.
+and at query time fuses tree-node embedding similarity with
+entity-level graph matching into a single ranking score.                    B. The Retrieval Setting
+    We situate this against four baselines spanning the design                 At incident time, the OCE has an incident title, a severity,
+space: flat text-only RAG, image-augmented RAG using vision- an automatically generated summary, and a growing discussion
+language captioning, RAPTOR’s recursive abstractive tree [20], log. They need a short ranked list of candidate guides. Two
+and tree-structured retrieval without the knowledge graph. We properties of the setting shape the system design. First, the user
+organize the study around three research questions:                         is under time pressure and will scan a handful of candidates
+                                                                            but not fifty, which makes Top-1 through Top-5 the metrics
+   RQ1. Does preserving a guide’s native hierarchy outperform flat chunking that matter and makes deep-ranking metrics largely irrelevant.
+   and outperform an LLM-constructed hierarchy such as RAPTOR’s?
+                                                                            Second, a wrong-but-plausible suggestion is expensive, because
+   RQ2. Does adding per-guide entity-level knowledge-graph matching on
+   top of structure-aware embeddings improve discrimination, and where in   following an inapplicable guide costs minutes of mitigation
+   the ranking does the gain appear?                                        time; this argues for returning a small set with honest ranking
+   RQ3. Do TSG screenshots, diagrams, and query-output images carry         rather than a single confident answer.
+  retrievable signal that vision-language captioning can unlock?
+                                                                                             III. Related Work
+C. Contributions                                                      A. Incident Management and AIOps
+  • A comprehensive experimental comparison of five                      Automated incident management has grown into an active
+    retrieval strategies—text-only, multimodal, recursive-            area. Empirical studies characterize how production incidents
+    abstractive, native-hierarchical, and knowledge-graph-            are actually handled, where mitigation time is spent, and what
+    augmented—on 314 real-world incidents and 112 guides              fraction of incidents are recurrences of known failures [2],
+    from 18 service teams.                                            [3], and broader surveys map the AIOps failure-management
+  • The Tree + KG method, which pairs native-hierarchy                landscape [4]. A large recent thread applies LLMs to root-
+    trees carrying LLM problem abstractions with per-guide            cause analysis and mitigation recommendation: Ahmed et
+    entity knowledge graphs, and fuses embedding similarity           al. [5] generate root causes and mitigation steps from incident
+    with entity matching at query time. Tree + KG leads at            metadata; Chen et al. [6] build a retrieval-based root-cause
+    every cutoff, with the largest margin at Top-1, where             copilot that reasons over historically similar incidents; Zhang
+    discrimination is hardest.                                        et al. [7] show that in-context learning with a frontier model
+  • A systematic negative result on visual understanding.             can match fine-tuned pipelines for automated root causing; and
+    Despite the prevalence of screenshots and diagrams in             Jin et al. [8] use LLMs to assess and summarize outages.
+
+
+# PDF 第 3 页
+
+   These systems answer what went wrong. TSG Suggester               books, handbooks, and technical manuals. BookRAG builds a
+answers the complementary and logically prior question of            compound index— BookIndex—that pairs a hierarchical tree
+which existing procedure applies, which matters because a            extracted from the document (playing the role of its table
+large share of incidents are recurrences for which a correct         of contents) with an entity graph capturing relations among
+procedure already exists and merely needs to be found.               entities mentioned within that document, plus a mapping from
+                                                                     entities to tree nodes. At query time an agent-based router
+B. Troubleshooting Guide Recommendation                              inspired by Information Foraging Theory classifies each query
+   The most directly related prior work is Jiang et al. [1], who     and dispatches it to a tailored retrieval workflow, either local
+establish empirically that guide search is a major component         tree traversal or global multi-hop graph reasoning. BookRAG
+of mitigation time and propose a deep learning recommender           reports state-of-the-art retrieval recall and QA accuracy on
+that matches incidents to guides. More recently, An et al. [9]       three benchmarks relative to flat-chunk baselines.
+build a multi-agent copilot that extracts actionable steps from         The convergence is striking and, we think, informative:
+unstructured guides and proactively proposes mitigation plans        BookRAG and Tree + KG independently arrive at the same
+during live incidents.                                               three-part recipe—native hierarchy, per-document entity graph,
+   TSG Suggester differs in where it places the intelligence.        and an explicit link between the two—from different starting
+Prior recommenders treat each guide as an atomic unit to             points and for different document classes. The differences
+be matched, and prior copilots treat the guide as a source           are instructive as well. BookRAG targets general question
+of executable steps once it has been selected. We instead            answering over books and manuals and routes queries adaptively
+argue that the guide’s internal structure is the retrieval signal:   at the agent level; TSG Suggester targets a single retrieval task
+decomposing a guide into its native hierarchy and rewriting          in a domain with a specific and severe vocabulary mismatch,
+each subtree into problem-oriented language changes what is          and it addresses that mismatch with a component BookRAG
+being matched, and doing so is what closes the vocabulary gap        does not require: LLM-generated problem abstractions attached
+that makes atomic matching hard. The knowledge graph then            to internal nodes, which rewrite solution-oriented content into
+supplies a complementary discrete signal for cases where the         the problem-oriented register of the query. We regard the
+continuous one is ambiguous.                                         independent convergence as evidence that structure-plus-entity
+                                                                     indexing is the right general shape for retrieval over authored,
+C. Dense Retrieval and Retrieval-Augmented Generation                hierarchical technical documents, and our negative result on
+   Modern retrieval rests on dense bi-encoders trained with          multimodal enrichment (Section VIII-C) as a domain-specific
+contrastive objectives—DPR [13], Contriever [17], and general-       caution that structure should be reinforced rather than diluted.
+purpose embedding families such as E5 [18] and BGE [19]—
+together with late-interaction models that retain token-level E. Knowledge-Graph-Augmented Retrieval
+granularity [14], [15], and the sparse BM25 baseline that
+remains stubbornly competitive [16]. Sentence-BERT [12]                Graph-based retrieval augments continuous similarity with
+established the practical recipe for producing semantically discrete relational structure. GraphRAG [23] extracts an entity
+meaningful fixed-size sentence vectors and is the embedding graph over a corpus and uses community detection to build
+model in our pipeline. Retrieval-augmented generation [10] hierarchical summaries that support global, thematic queries flat
+popularized grounding generation in retrieved evidence, and RAG cannot serve. LightRAG [24] indexes a corpus as an entity-
+the design space has since been systematized in surveys [11]. relation graph and retrieves at two levels of specificity with
+   Our contribution is orthogonal to advances in the encoder. incremental index updates. HippoRAG [25] builds a schemaless
+We hold the embedding model fixed across all five methods entity graph and uses Personalized PageRank to achieve multi-
+and vary only what text gets embedded and how it is organized, hop association in a single retrieval step. G-Retriever [26]
+which isolates the effect of representation structure from the extracts a query-relevant subgraph via a Prize-Collecting Steiner
+effect of encoder quality.                                           Tree formulation before handing it to an LLM, and Think-on-
+                                                                     Graph [27] has the LLM itself beam-search over graph hops.
+D. Hierarchical and Structure-Aware Retrieval                        The area is surveyed in [28].
+   The observation that flat chunking discards document orga-          Nearly all of this work builds one graph over a corpus
+nization has produced several responses. RAPTOR [20] recur- to enable cross-document, multi-hop reasoning. We do the
+sively clusters and summarizes chunks bottom-up into a multi- opposite: we build one small, independent graph per guide
+level tree, so retrieval can match at several levels of abstraction; and never merge them. This is a deliberate fit to the task.
+this is a constructed hierarchy, imposed by clustering rather than Our retrieval unit is the guide, so cross-guide edges would
+read from the document. Late chunking [21] takes a different blur exactly the boundary we need to keep sharp; per-guide
+route, embedding the full document with a long-context model graphs also keep construction embarrassingly parallel and make
+before pooling into chunks so that each chunk embedding incremental re-indexing of a single edited guide trivial. The
+retains global context.                                              cost is that we cannot answer questions requiring reasoning
+   Most relevant to us is BookRAG [22], concurrent work that across guides, which is not the task. We return to merging in
+targets documents with a native hierarchical structure such as Section X-C.
+
+
+# PDF 第 4 页
+
+F. Multimodal Document Understanding and Retrieval                   A. Dataset
+   Document AI has produced strong models for understanding             We constructed a real-world evaluation dataset from a
+page images: layout-aware pre-trained encoders [31], OCR-free production incident-management system. A telemetry query
+end-to-end architectures [32], and benchmarks establishing the retrieved over 30,000 incidents from production services; after
+difficulty of visual document question answering [33]. For filtering to incidents with an associated ground-truth guide, the
+retrieval specifically, ColPali [29] embeds page images directly final dataset comprises 112 unique TSGs and 314 sampled
+with a vision-language model and matches with late interaction, incidents drawn from 18 service teams (Table I). Each incident
+bypassing text extraction entirely and outperforming OCR carries its title, severity, automatically generated summary,
+pipelines on visually complex documents; M3DocRAG [30] and chronological discussion log. Each guide contains struc-
+combines visual page retrieval with a VLM reader for multi- tured sections—problem description, symptoms, diagnostic
+page, multi-document question answering.                             steps, mitigation procedures—and may embed images such as
+   Our image-augmented baseline follows the pragmatic, widely dashboard screenshots, call-flow diagrams, and query-output
+used alternative: caption images with a VLM and inject the visualizations.
+captions as text. This is the approach most teams can deploy
+without replacing their retrieval stack, and it is therefore the one                                  TABLE I
+                                                                         Evaluation corpus statistics. Service and team identities are
+worth testing honestly. Our result—that it hurts substantially— generalized; the incident fields and guide content used are described
+is not a refutation of ColPali-style native visual retrieval, which                              in the text above.
+never reduces the image to a caption. It is a warning about
+the caption-and-inject pattern specifically, and Section IX-B                   Corpus property                          Value
+explains the mechanism.                                                         Incidents retrieved (pre-filter)      >30,000
+                                                                                Incidents evaluated (with ground truth)   314
+                                                                                Unique troubleshooting guides             112
+G. Evaluation                                                                   Service teams represented                  18
+   We report Top-𝑘 accuracy against ground-truth guide labels,                   Incidents per guide (mean)              2.8
+which is the metric the deployment setting dictates. We note for
+completeness that the broader literature has moved toward judge- B. Baseline Methods
+based and reference-free evaluation of retrieval-augmented
+systems [34], [35], [36], which becomes necessary when there Text-Only RAG. The flat baseline chunks each guide into fixed-
+is no single correct answer. Section X-C discusses why that is size text segments, embeds them with Sentence-BERT [12],
+the right direction for this task too, given that our ground-truth and indexes them in a vector store. At query time the incident
+labels record the guide an engineer used, not necessarily the description is embedded and guides are ranked by maximum
+best guide available.                                                 chunk cosine similarity.
+                                                                      Image-Augmented RAG. Many guides contain screenshots,
+                      IV. Problem Formulation                         error dialogs, and query-output images that are invisible to text-
+   Let an incident 𝐼 be described by its title, severity, au- only embeddings. This variant uses a vision-language model
+tomatically generated summary, and discussion log, and let to convert each image into a textual description, injects those
+T = {𝑇1 , 𝑇2 , . . . , 𝑇𝑛 } be a corpus of troubleshooting guides. descriptions into the corresponding guide sections, and then
+The retrieval task is to produce a ranked list T̂𝑘 ⊂ T , | T̂𝑘 | = 𝑘, applies the identical chunking and embedding pipeline as the
+of the guides most likely to apply to 𝐼.                              text-only baseline. It is therefore a controlled test of added
+   We evaluate with Top-𝑘 accuracy: the fraction of incidents visual signal, holding everything else constant.
+for which the ground-truth guide 𝑇 ★ (𝐼) appears in T̂𝑘 , for        RAPTOR. Following RAPTOR [20], we recursively cluster
+𝑘 ∈ {1, 3, 5}:                                                       guide chunks and generate LLM summaries at each level,
+                                                                     producing a tree of increasingly abstract representations, and
+                      1 ∑︁  ★                
+            Acc@𝑘 =         ⊮ 𝑇 (𝐼) ∈ T̂𝑘 (𝐼) .                      retrieve across all levels. The contrast with our method is precise
+                     |I|                                             and deliberate: RAPTOR builds a hierarchy by clustering
+                             𝐼∈I
+                                                                     content, whereas we read the hierarchy the author wrote.
+Ground truth is the guide recorded against the incident in the
+incident-management system by the engineer who resolved it.          C. Tree-Structured Retrieval
+                                                                       Tree-Structured Retrieval preserves the native document
+                       V. Methodology
+                                                                     hierarchy. Each guide is parsed into a JSON tree in which
+   Figure 1 presents the end-to-end architecture. The system         sections map to nodes and subsections to children. Images are
+has an offline indexing phase that converts each guide into          replaced with LLM-generated textual descriptions so that all
+tree-structured embeddings plus a per-guide knowledge graph,         content is unified into a single modality.
+and an online retrieval phase that scores incoming incidents           The key component is problem abstraction. For each internal
+against the index using a hybrid of embedding similarity and         node, the system aggregates all descendant content and prompts
+entity matching.                                                     an LLM to emit a concise problem description together with
+
+
+# PDF 第 5 页
+
+                      Offline Indexing Phase                                                                                              Online Retrieval Phase
+
+                                                                                Problem Abstraction         Sentence-BERT
+                                                                                      (LLM)                Node Embeddings               Incident
+
+
+                              HTML / MD             Native Hierarchy                                                                   Summary +
+       TSG Corpus
+                                Parser               Tree (JSON)                                                                     Entity Extraction
+
+
+                                                                                Entity + Relation          Per-Guide                   Embedding
+                                                                                Extraction (LLM)        Knowledge Graphs                Similarity
+                              VLM Image
+                              Captioning
+                                                                                                                                        KG Entity
+                                                                                                                                        Matching
+
+
+                                                                                                                                      Score Fusion
+                                                                                                                                                         Top-𝑘 Guides
+                                                                                                                                       + Ranking
+
+
+
+Fig. 1. End-to-end TSG Suggester architecture. The offline indexing phase (left) parses each guide into a tree mirroring its native section hierarchy, generates
+a problem abstraction and a knowledge graph for every subtree, and embeds the abstractions. The online retrieval phase (right) summarizes the incoming
+incident, extracts its entities, and ranks guides by fusing tree-node embedding similarity with per-guide knowledge-graph entity matching. The image-captioning
+branch (amber) is evaluated as a baseline and is not part of the final Tree + KG configuration—see Section VIII-C.
+
+
+
+                                                                                                     Stage 3 — Knowledge graph construction. The same tree is
+     Stage 1                  Stage 2                   Stage 3                  Stage 4
+      Tree                    Problem                     KG                      Hybrid             processed by an LLM to extract entities—service names, error
+   Construction              Abstraction              Construction               Retrieval           codes, diagnostic tools—and typed relations such as causes,
+                                                                                                     mitigates, and diagnosed by, yielding one independent
+  guide → JSON tree        LLM emits problem            LLM extracts             embed. sim. ⊕
+    images → text          + trigger conditions       entities + relations   entity overlap → rank   knowledge graph per guide, stored as JSON. Graphs are never
+                                                                                                     merged across guides.
+                          Offline, once per guide                                   Online
+                                                                                                     Stage 4 — Hybrid retrieval. At query time the system
+Fig. 2. The four-stage Tree + KG pipeline. Stages 1–3 run once per guide                             generates a summary of the incident, extracts its entity set
+offline; only Stage 4 is on the incident-response critical path.                                     𝐸 𝐼 , and scores each guide 𝑇 by fusing the two signals. Writing
+                                                                                                     nodes(𝑇) for the abstraction-bearing nodes of 𝑇’s tree, 𝑒(·)
+                                                                                                     for the embedding function, and 𝐸𝑇 for 𝑇’s knowledge-graph
+a set of triggering conditions. Because guides are written in                                        entity set:
+solution-oriented language (“run this query against the throttling                                                                                                 
+table”) while incidents are phrased as problems (“latency                                            score(𝐼, 𝑇) = 𝛼· max cos 𝑒(𝐼), 𝑒(𝑛) + (1−𝛼) ·𝑚 𝐸 𝐼 , 𝐸𝑇 ,
+                                                                                                                       𝑛∈nodes(𝑇 )
+spike on service X”), these generated abstractions bridge the
+vocabulary gap directly: they produce node embeddings that live                                      where 𝑚(·, ·) is a normalized entity-overlap score and 𝛼 ∈ [0, 1]
+in the same region of embedding space as incident descriptions,                                      balances continuous against discrete evidence. The max over
+rather than in the region occupied by procedures.                                                    nodes is what defeats embedding dilution: a guide is scored
+   This is the single most important design decision in the                                          by its best-matching sub-problem, not by an average over all
+system, and it is what distinguishes structure-aware retrieval that                                  the sub-problems it happens to also cover.
+works from structure-aware retrieval that merely reorganizes                                            The two signals fail in different ways, which is why fusing
+the same unhelpful text.                                                                             them helps. Embedding similarity is robust to paraphrase but
+                                                                                                     degrades when two guides describe similar-sounding problems
+D. Tree + Knowledge Graph                                                                            in similar language. Entity matching is brittle to paraphrase
+   Our proposed method extends tree-structured retrieval with                                        but decisive when an incident names a specific error code or
+per-guide knowledge graphs through a four-stage pipeline                                             service that appears in exactly one guide. Section VIII-A shows
+(Figure 2).                                                                                          the gain concentrates at Top-1, which is precisely where the
+                                                                                                     embedding margin between competing candidates is smallest.
+Stage 1 — Tree construction. Each guide is parsed into
+a hierarchical JSON tree mirroring its native section struc-                                         E. Visual Understanding Pipeline
+ture, with embedded images replaced by VLM-generated text                                               Guides contain screenshots, flow diagrams, and query-output
+descriptions.                                                                                        images that plausibly carry diagnostic information absent from
+Stage 2 — Problem abstraction. Descendant content under                                              surrounding prose. We built a multimodal pipeline that extracts
+each internal node is aggregated and an LLM generates                                                images, captions them with a VLM, and injects the captions
+a problem description and triggering conditions, rewriting                                           into the appropriate guide section before embedding. Early
+solution-oriented text into the problem-oriented register of                                         experiments on synthetic data were encouraging. Section VIII-C
+incident descriptions (Section V-C).                                                                 reports what happened on real data.
+
+
+# PDF 第 6 页
+
+            VI. Data Handling and Disclosure                                                        TABLE II
+                                                                      Top-𝑘 TSG retrieval accuracy (%) on real-world incident data (314
+   Troubleshooting guides and incident records are commer-          incidents, 112 guides, 18 service teams). Best result per column in bold.
+cially sensitive and contain personal data: guides embed internal
+                                                                                         Method                       Top-1         Top-3      Top-5
+hostnames, service topology, and authored-by attribution;
+incident discussion logs contain identified employee speech                              Tree + KG (ours)             54.78         77.07      82.48
+                                                                                         Tree Structure               48.35         70.57      75.68
+and customer or tenant identifiers. We therefore state how this                          Text-Only RAG                46.20         70.40      81.20
+study handled that data, both because it constrains what we                              RAPTOR                       37.66         61.69      72.08
+can report and because it is a precondition for reproducing this                         Image-Augmented RAG          27.63         50.45      58.56
+work in another organization.
+Scope-limited processing under existing access con-                                                       Top-1             Top-3              Top-5
+trol. Indexing and evaluation ran inside the environment that
+already holds the data, under existing role-based access control.                               82.5                         81.2
+                                                                                    80      77.1              75.7
+No guide or incident content was exported, and no content was                                             70.6          70.4                72.1
+shared with any third-party system outside that boundary.                                                                               61.7
+
+
+
+
+                                                                     Accuracy (%)
+                                                                                                                                                              58.6
+                                                                                    60   54.8
+Inference-only model use. All LLM and VLM components                                                   48.4                                               50.5
+                                                                                                                     46.2
+are frozen, instruction-tuned models accessed through inference-
+                                                                                                                                     37.7
+only endpoints with no training retention. Guide and incident                       40
+                                                                                                                                                       27.6
+content is never used to update model weights. This matters
+because language models demonstrably memorize and can                               20
+regurgitate training data [37], [38], [39].
+Aggregate-only reporting. Every number in this paper is a                           0
+corpus-level aggregate over 314 incidents and 112 guides. We                             Tree + KG       Tree        Text-Only        RAPTOR       Image-Aug.
+                                                                                           (ours)      Structure       RAG                            RAG
+report no per-incident results, no per-team breakdowns, and no
+per-guide accuracies. Readers should treat differences smaller      Fig. 3. Top-𝑘 retrieval accuracy across all five methods on 314 real-world
+than the reported precision as not meaningful.                      incidents. Tree + KG leads at every cutoff; the margin is largest at Top-1, where
+                                                                    discrimination between competing candidates is hardest.
+Manuscript-level generalization. Product, service, team, and
+internal-system names are replaced throughout with functional
+descriptors. No verbatim guide text, incident text, telemetry       A. Tree + KG Leads at Every Cutoff (RQ1, RQ2)
+query, or image appears anywhere in this paper, and all
+illustrative phrasings are synthetic constructions matching the      Tree + KG achieves the highest accuracy at every cutoff:
+form of real content without reproducing any instance of it.      54.78% at Top-1, 77.07% at Top-3, and 82.48% at Top-
+                                                                  5. The Top-1 result is the most informative. It is an 8.58-
+                                                                  point improvement over the text-only baseline and 6.43 points
+                   VII. Experimental Setup
+                                                                  over tree-structured retrieval without the knowledge graph,
+   All five methods were evaluated on the same 314-incident which isolates the contribution of entity matching from the
+dataset using Top-𝑘 accuracy for 𝑘 ∈ {1, 3, 5}. For each contribution of structure (Figure 4).
+incident the system returns the top-𝑘 ranked guides, and we          The decomposition in Figure 4 answers RQ1 and RQ2
+check whether the ground-truth guide recorded in the incident- separately, and the two answers differ in strength. Preserving
+management system appears in the returned set.                    native structure with problem abstractions is worth +2.15 Top-1
+   We hold the retrieval substrate constant across methods to points over flat chunking—a real but modest effect that, on a
+isolate the effect of representation. All text embeddings use corpus of this size, corresponds to roughly seven additional
+Sentence-BERT [12]. A single frontier commercial LLM (GPT- incidents and is within sampling variation (Section X-B).
+4o class) performs problem abstraction, entity and relation Adding per-guide entity matching on top is worth a further
+extraction, image captioning, and incident summarization. +6.43 points, roughly three times as large and well outside that
+Knowledge graphs are stored as per-guide JSON. Beyond range. Entity matching is therefore not a marginal refinement;
+aggregate accuracy we analyzed the rank position of the it supplies the decisive signal precisely when the embedding
+correct guide in the full ranked list, confusion patterns between similarity margin between competing guides is small, which is
+semantically similar guides, and performance stratified by the regime that determines Top-1.
+incident severity and guide length.                                  The gap between Top-1 and Top-5 for Tree + KG is 27.70
+                                                                  points, which carries a direct operational implication: presenting
+                          VIII. Results                           a short ranked list of five candidates rather than a single
+                                                                  suggestion substantially increases the likelihood of surfacing
+   Table II and Figure 3 present retrieval accuracy for all five the correct guide, at negligible cost to an engineer who is
+methods.                                                          going to skim them in seconds.
+
+
+# PDF 第 7 页
+
+                                                                                  Top-5 and 18.57 points below at Top-1. This is the largest
+    Tree + KG (ours)                                                  +6.43
+                                                                                  single effect in the study and the only one with a negative sign.
+       Tree Structure                                         +2.15                  Our error analysis identifies three compounding causes:
+           RAPTOR                      −8.54
+                                                                                     1) Caption genericity. VLM captions were frequently too
+                                                                                        generic to discriminate—a description amounting to “a
+    Image-Aug. RAG      −18.57                                                          screenshot of a monitoring dashboard” is true of a large
+                          −20    −15    −10      −5      0       5       10
+                                                                                        fraction of the corpus and therefore carries no retrieval
+                                                                                        signal at all, while still consuming embedding capacity.
+                         Top-1 accuracy Δ vs. Text-Only RAG (points)
+                                                                                     2) Amplified dilution. Injecting caption text into guides that
+Fig. 4. Top-1 accuracy relative to the text-only RAG baseline. Preserving
+                                                                                        were already long worsens exactly the embedding-dilution
+the native hierarchy is worth +2.15 points; adding per-guide knowledge-graph            problem that structure-aware methods are designed to
+entity matching on top is worth a further +6.43, for a total of +8.58. RAPTOR’s         fix. The intervention makes the core failure mode worse.
+constructed hierarchy and caption-and-inject multimodal enrichment both fall
+below the flat baseline.
+                                                                                     3) Redundancy. Much image content restates the surround-
+                                                                                        ing prose. The author pasted a screenshot of the query
+                                                                                        output and described what it shows, so the caption adds
+   RQ1 + RQ2                                                                            tokens without adding information.
+  Structure and entities contribute independently and unequally. Native
+  hierarchy with problem abstractions buys +2.15 Top-1 points over flat             RQ3 — negative result
+  chunking; adding per-guide knowledge-graph entity matching buys a
+                                                                                    For retrieval, caption-and-inject multimodal enrichment is not neutral, it is
+  further +6.43—about three times as much, and the only one of the two
+                                                                                    harmful: −22.64 Top-5 points. Generic captions dilute embeddings while
+  large enough to be resolved on a corpus of this size. The discrete signal
+                                                                                    adding no discriminative signal. This is a caution about the caption-and-
+  matters most exactly where the continuous one is ambiguous.
+                                                                                    inject pattern, not about visual understanding in general—native visual
+                                                                                    retrieval that never reduces an image to a caption [29], [30] is a different
+                                                                                    design point we did not evaluate.
+B. Native Structure Beats Constructed Structure
+   The comparison between the two hierarchical methods                               Taken together with Section VIII-B, the picture is consistent:
+is the cleanest architectural result in the study. RAPTOR,                        retrieval accuracy in this domain is far more sensitive to how
+which constructs a hierarchy by recursively clustering and                        content is structured than to how much content is added. Both
+summarizing chunks, reaches only 37.66% Top-1 and 72.08%                          of our negative results—RAPTOR and image augmentation—
+Top-5—below the flat text-only baseline at every cutoff. Our                      are cases where a method added abstraction or content at the
+tree-structured method, which reads the hierarchy the author                      cost of discriminative precision.
+already wrote, reaches 48.35% Top-1, above the flat baseline.
+   We attribute the difference to what each abstraction step                      D. Near-Duplicate Guide Detection
+preserves. RAPTOR’s recursive summarization is lossy in a                           An ancillary capability emerged from the same representation.
+way that is harmful here: it merges sibling content into a higher-                Because Tree + KG represents every guide as a set of problem
+level summary, and the discriminative detail that separates                       abstractions plus an entity graph, it can identify guides that
+two similar guides—a specific error code, a specific scale-                       are extremely similar to one another—cases where multiple
+unit behavior—is exactly the kind of detail summarization                         guides address overlapping or nearly identical problems. These
+discards. Native-hierarchy nodes, by contrast, are abstracted                     are precisely the cases that produce retrieval confusion, and
+into problem statements rather than into summaries, which                         they are also a maintenance liability: an engineer who finds
+changes the register without averaging away the specifics.                        one of a pair of near-duplicate guides has no way to know the
+   An honest caveat belongs here. Tree Structure trails the text-                 other exists and may be more current. The system therefore
+only baseline at Top-5 (75.68% vs. 81.20%), even though it                        supports repository hygiene by flagging consolidation and
+leads at Top-1 (+2.15) and essentially ties at Top-3 (+0.17).                     rewrite candidates, converting a retrieval difficulty into an
+Structure sharpens the head of the ranking and slightly narrows                   actionable documentation-quality signal.
+the tail: focusing each embedding on a specific sub-problem
+improves precise discrimination but makes the method less                                                       IX. Analysis
+able to surface a loosely related guide as a fifth-place fallback.                A. Why Tree + KG Outperforms Flat Retrieval
+Adding the knowledge graph resolves this—Tree + KG leads                             The primary failure mode of text-only RAG is embedding
+at Top-5 as well (82.48%)—because entity overlap recovers                         dilution: long, multi-section guides produce averaged repre-
+guides that share concrete entities with the incident even when                   sentations that lose discriminative detail (Figure 5). Tree + KG
+no single node abstraction is a close embedding match.                            attacks this at three levels.
+                                                                                     Structural decomposition splits each guide along its own
+C. Visual Understanding Does Not Help—It Hurts (RQ3)                              authored boundaries into nodes that each concern one sub-
+  We expected image-augmented retrieval to help. It does the                      problem, and the max over nodes in the scoring function means
+opposite, and by a wide margin: 27.63% Top-1 and 58.56%                           a guide is judged by its best-matching sub-problem rather than
+Top-5, which is 22.64 points below the text-only baseline at                      by an average over everything it covers.
+
+
+# PDF 第 8 页
+
+       Text-Only RAG                             Tree + KG (ours)                  Return five candidates, not one. The gain from Top-1 to
+                                                                                Top-5 is 27.70 points. Presenting a single suggestion discards
+    Fixed-size flat chunks                    Native hierarchy nodes            more than a quarter of the system’s achievable value, and an
+                                                                                OCE can dismiss four wrong candidates in seconds.
+    Averaged embedding              vs.
+                                                                                   Make Tree + KG the retrieval backbone. Knowledge-graph
+                                               Problem abstractions
+                                                                                construction is a one-time offline cost per guide, incurred when
+                                                                                a guide is authored or edited and never on the incident critical
+        Diluted signal                          KG entity matching              path, while the Top-1 gain of 8.58 points over the flat baseline
+                                                                                is realized on every incident. The economics are decisively
+Fig. 5. Failure modes compared. Flat retrieval averages a long, multi-topic     favorable, and the per-guide (rather than corpus-wide) graph
+guide into one diluted vector. Tree + KG decomposes the guide along its own
+section boundaries, rewrites each subtree into problem-oriented language, and   design keeps re-indexing an edited guide cheap.
+adds a discrete entity signal that cosine similarity cannot express.               Use similarity detection proactively. Near-duplicate guides
+                                                                                degrade both human and machine retrieval. The same represen-
+                                                                                tation that powers recommendation identifies them, and acting
+   Problem abstraction closes the vocabulary gap. This is                       on that signal improves the corpus rather than only navigating
+the component that makes the structure useful: decomposing a                    around its defects.
+guide into sections that are still written in solution language
+would produce many small embeddings that are all equally B. Limitations
+far from the incident. Rewriting each subtree into a problem         Our evaluation covers 314 incidents, which bounds the
+statement moves the embeddings into the query’s region of the resolution of the comparisons we can make. Treating each
+space.                                                            Top-𝑘 accuracy as a binomial proportion, a single method’s
+   Entity-level matching supplies signal of a different kind. accuracy near 50% carries a 95% interval of roughly ±5.5
+Service names, error codes, and diagnostic tool names are points at this sample size. The large effects we report are
+discrete, high-precision tokens; two guides can be nearly comfortably outside that range—Tree + KG’s +8.58 Top-1 gain
+indistinguishable under cosine similarity while differing sharply over the flat baseline, and the −22.64 Top-5 penalty from image
+in which error codes they mention. Continuous similarity cannot augmentation—and the method ordering at Top-1 is stable. The
+express “this exact code appears here and nowhere else,” and +2.15 margin by which tree-structured retrieval alone exceeds
+that is exactly what the graph contributes.                       flat chunking is not: it amounts to about seven incidents and
+                                                                  should be read as suggestive rather than established. We note
+B. Why Visual Enrichment Underperformed
+                                                                  that all five methods were run over the identical incident set,
+   The failure of image-augmented retrieval is instructive so the comparisons are paired and a paired test would have
+precisely because the motivating hypothesis was reasonable. more power than the unpaired bound above; we report the
+Guides really do contain diagnostically important screenshots conservative figure because we did not retain per-incident
+and diagrams; a human reading the guide really does use them. outcomes needed for a paired analysis.
+The mistake was assuming that information useful to a reader         Our ground truth is the guide label recorded in the incident-
+who has already found the guide is also useful for finding it. management system, which reflects the guide an engineer
+   Retrieval rewards discriminative tokens, and generic captions used, not necessarily the best guide available; a system that
+are the opposite of discriminative. Worse, captioning has an recommends a better guide than the one used is scored as
+asymmetric cost profile: a caption that adds no signal still adds wrong. Knowledge-graph construction depends on LLM entity
+length, and length is the mechanism behind the dilution failure extraction and can introduce spurious entities, which we did not
+mode that dominates this task. The result is a method that separately quantify. The current matching function uses simple
+pays the full cost of the intervention and collects none of the normalized entity overlap; graph-aware similarity that exploits
+benefit.                                                          relation types and paths is unexplored and is a natural source
+   We emphasize the scope of this finding. Visual understanding of further gains. The corpus comes from a single organization’s
+may well be valuable for downstream tasks—postmortem guide repository and incident-management toolchain, and both
+generation, guided execution, human-assisted diagnosis—where guide-authoring conventions and the severity of the vocabulary
+an image is consumed rather than summarized. It is specifically gap will vary elsewhere. Finally, consistent with Section VI, all
+the retrieval stage, under the caption-and-inject pattern, where results are corpus-level aggregates; we do not report per-team
+structural approaches dominate. Native visual retrieval that or per-guide breakdowns, so we cannot characterize variance
+embeds page images directly [29], [30] avoids the captioning across the 18 teams.
+bottleneck entirely and is the more promising multimodal
+direction for future work.                                        C. Future Work
+
+                            X. Discussion                                          Four directions follow. Merging per-guide graphs into a
+                                                                                unified graph would enable cross-guide reasoning—identifying
+A. Deployment Recommendations                                                   that two guides address different stages of the same failure—
+   Three recommendations follow directly from the results.                      at the cost of the boundary sharpness that currently helps
+
+
+# PDF 第 9 页
+
+us; the graph-RAG literature offers well-developed machinery                     [7] X. Zhang, S. Ghosh, C. Bansal, R. Wang, M. Ma, Y. Kang, and
+for this [23], [24], [25], [28]. Graph-aware similarity that                         S. Rajmohan, “Automated root causing of cloud incidents using in-
+                                                                                     context learning with GPT-4,” in Proc. ACM Int. Conf. Foundations of
+scores relation paths rather than entity overlap is the most                         Software Engineering (FSE), 2024. arXiv:2401.13810.
+direct extension of our scoring function. Judge-based evaluation                 [8] P. Jin, S. Zhang, M. Ma, H. Li, Y. Kang, L. Li, Y. Liu, B. Qiao, C. Zhang,
+would relax the assumption that the recorded guide is the                            P. Zhao, S. He, F. Sarro, Y. Dang, S. Rajmohan, Q. Lin, and D. Zhang,
+                                                                                     “Assess and summarize: Improve outage understanding with large language
+correct one, and would let us credit a recommendation that                           models,” in Proc. ESEC/FSE, 2023. arXiv:2305.18084.
+is better than the label [34], [35], [36]. Native visual retrieval               [9] K. An, F. Yang, L. Li, Z. Ren, H. Huang, L. Wang, P. Zhao, Y. Kang,
+in the ColPali style [29] would test whether guide images                            H. Ding, B. Qiao, W. Fan, Q. Lin, S. Rajmohan, and D. Zhang,
+                                                                                     “Nissist: An incident mitigation copilot based on troubleshooting guides,”
+carry retrievable signal when they are not first collapsed into                      arXiv:2402.17531, 2024.
+captions—the one version of RQ3 our negative result does not                    [10] P. Lewis, E. Perez, A. Piktus, F. Petroni, V. Karpukhin, N. Goyal,
+answer. Finally, integration with guide execution agents [9]                         H. Küttler, M. Lewis, W.-t. Yih, T. Rocktäschel, S. Riedel, and D. Kiela,
+                                                                                     “Retrieval-augmented generation for knowledge-intensive NLP tasks,” in
+would close the loop from retrieval to mitigation.                                   Advances in Neural Information Processing Systems (NeurIPS), 2020.
+                                                                                [11] Y. Gao, Y. Xiong, X. Gao, K. Jia, J. Pan, Y. Bi, Y. Dai, J. Sun, Q. Guo,
+                           XI. Conclusion                                            M. Wang, and H. Wang, “Retrieval-augmented generation for large
+   We presented TSG Suggester, a retrieval system that recom-                        language models: A survey,” arXiv:2312.10997, 2023.
+                                                                                [12] N. Reimers and I. Gurevych, “Sentence-BERT: Sentence embeddings
+mends troubleshooting guides during cloud incident response.                         using siamese BERT-networks,” in Proc. EMNLP-IJCNLP, 2019.
+Through a systematic evaluation of five retrieval strategies on                      doi:10.18653/v1/D19-1410.
+314 real-world incidents spanning 112 guides and 18 service                     [13] V. Karpukhin, B. Oğuz, S. Min, P. Lewis, L. Wu, S. Edunov, D. Chen, and
+                                                                                     W.-t. Yih, “Dense passage retrieval for open-domain question answering,”
+teams, we showed that our Tree + KG method achieves the                              in Proc. EMNLP, 2020. doi:10.18653/v1/2020.emnlp-main.550.
+highest accuracy at every cutoff (54.78% Top-1, 77.07% Top-3,                   [14] O. Khattab and M. Zaharia, “ColBERT: Efficient and effective passage
+82.48% Top-5), outperforming flat, recursive-abstractive, and                        search via contextualized late interaction over BERT,” in Proc. ACM
+                                                                                     SIGIR, 2020. doi:10.1145/3397271.3401075.
+image-augmented baselines.                                                      [15] K. Santhanam, O. Khattab, J. Saad-Falcon, C. Potts, and M. Zaharia, “Col-
+   The central lesson is that structural alignment beats semantic                    BERTv2: Effective and efficient retrieval via lightweight late interaction,”
+enrichment. Preserving the hierarchy the guide’s author already                      in Proc. NAACL-HLT, 2022. arXiv:2112.01488.
+                                                                                [16] S. Robertson and H. Zaragoza, “The probabilistic relevance framework:
+wrote, rewriting each subtree into the problem-oriented register                     BM25 and beyond,” Foundations and Trends in Information Retrieval,
+that incidents are phrased in, and adding a discrete per-guide                       vol. 3, no. 4, pp. 333–389, 2009. doi:10.1561/1500000019.
+entity signal together contribute 8.58 Top-1 points over a flat                 [17] G. Izacard, M. Caron, L. Hosseini, S. Riedel, P. Bojanowski, A. Joulin,
+                                                                                     and E. Grave, “Unsupervised dense information retrieval with con-
+baseline. Two interventions that add abstraction or content                          trastive learning,” Transactions on Machine Learning Research, 2022.
+instead of structure—RAPTOR’s constructed hierarchy and                              arXiv:2112.09118.
+caption-and-inject multimodal enrichment—both fall below                        [18] L. Wang, N. Yang, X. Huang, B. Jiao, L. Yang, D. Jiang, R. Majumder,
+                                                                                     and F. Wei, “Text embeddings by weakly-supervised contrastive pre-
+that baseline, the latter by a wide margin. That concurrent                          training,” arXiv:2212.03533, 2022.
+work on hierarchically structured documents [22] independently                  [19] S. Xiao, Z. Liu, P. Zhang, N. Muennighoff, D. Lian, and J.-Y. Nie,
+arrives at the same tree-plus-entity-graph recipe from a different                   “C-Pack: Packaged resources to advance general Chinese embedding,”
+                                                                                     arXiv:2309.07597, 2023.
+starting point strengthens our confidence that this is the                      [20] P. Sarthi, S. Abdullah, A. Tuli, S. Khanna, A. Goldie, and C. D.
+right general architecture for retrieval over authored technical                     Manning, “RAPTOR: Recursive abstractive processing for tree-organized
+documentation, and not an artifact of our corpus.                                    retrieval,” in Proc. Int. Conf. Learning Representations (ICLR), 2024.
+                                                                                     arXiv:2401.18059.
+                                                                                [21] M. Günther, I. Mohr, D. J. Williams, B. Wang, and H. Xiao, “Late
+                              References                                             chunking: Contextual chunk embeddings using long-context embedding
+ [1] J. Jiang, W. Lu, J. Chen, Q. Lin, P. He, H. Zhang, Y. Sun, and                  models,” arXiv:2409.04701, 2024.
+     D. Zhang, “How to mitigate the incident? An effective troubleshooting      [22] S. Wang, Y. Zhou, and Y. Fang, “BookRAG: A hierarchical structure-
+     guide recommendation technique for online service systems,” in Proc.            aware index-based approach for retrieval-augmented generation on
+     ESEC/FSE, 2020.                                                                 complex documents,” arXiv:2512.03413, 2025.
+ [2] S. Ghosh, M. Shetty, C. Bansal, and S. Nath, “How to fight production      [23] D. Edge, H. Trinh, N. Cheng, J. Bradley, A. Chao, A. Mody, S. Truitt,
+     incidents? An empirical study on a large-scale cloud service,” in               and J. Larson, “From local to global: A Graph RAG approach to query-
+     Proc. ACM Symp. Cloud Computing (SoCC), 2022, pp. 126–141.                      focused summarization,” arXiv:2404.16130, 2024.
+     doi:10.1145/3542929.3563482.                                               [24] Z. Guo, L. Xia, Y. Yu, T. Ao, and C. Huang, “LightRAG: Simple and
+ [3] Y. Chen, X. Yang, H. Dong, X. He, H. Zhang, Q. Lin, J. Chen, P. Zhao,           fast retrieval-augmented generation,” arXiv:2410.05779, 2024.
+     Y. Kang, F. Gao, Z. Xu, and D. Zhang, “Identifying linked incidents in     [25] B. J. Gutiérrez, Y. Shu, Y. Gu, M. Yasunaga, and Y. Su, “HippoRAG:
+     large-scale online service systems,” in Proc. ESEC/FSE, 2020, pp. 304–          Neurobiologically inspired long-term memory for large language models,”
+     314. doi:10.1145/3368089.3409768.                                               in Advances in Neural Information Processing Systems (NeurIPS), 2024.
+ [4] P. Notaro, J. Cardoso, and M. Gerndt, “A survey of AIOps methods for            arXiv:2405.14831.
+     failure management,” ACM Trans. Intelligent Systems and Technology,        [26] X. He, Y. Tian, Y. Sun, N. V. Chawla, T. Laurent, Y. LeCun, X. Bresson,
+     vol. 12, no. 6, art. 81, 2021. doi:10.1145/3483424.                             and B. Hooi, “G-Retriever: Retrieval-augmented generation for textual
+ [5] T. Ahmed, S. Ghosh, C. Bansal, T. Zimmermann, X. Zhang, and                     graph understanding and question answering,” in Advances in Neural
+     S. Rajmohan, “Recommending root-cause and mitigation steps for cloud            Information Processing Systems (NeurIPS), 2024. arXiv:2402.07630.
+     incidents using large language models,” in Proc. IEEE/ACM Int. Conf.       [27] J. Sun, C. Xu, L. Tang, S. Wang, C. Lin, Y. Gong, L. M. Ni, H.-Y.
+     Software Engineering (ICSE), 2023. arXiv:2301.03797.                            Shum, and J. Guo, “Think-on-Graph: Deep and responsible reasoning of
+ [6] Y. Chen, H. Xie, M. Ma, Y. Kang, X. Gao, L. Shi, Y. Cao, X. Gao, H. Fan,        large language model on knowledge graph,” in Proc. Int. Conf. Learning
+     M. Wen, J. Zeng, S. Ghosh, X. Zhang, C. Zhang, Q. Lin, S. Rajmohan,             Representations (ICLR), 2024. arXiv:2307.07697.
+     D. Zhang, and T. Xu, “Automatic root cause analysis via large language     [28] B. Peng, Y. Zhu, Y. Liu, X. Bo, H. Shi, C. Hong, Y. Zhang, and S. Tang,
+     models for cloud incidents,” in Proc. EuroSys, 2024. arXiv:2305.15778.          “Graph retrieval-augmented generation: A survey,” arXiv:2408.08921,
+                                                                                     2024.
+
+
+# PDF 第 10 页
+
+[29] M. Faysse, H. Sibille, T. Wu, B. Omrani, G. Viaud, C. Hudelot, and             I. Stoica, “Judging LLM-as-a-Judge with MT-Bench and Chatbot Arena,”
+     P. Colombo, “ColPali: Efficient document retrieval with vision language        in Advances in Neural Information Processing Systems (NeurIPS), 2023.
+     models,” arXiv:2407.01449, 2024.                                               arXiv:2306.05685.
+[30] J. Cho, D. Mahata, O. İrsoy, Y. He, and M. Bansal, “M3DocRAG:            [35] S. Es, J. James, L. Espinosa-Anke, and S. Schockaert, “RAGAS:
+     Multi-modal retrieval is what you need for multi-page multi-document           Automated evaluation of retrieval augmented generation,” in Proc. EACL
+     understanding,” arXiv:2411.04952, 2024.                                        (System Demonstrations), 2024. arXiv:2309.15217.
+[31] Y. Huang, T. Lv, L. Cui, Y. Lu, and F. Wei, “LayoutLMv3: Pre-training     [36] J. Saad-Falcon, O. Khattab, C. Potts, and M. Zaharia, “ARES: An
+     for document AI with unified text and image masking,” in Proc. ACM             automated evaluation framework for retrieval-augmented generation
+     Multimedia, 2022. doi:10.1145/3503161.3548112.                                 systems,” in Proc. NAACL-HLT, 2024. arXiv:2311.09476.
+[32] G. Kim, T. Hong, M. Yim, J. Nam, J. Park, J. Yim, W. Hwang, S. Yun,       [37] N. Carlini, F. Tramèr, E. Wallace, M. Jagielski, A. Herbert-Voss, K. Lee,
+     D. Han, and S. Park, “OCR-free document understanding transformer,” in         A. Roberts, T. Brown, D. Song, Ú. Erlingsson, A. Oprea, and C. Raffel,
+     Proc. European Conf. Computer Vision (ECCV), 2022. doi:10.1007/978-            “Extracting training data from large language models,” in Proc. USENIX
+     3-031-19815-1 29.                                                              Security Symposium, 2021. arXiv:2012.07805.
+[33] M. Mathew, D. Karatzas, and C. V. Jawahar, “DocVQA: A                     [38] N. Carlini, D. Ippolito, M. Jagielski, K. Lee, F. Tramèr, and C. Zhang,
+     dataset for VQA on document images,” in Proc. IEEE/CVF                         “Quantifying memorization across neural language models,” in Proc. Int.
+     Winter Conf. Applications of Computer Vision (WACV), 2021.                     Conf. Learning Representations (ICLR), 2023. arXiv:2202.07646.
+     doi:10.1109/WACV48630.2021.00225.                                         [39] J. Huang, H. Shao, and K. C.-C. Chang, “Are large pre-trained language
+[34] L. Zheng, W.-L. Chiang, Y. Sheng, S. Zhuang, Z. Wu, Y. Zhuang,                 models leaking your personal information?” in Findings of EMNLP, 2022.
+     Z. Lin, Z. Li, D. Li, E. P. Xing, H. Zhang, J. E. Gonzalez, and                arXiv:2205.12628.
