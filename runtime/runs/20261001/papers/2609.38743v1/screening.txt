@@ -1,0 +1,2392 @@
+# PDF 第 1 页
+
+                                                                                                                                                                                                          2026-09-27
+
+
+
+                                         Learning to Route in Visual Space via Multi-Step
+                                         Embedding Retrieval
+                                         Tianyu Chen1,* , Mingyuan Zhou1 and Jiaxing Wu2
+                                         1 The University of Texas at Austin, 2 Google DeepMind
+
+
+
+
+                                         LLM agents rely on retrieval tools to access external knowledge, yet visual agentic search remains severely
+                                         bottlenecked by standard single-step retrievers. In current pipelines, the agent must issue text queries for
+                                         every intermediate step, struggling when visual clues are difficult to describe or when the retriever fails
+arXiv:2609.38743v1 [cs.AI] 30 Sep 2026
+
+
+
+
+                                         to surface necessary intermediate evidence within its top results. We hypothesize that offloading multi-
+                                         step navigation across the entire embedding space directly to the retrieval tool resolves this performance
+                                         bottleneck. To study this systematically, we introduce VHop, a flexible data generation framework and
+                                         benchmark with five core difficulty levels testing both visual matching and search planning. Using this
+                                         framework, we develop VHop-Router, an end-to-end training pipeline—combining supervised fine-tuning,
+                                         online imitation learning, and reinforcement learning—that transforms a standard embedding model into
+                                         an autoregressive multi-step retriever. Operating directly in the visual latent space, VHop-Router retrieves
+                                         linked image chains in a single tool call without requiring the agent to formulate intermediate text queries.
+                                         Experiments show VHop-Router boosts retrieval performance from under 5% to 76.3%. In agentic search,
+                                         it improves task success rates by 52.7% and reduces the average token length by 61% from 1886 to 728,
+                                         whereas upgrading the agent yields only a 3.7% gain. Compared to a strong baseline where the agent
+                                         retrieves the top 50 results per step, VHop-Router maintains superior performance while reducing in-
+                                         context images by 23× and cutting the cumulative API payload by 35×. The models also generalize robustly
+                                         to unseen difficulty levels and realistic test sets. Ultimately, VHop and VHop-Router provide an efficient
+                                         and effective solution for visual agentic search that leaves native LLM capabilities entirely intact.
+
+
+                                         1. Introduction                                                                                  100
+                                                                                                                                                (a) Success vs. cost
+                                                                                                                                                             Agent + VHOP-ROUTER
+                                                                                                                                                                 (727.9, 85.4%)
+                                                                                                                                                                                                          60
+                                                                                                                                                                                                               (b) Upgrade gains
+
+                                                                                                                                                                                                                        +52.7
+                                                                                                                                          80
+
+                                         Agentic search equips large language model (LLM) agents with access
+                                                                                                                       Success rate (%)
+
+
+
+
+                                                                                                                                                    VHOP-ROUTER
+                                                                                                                                                     (10.1, 76.3%)                                        40
+                                                                                                                                          60
+                                                                                                                                                                                              Gain (pp)
+
+
+
+                                         to external knowledge bases, including up-to-date information and                                40
+
+                                         private data unavailable during training (Trivedi et al., 2023; Yao et al.,                      20            Qwen3
+                                                                                                                                                                       Agent + Qwen3
+                                                                                                                                                                       (1885.8, 32.7%)
+                                                                                                                                                                                                          20
+
+
+
+                                         2022). Recent work fine-tunes LLMs to improve their reasoning and                                 0
+                                                                                                                                                    (5-step greedy)
+                                                                                                                                                       (5, 3.3%)
+
+                                                                                                                                                                                                          0
+                                                                                                                                                                                                                 +3.7
+
+
+                                         multi-step search (Jin et al., 2025). These improvements still depend                                  0        500        1k     1.5k
+                                                                                                                                                               Tokens + hops
+                                                                                                                                                                                         2k                     Agent Retrieval
+                                                                                                                                                                                                                Model   Tool
+
+
+                                         on a fixed retrieval tool to supply relevant evidence. Because the agent      Figure 1 | Task performance and up-
+                                         sees only the few results returned by this tool, it cannot reason over        grade gains. Agent denotes Gem-
+                                                                                                                       ini 3.5 Flash. (a) Success rate versus
+                                         evidence it never receives.
+                                                                                                                       generated tokens plus retrieval hops.
+                                         This bottleneck is especially important in visual search, where each          Standalone Qwen3 uses five greedy
+                                                                                                                       retrieval steps. (b) Gains over Agent
+                                         retrieved image may reveal the clue for the next step. When locating a
+                                                                                                                       + Qwen3 from upgrading the agent
+                                         misplaced item in a photo album, visual clues can be hard to express          model to Gemini 3.1 Pro or replacing
+                                         in a textual query (Figure 2a) or be omitted from captions (Figure 2b).       the retrieval tool with VHop-Router,
+                                         A standard embedding retriever performs one retrieval step per call,          keeping the other component fixed.
+                                         leaving the agent to build the search chain from the returned images. In Figure 2c, the retriever ranks
+                                         the required next image 39th, outside the top-five results, leaving the red piggy bank needed for the
+
+
+                                         * Work done during an internship at Google DeepMind.
+
+                                         © 2026 Google. All rights reserved
+
+
+# PDF 第 2 页
+
+                           Learning to Route in Visual Space via Multi-Step Embedding Retrieval
+
+
+
+following hop out of the agent’s context. In contrast, embedding retrievers can score candidates across
+the entire indexed corpus.
+We hypothesize that the main bottleneck in these             (a) Hard to describe                      (b) Caption omits pliers
+scenarios is the retrieval tool itself. We therefore
+train this tool to navigate directly in visual em-
+bedding space over multiple steps, without agent
+fine-tuning. Shifting multi-hop search from the
+agent to the embedding model (replacing a single-
+step model with a multi-step one) significantly
+boosts task success rates while minimizing token             (c) Ground-truth image missing from top-5
+length (Figure 1a). Upgrading to a stronger agent             Input image                                       GT next image
+improves performance by only 3.7%, whereas a
+multi-step embedding model yields a 52.7% in-
+crease (Figure 1b). This validates that enhanc-
+ing the retrieval tool is the far more effective ap-
+                                                                                                                Rank 39: NOT returned
+proach. The following sections detail our data,
+evaluation, and training methods.                              Retrieved top-5
+                                                               1                 2                 3               4                  5
+To train and evaluate multi-step embedding mod-
+els, we introduce VHop, a flexible data generation
+framework for visual multi-hop image retrieval. Figure 2 | Visual retrieval bottlenecks. (a) Exact symbols
+It connects images via shared objects and offers can be hard to describe. (b) The caption mentions “metal
+controllable hop counts, object distractors, and tools” but does not name the boxed pliers. (c) Following
+varying task difficulty levels (Table 1). For re- the green sewing machine requires the ground-truth next
+                                                    image. The retriever ranks it 39th, so the red piggy bank
+liable training rewards and rigorous evaluation, needed for the following hop is not shown.
+verifiers use structured records of objects and re-
+lations to ensure the ground-truth labels satisfy all detailed query instructions and include all valid
+answers.
+Building on these data and benchmarks, we de-
+                                                            Table 1 | Comparison with related QA and visual-
+velop VHop-Router, an end-to-end training                   retrieval benchmarks. I+T denotes image(s) and text.
+framework that transforms a standard single-                Visual hop clues reveal the next target in an intermedi-
+step embedding model into an autoregressive                 ate image; planning involves avoiding or recovering from
+multi-step retriever. Training combines super-              dead ends; symbolic verification checks answers against
+vised fine-tuning (SFT), online imitation learn-            structured facts; training recipe indicates an evaluated
+ing (Online IL), and reinforcement learning with            solver-training procedure.
+verifiable rewards (RLVR). At inference, VHop-                                                  Visual Planning Symbolic          Difficulty     Training
+                                                            Benchmark          Query Output
+Router autoregressively retrieves images and                                                   hop clues ability verification     controls        recipe
+                                                            HotpotQA           Text    Text        –        –          –               –
+returns a linked image chain in a single tool call
+                                                                                                                                                    ✓
+                                                            MuSiQue            Text    Text        –        –          –               –            ✓
+                                                            PhantomWiki        Text    Text        –        –                     Depth, size       –
+based on the initial query and completed hops,
+                                                                                                                       ✓
+                                                            WebQA              Text    Text        –        –          –               –            ✓
+                                                            Encyclopedic-VQA   I+T     Text        –        –          –               –            –
+without agent text queries for intermediate hops            Visual Haystacks   Text   Yes/no       –        –          –            Set size        ✓
+                                                            MuirBench          I+T    Option       –        –          –               –            –
+(Figure 3). Because LLM agents remain com-                  CLEVR              I+T     Text        –        –          ✓
+                                                                                                                                Scene/question
+                                                                                                                                                    ✓
+                                                                                                                                  complexity
+pletely untouched, VHop-Router is compati-                  ILIAS              Image Images        –        –          –               –            ✓
+                                                            Ego4D-VQ           Image Track         –        –          –               –
+ble with any LLM-based agent and preserves all                                                                                                      ✓
+                                                                                                                                 Hops, levels,
+native LLM capabilities.                                     VHop (ours)       I+T    Image       ✓         ✓          ✓
+                                                                                                                                 corpus size
+                                                                                                                                                    ✓
+
+
+
+
+                                                                                                                                                        2
+
+
+# PDF 第 3 页
+
+                            Learning to Route in Visual Space via Multi-Step Embedding Retrieval
+
+
+
+Through extensive experiments, we demonstrate
+that VHop-Router models achieve significant performance gains in both retrieval-only and agentic
+search tasks while maintaining superior efficiency. Furthermore, these models generalize well to unseen
+tasks across varying difficulty levels and hop counts, as well as to realistic test sets, ensuring the practical
+utility of the trained multi-step embedders.
+Our contributions are four-fold:
+
+• We formulate multi-hop image retrieval in visual latent space, a novel task where an embedding model
+  navigates independently in the latent embedding space to achieve multi-hop image retrieval.
+• We introduce VHop, a flexible and controllable data generation framework and benchmark. It provides
+  verified ground-truth trajectories across varying, easily extendable difficulty levels.
+• We develop VHop-Router, an end-to-end framework for training autoregressive multi-step embed-
+  ding models.
+• We demonstrate that offloading multi-step search from the agent to the retriever offers a highly effective
+  and efficient solution for overcoming the bottleneck in agentic search, improving the success rate while
+  significantly reducing token length and number of images in the LLM context.
+
+
+2. Related Work
+Multi-hop Dense Retrieval (Xiong et al., 2020) and Q-RAG (Sorokin et al., 2026) train retrievers for multi-
+step text search. VHop-Router shares this focus on learning the retrieval tool, but learns visual matching
+and recovery from dead ends. IRCoT (Trivedi et al., 2023) and Search-R1 (Jin et al., 2025) use LLM
+reasoning to guide retrieval; our policy retrieves image chains directly in latent space without generating
+intermediate text queries or fine-tuning LLMs. ILIAS (Kordopatis-Zilos et al., 2025) and Ego4D’s visual
+queries (Grauman et al., 2022) search for a given object, whereas VHop requires discovering the next
+target from intermediate images. WebQA (Chang et al., 2022) and Visual Haystacks (Wu et al., 2025)
+evaluate question answering with visual evidence; our task focuses on retrieving the answer image
+through a chain of visual clues. Finally, CLEVR (Johnson et al., 2017) and PhantomWiki (Gong et al.,
+2025) control reasoning within scenes and text corpora, respectively; VHop controls retrieval paths
+across images, including hop counts and dead ends, and provides verified answers. Appendix A provides
+further discussion of these methods, benchmarks, and training approaches.
+
+
+3. VHop: Controllable Multi-Hop Visual Search in Latent Space
+Consider that in real life, photo albums capture everyday moments and can help us locate misplaced
+objects. A multi-hop retriever can follow visual clues across these photos to find an image showing where
+an object was last seen, as illustrated in Figure 6. We formalize this search process through VHop, a
+controlled setting for studying multi-hop visual retrieval.
+Task definition. Given a starting image and text instruction, the solver retrieves a sequence of images
+from a corpus, using each intermediate image to determine what to search for next. Each retrieval is a
+hop, and the final retrieved image is the answer. In Figure 3, the solver first retrieves an image in which
+the starting object appears to the right of a yellow object 𝐴, and then uses 𝐴 as the visual clue for the
+next hop. We consider two types of prompts. Precise prompts specify each step using color and spatial
+constraints without directly naming the objects, providing a controlled setting for evaluating visual
+retrieval under explicit guidance. Vague prompts omit these constraints and step-by-step instructions,
+
+                                                                                                              3
+
+
+# PDF 第 4 页
+
+                                                   Learning to Route in Visual Space via Multi-Step Embedding Retrieval
+
+
+
+                             VHop: task and construction                                                                       VHop: core difficulty levels (L1-L5)
+  Query q0      Precise prompt (abridged)
+                                                                                                           L1 Re-identification                         Follow the same object across images.
+                1. Find the query object right of a yellow object A.                                         Query              Hop 1: find A              Hop 2: find B             Hop 3: B
+                2. Find the same A left of a green object B.
+                3. Find B alone.
+
+ Vague prompt (abridged; both targets are valid)
+ Find a photo of the item bought with this one, shown alone. Photos may link the items by
+ showing them side by side.                                                                                    + Spatial relation
+ L4 + Planning                                                                                             L2 Same object, correct side.                         Left                   Right
+                    Precise rollout: actions 1-6       Precise: A left of B → B alone
+                         Shared first hop                             B                         6 STOP         + Color constraint
+    q0         3
+                                                                                          B                L3 Same object left of a red object.                  Red                    Blue
+   1                                               4     A                     5
+                         A                                                                                     + Fine-grained identity
+    Dead end                                                                                               L5 Window: two bars vs. none.             Anchor             Match           Other
+                                                       Vague also accepts: A right of B′ → B′ alone
+                     2 BACKTRACK to q0                                                                                               VHop-Router: training and use
+                                                                                          B′
+                                                             B′
+                                                                  A                                                                   Start from Qwen3-VL-Embedding-2B
+                       Locally valid;
+                       no complete path.                                                                             SFT                           Online IL                    RLVR
+                                                                                                               Follow visual links            Recover and stop            Learn from outcomes
+Build VHop         Sample worlds         Verify paths             Render + audit        Corpus + queries        Policy only → chain + answer               Agent   ⇄ Router; agent answers
+Figure 3 | Overview of VHop and VHop-Router. Left: An L4 search example with precise and vague prompts,
+dead ends, and backtracking, followed by benchmark construction. Right: A complete L1 retrieval chain and small
+image comparisons for L2, L3, and L5, with the VHop-Router training stages below. Boxes, arrows, and detail
+crops are reader annotations. Examples of all difficulty levels appear in Figure 8 in Appendix B.
+
+
+reflecting settings in which users cannot specify the intermediate retrieval steps. We train and evaluate
+both settings; see details in Section 4.1.
+
+Controllable difficulty levels. VHop provides five core difficulty levels (L1–L5; Figure 3), each retaining
+earlier requirements while adding constraints or distractors. L1–L5 link images through the same physical
+object, with L4 introducing dead ends that require exploration and recovery. In Figure 3, both a yellow
+tool and a yellow bowling pin appear to the left of the starting object, satisfying the first step, but only
+the tool permits a valid continuation. A solver choosing the bowling pin must therefore backtrack and try
+another candidate. The hop count, corpus size, and number of distractors are also configurable. Matching
+can also be extended to logos and printed text; Appendix F.4 describes these extensions and reports their
+results.
+
+Symbolic generation, rendering, and verification. We first construct each image collection symbolically,
+specifying the object pool, object appearances and attributes, co-occurrence and spatial relations, the
+answer sequence, and distractors. For precise instructions, an independent verifier checks that exactly
+one sequence satisfies the query across the entire symbolic collection. If an instruction leaves relations
+unspecified (vague prompt), the verifier records all valid answers, any of which is accepted during
+evaluation. We then render the images and check the consistency of object identities, colors, and
+spatial relations. Training and evaluation use disjoint sets of object appearances. Appendices B and C
+provide generation details and formal guarantees, including trajectory uniqueness for precise instructions;
+Section 4.1 describes scoring rules and search budgets.
+
+
+4. VHop-Router: Training Framework
+We developed VHop-Router, an end-to-end training framework that enables embedding models to
+navigate in visual latent spaces autoregressively through a three-stage process: Supervised fine-tuning
+(SFT) teaches valid retrieval chains, online imitation learning (Online IL) teaches recovery and stopping,
+
+
+
+                                                                                                                                                                                                4
+
+
+# PDF 第 5 页
+
+                           Learning to Route in Visual Space via Multi-Step Embedding Retrieval
+
+
+
+and reinforcement learning with verifiable rewards (RLVR) optimizes final-answer success. The trained
+policy can search independently and return image chains to VLM agents.
+
+4.1. Experimental Setup
+Training Data. All policy-training data are generated at Table 2 | Data allocation. Query counts use
+L4, the first level with locally valid but globally incorrect precise three-hop prompts.
+branches, requiring exploration and backtracking. Data
+                                                                                 Queries/ Images/    Gold
+are organized into worlds: a world is one independently         Split     Worlds world     world trajectories
+generated image corpus together with the queries posed          SFT/
+over it, and every query is answered using only the corpus      Online IL   1      978     4,492     Yes
+                                                                RLVR       10    91–100 445–450       No
+of its own world (Appendix B). SFT/Online IL, RLVR, and
+evaluation use mutually disjoint worlds with distinct objects,
+backgrounds, and queries. Gold trajectories supervise SFT and Online IL and are withheld for RLVR
+(Table 2).
+
+Evaluation setting. We train VHop-Router exclusively on L4 and evaluate it                        Table 3 | Evaluation
+on L1–L5 without further fine-tuning. Each non-L4 level contains approximately                    sets.
+100 three-hop queries: L1–L3 test transfer to simpler settings, while L5 tests                            Queries/   Images/
+transfer with visually similar object instances. For L4, we use three independent                 Level    world      world
+evaluation worlds with 100 queries each for a more robust assessment. All                         L1           99       300
+evaluation worlds are disjoint from training, and non-L4 results measure whether                  L2           98       250
+the retrieval, backtracking, and stopping behaviors learned on L4 generalize                      L3           97       350
+                                                                                                  L4          100       450
+across difficulty levels, corpora, and visual conditions. Table 3 summarizes the
+                                                                                                  L5          100       550
+statistics.
+
+Baselines. We consider two types of baselines. (1) Retriever-only methods search without an LLM
+agent. We evaluate the open-source Qwen3-VL-Embedding-2B (Qwen3) and the proprietary Gemini
+Embedding 2 (GE2) (Shanbhogue et al., 2026) under three strategies. Single-shot retrieval encodes the
+original multimodal query and returns the top-5 images. Greedy retrieval combines the original instruction
+with the latest retrieved image to select one new image at each of five steps. History-based retrieval
+instead encodes the complete retrieval history. Caption-based variants use cached Gemini-3.1-Flash-Lite
+captions to test whether textual descriptions preserve the visual clues needed for multi-hop retrieval.
+(2) Agentic-search methods use an LLM to set up tool calls with observations (Yao et al., 2022). We use
+Gemini 3.5 Flash with GE2 or Qwen3: the agent inspects the returned images and formulates its next
+query. To isolate the effect of the retrieval tool, we keep the agent fixed and replace its retriever with
+VHop-Router, which returns an image chain for the agent to inspect before answering or continuing the
+search. We also evaluate stronger agentic baselines by replacing Flash with Gemini 3.1 Pro (Section 5.2)
+or returning up to 50 images per retrieval call (Section 5.3).
+
+Metrics. We evaluate both task performance and search efficiency. Task performance is measured by
+success rate. Embedding and caption-based baselines succeed if a valid answer appears among the five
+retrieved images. Standalone VHop-Router succeeds if it stops with a valid answer at the top of the
+stack, while agentic systems succeed if their declared final answer is valid. For efficiency, we report the
+total number of generated tokens, image inputs, and API calls per query. Agentic search allows up to 16
+
+
+
+                                                                                                                          5
+
+
+# PDF 第 6 页
+
+                               Learning to Route in Visual Space via Multi-Step Embedding Retrieval
+
+
+
+tool calls and 8,000 output tokens per model call. Each VHop-Router rollout allows up to 16 actions;
+retrieval, backtracking, and stopping each count as one action.
+
+4.2. Autoregressive Retrieval Policy
+State and actions. Let 𝑥 be the text instruction, 𝑞0 the query image, and C the image corpus. At
+decision 𝑡 , the state consists of 𝑥 and the active stack 𝜎𝑡 = ( 𝑞0 , 𝑞1 , . . . , 𝑞𝑑𝑡 ), where 𝑞1 , . . . , 𝑞𝑑𝑡 are the
+images retained after any backtracking and 𝑑𝑡 is the current hop count. The action space is {Select( 𝑎) :
+𝑎 ∈ C} ∪ {Backtrack, Stop}. Select( 𝑎) appends image 𝑎 to the stack; Backtrack removes its last
+retrieved image; Stop ends the search and returns its current image stack. The query image 𝑞0 always
+remains in the active stack.
+
+Select A state encoder 𝐸 𝑠 jointly encodes the instruction 𝑥 and active stack 𝜎𝑡 as 𝑠𝑡 , while an action
+encoder 𝐸 𝑎 independently encodes each candidate image 𝑎:
+                               𝑠𝑡 = 𝐸 𝑠 ( 𝑥, 𝜎𝑡 ) ,           𝑒𝑎 = 𝐸 𝑎 ( 𝑎) ,              ∥ 𝑠𝑡 ∥ 2 = ∥ 𝑒𝑎 ∥ 2 = 1.                          (1)
+Both encoders start from Qwen3-VL-Embedding-2B and use LoRA (Hu et al., 2021). We freeze 𝐸 𝑎 after
+SFT and reuse its cached corpus embeddings during Online IL, RLVR, and inference. Candidates are
+scored by cosine similarity, 𝑧𝑡 ( 𝑎) = 𝑠𝑡⊤ 𝑒𝑎 . After masking ineligible images, we select from the top- 𝐾
+candidates C𝑡 using a softmax with temperature 𝜏:
+                                                                             exp( 𝑧𝑡 ( 𝑎)/𝜏)
+                                          𝜋sel
+                                           𝜃 ( 𝑎 | 𝑠𝑡 , C𝑡 ) = Í                                    .                                        (2)
+                                                                          𝑎′ ∈ C𝑡 exp( 𝑧 𝑡 ( 𝑎 )/𝜏)
+                                                                                              ′
+
+
+Backtrack and Stop. Two learned gates control stopping and backtracking. Each is a two-layer
+MLP over [ 𝑠𝑡 ; 𝑐𝑡 ], where 𝑐𝑡 ∈ ℝ4 contains four retrieval statistics, such as the maximum candidate score
+(Appendix D.3). During stochastic rollouts, the gate probabilities are
+                       stop
+                            = sigmoid 𝑔stop ( [ 𝑠𝑡 ; 𝑐𝑡 ])/𝜏𝑔 , 𝑝𝑡bt = sigmoid 𝑔bt ( [ 𝑠𝑡 ; 𝑐𝑡 ])/𝜏𝑔 ,  (3)
+                                                                                                   
+                      𝑝𝑡
+                                                         stop
+Here, 𝜏𝑔 is the gate temperature. Write 𝑧𝑡 = 1[ 𝑎𝑡 = Stop] and 𝑧𝑡bt = 1[ 𝑎𝑡 = Backtrack] for the two
+action indicators. The full policy distribution is
+                                          stop                             𝑧𝑡bt                                   1− 𝑧𝑡bt i 1− 𝑧𝑡stop
+                                  stop  𝑧𝑡               stop 
+                                                 h
+                                                     1 − 𝑝𝑡        𝑝𝑡bt              1 − 𝑝𝑡bt 𝜋sel                                           (4)
+                                                                                             
+                𝜋𝜃 ( 𝑎𝑡 | 𝑠𝑡 ) = 𝑝𝑡                                                            𝜃   ( 𝑎 | 𝑠𝑡 , C𝑡 )                       .
+
+                                                                                                       stop
+At evaluation time, the policy acts deterministically: it stops if 𝑝𝑡                                         ≥ 0.5, otherwise backtracks if
+𝑝𝑡bt ≥ 0.5, and otherwise selects the highest-scoring image.
+A rollout 𝜌 = ( 𝑎0 , . . . , 𝑎𝑇 ) records all decisions, including selections later undone by backtracking. Its
+prefix 𝜌<𝑡 determines the active stack 𝜎𝑡 before decision 𝑡 . Its log-probability under 𝜋𝜃 is
+                                                                             𝑇
+                                                                            ∑︁
+                                              log 𝜋𝜃 ( 𝜌 | 𝑥, 𝑞0 ) =                 log 𝜋𝜃 ( 𝑎𝑡 | 𝑠𝑡 ) .                                    (5)
+                                                                             𝑡 =0
+
+
+4.3. Training Pipeline
+The three stages address successive requirements of sequential retrieval: ranking the correct continuation,
+recovering from mistakes, and optimizing final-answer success.
+
+                                                                                                                                              6
+
+
+# PDF 第 7 页
+
+                            Learning to Route in Visual Space via Multi-Step Embedding Retrieval
+
+
+
+4.3.1. Supervised Fine-Tuning
+SFT teaches next-hop retrieval from gold trajectory prefixes. For a gold trajectory 𝑔1: 𝐻 and hop 𝑘 ∈
+{1, . . . , 𝐻 }, the state encoder reads the instruction 𝑥 , query image 𝑞0 , and prefix 𝑔1:𝑘 −1 . The InfoNCE
+objective (Oord et al., 2018) aligns the resulting state with the next gold image 𝑔𝑘 :
+                                                                           exp ⟨𝑠𝑘 −1 , 𝑒𝑔𝑘 ⟩/𝜏
+                                                                                                  
+                       𝑠𝑘 −1 = 𝐸 𝑠 ( 𝑥, ( 𝑞0 , 𝑔1:𝑘 −1 )) , L 𝑘 = − log Í                             .     (6)
+                                                                          𝑎 ∈ C exp(⟨ 𝑠𝑘 −1 , 𝑒𝑎 ⟩/𝜏)
+
+Training proceeds in two phases: we first freeze 𝐸 𝑎 and update only 𝐸 𝑠 , then jointly optimize both
+encoders. This warm-up stabilizes training and prevents collapse (Figure 9).
+
+4.3.2. Online Imitation Learning for Recovery and Stopping
+Online IL trains on states visited during search to teach recovery and stopping (Ross et al., 2011). Each
+iteration collects fresh rollouts using the current policy, oracle guidance, and dead-end exploration. For
+each prefix 𝜌<𝑡 , we recover the active stack 𝜎𝑡 , encode it as 𝑠𝑡 , and obtain the oracle action 𝑎★𝑡. We freeze
+𝐸 𝑎 and update 𝐸 𝑠 and the gates using the per-state loss in Eq. 7. Only states collected in the current
+iteration are used for the update. Algorithm 1 summarizes this procedure.
+                                                             stop
+For oracle labels 𝑦𝑡bt = 1[ 𝑎★𝑡 = Backtrack] and 𝑦𝑡                 = 1[ 𝑎★𝑡 = Stop], the loss is
+                                               stop                                                 stop
+                      ℓ𝑡 = −(1 − 𝑦𝑡bt ) (1 − 𝑦𝑡       ) log 𝜋sel                        bt
+                                                             𝜃 ( 𝑔𝑡 | 𝑠𝑡 , C𝑡 ) + 𝐵𝑡 ( 𝑦𝑡 ) + 𝑆𝑡 ( 𝑦𝑡      ).             (7)
+The selection term applies only when the oracle selects image 𝑔𝑡 , which is added to C𝑡 if absent. The
+terms 𝐵𝑡 ( 𝑦 ) and 𝑆𝑡 ( 𝑦 ) are binary cross-entropy losses for the backtrack and stop gates (Eq. 3), with target
+𝑦 ∈ {0, 1}. Appendix D specifies their weights and action masks.
+
+4.3.3. Outcome-Based Reinforcement Learning
+                                                                                 Algorithm 1 Online IL training
+Starting from the Online IL checkpoint, RLVR trains 𝐸 𝑠 and                      Require: SFT checkpoint; oracle 𝜋★
+the two gate MLPs on the separate RLVR data in Table 2, with                      1: Freeze action encoder 𝐸 𝑎
+𝐸 𝑎 fixed. For each query, we sample 𝐺 rollouts 𝜌𝑔 and assign                     2: for each training iteration do
+𝑟𝑔 = 1 only when the policy stops with a valid answer, and 0                      3:     Collect fresh rollouts 𝜌
+otherwise. Each rollout receives a leave-one-out advantage                        4:     for each rollout prefix 𝜌<𝑡 do
+𝐴𝑔 (Ahmadian et al., 2024). We use a PPO-style clipped sur-                       5:         Replay 𝜌<𝑡 to recover 𝜎𝑡
+rogate (Schulman et al., 2017) with DAPO-style asymmetric                         6:         Encode 𝑠𝑡 = 𝐸 𝑠 ( 𝑥, 𝜎𝑡 )
+                                                                                  7:         Obtain 𝑎★𝑡 = 𝜋★ ( 𝑥, 𝜎𝑡 )
+clipping (Yu et al., 2026). Algorithm 3 summarizes training,
+                                                                                  8:     end for
+and Figure 10 shows its dynamics. Appendix D.4 details the                        9:     Update 𝐸 𝑠 and gates using ℓ𝑡
+loss terms, clipping, and KL penalties.                                          10: end for
+
+
+5. Results
+We evaluate combinations of four independent configurations. First, task difficulty tests capability across
+query complexities. Second, we vary the number of hops. Third, we compare precise prompts—which give
+detailed instructions and constrain valid answers—against vague prompts that omit step-by-step guidance
+to mimic real-world searches. Finally, we train with fixed or mixed hop counts. By default, training uses
+L4 (requiring planning and navigation around dead ends), 1–3 mixed hops, and precise prompts. We
+evaluate L1–L5 and ablate settings to test generalization, alongside a test set reflecting realistic user
+scenarios.
+
+                                                                                                                           7
+
+
+# PDF 第 8 页
+
+                                       Learning to Route in Visual Space via Multi-Step Embedding Retrieval
+
+
+
+Table 4 | Three-hop success rate (%) across L1–L5. Left: standalone retrieval. Right: Gemini-3.5-Flash with
+different tools. Blocks (a) and (b) use precise and vague prompts, respectively. Shaded columns show VHop-
+Router with three-hop-only and mixed-hop training; other baselines are shared across both regimes. Within each
+row, bold and underlining mark the best and second-best scores on each side of the dashed rule; ties share a rank.
+
+                                                             Retriever only                                                   Agentic search
+                           Embedding retrieval                        Caption → embedding               VHop-Router GE2 Qwen3 + VHop-Router
+                         GE2                  Qwen3                 GE2                   Qwen3         3-hop mixed                 3-hop      mixed
+Level            1-shot Greedy Hist. 1-shot Greedy Hist. 1-shot Greedy Hist. 1-shot Greedy Hist.
+(a) Precise prompt
+L1 (re-ID)        2.0    6.1     2.0    5.1      9.1   6.1   1.0     0.0      1.0   6.1    4.0    3.0   66.7   61.6   60.6   73.7   85.9       80.8
+L2 (spatial)      4.1    5.1     4.1    4.1      8.2   4.1   1.0     2.0      1.0   6.1    2.0    3.1   43.9   59.2   58.2   69.4   62.2       80.6
+L3 (color)        3.1    5.2     2.1    3.1      7.2   2.1   1.0     0.0      0.0   0.0    1.0    0.0   44.3   85.6   56.7   77.3   58.8       89.7
+L4 (dead ends)    1.3    3.7     1.7    1.0      3.3   1.0   0.0     0.0      0.0   0.7    1.0    0.3   48.0   76.3   19.3   32.7   59.7       85.4
+L5 (twins)        1.0    2.0     2.0    3.0      4.0   2.0   0.0     0.0      0.0   1.0    1.0    1.0   42.0   72.0   15.0   28.0   57.0       84.0
+(b) Vague prompt
+L1 (re-ID)        1.0    1.0     1.0    3.0      5.1   2.0   0.0     0.0      1.0   3.0    2.0    2.0   46.5   41.4   11.1   9.1    67.7       45.5
+L2 (spatial)      2.0    4.1     6.1    0.0      8.2   2.0   2.0     2.0      2.0   0.0    2.0    2.0   55.1   36.7    6.1   0.0    77.6       51.0
+L3 (color)        0.0    6.2     4.2    4.2      6.2   4.2   2.1     4.2      0.0   0.0    0.0    0.0   56.2   29.2    6.2   6.2    72.9       33.3
+L4 (dead ends)    2.0    1.3     1.3    0.7      0.0   0.7   0.0     2.0      0.0   0.0    0.0    0.0   38.0   42.0    6.0   2.0    55.3       50.7
+L5 (twins)        4.0    2.0     2.0    2.0      0.0   0.0   0.0     0.0      0.0   0.0    0.0    0.0   42.0   24.0    0.0   2.0    50.0       32.0
+
+
+
+5.1. Significant Improvements Across Difficulty Levels
+Table 4 reports three-hop results across L1–L5 for standalone retrieval and agentic search. We train
+VHop-Router with precise or vague prompts, using either three-hop-only or mixed-hop data. On
+all these four training configurations, VHop-Router improved retrieval and agentic search across 5
+difficulty levels significantly over baseline retrievers.
+With our default mixed-hop training with precise prompts, standalone VHop-Router reaches 76.3%
+success on L4, compared with 3.7% for the strongest standard single-step retriever. It also improves
+agentic search: replacing Qwen3 with VHop-Router while keeping the agent fixed as Gemini 3.5 Flash
+raises success from 32.7% to 85.4% at in-domain L4 difficulty and from 28.0% to 84.0% on L5 with
+zero-shot transfer.
+
+5.2. Retriever Upgrades Yield 14x the Gain of Agent Upgrades
+Table 5 | Upgrading agent vs. up-                  On L4 and L5, upgrading the tool yields larger gains than upgrading
+grading tool                                       the agent. Replacing Flash with Gemini 3.1 Pro while keeping Qwen3
+                                                   adds only 3.7 percentage points on L4, compared with 52.7 points
+            Qwen3        VHop-Router
+                                                   upgrading tool from Qwen3 to VHop-Router (Figure 1b, Table 5).
+   Level Flash Pro             Flash
+                                                   On L5, the corresponding gains are 6.0 and 56.0 points. Appendix
+   L1     73.7    78.8
+   L2     69.4    77.6
+                               80.8
+                               80.6
+                                                   Figure 11 reports both tool training configurations across all levels.
+   L3     77.3    90.7         89.7
+   L4     32.7    36.3         85.4
+   L5     28.0    34.0         84.0                5.3. Can Retrieving More Images Match a Learned Multi-Step
+                                                   Retriever?
+Agentic baselines in Table 4 return only the top-ranked image (𝑘 = 1) per call. Could a single-step
+retriever close the gap by returning more candidates for the agent to reason over? We evaluate GE2 and
+Qwen3 at 𝑘 ∈ {1, 3, 5, 10, 50}, keeping Gemini 3.5 Flash fixed. The L4 test corpus contains 450 images,
+
+
+                                                                                                                                                       8
+
+
+# PDF 第 9 页
+
+                                               Learning to Route in Visual Space via Multi-Step Embedding Retrieval
+
+
+
+so 𝑘 = 50 exposes more than one ninth per call. Increasing 𝑘 improves success, but neither retriever
+matches VHop-Router (85.4%) even at 𝑘 = 50 (Figure 4). Visual context also grows rapidly. With
+Qwen3 at 𝑘 = 50, the agent averages 275 retrieved images in context per question and a cumulative
+API payload of 1,163 image inputs across turns. In contrast, Flash with VHop-Router averages 2.1
+tool calls, 12 returned images, and a cumulative API payload of 33 images. It thus outperforms while
+requiring 23× fewer images in context and a 35× smaller cumulative API payload than the 𝑘 = 50
+baselines. All results use precise three-hop test queries; Appendix Table 14 includes the three-hop-trained
+tool and other levels.
+
+                    100                                                           300                                       Retrieval tool    𝑘 Calls Imgs   Sent
+                          VHOP-ROUTER: 85.4%
+                                                                                                                                              1 14.5    15 120
+                                                            Images per question                                                               3 11.8    35 249
+ Success rate (%)
+
+
+
+
+                    75                                                                                                      GE2               5 9.6     48 300
+                                                                                  200       VHOP-ROUTER                                      10 6.9     69 344
+                              GE2                                                           12 images                                        50 5.4    270 1,084
+                    50
+                                                                                                GE2, Qwen3                                    1 13.0    13 104
+                                                                                                                                              3 11.9    36 255
+                                                                                  100
+                    25        Qwen3                                                                                         Qwen3             5 9.3     47 295
+                                                                                                                                             10 7.3     73 392
+                                                                                                                                             50 5.5    275 1,163
+
+                     0                                                             0                                        VHop-Router chain    2.1    12    33
+                          1     3     5      10     50                                  1      3     5      10     50
+                               Images per call, k                                             Images per call, k        Table 6 | Tool call usage.
+
+(a) Success rate.                                         (b) Images in context.
+Figure 4 | Wider retrieval does not outperform VHop-Router. Gemini 3.5 Flash uses precise three-hop
+L4 test queries; VHop-Router uses precise mixed-hop training. Left: Success rate; dashed line: Flash with
+VHop-Router. Middle: Returned images per question. Right: Mean calls, returned images (Imgs), and image
+occurrences across agent requests (Sent), per question.
+
+
+
+5.4. Generalization on One- and Two-Hop Queries
+We evaluate VHop-Router on one- and two-hop queries across L1–L5, using the same checkpoints
+and held-out worlds as in the three-hop evaluation. Under the default precise mixed-hop configuration,
+the standalone VHop-Router achieves a 99.7% success rate on one-hop L4 queries, showing strong
+performance on single-step retrieval. Furthermore, it reaches 90.0% success on two-hop L4 queries.
+Together, these results show that one mixed-hop policy handles both shorter query types without further
+fine-tuning. Comprehensive results for all four training configurations and evaluation levels are detailed
+in Appendix Tables 11 and 12.
+
+5.5. Robustness to Additional Distractor Objects
+In the standard evaluation (Table 4), each hop image contains two foreground objects. To test robustness,
+we add a third object to every hop image in the L4 test set. These objects introduce competing visual cues
+without changing the answers. This modification substantially increases retrieval difficulty (Figure 5):
+success for the strongest standalone policy, VHop-Router with precise mixed-hop training, drops from
+76.3% to 52.2%. However, it still exceeds the strongest agentic baseline with a single-step retriever
+(27.4%) by 24.8 percentage points, retaining a substantial advantage under this unseen visual shift.
+
+
+
+                                                                                                                                                                    9
+
+
+# PDF 第 10 页
+
+                            Learning to Route in Visual Space via Multi-Step Embedding Retrieval
+
+
+
+
+                                                                         Table 7 | L4 answer accuracy (%). VHop-
+                                                                         Router policy alone.
+                                                                         Method          Training configuration   2 objects   3 objects
+                                                                                         Precise, 3-hop               48.0        30.4
+                                                                                         Precise, mixed-hop           76.3        52.2
+                                                                         VHop-Router
+                                                                                         Vague, 3-hop                 38.0        22.0
+(a) Standard two-object hop im- (b) The same setting with an                             Vague, mixed-hop             42.0        17.3
+age.                            added distractor.                        Flash + GE2                 -                19.3        16.4
+                                                                         Flash + Qwen3               -                32.7        27.4
+
+Figure 5 | Robustness to a foreground distractor. Left: A standard VHop image. Middle: A variant with a third,
+unseen distractor. Right: Retrieval success with distractor.
+
+
+  Question Where did these pliers end up after I tidied the garage?
+ Query: pliers                  Hop 1: tool tote   Twin A'       Hop 2: parts bin     Twin B'       Hop 3 / Answer        Twin C'
+                                  B
+    A
+                            A                                B       B                          C             C
+                                                                                  C
+                                             A
+
+
+
+
+Figure 6 | A realistic retrieval task. Dashed insets show corpus distractors depicting the same object types but
+different physical instances. Zoom in for details.
+
+
+5.6. Generalization to Realistic Queries and Settings
+All preceding experiments use procedurally gener- Table 8 | Task success on realistic queries. Answer
+ated images and prompts. To test the generalization found among returned images (%).
+capability in real-world scenarios, we curate another
+                                                         Agentic Search Method Training configuration Success rate
+test set with realistic queries and settings including
+50 questions and 386 images. Annotators write the Flash + VHop-Router Precise, 3-hop                         36.0
+                                                                               Precise, mixed-hop            34.0
+questions and specify everyday scenes. The images
+are re-rendered to remove privacy-sensitive details Flash + GE2                           -                  22.0
+                                                         Flash + Qwen3                    -                  26.0
+while preserving the intended content. Each query
+requires following visual clues to locate a target item, with an image of the corresponding box serving as
+the final answer (Figure 6).
+Without additional training, Flash with VHop-Router retrieves the correct answer among its returned
+images on 36.0% of queries with precise three-hop training and 34.0% with precise mixed-hop training,
+compared with 22.0% for Flash with GE2 and 26.0% with Qwen3 (Table 8). Full results, including
+standalone VHop-Router, appear in Appendix F.3.
+
+
+6. Analysis
+6.1. Controlling Rollout Length in RLVR
+
+
+
+
+                                                                                                                                    10
+
+
+# PDF 第 11 页
+
+                           Learning to Route in Visual Space via Multi-Step Embedding Retrieval
+
+
+
+The default RLVR objective rewards only answer correctness, without a search cost (Section 4.3.3).
+Training thus lengthens rollouts and increases budget exhaustion (Figure 10). To test whether a length
+penalty shortens rollouts, we anneal the terminal reward as 𝑟𝜆 = 𝑟 − 𝜆 | 𝜌 |, 𝜆 ∈ {0, 0.02, 0.05}.
+Increasing 𝜆 consistently shortens rollouts (Fig-                                           (a) trajectory length                                                       (b) TEST answer accuracy
+
+ure 7). On the L4 test set, 𝜆 = 0.02 achieves ac-                                       9
+                                                                                                                                                                 0.48
+
+                                                                                                                                                                 0.46
+curacy comparable to the unpenalized objective,
+
+
+
+
+                                                                decisions per episode
+
+
+
+
+                                                                                                                                               answer accuracy
+                                                                                        8                                                                        0.44
+whereas 𝜆 = 0.05 degrades performance. A modest
+                                                                                                                                                                 0.42
+penalty thus removes unnecessary actions without                                        7
+                                                                                                                                    λ=0
+                                                                                                                                                                 0.40
+sacrificing accuracy; a stronger penalty affects the                                    6                                           λ = 0.02
+                                                                                                                                    λ = 0.05
+                                                                                                                                                                 0.38
+accuracy reward. Further results appear in Ap-                                               0          50          100
+                                                                                                               RL iteration
+                                                                                                                              150        200                             0        50        100
+                                                                                                                                                                                         RL iteration
+                                                                                                                                                                                                        150   200
+
+pendix E.4 and Table 15.
+                                                              Figure 7 | RLVR length-penalty dynamics. (a) Mean
+                                                              | 𝜌 |. (b) L4 test success rate.
+6.2. Trajectory Pattern Analysis
+Representative trajectories in Appendix G illustrate the contributions of each training stage and the
+agent. SFT improves visual matching, retrieving the correct first hop where the untrained model fails,
+but can still follow an incorrect spatial relation. Online IL learns backtracking and stopping but may
+stop on a wrong branch. RLVR refines these decisions through final-answer rewards, recovering from the
+same initial mistake as Online IL, completing the correct chain, and stopping at the answer (Figure 13).
+The agent further complements VHop-Router through answer selection and re-querying: it selects
+the correct answer from the returned chain when VHop-Router continues searching until its budget
+runs out (Figure 19), or revises the query and calls the same policy again when the answer is missing,
+recovering the complete correct image chain (Figure 18).
+
+
+7. Conclusion and Limitations
+We address visual agentic search bottlenecks by offloading multi-hop search directly to the retrieval
+tool. We introduce VHop, a benchmark and data generation framework, alongside VHop-Router,
+an end-to-end training pipeline for autoregressive multi-step embedders. VHop-Router significantly
+boosts retrieval and agentic search success rates while drastically reducing LLM context sizes and API
+payloads and preserving all native LLM capabilities. Scaling the data generation framework to more
+objects remains challenging because it relies on explicitly defined relationships. The trained policy also
+struggles to generalize beyond the hop counts seen during training. Future work will focus on scaling
+both VHop and VHop-Router and incorporating real-world datasets.
+
+Reproducibility statement
+The stdlib-only generator and verifier are deterministic from stored seeds and 𝜃. Appendix B specifies
+rendering checks, data splits, and prompts; Appendix D gives training procedures and hyperparameters.
+Section 4.1 defines baselines and metrics.
+
+AI use statement
+We used AI tools to assist with manuscript drafting and editing, figure preparation, and reference checking.
+Generative models were also used to render benchmark images (Appendix B) and produce captions for
+
+
+                                                                                                                                                                                                               11
+
+
+# PDF 第 12 页
+
+                             Learning to Route in Visual Space via Multi-Step Embedding Retrieval
+
+
+
+retrieval baselines (Section 4.1). The authors take responsibility for the final content, including the text,
+figures, references, and experimental claims.
+
+
+References
+A. Ahmadian, C. Cremer, M. Gallé, M. Fadaee, J. Kreutzer, O. Pietquin, A. Üstün, and S. Hooker. Back to basics:
+   Revisiting reinforce-style optimization for learning from human feedback in llms. In Proceedings of the 62nd
+   Annual Meeting of the Association for Computational Linguistics (Volume 1: Long Papers), pages 12248–12267,
+  2024.
+Y. Chang, M. Narang, H. Suzuki, G. Cao, J. Gao, and Y. Bisk. Webqa: Multihop and multimodal qa. In Proceedings
+   of the IEEE/CVF conference on computer vision and pattern recognition, pages 16495–16504, 2022.
+A. Gong, K. Stankevičiūtė, C. Wan, A. Kabra, R. Thesmar, J. Lee, J. Klenke, C. P. Gomes, and K. Q. Weinberger.
+   Phantomwiki: On-demand datasets for reasoning and retrieval evaluation. arXiv preprint arXiv:2502.20377,
+  2025.
+K. Grauman, A. Westbury, E. Byrne, Z. Chavis, A. Furnari, R. Girdhar, J. Hamburger, H. Jiang, M. Liu, X. Liu, et al.
+   Ego4d: Around the world in 3,000 hours of egocentric video. In Proceedings of the IEEE/CVF conference on
+   computer vision and pattern recognition, pages 18995–19012, 2022.
+E. J. Hu, Y. Shen, P. Wallis, Z. Allen-Zhu, Y. Li, S. Wang, L. Wang, and W. Chen. Lora: Low-rank adaptation of large
+   language models. arXiv preprint arXiv:2106.09685, 2021.
+D. A. Hudson and C. D. Manning. Gqa: A new dataset for real-world visual reasoning and compositional question
+   answering. In 2019 IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR), pages 6693–6702.
+   IEEE, 2019.
+B. Jin, H. Zeng, Z. Yue, J. Yoon, S. Arik, D. Wang, H. Zamani, and J. Han. Search-r1: Training llms to reason and
+   leverage search engines with reinforcement learning. arXiv preprint arXiv:2503.09516, 2025.
+J. Johnson, B. Hariharan, L. Van Der Maaten, L. Fei-Fei, C. Lawrence Zitnick, and R. Girshick. Clevr: A diagnostic
+   dataset for compositional language and elementary visual reasoning. In Proceedings of the IEEE conference on
+   computer vision and pattern recognition, pages 2901–2910, 2017.
+G. Kordopatis-Zilos, V. Stojnić, A. Manko, P. Suma, N.-A. Ypsilantis, N. Efthymiadis, Z. Laskar, J. Matas, O. Chum,
+  and G. Tolias. Ilias: Instance-level image retrieval at scale. In Proceedings of the IEEE/CVF Conference on Computer
+  Vision and Pattern Recognition, pages 14777–14787, 2025.
+M. Li, Y. Zhang, D. Long, K. Chen, S. Song, S. Bai, Z. Yang, P. Xie, A. Yang, D. Liu, et al. Qwen3-vl-embedding and
+  qwen3-vl-reranker: A unified framework for state-of-the-art multimodal retrieval and ranking. arXiv preprint
+  arXiv:2601.04720, 2026.
+T. Mensink, J. Uijlings, L. Castrejon, A. Goel, F. Cadar, H. Zhou, F. Sha, A. Araujo, and V. Ferrari. Encyclopedic vqa:
+   Visual questions about detailed properties of fine-grained categories. In 2023 IEEE/CVF International Conference
+   on Computer Vision (ICCV), pages 3090–3101. IEEE, 2023.
+A. v. d. Oord, Y. Li, and O. Vinyals. Representation learning with contrastive predictive coding. arXiv preprint
+  arXiv:1807.03748, 2018.
+A. Radford, J. W. Kim, C. Hallacy, A. Ramesh, G. Goh, S. Agarwal, G. Sastry, A. Askell, P. Mishkin, J. Clark, et al.
+   Learning transferable visual models from natural language supervision. In International conference on machine
+   learning, pages 8748–8763. PmLR, 2021.
+S. Ross, G. Gordon, and D. Bagnell. A reduction of imitation learning and structured prediction to no-regret online
+   learning. In Proceedings of the fourteenth international conference on artificial intelligence and statistics, pages
+   627–635. JMLR Workshop and Conference Proceedings, 2011.
+
+
+                                                                                                                    12
+
+
+# PDF 第 13 页
+
+                             Learning to Route in Visual Space via Multi-Step Embedding Retrieval
+
+
+
+J. Schulman, F. Wolski, P. Dhariwal, A. Radford, and O. Klimov. Proximal policy optimization algorithms. arXiv
+   preprint arXiv:1707.06347, 2017.
+M. Shanbhogue, Z. Li, S. Zhang, G. H. Ábrego, S.-C. Huang, A. Jain, D. Salz, S. Goenka, C. Hegde, J. Ma, et al.
+  Gemini embedding 2: A native multimodal embedding model from gemini. arXiv preprint arXiv:2605.27295,
+  2026.
+A. Sorokin, N. Buzun, A. Anokhin, E. Vedernikov, P. Anokhin, M. Burtsev, and E. Burnaev. Q-rag: Long context
+   multi-step retrieval via value-based embedder training. In International Conference on Learning Representations,
+  volume 2026, pages 32481–32506, 2026.
+H. Trivedi, N. Balasubramanian, T. Khot, and A. Sabharwal. musique: Multihop questions via single-hop question
+  composition. Transactions of the Association for Computational Linguistics, 10:539–554, 2022.
+H. Trivedi, N. Balasubramanian, T. Khot, and A. Sabharwal. Interleaving retrieval with chain-of-thought reasoning
+  for knowledge-intensive multi-step questions. In Proceedings of the 61st annual meeting of the association for
+  computational linguistics (volume 1: long papers), pages 10014–10037, 2023.
+F. Wang, X. Fu, J. Y. Huang, Z. Li, Q. Liu, X. Liu, M. D. Ma, N. Xu, W. Zhou, K. Zhang, et al. Muirbench: A
+   comprehensive benchmark for robust multi-image understanding. In International Conference on Learning
+   Representations, volume 2025, pages 62624–62650, 2025.
+O. Weller, M. Boratko, I. Naim, and J. Lee. On the theoretical limitations of embedding-based retrieval. In
+  International Conference on Learning Representations, volume 2026, pages 11202–11216, 2026.
+T.-H. Wu, G. Biamby, J. Quenum, R. Gupta, J. E. Gonzalez, D. Chan, et al. Visual haystacks: A vision-centric
+   needle-in-a-haystack benchmark. In International Conference on Learning Representations, volume 2025, pages
+   64592–64615, 2025.
+W. Xiong, X. L. Li, S. Iyer, J. Du, P. Lewis, W. Y. Wang, Y. Mehdad, W.-t. Yih, S. Riedel, D. Kiela, et al. Answering
+  complex open-domain questions with multi-hop dense retrieval. arXiv preprint arXiv:2009.12756, 2020.
+Z. Yang, P. Qi, S. Zhang, Y. Bengio, W. Cohen, R. Salakhutdinov, and C. D. Manning. Hotpotqa: A dataset for
+   diverse, explainable multi-hop question answering. In Proceedings of the 2018 conference on empirical methods in
+   natural language processing, pages 2369–2380, 2018.
+S. Yao, J. Zhao, D. Yu, N. Du, I. Shafran, K. Narasimhan, and Y. Cao. React: Synergizing reasoning and acting in
+   language models. arXiv preprint arXiv:2210.03629, 2022.
+Q. Yu, Z. Zhang, R. Zhu, Y. Yuan, X. Zuo, Y. Yue, W. Dai, T. Fan, G. Liu, L. Liu, et al. Dapo: An open-source llm
+  reinforcement learning system at scale. Advances in Neural Information Processing Systems, 38:113222–113244,
+  2026.
+
+
+
+
+                                                                                                                  13
+
+
+# PDF 第 14 页
+
+                           Learning to Route in Visual Space via Multi-Step Embedding Retrieval
+
+
+
+A. Additional Related Work
+Multi-hop retrieval and question answering. HotpotQA (Yang et al., 2018) requires combining evidence
+from multiple Wikipedia articles, while MuSiQue (Trivedi et al., 2022) composes single-hop questions
+into connected reasoning chains and filters out shortcuts. Multi-hop Dense Retrieval (Xiong et al., 2020)
+learns to retrieve a passage conditioned on earlier evidence. IRCoT (Trivedi et al., 2023) interleaves
+retrieval with reasoning so that each informs the next step. VHOP studies a visual form of this dependency:
+a retrieved image supplies the object or mark needed to find the next image, and the final answer is itself
+an image.
+
+Visual retrieval and memory. CLIP (Radford et al., 2021) learns a shared image–text embedding space
+that supports retrieval by similarity. Instance-level benchmarks such as ILIAS (Kordopatis-Zilos et al.,
+2025) test whether a system can find the same particular object among many distractors. Ego4D’s visual-
+query task (Grauman et al., 2022) uses an object image to locate its last appearance in an egocentric video.
+VHOP extends such visual search to a chain of linked objects: the starting image may not show the final
+target, so directly matching that image to the answer is insufficient. The solver must use intermediate
+images to determine what to retrieve next.
+
+Multimodal and multi-image reasoning. WebQA (Chang et al., 2022) combines evidence retrieval
+from image or text sources with natural-language answer generation. Encyclopedic-VQA (Mensink et al.,
+2023) asks detailed questions about visually identified entities and provides a Wikipedia knowledge
+base. Visual Haystacks (Wu et al., 2025) tests question answering over large image collections, including
+questions that require evidence from multiple images. MuirBench (Wang et al., 2025) covers a broad
+range of multi-image tasks, including visual retrieval. VHOP focuses on a specific question: can a system
+repeatedly recover a new visual clue, follow it through a corpus, and recover when a locally plausible
+match does not lead to an answer? Its generator makes these dependencies and alternative branches
+explicit for controlled evaluation.
+
+Controlled evaluation. CLEVR (Johnson et al., 2017) uses generated scenes and executable question
+programs to diagnose compositional visual reasoning. GQA (Hudson and Manning, 2019) generates
+compositional questions from scene graphs of real images. PhantomWiki (Gong et al., 2025) generates
+consistent document collections and questions with adjustable reasoning difficulty and corpus size. VHOP
+follows this approach of making task structure controllable, while placing the evidence across separate
+images. Its verifier checks satisfying trajectories over the pooled corpus before rendering. The guarantees
+are conditional on faithful rendering; the additional retrieval bounds also require the solver restrictions
+and sampling assumptions stated in Appendix C. Separately, Weller et al. (2026) establish limitations
+imposed by embedding dimension on the relevance sets a single-vector retriever can represent. Our
+analysis concerns missing intermediate evidence and locally ambiguous branches, rather than embedding
+dimension.
+
+Agents and learned search policies. ReAct (Yao et al., 2022) interleaves language reasoning with
+actions and external observations. Search-R1 (Jin et al., 2025) trains language models to issue search
+queries using outcome-based reinforcement learning. Q-RAG (Sorokin et al., 2026) trains embeddings for
+multi-step text retrieval through a value-based objective. Our method also adapts retrieval representations.
+It operates on image sequences and learns selection, backtracking, and stopping from imitation and
+final-answer rewards. The trained policy can also serve as a tool for an agent that revises queries or
+selects an answer from returned images.
+
+                                                                                                         14
+
+
+# PDF 第 15 页
+
+                            Learning to Route in Visual Space via Multi-Step Embedding Retrieval
+
+
+
+Imitation learning and outcome supervision. Collecting expert labels on states visited by the learner
+addresses the distribution shift that motivates DAgger (Ross et al., 2011). Our Online IL stage uses this
+idea but updates only on the current iteration’s states, without accumulating a dataset across iterations;
+we therefore do not call the algorithm DAgger or invoke its guarantees. The subsequent RLVR stage
+uses a terminal answer check, a leave-one-out baseline (Ahmadian et al., 2024), and a clipped policy
+objective (Schulman et al., 2017; Yu et al., 2026). We adapt these components to a visual retrieval policy
+with explicit selection, backtracking, and stopping decisions.
+
+
+B. Benchmark Generation and Verification
+VHop separates task construction from image rendering. The generator first specifies objects, their links
+across images, and the constraints in each question. A symbolic verifier checks the resulting search
+problem over the entire corpus. Rendering then turns this specification into images. This separation
+provides exact task labels while allowing the visual appearance and search difficulty to vary.
+
+B.1. Difficulty Levels and World Construction
+
+Table 9 | Cumulative difficulty levels. Each level retains the requirements of the preceding levels.
+
+Level Added requirement Required behavior
+L1     Object identity      Match the same physical object across views.
+L2     Spatial relations    Reject an otherwise matching scene with the wrong relation.
+L3     Color constraints    Check the color specified in the instruction.
+L4     Dead ends            Recover after a plausible branch fails to continue.
+L5     Appearance twins     Distinguish instances with similar type, color, and appearance.
+L6     Shared logos         Follow links defined by a shared logo.
+L7     Shared text          Follow links defined by a shared printed string.
+
+A world is one image corpus and its associated questions. A chain family contains a gold chain and its
+related distractors. The generator controls hop count, matching rules, relations, colors, family count,
+and the numbers of distractors and forks. It assigns fresh matching keys to each family and records every
+image containing each key. The final portrait is included in the searchable corpus. Query images are
+fresh views of the starting objects.
+Distractors target different errors. Relation and color decoys violate a stated constraint. A dead end
+satisfies the local match but lacks a valid continuation. An appearance twin resembles the correct object
+while representing a different instance. Extra portraits share query-specified properties with the answer,
+preventing those properties alone from identifying it. Images and filenames are shuffled without exposing
+their roles. The corpus is available from the start; the task requires discovering the links between images,
+rather than revealing hidden corpus entries.
+
+B.2. Prompt Variants and Data Separation
+Precise instructions state the sequence of matching rules, relations, and filters. They refer to an inter-
+mediate object through the preceding image, without giving its identity, logo value, or printed string
+in advance. Vague instructions omit a relation and may admit more than one answer. The verifier
+enumerates the acceptable endpoints after that omission; evaluation accepts any member of this set.
+
+                                                                                                         15
+
+
+# PDF 第 16 页
+
+                                   Learning to Route in Visual Space via Multi-Step Embedding Retrieval
+
+
+
+
+ L1 Re-identification                        Cumulative levels | 3 hops     L2 + Spatial relation                L3 + Color grounding
+ Prompt (abridged): 1. Same query object left of A;                         Same A left of a blue object.        Same object left of a red object.
+ 2. Same A right of a red B; 3. Same B, shown alone.
+  Query          Hop 1: find A           Hop 2: find B         Hop 3: B
+
+
+
+                                                                              Left: valid       Right: invalid    Correct color         Wrong color
+                                                                            Relation changes the answer.         Match identity, relation, and color.
+
+ L4 + Planning                       L5 + Fine-grained identity             L6 + Logo matching                   L7 + Text matching
+Same object left of green A.         Match the same physical item.          Match the same logo as A.            Match A's printed text.
+                                     Anchor A      Match        Twin           Object A          Next anchor         Object A          Next anchor
+
+
+
+
+   Continue          Dead end        Window: two bars vs. no bars.                           =                                     =
+Both branches are locally valid.     Same type/color; different instance.   Different objects; matching logos.   Read matching text from pixels.
+
+Figure 8 | Visual examples of the difficulty levels. L1 shows a complete retrieval chain. L2 and L3 add spatial and
+color constraints; L4 introduces dead ends; and L5 requires distinguishing look-alike objects. L6 and L7 extend the
+matching rule to logos and printed text. The examples come from separate questions. Boxes, arrows, and enlarged
+details are reader annotations.
+
+Algorithm 2 Generating and verifying a VHop world
+Require: Difficulty level, hop count, family count, and object/mark pools
+ 1: for each chain family do
+ 2:     sample matching rules, spatial relations, and color constraints
+ 3:     assign fresh keys and construct the gold scenes and final portrait
+ 4:     add the level’s decoys, dead ends, twins, and matching distractor portraits
+ 5:     construct a precise query without naming the intermediate key values
+ 6: end for
+ 7: pool the images and shuffle their identifiers
+ 8: for each query do
+ 9:     enumerate all satisfying trajectories over the pooled corpus
+10:     check the unique precise path and the intended distractor structure
+11:     enumerate acceptable endpoints for the vague variant, if supported
+12:     reject and regenerate any family that fails verification
+13: end for
+14: render the verified world and check its images against the specification
+15: return image corpus, query images, instructions, and verified labels
+
+
+Vague variants are reported for L1–L5. One- and two-hop questions are verified suffixes of the three-hop
+chains and use the same image corpora.
+Training and evaluation use separate worlds and separate pools of object appearances and marks. SFT
+and Online IL use worlds with full trajectory labels. RLVR uses a separate practice pool and obtains its
+learning signal from the final-answer verifier. Development worlds support model selection; the reported
+L4 test results use three held-out worlds. World identifiers such as 𝑤0 are local to their split, so a training
+𝑤0 and a development 𝑤0 do not denote the same corpus.
+
+
+
+
+                                                                                                                                                        16
+
+
+# PDF 第 17 页
+
+                            Learning to Route in Visual Space via Multi-Step Embedding Retrieval
+
+
+
+B.3. Rendering Conditions
+Each rendering prompt specifies the objects, their colors and marks, and their spatial arrangement.
+Reference images maintain an object’s identity or a mark across views. A portrait prompt requests the
+relevant object alone. The question text is generated separately and does not reveal the intermediate
+matching values.
+The symbolic labels describe the intended scene. For these labels to remain valid in the images, rendering
+must preserve object identity across views, distinguish different instances where required, reproduce
+colors and marks, and show the stated relations unambiguously. An image audit checks these properties
+against the manifest; images with visible violations require regeneration. These conditions are also the
+assumptions needed to transfer the symbolic guarantees in Appendix C to pixels. The verifier does not,
+by itself, certify rendering fidelity or rule out every possible captioning shortcut.
+
+
+C. Symbolic Guarantees
+This section states what the generator guarantees about its symbolic worlds, and the assumptions needed
+for the retrieval bounds. A unique symbolic answer does not by itself guarantee that a rendered image is
+unambiguous. Applying these statements to pixels also requires the rendering conditions in Appendix B.
+
+Definitions. An object’s link key is its identity, logo, or printed string, depending on the matching rule in
+the instruction. A scene contains an anchor that matches the preceding object and a witness that supplies
+the next key. The witness must satisfy the stated spatial relation and any color constraint. A portrait
+contains the final object alone. Let 𝐻 be the total number of retrieval hops, including the final portrait;
+the three-hop task therefore has two scene hops and one portrait hop.
+For a query 𝑄 and pooled corpus 𝐷, let Sat( 𝑄, 𝐷) be the set of image sequences that satisfy every matching
+rule, relation, and filter, and end in an eligible portrait. The acceptable answer set A ( 𝑄, 𝐷) contains
+the last image of each such sequence. Precise queries are verified to have one satisfying sequence. For
+vague queries, the verifier enumerates the sequences allowed by the omitted relation and accepts all their
+endpoints.
+
+Theorem 1 (Whole-corpus uniqueness). Suppose each chain family has fresh link keys, every matched
+scene has a unique anchor and witness, each non-forked gold prefix has one valid continuation, and each
+alternative branch at a fork has no satisfying completion. If the terminal key has exactly one eligible portrait,
+then a precise query has exactly one satisfying trajectory in the pooled corpus.
+
+Proof. The constructed gold trajectory satisfies the query. Consider a different satisfying trajectory and
+its first departure from the gold trajectory. Fresh keys prevent a continuation through another family. At
+a non-forked prefix, continuation uniqueness rules out the departure. At a fork, the alternative has no
+satisfying completion. A change in the final image is excluded by terminal-portrait uniqueness. Thus
+no different satisfying trajectory exists. The verifier checks these conditions over the pooled corpus,
+including decoys and appearance twins.                                                                   □
+
+Theorem 2 (Reusing appearance templates). Reusing an object’s appearance template across families
+preserves symbolic uniqueness if link keys remain fresh and the conditions of Theorem 1 remain satisfied.
+
+
+
+
+                                                                                                              17
+
+
+# PDF 第 18 页
+
+                            Learning to Route in Visual Space via Multi-Step Embedding Retrieval
+
+
+
+Proof. Symbolic matching depends on link keys and scene structure, not on the appearance template
+used to render an object. Reusing a template therefore does not add an object to a key’s matching set.
+For an identity link, different instances must still be distinguishable in the rendered images.     □
+
+Assumptions for direct retrieval. A pairwise scorer assigns 𝑓 ( 𝑄, 𝑧) to each candidate image 𝑧 using only
+the query and that image. It has no retrieved intermediate evidence, corpus-level features, or metadata
+that reveals an image’s role. Consider 𝑛 candidate portraits that agree on all answer properties supplied
+by the query, such as color and matching rule. The required symmetry assumption is that, conditioned on
+the evidence available to this scorer, each of these portraits is equally likely to be the answer. This requires
+role-independent sampling of keys and appearances and symmetric handling of collisions. Omitting a
+key from the query alone is insufficient to establish this symmetry.
+
+Theorem 3 (Direct pairwise answer bound). Under the conditional symmetry above, if 𝑛 ≥ 𝑚 + 1 portraits
+share the answer’s query-specified properties and at least one scene hop precedes the answer, any pairwise
+scorer has top-1 answer accuracy at most 1/( 𝑚 + 1), averaged over the sampled worlds.
+
+Proof. Conditioned on the scorer’s available evidence, the answer index is uniform over the 𝑛 portraits.
+Any selected index has probability 1/𝑛 of being correct. Selecting an image outside this set cannot
+increase success. Averaging over the evidence gives the bound. A solver that retrieves an intermediate
+image and reads its next key has additional evidence, so this bound does not apply to it.             □
+
+Proposition 1 (Completing a chain with a tight retrieval budget). Consider a policy that follows the query’s
+local transitions and must retrieve a complete 𝐻 -hop chain using at most 𝐻 image retrievals. At each fork
+𝑡 , suppose there are 𝑑𝑡 incorrect branches and, conditioned on a correct prefix and the policy’s available
+evidence, the correct branch is uniform among the 1 + 𝑑𝑡 choices. If an incorrect branch cannot complete the
+query, the probability of completing the chain is at most 𝑡: 𝑑𝑡 >0 (1 + 𝑑𝑡 ) −1 .
+                                                         Î
+
+
+Proof. The budget leaves no retrievals for testing a wrong branch and returning to the correct one. The
+conditional probability of choosing correctly at fork 𝑡 is at most (1 + 𝑑𝑡 ) −1 . Applying the chain rule over
+successive forks gives the product. Unconditional independence between forks is not required.               □
+
+This proposition concerns complete-chain retrieval under the stated local information restriction. It does
+not bound finding the answer anywhere in a returned set, guessing the final portrait directly, or using
+a larger budget for recovery. Its budget counts image retrievals; the experimental decision budget also
+counts Backtrack and Stop. The benefit of additional search is measured empirically.
+
+
+D. Training and Evaluation Details
+D.1. Data, Models, and Evaluation
+All four training configurations in Table 4 use L4 data and Qwen3-VL-Embedding-2B (Li et al., 2026).
+They vary the prompt type (precise or vague) and training hop counts (three hops only or a mixture of
+one, two, and three). The fully labeled seed world contains 978 questions and 4,492 corpus images. SFT
+and Online IL use its gold trajectories. RLVR uses separate practice worlds and a final-answer verifier; it
+does not train on their intermediate gold actions. The detailed optimization settings below describe the
+precise three-hop reference run, which produces rloo10w10_200.
+
+
+                                                                                                             18
+
+
+# PDF 第 19 页
+
+                            Learning to Route in Visual Space via Multi-Step Embedding Retrieval
+
+
+
+For the three-hop results, the precise-prompt sample sizes at L1–L7 are (99, 98, 97, 300, 100, 94, 95);
+the vague-prompt sizes at L1–L5 are (99, 49, 48, 150, 50). L4 pools three held-out test worlds, while the
+other levels use development world 𝑤0 . Development scores are used for model selection and should
+not be read as independently held-out estimates. Embedding and caption baselines measure whether
+an acceptable answer is among their five returned images. For a standalone policy, correctness requires
+Stop with an acceptable image at the top of the active stack. Agent accuracy checks the returned answer,
+including the evaluator’s fallback if there is no valid final declaration. Finding an answer among retrieved
+images is a separate metric, defined for the human-authored evaluation in Appendix F.3.
+The active stack 𝜎𝑡 contains the query image and the retrieved images that have not been removed by
+backtracking. Its encoding is 𝑠𝑡 = 𝐸 𝑠 ( 𝑥, 𝜎𝑡 ). The rollout 𝜌 records every decision, including selections later
+undone. Candidate masks and stored parent scores are maintained by the search procedure. Thus a
+popped image leaves subsequent state-encoder inputs but its earlier decision and training record remain
+in the rollout. This distinction applies in both Online IL and RLVR.
+
+D.2. Supervised Fine-Tuning
+The state and action encoders use separate LoRA adapters over a                                                            stage 1          stage 2
+                                                                                                                   0.25
+frozen backbone, with rank 32 and scaling parameter 32. The adapters                                                      with warm-up
+
+
+
+
+                                                                                         validation success rate
+                                                                                                                   0.20   without warm-up
+modify the query, key, and value projections and the MLP projections.
+Embeddings use last-token pooling and are normalized to unit length,                                               0.15
+
+with dimension 2048. The reference SFT recipe uses learning rate                                                   0.10
+
+2 × 10−5 , batch size 8 per GPU, and a linear schedule over four epochs.                                           0.05
+                                                                          0.00
+The first stage trains only the state encoder on gold prefixes with            0  100    200    300 400
+                                                                                       SFT step
+full-corpus InfoNCE at temperature 0.05. The next stage introduces
+hop-level hard negatives, including designed dead ends and constraint Figure 9 | State-encoder warm-
+violations, and also updates the action encoder. Hard-negative images up stabilizes SFT.
+are re-encoded with gradients and their scores replace the correspond-
+ing entries in the cached corpus logits. These re-encoded images provide the action encoder’s gradient;
+the rest of the cached index is treated as constant during an update. Later stages freeze the action
+encoder and its corpus index.
+
+D.3. Online Imitation Learning
+Rollout collection. Online IL runs for 120 iterations with a 14-decision budget per rollout. The oracle
+selects the next gold image from a valid prefix, backtracks from an incorrect prefix, and stops at the
+completed chain. At iteration 𝑖, the expert-control and forced-excursion probabilities are
+                                                                         
+                                            𝑖                             𝑖
+                          𝛽𝑖 = max 0, 1 −       ,    𝑝𝑖 = 0.6 max 0, 1 −      .                     (8)
+                                           60                            80
+At a valid prefix with an available dead end, the rollout enters a dead end with probability 𝑝𝑖 . Otherwise,
+it follows the oracle with probability 𝛽𝑖 and the current policy with probability 1 − 𝛽𝑖 . Every visited state
+receives an oracle label, regardless of how its action was chosen. Each iteration trains only on the states
+collected in that iteration; states from earlier iterations are not retained for training. Each record stores
+the stack, candidate mask, parent maximum score, and oracle action. During the update, we re-encode
+the recorded stack and recompute the current retrieval scores and 𝑐𝑡 , retaining the recorded mask and
+parent score. A later backtrack does not remove earlier records.
+
+                                                                                                                                                      19
+
+
+# PDF 第 20 页
+
+                             Learning to Route in Visual Space via Multi-Step Embedding Retrieval
+
+
+
+Online IL losses and gradients. Selection uses the top-8 eligible candidates, with the expert’s next gold
+image appended if absent, and a softmax temperature of 0.05. The gate losses in Eq. 7 are
+                                  𝐵𝑡 ( 𝑦 ) = −𝑤+ 𝑦 log 𝑝𝑡bt − (1 − 𝑦 ) log(1 − 𝑝𝑡bt ) ,
+                                                       stop                          stop
+                                   𝑆𝑡 ( 𝑦 ) = − 𝑦 log 𝑝𝑡      − (1 − 𝑦 ) log(1 − 𝑝𝑡         ),                (9)
+where 𝑤+ = 4 compensates for the relative scarcity of backtrack targets. The gate probabilities use Eq. (3)
+with 𝜏𝑔 = 1. We set 𝐵𝑡 ( 𝑦 ) = 0 at the root and 𝑆𝑡 ( 𝑦 ) = 0 wherever stopping is disabled. For the procedural
+evaluations, three-hop-only checkpoints permit stopping once the stack depth reaches the question’s hop
+count; mixed-hop checkpoints permit it after any retrieval. This depth floor is an evaluation constraint
+and should be kept distinct from the learned stop decision. The per-state losses are averaged over the
+collected dataset:
+                                                                  |D |
+                                                             1 ∑︁𝑖
+                                             LOnline IL =              ℓ𝑡 .                                (10)
+                                                            |D𝑖 | 𝑡=1
+The action encoder and its corpus index remain frozen. Selection gradients reach the state encoder
+through the retrieval scores, while gate gradients reach both the corresponding MLP and the state encoder
+through 𝑠𝑡 . The state embedding is not detached on backtrack or stop examples. The four retrieval-context
+features are treated as constants: the current maximum score, the top-1/top-2 gap, the parent maximum,
+and their difference.
+
+D.4. Outcome-Based RL Details
+
+
+
+
+(a) Reward and test accuracy            (b) Length of 𝜌 and backtracks                 (c) Truncation rate
+Figure 10 | Training dynamics of RLVR. (a) Training reward and test accuracy. (b) Rollout length and number of
+backtracks. (c) The fraction of rollouts that exceed budget.
+
+Rewards and advantages. For each input ( 𝑥, 𝑞0 ), we sample 𝐺 rollouts 𝜌𝑔 from the behavior policy 𝜇 , a
+snapshot of the current policy at the start of the iteration. Let A be the input’s certified answer set: a
+singleton for a precise question, or the set of valid answers for a vague question. With 𝑇𝑔 denoting the
+final decision index, the terminal verifier returns
+                                 𝑟𝑔 = 1 𝑎𝑔,𝑇𝑔 = Stop ∧ top( 𝜎𝑔,𝑇𝑔 ) ∈ A .                            (11)
+                                                                      
+
+Each decision in 𝜌𝑔 receives the same leave-one-out advantage
+                                                      1 ∑︁
+                                         𝐴 𝑔 = 𝑟𝑔 −              𝑟𝑔 ′ ,                                      (12)
+                                                    𝐺 − 1 𝑔 ′ ≠𝑔
+
+
+                                                                                                               20
+
+
+# PDF 第 21 页
+
+                              Learning to Route in Visual Space via Multi-Step Embedding Retrieval
+
+
+
+where the sum is over the other rollouts for the same input. Groups with identical rewards have zero
+advantage and contribute no policy-gradient signal.
+Algorithm 3 RLVR training
+Require: Online IL policy 𝜋𝜃 ; terminal answer verifier; frozen action encoder
+ 1: freeze a reference copy 𝜋0 of the initial policy
+ 2: for each iteration do
+ 3:     snapshot the current policy as the behavior policy 𝜇
+ 4:     for each sampled query do
+ 5:         generate 𝐺 complete rollouts 𝜌𝑔 using 𝜇
+ 6:         for every prefix 𝜌𝑔,<𝑡 , record its active stack 𝜎𝑔,𝑡 , masks, context, and behavior probabilities
+ 7:         compute terminal rewards 𝑟𝑔 and leave-one-out advantages 𝐴𝑔
+ 8:     end for
+ 9:     for each inner update epoch do
+10:         re-encode retained stacks as 𝑠𝑔,𝑡 = 𝐸 𝑠 ( 𝑥, 𝜎𝑔,𝑡 ); recompute candidate scores and gate probabilities
+11:         update 𝐸 𝑠 and the gates with clipped branch terms and KL penalties
+12:     end for
+13: end for
+
+Table 10 | Basic RL policy-gradient form.
+
+                     Sampled action 𝑎𝑡 Basic term ℓ𝑡PG
+
+                     Select( 𝑎)                − 𝐴𝑔 log 𝜋sel
+                                                         𝜃
+                                                             ( 𝑎 | 𝑠𝑡 , C𝑡 )
+                     Backtrack                 − 𝐴𝑔 log 𝑝𝑡bt
+                                                           stop
+                     Stop                      − 𝐴𝑔 log 𝑝𝑡
+
+
+Branch-local credit assignment. For decision 𝑡 in rollout 𝜌𝑔 , let 𝑝𝑔,𝑡 denote the sampled-branch prob-
+ability factor in Table 10, and ¯𝑝𝑔,𝑡 its stored value under 𝜇 . The SELECT and gate probabilities follow
+                                                                            stop
+Eqs. (2) and (3). We omit the complementary gate factors in Eq. (4): (1 − 𝑝𝑡 ) (1 − 𝑝𝑡bt ) for SELECT and
+       stop
+(1 − 𝑝𝑡 ) for BACKTRACK. This generally yields a biased surrogate for the full policy gradient obtained
+from Eq. (5). This choice prevents a SELECT policy-loss term from directly changing the gates through
+their rejection probabilities.
+The branch terms share one objective and optimizer. SELECT gradients reach 𝐸 𝑠 ; BACKTRACK and
+STOP gradients reach 𝐸 𝑠 and the respective gate MLP. The policy loss for SELECT has no direct gate-MLP
+gradient. Shared-encoder updates and KL penalties can still change other branch probabilities; 𝐸 𝑎 remains
+fixed.
+
+DAPO-style clipping and negative-advantage weighting. For batch reuse, we use a PPO-style ratio
+surrogate (Schulman et al., 2017) with DAPO’s asymmetric clipping bounds (Yu et al., 2026):
+                                       𝑝
+                      𝜔 𝑔,𝑡 ( 𝑝) =         ,                                                                         (13)
+                                     ¯𝑝𝑔,𝑡
+                       J𝑔,𝑡 ( 𝑝) = −𝑤 ( 𝐴𝑔 ) min 𝜔𝑔,𝑡 ( 𝑝) 𝐴𝑔 , clip 𝜔𝑔,𝑡 ( 𝑝) , 1 − 𝜖lo , 1 + 𝜖hi 𝐴𝑔 ,              (14)
+                                                                                                 
+
+
+with                                                              (
+                                                                      1,        𝐴 ≥ 0,
+                                                     𝑤 ( 𝐴) =                                                        (15)
+                                                                      𝜆 neg ,   𝐴 < 0.
+
+
+                                                                                                                       21
+
+
+# PDF 第 22 页
+
+                           Learning to Route in Visual Space via Multi-Step Embedding Retrieval
+
+
+
+Setting 𝜖hi > 𝜖lo permits larger probability increases for positive-advantage decisions before clipping. The
+additional weight 0 < 𝜆 neg < 1 reduces the magnitude of negative-advantage terms without reversing
+their sign. At 𝑝 = ¯𝑝𝑔,𝑡 , with 𝑤 = 1 and fixed probability support, the surrogate’s gradient matches the
+− 𝐴𝑔 log 𝑝 form in Table 10.
+The implemented policy objective sums the clipped terms:
+                                                              𝑇𝑔
+                                                    1      ∑︁ ∑︁
+                                         LPG =                           J𝑔,𝑡 ( 𝑝𝑔,𝑡 ) .                (16)
+                                                   𝑁roll
+                                                           𝜌𝑔 ∈ B 𝑡 =0
+
+
+Here, B contains the nonzero-advantage rollouts, while 𝑁roll counts all sampled rollouts, including
+zero-advantage groups. States excluded by the training filters below contribute zero policy loss. During
+batch reuse, a SELECT term is evaluated only while the sampled image remains in the current top- 𝐾 set
+C𝑡 .
+
+RL regularization. The full objective adds behavior and reference KL penalties:
+
+                                     LRL = LPG + 𝛽beh Kbeh + 𝛽ref ( 𝑖)Kref .                            (17)
+
+The behavior policy 𝜇 is the policy that generated the current rollout batch. We record its selection
+probabilities before updating the model. The behavior penalty sums KL( 𝜋sel 𝜃
+                                                                               ∥ 𝜇 sel ) over retained SELECT
+states and divides by 𝑁roll . Both distributions use the candidate set stored during rollout. The stored
+probabilities remain fixed through all updates on this batch; they are refreshed only when the updated
+policy collects the next batch. Thus, behavior KL limits changes from the policy at the start of the current
+iteration, even when the batch is reused for several gradient updates. The reference policy 𝜋0 is a frozen
+copy of the initial Online IL policy. On a subsample of retained states, Kref adds the SELECT KL on the
+stored candidate set when selection was taken, and Bernoulli KLs for each permitted gate. All KLs use
+the current policy as their first argument. The reference sum is normalized by the number of reference
+states, floored at 16. Its weight decreases during training to stabilize early updates while allowing later
+improvement without gold-trajectory supervision.
+
+RL configuration. The precise three-hop reference run uses eight data-parallel GPUs. At each iteration,
+each rank samples 4 practice questions and 𝐺 = 8 stochastic rollouts per question, each limited to 16
+decisions. The selection temperature is 𝜏 = 0.05 and the gate temperature is 𝜏𝑔 = 0.5. Each group stays
+on one rank, so leave-one-out baselines require no communication. The state-encoder LoRA learning
+rate is 5 × 10−6 and the gate-MLP rate is 3 × 10−4 . The action encoder and corpus index remain frozen
+throughout. We reuse each batch for two inner epochs with DAPO-style asymmetric clipping (𝜖lo = 0.2,
+𝜖hi = 0.3) and 𝜆 neg = 0.5.
+Gradient-bearing states are restricted to | 𝜎𝑡 | ≤ 9, including the query image (equivalently, chain depth
+𝑑𝑡 ≤ 8), to bound activation memory. If more than 128 eligible states remain per rank, we sample
+128 uniformly and scale the policy loss by the original count divided by 128. The behavior-KL weight
+is 𝛽beh = 0.05. Reference KL is evaluated on at most 48 retained states per rank, with 𝛽ref ( 𝑖) = 0.3
+for iterations 1–75 and 0.1 thereafter. The reference run lasts 200 iterations (≈ 14 hours) and yields
+checkpoint rloo10w10_200.
+
+Length-penalty variant. This variant keeps the terminal verifier unchanged but substitutes ˜𝑟𝑔 = 𝑟𝑔 −
+𝜆𝑛decisions ( 𝜌𝑔 ) for 𝑟𝑔 in Eq. (12). The decision count includes SELECT, BACKTRACK, and STOP; strict
+
+                                                                                                          22
+
+
+# PDF 第 23 页
+
+                          Learning to Route in Visual Space via Multi-Step Embedding Retrieval
+
+
+
+reward remains the evaluation and checkpoint-selection criterion. The reference run uses 𝜆 = 0. The
+recorded 𝜆 = 0.02 run uses one-state gradient microbatches and raises the gradient-bearing stack
+limit to 12 images to accommodate the additional failed-rollout states with nonzero advantages. This
+implementation difference should be considered alongside the reward change. Appendix E.4 examines
+the effect of charging for each decision.
+
+Roles of the optimization components. The leave-one-out baseline compares outcomes for the same
+query without normalizing by a small within-group reward standard deviation. Asymmetric clipping
+limits changes during batch reuse, while the negative-advantage weight reduces the contribution of failed
+rollouts. Behavior KL constrains updates relative to the policy that collected the batch. Reference KL
+limits drift from the initial Online IL policy.
+
+
+E. Additional Results and Ablations
+E.1. One- and Two-Hop Queries
+Tables 11 and 12 report the complete results on verified suffixes of the three-hop queries. The corpus and
+checkpoints are unchanged. The three-hop-only policies retain the question-specific minimum stop depth;
+mixed-hop policies can stop after any retrieval. As in the main table, embedding baselines receive credit
+if the answer is among five results, whereas the standalone policy must stop on one correct answer. This
+distinction is especially relevant on one-hop queries, where a top-5 list contains five possible answers.
+
+
+
+
+                                                                                                       23
+
+
+# PDF 第 24 页
+
+                                     Learning to Route in Visual Space via Multi-Step Embedding Retrieval
+
+
+
+Table 11 | One-hop success rate (%). Same corpora, checkpoints, and scoring conventions as Table 4. L4 uses
+test worlds 𝑤1 –𝑤3 ; other levels use development world 𝑤0 . Caption→Qwen3 retains the query image as pixels. In
+block (b), the agent uses the learned per-step retriever; the other trained-agent blocks use the chain tool. Vague
+prompts are evaluated on L1–L5. Bold marks the best result within each training block on each side of the dashed
+rule.
+
+                                                           Retrieval methods                                               Agentic search
+                            Embedding retrieval                    Caption → embedding               VHop-Router   GE2 Qwen3 + VHop-Router
+                          GE2                  Qwen3               GE2               Qwen3
+Level            𝑛 1-shot Greedy Hist. 1-shot Greedy Hist. 1-shot Greedy Hist. 1-shot Greedy Hist.
+
+(a) Precise prompt, 3-hop training
+L1 (re-ID)      99 90.9    77.8    78.8 98.0    92.9   96.0 27.3   16.2 18.2 92.9     73.7   73.7       69.7       80.8   74.7       96.0
+L2 (spatial)    98 92.9    77.6    81.6 93.9    89.8   90.8 27.6   10.2 14.3 86.7     64.3   70.4       67.3       81.6   78.6       95.9
+L3 (color)      97 93.8    79.4    83.5 96.9    89.7   93.8 14.4    4.1 7.2 84.5      66.0   70.1       74.2       85.6   82.5       95.9
+L4 (dead ends) 300 90.7    70.0    73.7 97.3    88.0   93.7 14.7    8.0 9.7 86.7      64.0   65.3       67.3       77.7   75.7       96.7
+L5 (twins)     100 89.0    67.0    76.0 98.0    88.0   95.0 14.0    6.0 8.0 86.0      66.0   73.0       59.0       78.0   66.0       94.0
+L6 (logo)       94 57.4    42.6    47.9 55.3    47.9   50.0 6.4     5.3 4.3 56.4      40.4   43.6       28.7       58.5   62.8       80.9
+L7 (text)       95 49.5    37.9    36.8 41.1    31.6   33.7 5.3     1.1 2.1 49.5      27.4   29.5       12.6       73.7   75.8       80.0
+(b) Precise prompt, mixed-hop training
+L1 (re-ID)      99 90.9    77.8    78.8 98.0    92.9   96.0 27.3   16.2 18.2 92.9     73.7   73.7       98.0       80.8   74.7       69.7
+L2 (spatial)    98 92.9    77.6    81.6 93.9    89.8   90.8 27.6   10.2 14.3 86.7     64.3   70.4       96.9       81.6   78.6       68.4
+L3 (color)      97 93.8    79.4    83.5 96.9    89.7   93.8 14.4    4.1 7.2 84.5      66.0   70.1       97.9       85.6   82.5       78.4
+L4 (dead ends) 300 90.7    70.0    73.7 97.3    88.0   93.7 14.7    8.0 9.7 86.7      64.0   65.3       99.7       77.7   75.7       76.7
+L5 (twins)     100 89.0    67.0    76.0 98.0    88.0   95.0 14.0    6.0 8.0 86.0      66.0   73.0       96.0       78.0   66.0       74.0
+L6 (logo)       94 57.4    42.6    47.9 55.3    47.9   50.0 6.4     5.3 4.3 56.4      40.4   43.6       50.0       58.5   62.8       59.6
+L7 (text)       95 49.5    37.9    36.8 41.1    31.6   33.7 5.3     1.1 2.1 49.5      27.4   29.5       27.4       73.7   75.8       74.7
+(c) Vague prompt, 3-hop training
+L1 (re-ID)      99 46.5    21.2    27.3 73.7    45.5   55.6 24.2   9.1   10.1 24.2    13.1 15.2         47.5       15.2   14.1       79.8
+L2 (spatial)    98 56.1    30.6    40.8 76.5    59.2   64.3 17.3   9.2   10.2 25.5    13.3 13.3         45.9       32.7   20.4       90.8
+L3 (color)      96 55.2    28.1    35.4 65.6    47.9   55.2 11.5   7.3    7.3 22.9    10.4 12.5         33.3       19.8   15.6       79.2
+L4 (dead ends) 300 47.0    19.3    26.3 66.3    41.3   47.7 13.3   6.7    7.7 18.0     7.7 9.3          26.3       21.0   21.3       77.0
+L5 (twins)     100 34.0    14.0    19.0 58.0    31.0   40.0 10.0   6.0    6.0 13.0     7.0 5.0          31.0       27.0   20.0       82.0
+(d) Vague prompt, mixed-hop training
+L1 (re-ID)      99 46.5    21.2    27.3 73.7    45.5   55.6 24.2   9.1   10.1 24.2    13.1 15.2         87.9       15.2   14.1      97.0
+L2 (spatial)    98 56.1    30.6    40.8 76.5    59.2   64.3 17.3   9.2   10.2 25.5    13.3 13.3         93.9       32.7   20.4      100.0
+L3 (color)      96 55.2    28.1    35.4 65.6    47.9   55.2 11.5   7.3    7.3 22.9    10.4 12.5         92.7       19.8   15.6      96.9
+L4 (dead ends) 300 47.0    19.3    26.3 66.3    41.3   47.7 13.3   6.7    7.7 18.0     7.7 9.3          89.7       21.0   21.3      97.0
+L5 (twins)     100 34.0    14.0    19.0 58.0    31.0   40.0 10.0   6.0    6.0 13.0     7.0 5.0          84.0       27.0   20.0      95.0
+
+
+
+
+                                                                                                                                            24
+
+
+# PDF 第 25 页
+
+                                     Learning to Route in Visual Space via Multi-Step Embedding Retrieval
+
+
+
+Table 12 | Two-hop success rate (%). Same corpora, checkpoints, and scoring conventions as Table 4. L4 uses
+test worlds 𝑤1 –𝑤3 ; other levels use development world 𝑤0 . Caption→Qwen3 retains the query image as pixels. In
+block (b), the agent uses the learned per-step retriever; the other trained-agent blocks use the chain tool. Vague
+prompts are evaluated on L1–L5. Bold marks the best result within each training block on each side of the dashed
+rule.
+
+                                                             Retrieval methods                                             Agentic search
+                            Embedding retrieval                      Caption → embedding             VHop-Router   GE2 Qwen3 + VHop-Router
+                           GE2                 Qwen3                GE2                Qwen3
+Level            𝑛 1-shot Greedy Hist. 1-shot Greedy Hist. 1-shot Greedy Hist. 1-shot Greedy Hist.
+
+(a) Precise prompt, 3-hop training
+L1 (re-ID)      99   2.0   13.1 12.1 1.0        21.2 12.1 0.0        2.0   3.0   0.0    6.1    5.1      81.8       90.9   83.8       96.0
+L2 (spatial)    98   2.0   14.3 9.2 4.1         20.4 12.2 0.0        1.0   3.1   4.1    5.1    9.2      44.9       91.8   88.8       72.4
+L3 (color)      97   4.1   13.4 10.3 2.1        14.4 5.2 0.0         0.0   1.0   1.0    3.1    4.1      46.4       84.5   85.6       79.4
+L4 (dead ends) 300   2.7    8.3 8.0 1.0         12.3 6.0 0.0         1.0   0.3   1.0    4.3    4.3      45.0       65.3   66.7       75.0
+L5 (twins)     100   2.0    8.0 6.0 2.0          6.0 4.0 0.0         0.0   0.0   0.0    3.0    4.0      38.0       50.0   64.0       70.0
+L6 (logo)       94   3.2    3.2 2.1 4.3          7.4 4.3 1.1         0.0   0.0   2.1    2.1    1.1      9.6        23.4   25.5       28.7
+L7 (text)       95   5.3   6.3 4.2 1.1           2.1 0.0 1.1         0.0   0.0   1.1    1.1    2.1       2.1       36.8   43.2       29.5
+(b) Precise prompt, mixed-hop training
+L1 (re-ID)      99   2.0   13.1 12.1 1.0        21.2 12.1 0.0        2.0   3.0   0.0    6.1    5.1      89.9       90.9   83.8       89.9
+L2 (spatial)    98   2.0   14.3 9.2 4.1         20.4 12.2 0.0        1.0   3.1   4.1    5.1    9.2      92.9       91.8   88.8       90.8
+L3 (color)      97   4.1   13.4 10.3 2.1        14.4 5.2 0.0         0.0   1.0   1.0    3.1    4.1      94.8       84.5   85.6       92.8
+L4 (dead ends) 300   2.7    8.3 8.0 1.0         12.3 6.0 0.0         1.0   0.3   1.0    4.3    4.3      90.0       65.3   66.7       75.3
+L5 (twins)     100   2.0    8.0 6.0 2.0          6.0 4.0 0.0         0.0   0.0   0.0    3.0    4.0      87.0       50.0   64.0       77.0
+L6 (logo)       94   3.2    3.2 2.1 4.3          7.4 4.3 1.1         0.0   0.0   2.1    2.1    1.1      23.4       23.4   25.5       26.6
+L7 (text)       95   5.3   6.3 4.2 1.1           2.1 0.0 1.1         0.0   0.0   1.1    1.1    2.1      6.3        36.8   43.2       46.3
+(c) Vague prompt, 3-hop training
+L1 (re-ID)      99   1.0   8.1     6.1   2.0    11.1   3.0    0.0    2.0   1.0   0.0    3.0    1.0      37.4       23.2 28.3         79.8
+L2 (spatial)    49   0.0   4.1     4.1   0.0    14.3   0.0    2.0    8.2   4.1   0.0    4.1    2.0      40.8       24.5 30.6         81.6
+L3 (color)      48   0.0   6.2     8.3   0.0    14.6   6.2    0.0    0.0   0.0   0.0    0.0    0.0      25.0        6.2 6.2          72.9
+L4 (dead ends) 150   0.0   2.7     1.3   0.7    7.3    4.0    0.0    0.0   0.0   0.0    1.3    0.0      20.0        7.3 6.7          59.3
+L5 (twins)      50   0.0   4.0     2.0   0.0    10.0   2.0    0.0    0.0   0.0   0.0    0.0    0.0      22.0        2.0 10.0         58.0
+(d) Vague prompt, mixed-hop training
+L1 (re-ID)      99   1.0   8.1     6.1   2.0    11.1   3.0    0.0    2.0   1.0   0.0    3.0    1.0      55.6       23.2 28.3         80.8
+L2 (spatial)    49   0.0   4.1     4.1   0.0    14.3   0.0    2.0    8.2   4.1   0.0    4.1    2.0      59.2       24.5 30.6         93.9
+L3 (color)      48   0.0   6.2     8.3   0.0    14.6   6.2    0.0    0.0   0.0   0.0    0.0    0.0      54.2        6.2 6.2          83.3
+L4 (dead ends) 150   0.0   2.7     1.3   0.7    7.3    4.0    0.0    0.0   0.0   0.0    1.3    0.0      53.3        7.3 6.7          84.7
+L5 (twins)      50   0.0   4.0     2.0   0.0    10.0   2.0    0.0    0.0   0.0   0.0    0.0    0.0      48.0        2.0 10.0         78.0
+
+
+
+
+E.2. Agent Model and Retrieval Tool
+Settings for Figure 1. Success rates use the same 300 precise three-hop L4 test queries. Panel (a)
+compares Qwen3 and VHop-Router, each standalone and as the Flash agent’s retrieval tool. VHop-
+Router uses precise mixed-hop training and checkpoint mixh_rl_best. Colors identify retrieval tools;
+circles denote standalone retrieval, and diamonds denote Flash agents. The green dashed line connects
+the Pareto frontier among the four plotted configurations.
+The horizontal axis uses a linear scale. It adds generated tokens, including thinking tokens, to retrieval
+hops, counting each hop as one token. For agents, we sum tokens over all model calls and use the length
+of the recorded retrieval trajectory as the hop count. These means come from a separate pilot on 10
+matched queries in 𝑤1 . Standalone Qwen3 uses five retrieval steps. The standalone Router count is
+
+
+                                                                                                                                            25
+
+
+# PDF 第 26 页
+
+                             Learning to Route in Visual Space via Multi-Step Embedding Retrieval
+
+
+
+estimated as 4 + 2𝑏, where 𝑏 is the mean number of backtracks, giving 10.11 for the mixed-hop policy.
+The corresponding means for Flash with Qwen3 and VHop-Router are 1,885.8 and 727.9. This is a
+token-count convention, not a measure of latency or total computation.
+Untrained retrievers count an answer found anywhere in the returned images; VHop-Router allows 16
+policy actions and requires a correct answer at Stop. Agents are scored on their final answers. Agents
+with GE2 or Qwen3 allow 16 generation rounds; agents with VHop-Router allow 8. The generation
+limit is 8,000 tokens per model call. Panel (b) uses the same mixed-hop Router and Flash + Qwen3
+baseline: upgrading Flash to Pro adds 3.7 percentage points, while replacing Qwen3 with VHop-Router
+adds 52.7 (Tables 4 and 13).
+Figure 11 extends Figure 1b to all seven levels and both tool training settings. Table 13 lists all model–tool
+combinations. On L4, Flash + Qwen3 achieves 32.7% success. Upgrading Flash to Pro raises this to
+36.3%; replacing Qwen3 with the precise three-hop or mixed-hop VHop-Router raises it to 59.7% or
+85.4%, respectively. The gains are 3.7, 27.0, and 52.7 percentage points, computed before rounding.
+With the mixed-hop tool, Flash and Pro reach 85.4% and 84.7%.
+
+Table 13 | Agent model and retrieval tool. Three-hop answer accuracy (%) with Gemini 3.5 Flash or Gemini 3.1 Pro,
+up to 16 tool calls, and the same answer-scoring convention. Both Router tools use precise training prompts. L4
+uses the 300-query test set; other levels use development world 𝑤0 . The mean averages the seven levels. Bold
+marks the highest value in each column.
+
+            Retrieval tool                    Agent      L1      L2      L3      L4     L5      L6   L7 mean
+                                              Flash    60.6 58.2 56.7 19.3 15.0 6.4 12.6                   32.7
+            GE2 (untrained)
+                                              Pro      93.9 89.8 90.7 37.0 40.0 11.7 11.6                  53.5
+                                              Flash    73.7 69.4 77.3 32.7 28.0                9.6 14.7    43.6
+            Qwen3 (untrained)
+                                              Pro      78.8 77.6 90.7 36.3 34.0                9.6 18.9    49.4
+                                              Flash    85.9 62.2 58.8 59.7 57.0 12.8                 6.3   49.0
+            VHop-Router, 3-hop
+                                              Pro      82.8 64.3 72.2 64.7 61.0 16.0                 6.3   52.5
+                                              Flash    80.8 80.6 89.7 85.4 84.0 10.6                 5.3   62.3
+            VHop-Router, mixed-hop
+                                              Pro      78.8 81.6 88.7 84.7 83.0 11.7                 4.2   61.8
+
+
+
+E.3. Number of Images Returned per Call
+Table 14 reports accuracy and context usage for the retrieval-width experiment. Larger candidate sets
+improve the untrained tools, with GE2 reaching 81.3% on L4 at 𝑘 = 50. The precise mixed-hop VHop-
+Router reaches 85.4% while returning fewer images. The number of image occurrences sent to the
+model includes repeated conversation history; it is distinct from the number of retrieved images and from
+measured latency or monetary cost.
+
+
+
+
+                                                                                                                  26
+
+
+# PDF 第 27 页
+
+                                      Learning to Route in Visual Space via Multi-Step Embedding Retrieval
+
+
+
+
+                           Agent: Flash → Pro         Tool: Qwen3 → Router                  Tool: Qwen3 → Router
+                           (Qwen3 fixed)              (3-hop training)                      (mixed-hop training)
+                      60                                                     +52.7            +56.0
+ Success gain (pp)
+
+
+
+
+                      40
+                                                                      +27.0            +29.0
+
+                      20
+
+                       0
+                                                                      +3.7             +6.0
+                     −20
+                             L1          L2               L3                 L4             L5                L6          L7
+
+
+Figure 11 | Agent and tool upgrades across all seven levels. Full version of Figure 1b, showing gains over Flash +
+Qwen3 on precise three-hop queries, including both Router training configurations. Router labels indicate training
+hops. L4 uses the 300-query test set; other levels use development world 𝑤0 . Gains are computed before rounding.
+
+
+Table 14 | Full retrieval-width comparison. Three-hop answer accuracy (%) with Flash and up to 16 tool calls.
+L4 uses test worlds 𝑤1 –𝑤3 ; other levels use development world 𝑤0 . A chain call returns the policy’s active image
+chain. L4 context statistics are per-query means: calls counts tool calls, images counts returned images including
+repeats, and sent also counts repeated images in the conversation history. At 𝑘 = 50, three GE2 and four Qwen3
+conversations reached the request-size limit and used the last top-1 candidate as the fallback answer. Dashes
+indicate settings not evaluated.
+
+            Retrieval tool                                 𝑘     L1     L2     L3     L4      L5     L6      L7 calls images   sent
+                                                          1 60.6 58.2 56.7 19.3 15.0 6.4 12.6 14.5                        15 120
+                                                          3 82.8 81.6 78.4 46.7 40.0 10.6 24.2 11.8                       35 249
+            GE2 (untrained)                               5 86.9 86.7 84.5 61.0 60.0 19.1 36.8 9.6                        48 300
+                                                         10 92.9 93.9 88.7 78.0 72.0 31.9 42.1 6.9                        69 344
+                                                         50    –    –    – 81.3    –    –    – 5.4                       270 1084
+                                                          1 73.7 69.4 77.3 32.7 28.0 9.6 14.7 13.0                        13 104
+                                                          3 66.7 64.3 71.1 36.7 26.0 7.4 22.1 11.9                        36 255
+            Qwen3 (untrained)                             5 75.8 78.6 82.5 58.0 54.0 12.8 32.6 9.3                        47 295
+                                                         10 88.9 85.7 94.8 69.3 65.0 25.5 43.2 7.3                        73 392
+                                                         50    –    –    – 78.7    –    –    – 5.5                       275 1163
+            Flash + VHop-Router (3-hop)     chain 85.9 62.2 58.8 59.7 57.0 12.8                              6.3   2.6   14     42
+            Flash + VHop-Router (mixed-hop) chain 80.8 80.6 89.7 85.4 84.0 10.6                              5.3   2.1   12     33
+
+
+
+
+                                                                                                                                      27
+
+
+# PDF 第 28 页
+
+                                                                  Learning to Route in Visual Space via Multi-Step Embedding Retrieval
+
+
+
+E.4. Decision Penalty
+Figure 12 adds training reward and stopping behavior to the rollout length and test accuracy shown in
+the main text. Table 15 gives the checkpoint scores and prompt-transfer results. At iteration 200, the
+𝜆 = 0 and 𝜆 = 0.02 runs reach 48.0% and 47.7% on L4. On the vague prompts, the mean accuracy rises
+from 26.0% to 32.3%, although L4 decreases from 20.0% to 18.0%. The mean stop rate increases and
+the mean number of backtracks decreases. Each setting has one run, so these results do not establish
+statistical equivalence or seed-level reliability. Appendix D.4 records the optimization settings, including
+the gradient-memory adjustments.
+
+                                          (a) trajectory length                                                                             (b) train reward (strict)
+                                                                                                                                     0.55
+                                      9                                                                                              0.50
+              decisions per episode
+
+
+
+
+                                                                                                                                     0.45
+                                      8
+                                                                                                                                     0.40
+
+                                                                                                      reward
+                                      7                                                                                              0.35
+                                                                                      λ=0                                            0.30
+                                                                                      λ = 0.02
+                                      6                                               λ = 0.05
+                                                                                                                                     0.25
+                                           0          50           100         150          200                                              0          50         100         150   200
+                                                             RL iteration                                                                                       RL iteration
+
+                                          (c) TEST answer accuracy                                                                          (d) stopped before the budget
+                  0.48                                                                                                               1.00
+                                                                                                      fraction of sampled rollouts
+
+
+
+
+                  0.46                                                                                                               0.95
+answer accuracy
+
+
+
+
+                  0.44                                                                                                               0.90
+                  0.42                                                                                                               0.85
+                  0.40                                                                                                               0.80
+                  0.38
+                                           0          50           100          150         200                                              0          50         100         150   200
+                                                             RL iteration                                                                                       RL iteration
+Figure 12 | Full training dynamics with a decision penalty. Runs use 𝜆 ∈ {0, 0.02, 0.05} with the same 16-decision
+budget. (a) Mean decisions per rollout. (b) Unpenalized terminal reward 𝑟 , defined identically across runs. (c)
+Success rate on the preregistered 300-question L4 test set. (d) Fraction of sampled rollouts that issue Stop before
+exhausting the budget. Thin curves show per-iteration values and thick curves show moving averages in (a), (b),
+and (d).
+
+
+
+
+                                                                                                                                                                                       28
+
+
+# PDF 第 29 页
+
+                             Learning to Route in Visual Space via Multi-Step Embedding Retrieval
+
+
+
+Table 15 | Decision-penalty results. Comparison of 𝜆 = 0 and 𝜆 = 0.02 with gated decoding. In-domain rows
+use the L4 test set. Vague rows measure stopping on a verified acceptable answer, using development world 𝑤0
+except for L4, which uses the test worlds. Rephrased rows use two natural-language versions of the L4 development
+questions; they are separate from the human-authored dataset. Stop rate and backtracks are means over the five
+vague-prompt levels. Accuracy is in percent; stop rate is a fraction. Bold marks the better value. Each setting uses
+one seed.
+
+                                                                 𝜆 = 0 𝜆 = 0.02         Δ
+                                             L4 test, iter 50    41.0     45.7      +4.7
+                                   in-dom.   L4 test, iter 100   46.0     44.7      −1.3
+                                             L4 test, iter 200   48.0     47.7      −0.3
+                                             L1                  32.3     37.4 +5.1
+                                             L2                  34.7     49.0 +14.3
+                                             L3                  27.1     31.2 +4.1
+                                   vague
+
+
+
+
+                                             L4                  20.0     18.0 −2.0
+                                             L5                  16.0     26.0 +10.0
+                                             mean                26.0     32.3 +6.3
+                                             rephrased v1        19.0     19.0      ±0.0
+                                   repr.
+
+
+
+
+                                             rephrased v2        26.0     31.0      +5.0
+                                             stop rate           0.43     0.51 +0.08
+                                   beh.
+
+
+
+
+                                             backtracks          2.69     2.22 −0.47
+
+
+
+F. Generalization and Limitations
+F.1. Three-Object Scenes
+The three-object evaluation adds a distractor to each two-object hop scene while preserving the question
+and target. Query views and answer portraits are unchanged. The added objects come from a separate
+pool. The standalone VHop-Router rows in Figure 5 use the policy alone; Flash appears only in the
+rows explicitly labeled as agents. No agent with the trained chain tool is included in that comparison.
+The precise three-hop and mixed-hop policies decrease from 48.0% to 30.4% and from 76.3% to 52.2%,
+respectively. The perturbed results average the three test worlds, with 99, 100, and 100 valid queries.
+The drop shows sensitivity to competing visual content, but this experiment alone does not separate
+failures of object recognition from failures of search control.
+
+F.2. Four-Hop Extrapolation
+The four-hop evaluation extends L4 beyond the maximum training depth. It uses 97 questions over a
+600-image development corpus. All policies receive precise prompts. Table 16 reports the better of two
+decoding settings for each checkpoint: a question-specific minimum stop depth and stopping permitted
+after the first retrieval. Thus the comparison gives each policy the benefit of either stopping constraint.
+
+
+
+
+                                                                                                                 29
+
+
+# PDF 第 30 页
+
+                           Learning to Route in Visual Space via Multi-Step Embedding Retrieval
+
+
+
+Table 16 | Four-hop answer accuracy (%). Standalone policies on L4 four-hop development queries, with a
+16-decision budget. Values use the better of the two stopping constraints described above.
+
+                                       Training configuration          Accuracy
+                                       Precise, 3-hop                         1.0
+                                       Precise, mixed-hop                     1.0
+                                       Vague, 3-hop                           8.2
+                                       Vague, mixed-hop                       1.0
+
+All four policies remain at or below 8.2%. For the precise three-hop policy, the depth floor gives 0.0% and
+removing it gives 1.0%; the precise mixed-hop policy obtains 1.0% either way. The depth floor therefore
+does not resolve the failure. This test also increases the corpus from roughly 450 to 600 images and adds
+another layer of distractors. It measures transfer to longer, harder searches, rather than isolating hop
+count alone. Training on four-hop worlds is a possible next experiment; recovery from such training has
+not been established here.
+
+F.3. Realistic Queries and Settings
+Table 17 expands the results on realistic queries in Table 8. All methods use the same 50 questions and
+386-image corpus, without further training. Annotators write the queries and specify everyday scenes;
+the images are re-rendered while preserving the intended content. These are human-authored tasks with
+rendered images, so the experiment measures transfer beyond procedural prompts and scene templates,
+rather than performance on unmodified personal photographs.
+
+Table 17 | Full results on realistic queries. Answer accuracy and set success (%) for standalone VHop-Router
+and Flash with each retrieval tool. The metric definitions are given below.
+
+              Method                       Training configuration        Answer accuracy          Set success
+                                           Precise, 3-hop                               12.0            20.0
+                                           Precise, mixed-hop                            4.0            20.0
+              VHop-Router
+                                           Vague, 3-hop                                  4.0             4.0
+                                           Vague, mixed-hop                             14.0            14.0
+                                           Precise, 3-hop                               20.0            36.0
+                                           Precise, mixed-hop                           20.0            34.0
+              Flash + VHop-Router
+                                           Vague, 3-hop                                  8.0            18.0
+                                           Vague, mixed-hop                             16.0            30.0
+              Flash + GE2                  Untrained                                    12.0            22.0
+              Flash + Qwen3                Untrained                                     8.0            26.0
+
+
+Metrics. For standalone VHop-Router, answer accuracy (answer_acc) requires Stop with an
+acceptable image at the top of the stack. Set success (e2e) checks whether an acceptable image is
+anywhere in the final active stack; popped images do not count. For Flash, answer accuracy (ans_acc)
+checks the final returned answer. If there is no valid FINAL declaration, the evaluator uses the last answer
+candidate returned by VHop-Router, or the last retrieved image for GE2 and Qwen3. Set success
+
+
+
+                                                                                                                30
+
+
+# PDF 第 31 页
+
+                          Learning to Route in Visual Space via Multi-Step Embedding Retrieval
+
+
+
+(final_gt) checks the cumulative returned image set across tool calls. These set metrics therefore
+retain different histories for standalone policies and agents.
+
+Evaluation records and budgets. The precise three-hop and mixed-hop rows use rloo10w10_200
+and mixh_rl_best. The archived human-authored runs label vgo_rl_best as vague three-hop and
+vgmix_rl_best as vague mixed-hop. These are the checkpoints underlying the vague rows here; they
+differ from the vg_rl_best/vgo_rl_best pair used for the vague blocks in the procedural main table.
+The recorded Flash–VHop-Router runs allow up to eight chain calls, each with at most 16 policy
+decisions. GE2 and Qwen3 runs allow up to 16 single-step tool calls. Each chain call may return multiple
+images, so a chain call and a single-step call have different costs.
+The main table reports the agent’s set success: 36.0% and 34.0% for the two precise VHop-Router
+tools, compared with 22.0% and 26.0% for GE2 and Qwen3. Their answer accuracies are 20.0%, 20.0%,
+12.0%, and 8.0%. The gap between finding an answer and returning it shows that answer selection
+remains a separate source of error. With only 50 queries, these results support a limited transfer claim,
+not reliable performance across arbitrary photo collections.
+
+F.4. Extensions to Logo and Text Matching
+The matching rule can extend beyond physical object identity. L6 adds logo matching, and L7 adds
+printed-text matching. The rule is chosen independently for each hop and specified in the instruction; the
+actual logo or text must be read from the image. These extensions retain the constraints and distractors
+from L1–L5. Rendering checks also cover logos and printed text, and training and evaluation use disjoint
+logo and printed-string pools.
+The L6 evaluation world contains 94 queries, 501 corpus images, and 50 query images; L7 contains 95
+queries, 481 corpus images, and 50 query images. Table 18 reports the three-hop results with precise
+prompts. Tables 11 and 12 include the one- and two-hop results. The trained policies use the same L4
+checkpoints as the main evaluation, without further training on either extension.
+
+
+
+
+                                                                                                        31
+
+
+# PDF 第 32 页
+
+                            Learning to Route in Visual Space via Multi-Step Embedding Retrieval
+
+
+
+Table 18 | Three-hop success on logo and text matching (%). These rows extend Table 4, with the same
+methods and scoring rules. Both levels use precise prompts and development world 𝑤0 . The strategy or training
+configuration is listed in the second column.
+
+                   Method                          Strategy / training         L6 (logo)       L7 (text)
+                   GE2                             Single-shot                        2.1           3.2
+                   GE2                             Greedy                             4.3           2.1
+                   GE2                             History                            2.1           2.1
+                   Qwen3                           Single-shot                        3.2           4.2
+                   Qwen3                           Greedy                             4.3           3.2
+                   Qwen3                           History                            4.3           3.2
+                   Caption → GE2                   Single-shot                        2.1           0.0
+                   Caption → GE2                   Greedy                             1.1           0.0
+                   Caption → GE2                   History                            0.0           0.0
+                   Caption → Qwen3                 Single-shot                        3.2           4.2
+                   Caption → Qwen3                 Greedy                             3.2           2.1
+                   Caption → Qwen3                 History                            2.1           2.1
+                   VHop-Router                     Precise, 3-hop                     7.4           1.1
+                   VHop-Router                     Precise, mixed-hop                 5.3           2.1
+                   Flash + GE2                     Untrained                          6.4          12.6
+                   Flash + Qwen3                   Untrained                          9.6          14.7
+                   Flash + VHop-Router             Precise, 3-hop                    12.8           6.3
+                   Flash + VHop-Router             Precise, mixed-hop                10.6           5.3
+
+Training uses L4 identity links, so these results test transfer to matching rules absent from post-training.
+With precise mixed-hop training, standalone VHop-Router achieves 5.3% on L6 and 2.1% on L7; Flash
+with the same tool achieves 10.6% and 5.3%, respectively. The results do not establish whether the main
+cause is reading the marks, applying the new matching rule, or controlling the resulting search. Wider
+retrieval improves some L6/L7 agent results in Table 14, but it does not resolve these questions. Training
+with logo and text links, together with separate perception checks, would be needed to distinguish these
+possibilities.
+
+
+
+
+                                                                                                            32
+
+
+# PDF 第 33 页
+
+                                Learning to Route in Visual Space via Multi-Step Embedding Retrieval
+
+
+
+G. Trajectory Case Studies
+These examples show the retrieval decisions behind the results. In the figures, Push denotes Select and Pop
+denotes Backtrack; image identifiers refer to entries in the same world.
+
+G.1. Recovering from a Wrong Branch
+We compare checkpoints from precise three-hop training on L4 development query 2_leftof. The solver must
+find object Q to the right of a yellow object A, then A to the left of a green object B, and finally B alone. The
+gold chain is 00076→00079→00352. Figure 13 contrasts Online IL and RLVR after the same initial mistake; the
+following figures show the other methods on this query.
+
+  A RL recovers from a wrong branch                                                                                 2_leftof / L4 w0
+
+   Find Q right of yellow A; then A left of green B; return B alone.
+   Q: query object. Match the same physical object across images.
+
+         Query Q                     Same first choice                 Online IL continues                    Wrong answer
+            Q
+                                                      Q
+                            PUSH                              PUSH                                  PUSH
+
+
+
+
+            q2                               00373                              00275                              00058
+                                                                      No BACKTRACK (0.497)                    Wrong STOP (0.890)
+                           RL: BACKTRACK (0.636)
+
+                                    Hop 1: Q right of A                  Hop 2: A left of B                   Hop 3: B alone
+       RL (ours)                                  Q                                     B                      B
+       Retry and finish.              A                       PUSH                                  PUSH
+                                                                          A
+
+
+
+                                             00076                              00079                              00352
+                                                                                                            Correct STOP (0.999)
+
+  Other methods on the same question
+  Untrained (greedy)                       00141           00041          00203             00302          00027            Wrong
+  SFT                                      00076           00281          00058             00300          00278            Wrong
+  SFT + hard negatives                     00076           00382          00183             00197          00376            Wrong
+  Flash + GE2                             16 tool calls; gold answer not retrieved                                          Wrong
+  Flash + Qwen3-VL                        16 tool calls; gold answer not retrieved                                          Wrong
+
+Figure 13 | Recovery after the same incorrect first choice. Online IL and RLVR both first select 00373. Online IL continues
+along that branch and stops on a wrong answer. RLVR backtracks with 𝑝bt = 0.636, retrieves the three gold images, and stops
+with 𝑝stop = 0.999. Solid arrows show selections and the dashed return shows backtracking. The lower rows summarize the
+other methods; the untrained and SFT trajectories use five fixed retrieval steps.
+
+
+
+
+                                                                                                                                       33
+
+
+# PDF 第 34 页
+
+                                Learning to Route in Visual Space via Multi-Step Embedding Retrieval
+
+
+
+
+  Case A | Untrained (greedy)                                                                                2_leftof / L4 w0
+
+         Query Q
+                               Find Q right of yellow A; then A left of green B;
+            Q
+                               return the image showing B alone.
+                               Match the same physical object across images.
+
+
+            q2               Five fixed retrieval steps; final output is wrong.
+
+  Complete retrieval sequence                                                                           Gate-free decoding
+          Step 1                   Step 2                      Step 3                   Step 4              Step 5
+
+
+
+
+          00141                     00041                      00203                     00302               00027
+
+  Misses the first gold hop and ends at 00027.
+  Green frame: gold-chain image. Red frame: off-chain image.
+Figure 14 | Untrained retrieval misses the first hop. The complete five-step greedy trajectory for 2_leftof ends at 00027.
+Every retrieved image lies outside the gold chain (red frames). This decoder takes five steps without learned backtracking or
+stopping.
+
+
+  Case A | SFT                                                                                               2_leftof / L4 w0
+
+         Query Q
+                               Find Q right of yellow A; then A left of green B;
+            Q
+                               return the image showing B alone.
+                               Match the same physical object across images.
+
+
+            q2               Five fixed retrieval steps; final output is wrong.
+
+  Complete retrieval sequence                                                                           Gate-free decoding
+          Step 1                   Step 2                      Step 3                   Step 4              Step 5
+                 Q
+     A
+
+
+
+
+          00076                     00281                      00058                     00300               00278
+
+  Finds the first gold hop, then leaves the gold chain at step 2.
+  Green frame: gold-chain image. Red frame: off-chain image.
+Figure 15 | SFT retrieves the first hop, then leaves the chain. The state-encoder warm-up retrieves 00076 (green frame),
+then selects 00281 and eventually ends at 00278. The full five-step trajectory is shown with the same decoder as the untrained
+model.
+
+
+
+
+                                                                                                                                34
+
+
+# PDF 第 35 页
+
+                                      Learning to Route in Visual Space via Multi-Step Embedding Retrieval
+
+
+
+
+          Case A | Flash + gemini-embedding-2                                                                          2_leftof / L4 w0
+
+                Query Q
+                                          Find Q right of yellow A; then A left of green B;
+                      Q
+                                          return the image showing B alone.
+                                          Match the same physical object across images.
+
+
+                      q2                16 tool calls; the correct answer is never retrieved.
+
+          Calls 1-8                                                       Calls 9-16
+              Query and image input                         Tool image          Query and image input                  Tool image
+
+          1   yellow whisk                                                 9    yellow bowling pin on beach or pool
+                                                                                or indoors
+
+
+              Image input: none                               00389             Image input: 00373                        00407
+
+          2   yellow whisk next to yellow object                           10   yellow bowling pin
+
+
+
+              Image input: none                               00076             Image input: none                         00316
+
+          3   yellow snorkel to the left of green                          11   yellow bowling pin with other
+              object                                                            objects
+
+
+              Image input: 00076
+                                                              00281             Image input: 00373
+                                                                                                                          00251
+
+          4   yellow snorkel to the left of a                              12   yellow bowling pin by the pool
+              green object
+
+
+              Image input: 00076
+                                                              00223             Image input: 00373
+                                                                                                                          00021
+
+          5   yellow snorkel                                               13   yellow bowling pin to the left of
+
+
+
+              Image input: 00076                              00373             Image input: 00373                        00160
+
+          6   yellow bowling pin to the left of                            14   yellow bowling pin next to green
+              green object OR yellow snorkel to                                 ladle OR green hanger OR green whisk
+              the left of green object                                          OR green microphone OR green
+                                                                                tambourine
+              Image input: 00373, 00076
+                                                              00158             Image input: 00373
+                                                                                                                          00194
+
+          7   yellow bowling pin                                           15   yellow bowling pin to the left of a
+                                                                                green object
+
+
+              Image input: 00373                              00349             Image input: 00373                        00197
+
+          8   yellow bowling pin next to green                             16   yellow bowling pin to the left of
+                                                                                green colander / strainer
+
+
+              Image input: 00373
+                                                              00331             Image input: 00373, 00197
+                                                                                                                          00231
+
+           Wrong after 16 calls. Gold hop 1 appears at call 2; hops 2 and 3 never appear.
+
+Figure 16 | Flash with GE2 on the same query. All 16 tool calls are shown, read down the left column and then down the
+right. Each row gives the recorded query, image inputs, and retrieved image. Call 2 retrieves the first gold hop, but neither the
+second hop nor the answer is retrieved. The recorded outcome is incorrect.
+
+
+
+
+                                                                                                                                          35
+
+
+# PDF 第 36 页
+
+                                   Learning to Route in Visual Space via Multi-Step Embedding Retrieval
+
+
+
+
+         Case A | Flash + Qwen3-VL-Embedding-2B                                                             2_leftof / L4 w0
+
+                Query Q
+                                         Find Q right of yellow A; then A left of green B;
+                     Q
+                                         return the image showing B alone.
+                                         Match the same physical object across images.
+
+
+                     q2              16 tool calls; the correct answer is never retrieved.
+
+         Calls 1-8                                                       Calls 9-16
+              Query and image input                        Tool image          Query and image input        Tool image
+
+          1   yellow whisk                                                9    green hanger
+
+
+
+              Image input: none                              00373             Image input: none               00262
+
+          2   yellow bowling pin                                          10   hanger
+
+
+
+              Image input: none                              00316             Image input: none               00105
+
+          3   yellow bowling pin green                                    11   green plastic hanger
+
+
+
+              Image input: none
+                                                             00419             Image input: none
+                                                                                                               00194
+
+          4   bowling pin                                                 12   green plastic hanger alone
+
+
+
+              Image input: none
+                                                             00349             Image input: none
+                                                                                                               00153
+
+          5   yellow bowling pin green                                    13   hanger
+
+
+
+              Image input: none                              00248             Image input: 00158              00331
+
+          6   yellow bowling pin                                          14   green hanger alone
+
+
+
+              Image input: none
+                                                             00181             Image input: none
+                                                                                                               00427
+
+          7   yellow bowling                                              15   green roller skate
+
+
+
+              Image input: none                              00275             Image input: none               00243
+
+          8   yellow bowling pin                                          16   green roller skate alone
+
+
+
+              Image input: 00373
+                                                             00158             Image input: none
+                                                                                                               00221
+
+           Wrong after 16 calls. None of the three gold-chain images appears.
+
+Figure 17 | Flash with Qwen3 on the same query. The complete 16-call trace uses the same layout as Figure 16. None of the
+three gold images is retrieved. The last thumbnail shows the final tool result; the figure does not supply a separate answer
+declaration.
+
+
+G.2. Revising the Query and Selecting an Answer
+An agent can help at two different points. If a returned chain lacks the answer, it can call the policy again with
+revised text. If the answer is already present, it can select that image even when the policy continues searching.
+Figures 18 and 19 show these behaviors on two separate queries.
+
+
+
+                                                                                                                               36
+
+
+# PDF 第 37 页
+
+                                 Learning to Route in Visual Space via Multi-Step Embedding Retrieval
+
+
+
+
+  B Re-querying rescues the same RL policy                                                                           19_leftof / L4 w0
+
+   Find Q left of blue A; then A left of blue B; return B alone.
+   Q: query object. Match the same physical object across images.
+
+          Query Q                         Path image 1/12                 Path image 2/12                  Path image 12/12
+
+                              RL                                                                    +9
+              Q
+
+
+
+              q19                               00429                           00055                                00037
+
+                                   RL alone: budget exhausted; final output 00037 is wrong.
+  Flash + the same RL policy                                                         Review returned images; reformulate; retry
+   Call       Query sent to the RL tool                                                            Tool output
+   1          Original question (same run as above)                                                12 images; no STOP
+   2          cork mat desk pad blue                                                               12 images; no STOP
+   3          cork mat to the left of a blue object                                                16 images; no STOP
+   4          gong to the left of a blue object                                                    3 images; wrong STOP
+   5          gong                                                                                 No images returned
+   6          wooden stand blue disc mallet percussion                                             3 images; wrong STOP
+   7          wooden frame circular disc                                                           4 images; no STOP
+   8          gong by pool or workshop or countertop                                               3 gold images; STOP
+                                      Hop 1: Q left of A                 Hop 2: A left of B                 Hop 3: B alone
+  Call 8: correct chain                                                               B                          B
+                                                      A
+  Final output: 00173                     Q                                A
+  8 calls in total
+
+                                                00185                           00155                                00173
+
+Figure 18 | Re-querying the same policy recovers a valid chain. On L4 development query 19_leftof, the initial policy call
+exhausts its budget and returns a chain without the answer. Flash retries the same checkpoint and query image with revised text.
+The eighth call retrieves 00185→00155→00173 and stops correctly. Query strings are copied from the trace. The recorded
+system answer is 00173; the trace does not contain a separate FINAL declaration.
+
+
+ Find Q right of yellow A; then A left of green B; return B alone.
+    Query Q              Hop 1                Hop 2          B alone                Continued retrieval               Last image
+
+                     A                    A      B             B
+
+
+ One returned chain; no re-querying              Agent + Router: correct answer             Router: no STOP; budget exhausted
+
+Figure 19 | Answer selection from the same returned chain. On L4 development query 33_leftof, precise mixed-hop
+VHop-Router retrieves the gold chain but continues searching until its 16-action budget runs out. Its returned stack contains
+six images and ends at the incorrect image 00435. Without re-querying, Flash selects the correct third image, 00247.
+
+
+G.3. A Vague Query with Two Acceptable Answers
+The vague question in Figure 20 omits the relation that distinguishes two precise chains. Both share the first hop,
+and both endpoints are verified answers. The demonstration record specifies one branch; the outcome reward
+
+
+                                                                                                                                         37
+
+
+# PDF 第 38 页
+
+                                     Learning to Route in Visual Space via Multi-Step Embedding Retrieval
+
+
+
+accepts either endpoint. In this trace, RLVR first explores the demonstrated branch, backtracks, and stops at the
+other acceptable endpoint. Online IL repeatedly backtracks and exhausts its budget without returning an answer.
+
+                               One vague question, two certified answers (family 5, L4 test w2)
+               “Help me find the image showing, on its own, the object that I bought together with this object. Purchased items may
+                                          be linked through images where they appear side by side.”
+     (a) RL (ours): 4 pushes, 1 backtrack, explores both branches, stops on the mirror answer ✓
+
+                                                                        own chain (the training label) — “…is to the right of a black object”
+                                                                        2
+
+
+                                                                                           p
+                                                                              backtrack, bt=.56
+
+                                          1
+
+
+                 query                     hop 1 (shared)
+                                                                        3                               4
+                                                                                                                           STOP, pstop=1.00 ✓
+                                                                        mirror chain (never imitated, also certified) — “…is to the left of a black object”
+
+
+
+     (b) Online IL: 8 pushes, 8 backtracks, 16-step budget exhausted, no answer ✗
+         off-chain probes (push order in the badge)
+         back, pbt=.82   back, pbt=.96        back, pbt=.50   back, pbt=.95     back, pbt=.97      back, pbt=.92     back, pbt=.98
+         2               3                    4               5                 6                  7                 8
+
+
+                                                                               7   probes from the query, each pushed then popped
+
+
+                                                                        own chain (the training label) — “…is to the right of a black object”
+
+
+
+
+                                          1
+
+
+                 query                              p
+                                         backtrack, bt=.58
+
+                                           hop 1 (shared)
+
+
+                                                                        mirror chain (never imitated, also certified) — “…is to the left of a black object”
+
+
+
+Figure 20 | Two valid endpoints under one vague instruction. Family 5 from L4 test world 𝑤2 . Gray paths show the two
+verified chains; colored arrows show the recorded policy decisions. Solid arrows are selections and dashed arrows are backtracks.
+RLVR makes four selections, backtracks once, and stops at the alternative valid answer. Online IL makes eight selections and
+eight backtracks, exhausting its 16-decision budget. Both are standalone policies.
+
+
+
+
+                                                                                                                                                              38
