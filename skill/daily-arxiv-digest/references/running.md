@@ -4,12 +4,13 @@
 
 ## 启动
 
+先选定已安装依赖的 Python 解释器，后续命令始终使用同一路径；不要假定系统 `python` 与环境设置时使用的解释器相同。`check` 会显示 Python、Node 和 KaTeX 搜索路径。
+
 ```text
-python "<脚本>" release --expect-version 3.0.1 --expect-fingerprint "<任务固定的fingerprint>"
-python "<脚本>" check
-python "<脚本>" --workspace "<工作区>" status
-python "<脚本>" --workspace "<工作区>" prepare
+"<Python解释器>" "<脚本>" --workspace "<工作区>" prepare
 ```
+
+`prepare` 自动检查依赖、release 清单、持久状态和待接续发布；发现以前日期未完成的 publication-manifest 时，先按发布说明恢复，不抓新一批。`check` 和 `status` 仍可单独用于诊断，后者列出待接续运行。任务若固定 release，额外执行 `release --expect-version 3.1.0 --expect-fingerprint "<任务固定的fingerprint>"`；升级代码不自动修改定时任务的固定版本。
 
 依赖见 `scripts/requirements.txt`。PDF 提取优先系统 `pdftotext`，缺失时用 PyMuPDF 文本提取；不导入 pymupdf4llm 或额外布局服务。公式语法使用 Node 与锁定版本的 KaTeX；若运行环境没有，使用 `scripts/package.json` 和 lockfile 安装到工作区的依赖目录，设置 `DIGEST_NODE_MODULES` 指向其 node_modules；也支持 `CODEX_PRIMARY_RUNTIME_NODE_MODULES`。缺少解析器不能宣称公式通过。
 
@@ -27,7 +28,9 @@ python "<脚本>" assemble --prepared "<运行目录>/prepared.json" --selected 
 
 `shortlist.json` 为 `{"paper_ids":["完整版本ID"]}`。`screen` 下载当前版本 PDF 并提取首页、按页全文及候选 A/B 片段，输出各论文的 `screening.json` 和 source hash。先查看首页归属和实验部分；片段无匹配不能证明没有 A/B。材料质量不足则补看 PDF 页面或保留 pending。无需对明显不满足门槛者深读方法和转换整篇 HTML。
 
-`materialize` 只对入选论文优先取官方 HTML，回退已缓存 PDF。正文版本、标题、摘要匹配后才能使用；PDF 提取结果须视觉核对后批准。重跑复用同版本原始材料，不复用旧筛选决定。复用检查不通过时重新取原文。
+`materialize` 只对入选论文优先取官方 HTML，失败原因保存在 `html_attempt`，回退已缓存 PDF。筛选与 PDF 解读共用 `screening.txt`，不重复提取全文。PDF 身份以首页边缘的独立 arXiv 完整版本标识为准；请求 URL、文件名、参考文献中的 ID 和标题相似度都不能替代自身标识。标识缺失时保留人工核验/pending；明确版本冲突不能批准。标题数学排版差异不会单独阻止同版本原文。
+
+HTML 和 PDF 路径都须完成视觉核对后才能组装。缓存和审阅绑定 PDF、正文与首页文本的哈希，任一变化或缺失都要重新 materialize、render 和核对；旧筛选决定不自动沿用。已发布运行仍按发布清单恢复审阅证据，不要求重新下载原文。
 
 ```text
 python "<脚本>" render-pages --manifest "<manifest.json>" --pages "1,4,7"
@@ -37,11 +40,11 @@ python "<脚本>" approve-visual-review --manifest "<manifest.json>" --checked-p
 
 页码从 1 开始，逗号分隔；clip 是 PDF 的左、上、右、下坐标。查看首页、实际引用的关键公式/实验表格及裁图页；页数服从证据位置，不机械凑三页。上例页码仅为示例。批准说明覆盖实际引用的内容；不能只检查图片文件存在。`needs_manual_review` 必须先解决身份、版本或提取质量问题。
 
-`approve-visual-review` 同时接受已验证 HTML 与等待视觉复核的 PDF 路径，页数以当前本地 PDF 为准，并记录 PDF 哈希。PDF 标题比对支持换行连字符导致的断词；其他身份不符仍须核查，不能跳过。
+`approve-visual-review` 同时接受已验证 HTML 与等待视觉复核的 PDF 路径，页数以当前本地 PDF 为准，并记录原文哈希。页面必须由当前 PDF 渲染，不能沿用旧版本截图。
 
 ## 来源覆盖
 
-RSS 按 `lastBuildDate` 公告批次接续，保留 new/cross，忽略 replace。当天晚些时候运行不因超过六小时而绕过有效批次；跨周末仅按 feed 声明跳过日连接。当前批次的全部条目先保留，再按版本去重，不用首次提交时间截掉新 cross-list。
+RSS 按 channel/item 的 `pubDate` 公告日期接续（统一为 UTC）；`lastBuildDate` 只是生成时间，不证明新公告。只有没有遗漏公告日、且覆盖到请求日期的批次才能标记 covered；跨周末仅按 feed 声明跳过日连接。旧状态中同一公告日的 build 时间可按日期继续接续，不改写历史。当前已取批次的 new/cross 全部先保留，再按版本去重；忽略 replace，不用首次提交时间截掉新 cross-list。覆盖修复同样按公告日期核对，不能用刷新后的旧 feed 填补新日期缺口。
 
 首次默认 72 小时，之后从 `last_discovery_at` 回退 6 小时。RSS 批次接续无法确认时 API 补查；API `published` 是首次提交时间，coverage 必须为 limited，不能替代公告完整性认证。原始 RSS/API 响应保存到本次 sources。API 不可用时，最近公告页只允许保守证明空窗，不能拼造候选。
 

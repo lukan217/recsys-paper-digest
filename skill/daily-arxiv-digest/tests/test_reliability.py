@@ -130,21 +130,21 @@ class AssetTests(unittest.TestCase):
     def test_fake_png_is_rejected(self):
         with tempfile.TemporaryDirectory() as td:
             img = Path(td)/"a.png"; img.write_bytes(b"png")
-            errors = d.validate_figures("## 关键方法\n\n![图](assets/a.png)", {"selected_figures": [{"path": str(img)}]})
+            errors = d.validate_figures("## 关键方法\n\n![图](assets/a.png)", {"selected_figures": [{"path": str(img)}]}, Path(td))
             self.assertTrue(any("cannot be decoded" in e for e in errors))
 
     def test_truncated_png_is_rejected(self):
         with tempfile.TemporaryDirectory() as td:
             img = Path(td)/"a.png"; Image.new("RGB", (30,30)).save(img)
             img.write_bytes(img.read_bytes()[:40])
-            self.assertTrue(d.validate_figures("## 关键方法\n\n![图](a.png)", {"selected_figures": [{"path": str(img)}]}))
+            self.assertTrue(d.validate_figures("## 关键方法\n\n![图](a.png)", {"selected_figures": [{"path": str(img)}]}, Path(td)))
 
     def test_same_basename_wrong_directory_is_rejected(self):
         with tempfile.TemporaryDirectory() as td:
             root=Path(td); img=root/"assets/a.png"; img.parent.mkdir(); Image.new("RGB",(8,8)).save(img)
             manifest={"selected_figures":[{"path":str(img)}]}
-            self.assertTrue(d.validate_asset_paths("![图](wrong/a.png)",manifest,root))
-            self.assertEqual([],d.validate_asset_paths("![图](assets/a.png)",manifest,root))
+            self.assertTrue(d.validate_figures("![图](wrong/a.png)",manifest,root))
+            self.assertEqual([],d.validate_figures("![图](assets/a.png)",manifest,root))
 
 if __name__ == "__main__":
     unittest.main()

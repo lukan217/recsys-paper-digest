@@ -32,8 +32,14 @@ class RealPreviewRegressions(unittest.TestCase):
                 document.save(pdf)
             manifest = root / "manifest.json"
             checks = {"version_match": True, "title_similarity": 1.0, "abstract_coverage": 1.0}
-            d.atomic_write_json(manifest, {"method": "arxiv_html", "status": "verified",
-                "pdf_path": str(pdf), "checks": checks, "selected_figures": [{"page": 2}]})
+            body = root / "paper.md"; body.write_text("Synthetic extracted text")
+            first = root / "first-page.txt"; first.write_text("Synthetic first page")
+            source = {"pdf_path": str(pdf), "markdown_path": str(body),
+                      "industry_signals": {"first_page_path": str(first)}}
+            d.atomic_write_json(manifest, {**source, "source_hashes": d.source_hashes(source),
+                "method": "arxiv_html", "status": "verified", "checks": checks,
+                "selected_figures": [{"page": 2}]})
+            d.render_pages(manifest, "1,2")
             d.approve_visual_review(manifest, "1,2", "Actually inspected the title, figure and evidence pages.")
             result = d.load_json(manifest, {})
             self.assertEqual("visual_review_passed", result["status"])

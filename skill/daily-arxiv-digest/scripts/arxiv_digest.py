@@ -139,6 +139,10 @@ def request_bytes(
             return response.content, response.url, response.headers.get("content-type", "")
         except requests.RequestException as exc:
             last_error = exc
+            # Missing/forbidden resources do not become available on retry.
+            if isinstance(exc, requests.HTTPError) and exc.response is not None:
+                if exc.response.status_code not in {408, 429, 500, 502, 503, 504}:
+                    break
             if attempt + 1 < attempts:
                 time.sleep(2 ** attempt)
     raise RuntimeError(f"request failed: {url}: {last_error}")
@@ -186,11 +190,6 @@ def parse_rss(payload: bytes) -> tuple[list[dict[str, Any]], datetime, set[str]]
     channel = root.find("channel")
     if channel is None:
         raise ValueError("RSS feed has no channel")
-    build_text = channel.findtext("lastBuildDate", default="").strip()
-    try:
-        build_time = parsedate_to_datetime(build_text).astimezone(UTC)
-    except (TypeError, ValueError) as exc:
-        raise ValueError("RSS feed has no valid build time") from exc
     skipped = {
         (node.text or "").strip().lower()
         for node in channel.findall("./skipDays/day")
@@ -237,7 +236,17 @@ def parse_rss(payload: bytes) -> tuple[list[dict[str, Any]], datetime, set[str]]
                 "html_url": f"https://arxiv.org/html/{versioned_id}",
             }
         )
-    return papers, build_time, skipped
+    # lastBuildDate is cache generation time, not announcement identity.
+    batch_text = channel.findtext("pubDate", default="").strip()
+    try:
+        batch = parsedate_to_datetime(batch_text).astimezone(UTC) if batch_text else (
+            parse_time(papers[0]["published"]) if papers else None
+        )
+    except (TypeError, ValueError) as exc:
+        raise ValueError("RSS has no valid announcement date") from exc
+    if batch is None or any(parse_time(p["published"]).date() != batch.date() for p in papers):
+        raise ValueError("RSS must describe one dated announcement batch")
+    return papers, batch, skipped
 
 
 def determine_window(
@@ -267,36 +276,29 @@ def fetch_window(
             payload, rss_url, _ = request_bytes(RSS_URL, attempts=2)
             if snapshot_dir is not None:
                 atomic_write_bytes(snapshot_dir / "rss.xml", payload)
-            rss_papers, build_time, skipped = parse_rss(payload)
-            # A recent timestamp alone does not establish batch continuity.
+            rss_papers, batch, skipped = parse_rss(payload)
             previous = parse_time(previous_rss_batch)
-            # Batch identity, not a six-hour age cutoff, controls daily discovery.
-            fresh = build_time <= end and build_time.date() == end.date()
-            contiguous = bool(previous and previous < build_time and (
-                build_time - previous <= timedelta(hours=26)
-                or (build_time.date() - previous.date()).days >= 2 and window_uses_only_skipped_days(
-                    previous + timedelta(days=1), build_time - timedelta(days=1), skipped
-                )
-            ))
-            short_window = build_time - timedelta(hours=24) <= start <= build_time
-            if fresh:
+            if batch <= end and rss_papers:
                 rss_included = [
                     paper for paper in rss_papers
                     if paper["announce_type"] in {"new", "cross"}
                     and parse_time(paper["published"]) <= end
                 ]
                 if coverage is not None:
-                    coverage["rss_batch"] = build_time.isoformat()
-                    coverage["rss_batch_complete"] = bool(rss_papers)
-                if (contiguous or short_window or previous == build_time) and rss_papers:
+                    coverage.update(rss_batch=batch.isoformat(), rss_batch_complete=True,
+                                    announcement_date=batch.date().isoformat())
+                # Compare announcement dates, including old checkpoints that
+                # recorded build-time seconds within that same announcement day.
+                anchor = previous or start
+                connected = anchor.date() <= batch.date() and window_uses_only_skipped_days(
+                    anchor + timedelta(days=1) if previous else anchor, batch - timedelta(days=1), skipped
+                )
+                current = window_uses_only_skipped_days(batch + timedelta(days=1), end, skipped)
+                if connected and current:
                     if coverage is not None:
                         coverage.update(basis="announcement_batch", status="covered")
                     return rss_included, [rss_url]
-                rss_failure = "RSS batch continuity is unproved or feed is empty"
-            elif previous == build_time and window_uses_only_skipped_days(start, end, skipped):
-                if coverage is not None:
-                    coverage.update(basis="announcement_batch", status="covered", rss_batch=build_time.isoformat())
-                return [], [rss_url]
+                rss_failure = "RSS announcement dates do not cover the requested window"
             else:
                 rss_failure = "RSS feed does not cover the requested window"
         except Exception as exc:
@@ -441,6 +443,12 @@ def prepare(
     now = (now or datetime.now(UTC)).astimezone(UTC)
     paths = Paths(workspace, now.astimezone(SHANGHAI).strftime("%Y%m%d"))
     state = read_state(paths.state)
+    unfinished = unfinished_runs(workspace, state)
+    if unfinished:
+        raise ValueError("Resume unfinished publication before prepare: " + ", ".join(unfinished))
+    environment = check_environment()
+    if not environment["ok"]:
+        raise ValueError("Run check with the configured Python/KaTeX environment: " + json.dumps(environment))
     skill = release_identity(Path(__file__).resolve().parent.parent)
     start, end = determine_window(state, now, initial_hours, overlap_hours)
     if paths.prepared.exists():
@@ -470,7 +478,6 @@ def prepare(
         "open_coverage_gaps": state["coverage_gaps"],
         "state_sha256": json_hash(state),
         "skill": {"version": skill["version"], "fingerprint": skill["fingerprint"]},
-        "script_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         "counts": {"fetched_in_window": len(fetched), "new_candidates": len(candidates)},
         "candidates": candidates,
     }
@@ -479,16 +486,16 @@ def prepare(
     return paths.prepared
 
 
-def html_to_markdown(paper: dict[str, Any], output_dir: Path) -> dict[str, Any] | None:
+def html_to_markdown(paper: dict[str, Any], output_dir: Path) -> dict[str, Any]:
     from bs4 import BeautifulSoup
     from markdownify import markdownify
 
     try:
         payload, final_url, content_type = request_bytes(paper["html_url"], attempts=2)
-    except RuntimeError:
-        return None
+    except RuntimeError as exc:
+        return {"status": "unavailable", "source_url": paper["html_url"], "error": str(exc)}
     if "html" not in content_type.lower() or b"<html" not in payload[:1200].lower():
-        return None
+        return {"status": "unavailable", "source_url": final_url, "error": "Response is not HTML"}
     soup = BeautifulSoup(payload, "html.parser")
     page_text = soup.get_text(" ", strip=True)
     found_id = extract_arxiv_id(
@@ -501,7 +508,7 @@ def html_to_markdown(paper: dict[str, Any], output_dir: Path) -> dict[str, Any] 
     detected_abstract = abstract_node.get_text(" ", strip=True) if abstract_node else ""
     article = soup.select_one("article") or soup.select_one("main")
     if article is None:
-        return None
+        return {"status": "unavailable", "source_url": final_url, "error": "HTML has no article"}
     warnings = len(soup.select(".ltx_ERROR, .ltx_missing, .ltx_note_error"))
     warnings += len(re.findall(r"conversion (?:error|failed)", page_text, re.I))
     markdown = markdownify(str(article), heading_style="ATX", bullets="-")
@@ -553,9 +560,49 @@ def ensure_pdf(paper: dict[str, Any], output_dir: Path) -> Path:
         else:
             raise RuntimeError("PDF unavailable: " + " | ".join(errors))
     with pymupdf.open(path) as doc:
-        if not doc.page_count or title_similarity(paper["title"], doc[0].get_text()[:7000]) < 0.5:
-            raise ValueError("PDF identity check failed")
+        if not doc.page_count:
+            raise ValueError("PDF has no pages")
+        detected = pdf_version_id(doc[0])
+        if not detected:
+            raise ValueError("PDF own version stamp unavailable; manual identity review required")
+        if detected.lower() != paper["versioned_id"].lower():
+            raise ValueError(f"PDF version mismatch: expected {paper['versioned_id']}, found {detected}")
     return path
+
+
+def pdf_version_id(page: Any) -> str:
+    """Read arXiv's standalone first-page margin stamp, never bibliography IDs."""
+    ids = set()
+    width, height = page.rect.width, page.rect.height
+    for x0, y0, x1, y1, text, *_ in page.get_text("blocks"):
+        if not (x1 <= width * .10 or x0 >= width * .90 or
+                y1 <= height * .10 or y0 >= height * .90):
+            continue
+        match = re.fullmatch(
+            rf"\s*arXiv:\s*({ARXIV_ID_PATTERN})\s*(?:\[[^\]\n]+\])?"
+            r"\s*(?:\d{1,2}\s+[A-Za-z]{3}\s+\d{4})?\s*", text, re.I,
+        )
+        if match and re.search(r"v\d+$", match[1], re.I):
+            ids.add(match[1])
+    if len(ids) > 1:
+        raise ValueError("PDF contains conflicting own version stamps")
+    return next(iter(ids), "")
+
+
+def source_hashes(result: dict[str, Any]) -> dict[str, str]:
+    """Bind cached extraction and review to the bytes actually read."""
+    paths = {key: result.get(key) for key in ("pdf_path", "markdown_path")}
+    paths["first_page_path"] = result.get("industry_signals", {}).get("first_page_path")
+    return {key: hashlib.sha256(Path(path).read_bytes()).hexdigest()
+            for key, path in paths.items() if path}
+
+
+def sources_unchanged(result: dict[str, Any]) -> bool:
+    try:
+        recorded = result.get("source_hashes", {})
+        return set(recorded) == {"pdf_path", "markdown_path", "first_page_path"} and recorded == source_hashes(result)
+    except OSError:
+        return False
 
 
 def extract_pdf_text(pdf_path: Path) -> tuple[list[str], str]:
@@ -581,18 +628,7 @@ def screen_candidates(prepared_path: Path, shortlist_path: Path) -> Path:
         directory.mkdir(parents=True, exist_ok=True)
         result = {"paper": paper}
         try:
-            pdf = ensure_pdf(paper, directory)
-            pages, method = extract_pdf_text(pdf)
-            text = "\n\n".join(f"# PDF 第 {i} 页\n\n{x}" for i, x in enumerate(pages, 1))
-            atomic_write_text(directory / "screening.txt", text)
-            result.update(status="available", method=method, pdf_path=str(pdf),
-                          markdown_path=str(directory / "screening.txt"),
-                          pdf_sha256=hashlib.sha256(pdf.read_bytes()).hexdigest())
-            result["industry_signals"] = collect_industry_signals(paper, directory, result)
-            result["sources"] = {
-                name: {"path": (directory / name).relative_to(prepared_path.parent).as_posix(),
-                       "sha256": hashlib.sha256((directory / name).read_bytes()).hexdigest()}
-                for name in ("first-page.txt", "screening.txt")}
+            result = pdf_source(paper, directory)
         except Exception as exc:
             result.update(status="unavailable", error=str(exc))
         atomic_write_json(directory / "screening.json", result)
@@ -603,41 +639,54 @@ def screen_candidates(prepared_path: Path, shortlist_path: Path) -> Path:
     return path
 
 
+def pdf_source(paper: dict[str, Any], directory: Path) -> dict[str, Any]:
+    """One PDF extraction shared by screening, materialization and signals."""
+    import pymupdf
+    cached = load_json(directory / "screening.json", {})
+    if cached.get("paper", {}).get("versioned_id") == paper["versioned_id"] and sources_unchanged(cached):
+        return cached
+    pdf = ensure_pdf(paper, directory)
+    pages, method = extract_pdf_text(pdf)
+    text = "\n\n".join(f"# PDF 第 {i} 页\n\n{x}" for i, x in enumerate(pages, 1))
+    atomic_write_text(directory / "screening.txt", text)
+    with pymupdf.open(pdf) as doc:
+        atomic_write_text(directory / "first-page.txt", doc[0].get_text("text", sort=True))
+        checks = {"expected_versioned_id": paper["versioned_id"], "detected_versioned_id": pdf_version_id(doc[0]),
+                  "version_match": True, "page_count": doc.page_count, "characters": len(text),
+                  "abstract_coverage": source_coverage(paper.get("abstract", ""), " ".join(pages[:2])),
+                  "replacement_character_ratio": text.count("�") / max(1, len(text)),
+                  "extracted_pages": len(pages), "pdf_sha256": hashlib.sha256(pdf.read_bytes()).hexdigest()}
+    result = {"paper": paper, "status": "available", "method": method, "checks": checks,
+              "pdf_path": str(pdf.resolve()), "markdown_path": str((directory / "screening.txt").resolve()),
+              "pdf_sha256": checks["pdf_sha256"]}
+    result["industry_signals"] = collect_industry_signals(paper, directory, result)
+    result["source_hashes"] = source_hashes(result)
+    result["sources"] = {name: {"path": f"papers/{paper['versioned_id']}/{name}",
+                               "sha256": hashlib.sha256((directory / name).read_bytes()).hexdigest()}
+                         for name in ("first-page.txt", "screening.txt")}
+    atomic_write_json(directory / "screening.json", result)
+    return result
+
+
 def pdf_to_markdown(paper: dict[str, Any], output_dir: Path) -> dict[str, Any]:
     import pymupdf
-    pdf_path = ensure_pdf(paper, output_dir)
-    pages, method = extract_pdf_text(pdf_path)
-    markdown = "\n\n---\n\n".join(f"# PDF 第 {i} 页\n\n{x.strip()}" for i, x in enumerate(pages, 1))
+    source = pdf_source(paper, output_dir)
+    pdf_path = Path(source["pdf_path"])
     with pymupdf.open(pdf_path) as doc:
         preview = output_dir / "page-1.png"
         doc[0].get_pixmap(matrix=pymupdf.Matrix(1.5, 1.5), alpha=False).save(preview)
-        checks = {"expected_versioned_id": paper["versioned_id"], "version_match": True,
-                  "pdf_sha256": hashlib.sha256(pdf_path.read_bytes()).hexdigest(),
-                  "page_count": doc.page_count, "characters": len(markdown),
-                  "abstract_coverage": source_coverage(paper["abstract"], " ".join(pages[:2])),
-                  "replacement_character_ratio": markdown.count("�") / max(1, len(markdown))}
-    ok = len(pages) == checks["page_count"] and checks["abstract_coverage"] >= 0.45 and checks["replacement_character_ratio"] < 0.002 and len(markdown) >= 1000
-    markdown_path = output_dir / "paper.md"
-    atomic_write_text(markdown_path, markdown + "\n")
-    return {"method": method, "status": "awaiting_visual_review" if ok else "needs_manual_review",
-            "markdown_path": str(markdown_path.resolve()), "pdf_path": str(pdf_path.resolve()),
-            "preview_paths": [str(preview.resolve())], "source_url": paper["pdf_url"], "checks": checks}
+    checks = source["checks"]
+    ok = checks["extracted_pages"] == checks["page_count"] and checks["abstract_coverage"] >= 0.45 and checks["replacement_character_ratio"] < 0.002 and checks["characters"] >= 1000
+    return {**source, "status": "awaiting_visual_review" if ok else "needs_manual_review",
+            "preview_paths": [str(preview.resolve())], "rendered_pdf_sha256": checks["pdf_sha256"],
+            "source_url": paper["pdf_url"], "checks": checks}
 
 
 def collect_industry_signals(paper: dict[str, Any], output_dir: Path, result: dict[str, Any]) -> dict[str, Any]:
     """Collect evidence for later agent review; do not make the industry decision here."""
-    import pymupdf
-
-    pdf_path = ensure_pdf(paper, output_dir)
     final_url = paper["pdf_url"]
-    document = pymupdf.open(pdf_path)
-    first_page = document[0].get_text("text", sort=True) if document.page_count else ""
-    document.close()
-    # HTML-first materialization also downloads a PDF for evidence review.
-    # Persist it on the manifest so render-pages can use the same local file.
-    result["pdf_path"] = str(pdf_path.resolve())
     first_page_path = output_dir / "first-page.txt"
-    atomic_write_text(first_page_path, first_page.strip() + "\n")
+    first_page = first_page_path.read_text(encoding="utf-8")
     emails = sorted(set(re.findall(r"[A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,}", first_page, re.I)))
     domains = sorted({email.rsplit("@", 1)[1].lower() for email in emails})
     ignored_local_parts = {"permissions", "copyright", "rights", "support"}
@@ -742,18 +791,22 @@ def materialize(
         if result is None:
             try:
                 result = html_to_markdown(paper, output_dir)
-                if result is None or result["status"] != "verified":
-                    html_attempt = result
-                    result = pdf_to_markdown(paper, output_dir)
-                    if html_attempt:
-                        result["html_attempt"] = html_attempt
             except Exception as exc:
-                result = {"method": "unavailable", "status": "needs_manual_review", "error": str(exc)}
-            result["paper"] = paper
+                result = {"status": "unavailable", "source_url": paper["html_url"], "error": str(exc)}
+            html_attempt = result
             try:
-                result["industry_signals"] = collect_industry_signals(paper, output_dir, result)
+                if result["status"] != "verified":
+                    result = pdf_to_markdown(paper, output_dir)
+                    result["html_attempt"] = html_attempt
+                else:
+                    source = pdf_source(paper, output_dir)
+                    result["pdf_path"] = source["pdf_path"]
+                    result["industry_signals"] = source["industry_signals"]
+                result["source_hashes"] = source_hashes(result)
             except Exception as exc:
-                result["industry_signals"] = {"status": "unavailable", "error": str(exc)}
+                result = {"method": "unavailable", "status": "needs_manual_review", "error": str(exc),
+                          "html_attempt": html_attempt}
+            result["paper"] = paper
         atomic_write_json(manifest, result)
         indexed[paper["versioned_id"]] = {
             "versioned_id": paper["versioned_id"],
@@ -766,10 +819,7 @@ def materialize(
         {"generated_at": datetime.now(UTC).isoformat(), "papers": list(indexed.values())},
     )
     orders = []
-    selected_ids = {paper["versioned_id"] for paper in selected}
     for item in indexed.values():
-        if item["versioned_id"] not in selected_ids:
-            continue
         manifest = load_json(Path(item["manifest_path"]), {})
         if manifest.get("status") in {"verified", "awaiting_visual_review", "visual_review_passed"}:
             versioned_id = item["versioned_id"]
@@ -781,7 +831,7 @@ def materialize(
                     "markdown_path": manifest.get("markdown_path", ""),
                     "preview_paths": manifest.get("preview_paths", []),
                     "status": manifest.get("status"),
-                    "ready": manifest.get("status") in SUCCESS_STATUSES,
+                    "ready": manifest.get("status") == "visual_review_passed",
                     "review_guide": str((skill_root / "references" / "paper-review-guide.md").resolve()),
                     "metadata_path": str((prepared_path.parent / "reviews" / f"{versioned_id}.json").resolve()),
                     "output_path": str((prepared_path.parent / "reviews" / f"{versioned_id}.md").resolve()),
@@ -801,10 +851,7 @@ def reusable_materialization(manifest_path: Path, paper: dict[str, Any]) -> dict
         "verified", "awaiting_visual_review", "visual_review_passed",
     }:
         return None
-    markdown_path = Path(manifest.get("markdown_path", ""))
-    signals = manifest.get("industry_signals", {})
-    first_page_path = Path(signals.get("first_page_path", ""))
-    if not markdown_path.is_file() or signals.get("status") != "ready" or not first_page_path.is_file():
+    if not sources_unchanged(manifest):
         return None
     manifest["paper"] = paper
     manifest["reused_at"] = datetime.now(UTC).isoformat()
@@ -829,6 +876,10 @@ def render_pages(manifest_path: Path, page_spec: str) -> list[Path]:
         document[page - 1].get_pixmap(matrix=pymupdf.Matrix(1.5, 1.5), alpha=False).save(path)
         outputs.append(path.resolve())
     document.close()
+    pdf_hash = hashlib.sha256(pdf_path.read_bytes()).hexdigest()
+    if manifest.get("rendered_pdf_sha256") != pdf_hash:
+        manifest["preview_paths"] = []
+    manifest["rendered_pdf_sha256"] = pdf_hash
     manifest["preview_paths"] = sorted(
         {str(Path(value).resolve()) for value in manifest.get("preview_paths", [])} | {str(path) for path in outputs}
     )
@@ -893,6 +944,8 @@ def approve_visual_review(manifest_path: Path, page_spec: str, note: str) -> Pat
     manifest = load_json(manifest_path, {})
     if manifest.get("status") not in SUCCESS_STATUSES | {"awaiting_visual_review"}:
         raise ValueError(f"manifest cannot be approved from status {manifest.get('status')}")
+    if not sources_unchanged(manifest):
+        raise ValueError("Source bytes changed; materialize and render again before visual review")
     pages = sorted({int(value) for value in re.findall(r"\d+", page_spec)})
     # Verified HTML still needs PDF/figure visual checks. Its HTML checks have
     # no page_count, so validate pages against the actual local PDF for both paths.
@@ -905,9 +958,13 @@ def approve_visual_review(manifest_path: Path, page_spec: str, note: str) -> Pat
     required = {1} | {int(x["page"]) for x in manifest.get("selected_figures", [])}
     if not required.issubset(pages) or any(p < 1 or p > page_count for p in pages):
         raise ValueError("Review page 1 and all selected figure pages; use actual evidence pages")
-    missing = [page for page in pages if not (manifest_path.parent / f"page-{page}.png").is_file()]
+    rendered = set(manifest.get("preview_paths", []))
+    missing = [page for page in pages if not (manifest_path.parent / f"page-{page}.png").is_file()
+               or str((manifest_path.parent / f"page-{page}.png").resolve()) not in rendered]
     if missing:
         raise ValueError(f"rendered pages are missing: {missing}")
+    if manifest.get("rendered_pdf_sha256") != manifest["source_hashes"]["pdf_path"]:
+        raise ValueError("Rendered pages are stale; render the current PDF before visual review")
     if len(note.strip()) < 12:
         raise ValueError("visual review note is too short")
     manifest["status"] = "visual_review_passed"
@@ -917,6 +974,7 @@ def approve_visual_review(manifest_path: Path, page_spec: str, note: str) -> Pat
         "pdf_page_count": page_count,
         "pdf_sha256": hashlib.sha256(pdf_path.read_bytes()).hexdigest(),
         "note": note.strip(),
+        "source_hashes": manifest["source_hashes"],
     }
     atomic_write_json(manifest_path, manifest)
     orders_path = manifest_path.parents[2] / "work-orders.json"
@@ -1045,65 +1103,40 @@ def validate_math_syntax(expressions: list[dict[str, Any]]) -> list[str]:
         return [f"math parser failed: {exc}"]
 
 
-def validate_figures(review: str, manifest: dict[str, Any]) -> list[str]:
+def validate_figures(review: str, manifest: dict[str, Any], digest_dir: Path) -> list[str]:
     errors = []
     figures = re.findall(r"!\[([^\]]*)\]\(([^)]+)\)", review)
+    selected = manifest.get("selected_figures", [])
+    if not isinstance(selected, list) or any(not isinstance(x, dict) or not x.get("path") for x in selected):
+        return ["manifest selected_figures must contain asset paths"]
     if len(figures) > 2:
         errors.append("review supports at most 2 useful figures")
     if not figures and not str(manifest.get("figure_omission_reason", "")).strip():
         errors.append("no figure: record figure_omission_reason in manifest")
+    registered = {Path(x["path"]).resolve() for x in selected}
+    referenced = []
     for alt, target in figures:
         if not alt.strip():
             errors.append("review figure is missing descriptive alt text")
-        if re.match(r"(?:https?|data):", target.strip(), re.I):
-            errors.append("review figure must use a local extracted asset")
-    selected = manifest.get("selected_figures", [])
-    if not isinstance(selected, list):
-        return errors + ["manifest selected_figures must be a list"]
-    if len(selected) != len(figures):
-        errors.append("manifest and review figure counts differ")
-    selected_names = {
-        Path(figure.get("path", "")).name
-        for figure in selected
-        if isinstance(figure, dict) and figure.get("path")
-    }
-    for _, target in figures:
-        name = Path(target.strip()).name
-        if name and name not in selected_names:
-            errors.append(f"review figure is not registered in manifest: {name}")
-    for figure in selected:
-        if not isinstance(figure, dict):
-            errors.append("manifest selected figure must be an object")
-            continue
-        figure_path = Path(figure.get("path", ""))
-        if not figure_path.is_file():
-            errors.append(f"selected figure is missing: {figure_path.name}")
-        elif figure_path.name not in review:
-            errors.append(f"selected figure is not referenced in review: {figure_path.name}")
-        else:
-            try:
-                from PIL import Image
-                with Image.open(figure_path) as img:
-                    img.verify()
-                with Image.open(figure_path) as img:
-                    img.load()
-            except Exception as exc:
-                errors.append(f"selected figure cannot be decoded: {figure_path.name}: {exc}")
-    return errors
-
-
-def validate_asset_paths(review: str, manifest: dict[str, Any], digest_dir: Path) -> list[str]:
-    """Check actual Markdown targets, not merely matching basenames."""
-    registered = {Path(item["path"]).resolve() for item in manifest.get("selected_figures", [])}
-    errors = []
-    for target in re.findall(r"!\[[^\]]*\]\(([^)]+)\)", review):
         path = Path(target)
-        if path.is_absolute() or ".." in path.parts:
+        if re.match(r"(?:https?|data):", target, re.I) or path.is_absolute() or ".." in path.parts:
             errors.append(f"figure must be a repository-relative asset: {target}")
             continue
         resolved = (digest_dir / path).resolve()
-        if resolved not in registered or not resolved.is_file():
-            errors.append(f"figure target does not resolve to registered asset: {target}")
+        referenced.append(resolved)
+        if resolved not in registered:
+            errors.append(f"figure not registered in manifest: {target}")
+    if len(figures) != len(selected) or set(referenced) != registered or len(set(referenced)) != len(referenced):
+        errors.append("manifest and review figures differ")
+    from PIL import Image
+    for path in registered:
+        try:
+            with Image.open(path) as img:
+                img.verify()
+            with Image.open(path) as img:
+                img.load()
+        except Exception as exc:
+            errors.append(f"selected figure cannot be decoded: {path.name}: {exc}")
     return errors
 
 
@@ -1189,14 +1222,18 @@ def validated_inputs(prepared_path: Path, selected_path: Path, digest_dir: Path)
     for paper in selected:
         key = paper["versioned_id"]
         manifest = load_json(prepared_path.parent / "papers" / key / "manifest.json", {})
-        if manifest.get("status") not in SUCCESS_STATUSES:
-            raise ValueError(f"{key} is not verified")
+        if manifest.get("status") != "visual_review_passed":
+            raise ValueError(f"{key} requires visual review")
+        if not manifest.get("restored_from_verified_run") and (
+            not sources_unchanged(manifest) or
+            manifest.get("visual_review", {}).get("source_hashes") != manifest.get("source_hashes")
+        ):
+            raise ValueError(f"{key}: source bytes changed since visual review; materialize and review again")
         review_path = prepared_path.parent / "reviews" / f"{key}.md"
         metadata = load_json(prepared_path.parent / "reviews" / f"{key}.json", None)
         review = review_path.read_text(encoding="utf-8") if review_path.is_file() else ""
         errors = (validate_paper_metadata(metadata) + validate_review_structure(review)
-                  + lint_markdown_math(review) + validate_figures(review, manifest)
-                  + validate_asset_paths(review, manifest, digest_dir))
+                  + lint_markdown_math(review) + validate_figures(review, manifest, digest_dir))
         if errors:
             raise ValueError(f"{key}: {'; '.join(errors)}")
         card = render_paper_card(paper, metadata)
@@ -1237,6 +1274,8 @@ def format_digest(prepared: dict[str, Any], date: str, overview_rows: list[str],
              f"- 大厂线上 A/B 论文：{len(rendered_reviews)}"]
     if decisions is not None:
         lines.append(f"- 待核实：{sum(x['status'] == 'pending' for x in decisions.values())}（保留重试）")
+    if prepared.get("coverage", {}).get("announcement_date"):
+        lines.append(f"- RSS 公告日期（UTC）：{prepared['coverage']['announcement_date']}")
     if prepared.get("coverage", {}).get("status") != "covered":
         lines += ["", "> 覆盖说明：本次未认证公告完整性；入选结论仅针对已取得的候选，缺口保留补查。"]
     if prepared.get("open_coverage_gaps"):
@@ -1296,7 +1335,7 @@ def restore_review_evidence(workspace: Path, prepared_path: Path, selected_path:
         if expected.get("sha") != blob_sha(data) or expected.get("size") != len(data):
             raise ValueError("Review evidence differs from the published manifest")
         evidence = json.loads(data)
-        if evidence.get("versioned_id") != paper["versioned_id"] or evidence.get("status") not in SUCCESS_STATUSES:
+        if evidence.get("versioned_id") != paper["versioned_id"] or evidence.get("status") != "visual_review_passed":
             raise ValueError("Invalid prior review evidence")
         for figure in evidence.get("selected_figures", []):
             target = workspace / figure["path"]
@@ -1428,7 +1467,14 @@ def check_environment() -> dict[str, Any]:
     math_errors = validate_math_syntax([])
     return {"ok": not missing and not math_errors, "missing_modules": missing,
             "math_errors": math_errors, "pdf_text_backend": "poppler" if shutil.which("pdftotext") else "pymupdf_text",
+            "python": sys.executable, "node": shutil.which("node"),
+            "node_modules": os.environ.get("DIGEST_NODE_MODULES") or os.environ.get("CODEX_PRIMARY_RUNTIME_NODE_MODULES"),
             "category": CATEGORY, "version": VERSION}
+
+
+def unfinished_runs(workspace: Path, state: dict[str, Any]) -> list[str]:
+    return sorted(path.parent.name for path in (workspace / "runtime" / "runs").glob("*/publication-manifest.json")
+                  if path.parent.name not in state["completed_runs"])
 
 
 def init_state(workspace: Path, published_index: Path | None, new_history: bool) -> Path:
@@ -1590,6 +1636,7 @@ def main() -> int:
             "last_discovery_at": state.get("last_discovery_at"), "last_rss_batch": state.get("last_rss_batch"),
             "last_covered_at": state.get("last_covered_at"), "open_gaps": len(state["coverage_gaps"]),
             "pending": len(state["pending_versions"]), "digested": len(state["digested_versions"]),
+            "unfinished_publications": unfinished_runs(workspace, state),
             "migration": state.get("migration")}, ensure_ascii=False))
         return 0
     elif args.command == "prepare":

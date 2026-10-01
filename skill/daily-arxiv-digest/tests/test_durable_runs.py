@@ -41,8 +41,17 @@ def fixture_run(root, coverage="covered"):
     d.atomic_write_json(run / "selected.json", selected)
     d.atomic_write_json(run / "state-before.json", state)
     key = papers[0]["versioned_id"]
-    d.atomic_write_json(run / "papers" / key / "manifest.json",
-                        {"status": "verified", "selected_figures": [], "figure_omission_reason": "Fixture has no image"})
+    directory = run / "papers" / key
+    directory.mkdir(parents=True)
+    for name in ("source.pdf", "source.txt", "first-page.txt"):
+        (directory / name).write_text("Synthetic source bytes")
+    source = {"pdf_path": str(directory / "source.pdf"), "markdown_path": str(directory / "source.txt"),
+              "industry_signals": {"first_page_path": str(directory / "first-page.txt")}}
+    hashes = d.source_hashes(source)
+    d.atomic_write_json(directory / "manifest.json",
+                        {**source, "status": "visual_review_passed", "source_hashes": hashes,
+                         "visual_review": {"source_hashes": hashes},
+                         "selected_figures": [], "figure_omission_reason": "Fixture has no image"})
     d.atomic_write_json(run / "reviews" / f"{key}.json", {"affiliations": ["Fixture"], "direction": "推荐精排",
         "keywords": ["测试", "机制", "证据"], "abstract_translation": "这是一份离线合成测试，不是实际论文。"})
     d.atomic_write_text(run / "reviews" / f"{key}.md", "## 导读\n\n合成测试内容。\n\n## 实验与部署证据\n\n无真实实验。\n")
@@ -224,7 +233,8 @@ class DurableRunTests(unittest.TestCase):
             doc = pymupdf.open()
             for number in (1, 2):
                 page = doc.new_page()
-                page.insert_text((40, 40), paper["title"])
+                page.insert_text((40, 20), "arXiv:" + paper["versioned_id"])
+                page.insert_text((40, 60), paper["title"])
                 page.insert_textbox(pymupdf.Rect(40, 60, 550, 800),
                                     ("Synthetic offline fixture. University fixture. " * 70) + f" Page {number}", fontsize=10)
             raw = doc.tobytes(); doc.close()

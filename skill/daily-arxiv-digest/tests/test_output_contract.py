@@ -128,12 +128,12 @@ class ReviewAssemblyTests(unittest.TestCase):
             Image.new("RGB", (8, 8), "white").save(figure)
             body = review(
                 "先看整体数据流。\n\n"
-                f"![集合预测与动态检索架构]({figure})\n\n"
+                f"![集合预测与动态检索架构]({figure.name})\n\n"
                 "编码器产生候选兴趣，匹配目标负责去重，存在概率控制在线查询数量。"
             )
             manifest = {"selected_figures": [{"path": str(figure)}]}
             self.assertEqual([], digest.validate_review_structure(body))
-            self.assertEqual([], digest.validate_figures(body, manifest))
+            self.assertEqual([], digest.validate_figures(body, manifest, Path(directory)))
 
     def test_information_card_is_not_allowed_in_review_source(self):
         body = "## 📄 论文信息\n\n手写信息卡。\n\n" + review()
@@ -151,10 +151,10 @@ class ReviewAssemblyTests(unittest.TestCase):
             registered.write_bytes(b"png")
             unregistered.write_bytes(b"png")
             body = review(
-                f"![架构图]({registered})\n\n![结果图]({unregistered})\n\n图示说明。"
+                f"![架构图]({registered.name})\n\n![结果图]({unregistered.name})\n\n图示说明。"
             )
             errors = digest.validate_figures(
-                body, {"selected_figures": [{"path": str(registered)}]}
+                body, {"selected_figures": [{"path": str(registered)}]}, Path(directory)
             )
         self.assertTrue(any("not registered in manifest" in error for error in errors))
 
