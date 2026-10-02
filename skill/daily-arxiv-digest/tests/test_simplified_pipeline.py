@@ -35,23 +35,18 @@ class AnnouncementTests(unittest.TestCase):
     def test_build_date_is_not_batch_identity_or_coverage(self):
         newer_build = RSS_ITEM.replace(b"<lastBuildDate>Mon, 14 Sep", b"<lastBuildDate>Tue, 15 Sep")
         self.assertEqual(d.parse_rss(RSS_ITEM), d.parse_rss(newer_build))
-        coverage = {}
-        def request(url, **kwargs):
-            return (newer_build if url == d.RSS_URL else EMPTY_ATOM), url, "application/xml"
-        with patch.object(d, "request_bytes", side_effect=request):
-            papers, _ = d.fetch_window(datetime(2026,9,14,0,tzinfo=UTC), datetime(2026,9,15,6,tzinfo=UTC),
-                page_size=100, max_pages=2, primary_only=False, previous_rss_batch="2026-09-14T05:00:10Z", coverage=coverage)
-        self.assertEqual(1, len(papers), "older RSS candidates must still be preserved")
+        _, date, skipped = d.parse_rss(newer_build)
+        coverage = d.announcement_coverage([{"announcement_at": date.isoformat(), "skipped_days": sorted(skipped)}],
+            {"last_rss_batch": "2026-09-14T05:00:10Z"}, datetime(2026,9,14,0,tzinfo=UTC), datetime(2026,9,15,6,tzinfo=UTC))
         self.assertEqual("limited", coverage["status"])
         self.assertEqual("2026-09-14T05:00:00+00:00", coverage["rss_batch"])
 
     def test_missing_day_is_not_bridged_by_short_build_interval(self):
-        # Existing date-based missing-weekday test is supplemented with an end-of-day boundary.
-        coverage = {}
-        with patch.object(d, "request_bytes", side_effect=lambda u, **kw: (RSS_ITEM if u == d.RSS_URL else EMPTY_ATOM, u, "xml")):
-            d.fetch_window(datetime(2026,9,10,23,tzinfo=UTC), datetime(2026,9,14,6,tzinfo=UTC),
-                page_size=100, max_pages=2, primary_only=False, previous_rss_batch="2026-09-10T23:59:00Z", coverage=coverage)
+        _, date, skipped = d.parse_rss(RSS_ITEM)
+        coverage = d.announcement_coverage([{"announcement_at": date.isoformat(), "skipped_days": sorted(skipped)}],
+            {"last_rss_batch": "2026-09-10T23:59:00Z"}, datetime(2026,9,10,23,tzinfo=UTC), datetime(2026,9,14,6,tzinfo=UTC))
         self.assertEqual("limited", coverage["status"])
+        self.assertIn("2026-09-11", coverage["missing_announcement_dates"])
 
     def test_announcement_date_uses_timezone_and_checks_mixed_batches(self):
         feed = RSS_ITEM.replace(b"Mon, 14 Sep 2026 05:00:00 +0000", b"Sun, 13 Sep 2026 23:30:00 -0400")
@@ -128,7 +123,7 @@ class SourceTests(unittest.TestCase):
             root=Path(td);run,_,_,_=fixture_run(root)
             manifest=d.load_json(run/'papers/2609.00001v1/manifest.json',{})
             Path(manifest['markdown_path']).write_text('changed after approval')
-            with self.assertRaisesRegex(ValueError,'source bytes changed'):
+            with self.assertRaisesRegex(ValueError,'source (bytes changed|hash missing or mismatched)'):
                 d.assemble(run/'prepared.json',None,run/'selected.json')
 
 
@@ -145,18 +140,14 @@ class StartupAndNetworkTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):d.request_bytes('https://arxiv.org/rss',attempts=3)
             self.assertEqual(3,get.call_count)
 
-    def test_prepare_stops_before_network_for_dependencies_or_unfinished_publication(self):
+    def test_prepare_is_offline_and_resume_precedes_a_new_run(self):
         with tempfile.TemporaryDirectory() as td:
             root=Path(td);d.atomic_write_json(root/'runtime/state.json',d.new_state())
-            kwargs=dict(initial_hours=72,overlap_hours=6,page_size=100,max_pages=2,primary_only=False)
-            with patch.object(d,'check_environment',return_value={'ok':False,'python':'wrong-python'}),patch.object(d,'fetch_window') as fetch:
-                with self.assertRaisesRegex(ValueError,'configured Python'):d.prepare(root,**kwargs)
-                fetch.assert_not_called()
-            d.atomic_write_json(root/'runtime/runs/20260930/publication-manifest.json',{})
+            with patch.object(d,'check_environment',side_effect=AssertionError('not needed')), patch.object(d,'request_bytes',side_effect=AssertionError('offline')):
+                d.prepare(root,now=datetime(2026,9,30,5,tzinfo=UTC))
             self.assertEqual(['20260930'],d.unfinished_runs(root,d.new_state()))
-            with patch.object(d,'fetch_window') as fetch:
-                with self.assertRaisesRegex(ValueError,'Resume unfinished'):d.prepare(root,**kwargs)
-                fetch.assert_not_called()
+            with self.assertRaisesRegex(ValueError,'Resume unfinished'):
+                d.prepare(root,now=datetime(2026,10,1,5,tzinfo=UTC))
 
 
 if __name__ == '__main__':unittest.main()

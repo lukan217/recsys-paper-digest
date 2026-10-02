@@ -45,6 +45,11 @@ def fixture_run(root, coverage="covered"):
     directory.mkdir(parents=True)
     for name in ("source.pdf", "source.txt", "first-page.txt"):
         (directory / name).write_text("Synthetic source bytes")
+    for field, name, locator in (("company_source", "first-page.txt", "Page 1 affiliations"),
+                                 ("online_ab_source", "source.txt", "Section 5 production experiment")):
+        selected["evidence"][key][field] = {"path": f"papers/{key}/{name}", "locator": locator,
+            "sha256": hashlib.sha256((directory / name).read_bytes()).hexdigest()}
+    d.atomic_write_json(run / "selected.json", selected)
     source = {"pdf_path": str(directory / "source.pdf"), "markdown_path": str(directory / "source.txt"),
               "industry_signals": {"first_page_path": str(directory / "first-page.txt")}}
     hashes = d.source_hashes(source)
@@ -53,7 +58,9 @@ def fixture_run(root, coverage="covered"):
                          "visual_review": {"source_hashes": hashes},
                          "selected_figures": [], "figure_omission_reason": "Fixture has no image"})
     d.atomic_write_json(run / "reviews" / f"{key}.json", {"affiliations": ["Fixture"], "direction": "推荐精排",
-        "keywords": ["测试", "机制", "证据"], "abstract_translation": "这是一份离线合成测试，不是实际论文。"})
+        "keywords": ["测试", "机制", "证据"], "abstract_translation": "这是一份离线合成测试，不是实际论文。",
+        "reading_guide": {"priority": 1, "problem": "合成测试问题", "increment": "合成测试方法",
+                          "production_change": "没有真实生产实验"}})
     d.atomic_write_text(run / "reviews" / f"{key}.md", "## 导读\n\n合成测试内容。\n\n## 实验与部署证据\n\n无真实实验。\n")
     digest = d.assemble(run / "prepared.json", None, run / "selected.json")
     manifest_path = d.publication_manifest(root, run / "prepared.json", run / "selected.json", digest)
@@ -97,8 +104,8 @@ class DurableRunTests(unittest.TestCase):
             with patch.object(d, "request_bytes", return_value=(b"snapshot", d.RSS_URL, "")), \
                  patch.object(d, "parse_rss", return_value=(batch, build, set())), \
                  patch.object(d, "parse_atom", side_effect=AssertionError("API should not be needed")):
-                next_path = d.prepare(fresh, initial_hours=72, overlap_hours=6, page_size=100,
-                                      max_pages=2, primary_only=False, now=datetime(2026, 9, 30, 5, tzinfo=UTC))
+                d.capture(fresh)
+                next_path = d.prepare(fresh, now=datetime(2026, 9, 30, 5, tzinfo=UTC))
             self.assertEqual(["2609.00003v1"], [x["versioned_id"] for x in d.load_json(next_path, {})["candidates"]])
 
     def test_limited_coverage_persists_gap_and_never_advances_covered_watermark(self):
@@ -113,6 +120,40 @@ class DurableRunTests(unittest.TestCase):
             self.assertEqual(1, len(state["coverage_gaps"]))
             self.assertNotIn("last_covered_at", state)
             self.assertIn("last_discovery_at", state)
+
+    def test_current_success_preserves_legacy_gap_and_covered_watermark(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td); run, _, _, receipt = fixture_run(root)
+            state_path = d.Paths(root, "").state
+            state = d.read_state(state_path)
+            gap = {"id": "legacy-gap", "start": "2026-09-25T00:00:00+00:00",
+                   "end": "2026-09-25T23:00:00+00:00", "reason": "Legacy announcement snapshot missing"}
+            watermark = "2026-09-24T05:00:00+00:00"
+            state.update(coverage_gaps=[gap], last_covered_at=watermark)
+            d.atomic_write_json(state_path, state)
+            d.atomic_write_json(run / "state-before.json", state)
+            prepared = d.load_json(run / "prepared.json", {})
+            prepared.update(state_sha256=d.json_hash(state), open_coverage_gaps=[gap])
+            d.atomic_write_json(run / "prepared.json", prepared)
+            selected = d.load_json(run / "selected.json", {})
+            selected["decisions"]["2609.00003v1"] = {
+                "status": "excluded", "stage": "abstract", "gate": "off_topic", "reason": "Synthetic unrelated task"}
+            d.atomic_write_json(run / "selected.json", selected)
+            digest = d.assemble(run / "prepared.json", None, run / "selected.json")
+            manifest = d.load_json(d.publication_manifest(root, run / "prepared.json", run / "selected.json", digest), {})
+            commit = "c" * 40
+            tree = {"commit_sha": commit, "tree": [{**item, "type": "blob"} for item in manifest["files"]]}
+            d.atomic_write_json(receipt, d.verify_publication(root, manifest, tree, commit))
+            report = d.load_json(d.finish(root, run / "prepared.json", digest, run / "selected.json", receipt_path=receipt), {})
+            final_state = d.read_state(state_path)
+            self.assertEqual("success", report["status"])
+            self.assertEqual("covered", report["coverage_status"])
+            self.assertEqual("limited", report["historical_coverage_status"])
+            self.assertEqual("complete", report["screening_status"])
+            self.assertEqual([gap], final_state["coverage_gaps"])
+            self.assertEqual([gap], report["open_coverage_gaps"])
+            self.assertEqual(watermark, final_state["last_covered_at"])
+            self.assertEqual(prepared["window"]["end"], final_state["last_discovery_at"])
 
     def test_missing_receipt_does_not_change_state(self):
         with tempfile.TemporaryDirectory() as td:
@@ -183,16 +224,12 @@ class DurableRunTests(unittest.TestCase):
         self.assertTrue(d.lint_markdown_math(r"$\thisMacroDoesNotExist{x}$"))
         self.assertEqual([], d.lint_markdown_math(r"$\frac{x}{1+\exp(-x)}$"))
 
-    def test_late_same_day_rss_does_not_fall_back_to_api(self):
+    def test_late_same_day_capture_is_offline_at_prepare(self):
         build = datetime(2026, 9, 29, 4, tzinfo=UTC)
-        papers = [{**PAPER, "announce_type": "cross", "published": build.isoformat()}]
-        with patch.object(d, "request_bytes", return_value=(b"", d.RSS_URL, "")), \
-             patch.object(d, "parse_rss", return_value=(papers, build, set())), \
-             patch.object(d, "parse_atom", side_effect=AssertionError("unnecessary API")):
-            found, _ = d.fetch_window(datetime(2026, 9, 28, 23, tzinfo=UTC), datetime(2026, 9, 29, 16, tzinfo=UTC),
-                                      page_size=100, max_pages=2, primary_only=False,
-                                      previous_rss_batch="2026-09-28T04:00:18+00:00")
-        self.assertEqual(1, len(found))
+        coverage = d.announcement_coverage([{"announcement_at": build.isoformat(), "skipped_days": []}],
+            {"last_rss_batch": "2026-09-28T04:00:18+00:00"},
+            datetime(2026,9,28,23,tzinfo=UTC), datetime(2026,9,29,16,tzinfo=UTC))
+        self.assertEqual("covered", coverage["status"])
 
     def test_complete_snapshot_repair_enqueues_candidates_before_closing_gap(self):
         with tempfile.TemporaryDirectory() as td:

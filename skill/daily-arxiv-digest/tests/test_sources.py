@@ -2,6 +2,7 @@ import importlib.util
 from datetime import datetime, timezone
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -42,60 +43,33 @@ EMPTY_ATOM = b"""<?xml version="1.0" encoding="UTF-8"?>
 
 
 class RssParsingTests(unittest.TestCase):
-    def test_daily_window_uses_rss_metadata(self):
-        calls = []
+    def test_capture_preserves_rss_metadata_without_state(self):
+        with tempfile.TemporaryDirectory() as td, patch.object(digest, "request_bytes", return_value=(RSS_ITEM, digest.RSS_URL, "rss")) as request:
+            path = digest.capture(Path(td))
+            batch = digest.load_json(path, {})
+            paper = batch["papers"][0]
+            self.assertEqual(RSS_ITEM, path.with_name("rss.xml").read_bytes())
+            self.assertEqual("2609.12345v1", paper["versioned_id"])
+            self.assertEqual("We study a production recommender system.", paper["abstract"])
+            self.assertEqual(["Alice Zhang", "Bo Li"], paper["authors"])
+            request.assert_called_once_with(digest.RSS_URL, attempts=2)
 
-        def request(url, **kwargs):
-            calls.append(url)
-            return RSS_ITEM, url, "application/rss+xml"
+    def test_backfill_uses_api_only_and_records_successful_empty_window(self):
+        with tempfile.TemporaryDirectory() as td, patch.object(digest, "request_bytes", return_value=(EMPTY_ATOM, digest.API_ENDPOINTS[0], "atom")) as request:
+            path = digest.backfill(Path(td), datetime(2026,9,10,tzinfo=timezone.utc), datetime(2026,9,14,tzinfo=timezone.utc))
+            history = digest.load_json(path, {})
+            self.assertEqual([], history["papers"])
+            self.assertEqual([digest.API_ENDPOINTS[0]], history["sources"])
+            self.assertEqual(1, len(history["source_paths"]))
+            self.assertEqual(digest.API_ENDPOINTS[0], request.call_args.args[0])
 
-        start = datetime(2026, 9, 13, 18, tzinfo=timezone.utc)
-        end = datetime(2026, 9, 14, 6, tzinfo=timezone.utc)
-        with patch.object(digest, "request_bytes", side_effect=request):
-            papers, sources = digest.fetch_window(
-                start, end, page_size=100, max_pages=2, primary_only=False
-            )
-        self.assertEqual([digest.RSS_URL], calls)
-        self.assertEqual([digest.RSS_URL], sources)
-        self.assertEqual("2609.12345v1", papers[0]["versioned_id"])
-        self.assertEqual("We study a production recommender system.", papers[0]["abstract"])
-        self.assertEqual(["Alice Zhang", "Bo Li"], papers[0]["authors"])
-
-    def test_long_window_requires_api_when_batch_continuity_is_unknown(self):
-        calls = []
-
-        def request(url, **kwargs):
-            calls.append(url)
-            return EMPTY_ATOM, url, "application/atom+xml"
-
-        start = datetime(2026, 9, 10, 0, tzinfo=timezone.utc)
-        end = datetime(2026, 9, 14, 6, tzinfo=timezone.utc)
-        with patch.object(digest, "request_bytes", side_effect=request):
-            papers, _ = digest.fetch_window(
-                start, end, page_size=100, max_pages=2, primary_only=False
-            )
-        self.assertEqual([], papers)
-        self.assertIn(digest.RSS_URL, calls)
-        self.assertIn(digest.API_ENDPOINTS[0], calls)
-
-    def test_empty_weekday_feed_falls_back_to_api(self):
-        empty_rss = RSS_ITEM.replace(RSS_ITEM[RSS_ITEM.index(b"    <item>"):RSS_ITEM.index(b"    </item>") + 12], b"")
-        calls = []
-
-        def request(url, **kwargs):
-            calls.append(url)
-            if url == digest.RSS_URL:
-                return empty_rss, url, "application/rss+xml"
-            return EMPTY_ATOM, url, "application/atom+xml"
-
-        start = datetime(2026, 9, 13, 18, tzinfo=timezone.utc)
-        end = datetime(2026, 9, 14, 6, tzinfo=timezone.utc)
-        with patch.object(digest, "request_bytes", side_effect=request):
-            papers, _ = digest.fetch_window(
-                start, end, page_size=100, max_pages=2, primary_only=False
-            )
-        self.assertEqual([], papers)
-        self.assertEqual([digest.RSS_URL, digest.API_ENDPOINTS[0]], calls)
+    def test_dated_empty_rss_is_saved_without_api(self):
+        item = RSS_ITEM[RSS_ITEM.index(b"    <item>"):RSS_ITEM.index(b"    </item>") + 12]
+        feed = RSS_ITEM.replace(item, b"").replace(b"<channel>", b"<channel><pubDate>Mon, 14 Sep 2026 05:00:00 +0000</pubDate>")
+        with tempfile.TemporaryDirectory() as td, patch.object(digest, "request_bytes", return_value=(feed, digest.RSS_URL, "rss")) as request:
+            path = digest.capture(Path(td))
+            self.assertEqual([], digest.load_json(path, {})["papers"])
+            request.assert_called_once()
 
 
 if __name__ == "__main__":

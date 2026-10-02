@@ -58,8 +58,7 @@ class ScreeningTests(unittest.TestCase):
             state = d.load_json(d.Paths(root, "20260918").state, {})
             self.assertNotIn(PAPER["versioned_id"], state["screened_versions"])
             self.assertEqual("partial", d.load_json(result, {})["status"])
-            with patch.object(d, "fetch_window", return_value=([], [])):
-                next_run = d.prepare(root, initial_hours=72, overlap_hours=6, page_size=100, max_pages=2, primary_only=False, now=datetime(2026, 9, 19, 5, tzinfo=UTC))
+            next_run = d.prepare(root, now=datetime(2026, 9, 19, 5, tzinfo=UTC))
             self.assertEqual([PAPER], d.load_json(next_run, {})["candidates"])
 
     def test_excluded_is_screened(self):
@@ -83,7 +82,7 @@ class ScreeningTests(unittest.TestCase):
             root = Path(td); run, _ = self.setup_run(root)
             before = (run / "prepared.json").read_bytes()
             with self.assertRaisesRegex(ValueError, "run already exists"):
-                d.prepare(root, initial_hours=72, overlap_hours=6, page_size=100, max_pages=2, primary_only=False, now=datetime(2026, 9, 18, 5, tzinfo=UTC))
+                d.prepare(root, now=datetime(2026, 9, 18, 5, tzinfo=UTC))
             self.assertEqual(before, (run / "prepared.json").read_bytes())
 
     def test_selected_decision_requires_selected_id(self):
@@ -94,36 +93,31 @@ class ScreeningTests(unittest.TestCase):
 
 
 class RssCoverageTests(unittest.TestCase):
-    def fetch(self, start, end, build, previous="", skipped=None):
-        papers = [{**PAPER, "announce_type": "new", "published": build.isoformat()}]
-        coverage = {}
-        with patch.object(d, "request_bytes", return_value=(b"", d.RSS_URL, "")), patch.object(d, "parse_rss", return_value=(papers, build, skipped or set())), patch.object(d, "parse_atom", return_value=[]) as api:
-            result = d.fetch_window(start, end, page_size=100, max_pages=2, primary_only=False, previous_rss_batch=previous, coverage=coverage)
-        return result, api.call_count, coverage
+    def coverage(self, start, end, batch, previous="", skipped=None):
+        return d.announcement_coverage(
+            [{"announcement_at": batch.isoformat(), "skipped_days": sorted(skipped or set())}],
+            {"last_rss_batch": previous}, start, end)
 
     def test_stale_feed_does_not_certify_empty_window(self):
-        _, api_calls, coverage = self.fetch(datetime(2026,9,17,6,tzinfo=UTC), datetime(2026,9,18,5,tzinfo=UTC), datetime(2026,9,17,5,tzinfo=UTC))
-        self.assertGreater(api_calls, 0)
-        self.assertEqual("limited", coverage["status"])
+        result = self.coverage(datetime(2026,9,17,6,tzinfo=UTC), datetime(2026,9,18,5,tzinfo=UTC), datetime(2026,9,17,5,tzinfo=UTC))
+        self.assertEqual("limited", result["status"])
+        self.assertIn("2026-09-18", result["missing_announcement_dates"])
 
     def test_30_hour_jitter_uses_contiguous_batch(self):
-        result, api_calls, _ = self.fetch(datetime(2026,9,16,23,tzinfo=UTC), datetime(2026,9,18,5,6,tzinfo=UTC), datetime(2026,9,18,5,tzinfo=UTC), "2026-09-17T05:00:00+00:00")
-        self.assertEqual(0, api_calls)
-        self.assertEqual(1, len(result[0]))
+        result = self.coverage(datetime(2026,9,16,23,tzinfo=UTC), datetime(2026,9,18,5,6,tzinfo=UTC), datetime(2026,9,18,5,tzinfo=UTC), "2026-09-17T05:00:00+00:00")
+        self.assertEqual("covered", result["status"])
 
-    def test_missing_weekday_batch_requires_api(self):
-        _, api_calls, _ = self.fetch(datetime(2026,9,15,23,tzinfo=UTC), datetime(2026,9,18,5,6,tzinfo=UTC), datetime(2026,9,18,5,tzinfo=UTC), "2026-09-16T05:00:00+00:00")
-        self.assertGreater(api_calls, 0)
+    def test_missing_weekday_batch_is_explicit(self):
+        result = self.coverage(datetime(2026,9,15,23,tzinfo=UTC), datetime(2026,9,18,5,6,tzinfo=UTC), datetime(2026,9,18,5,tzinfo=UTC), "2026-09-16T05:00:00+00:00")
+        self.assertEqual(["2026-09-17"], result["missing_announcement_dates"])
 
     def test_declared_weekend_can_bridge_known_batches(self):
-        _, api_calls, _ = self.fetch(datetime(2026,9,18,0,tzinfo=UTC), datetime(2026,9,21,5,6,tzinfo=UTC), datetime(2026,9,21,5,tzinfo=UTC), "2026-09-18T05:00:00+00:00", {"saturday", "sunday"})
-        self.assertEqual(0, api_calls)
+        result = self.coverage(datetime(2026,9,18,0,tzinfo=UTC), datetime(2026,9,21,5,6,tzinfo=UTC), datetime(2026,9,21,5,tzinfo=UTC), "2026-09-18T05:00:00+00:00", {"saturday", "sunday"})
+        self.assertEqual("covered", result["status"])
 
     def test_bootstrap_does_not_claim_historical_announcement_coverage(self):
-        result, api_calls, coverage = self.fetch(datetime(2026,9,15,5,tzinfo=UTC), datetime(2026,9,18,5,6,tzinfo=UTC), datetime(2026,9,18,5,tzinfo=UTC))
-        self.assertGreater(api_calls, 0)
-        self.assertEqual("limited", coverage["status"])
-        self.assertEqual(1, len(result[0]))
+        result = self.coverage(datetime(2026,9,15,5,tzinfo=UTC), datetime(2026,9,18,5,6,tzinfo=UTC), datetime(2026,9,18,5,tzinfo=UTC))
+        self.assertEqual("limited", result["status"])
 
 
 class AssetTests(unittest.TestCase):

@@ -33,7 +33,8 @@
 
 - [`SKILL.md`](skill/daily-arxiv-digest/SKILL.md)：主流程与验收要求
 - [`references/`](skill/daily-arxiv-digest/references/)：运行说明、选题规则和单篇解读规范
-- [`scripts/arxiv_digest.py`](skill/daily-arxiv-digest/scripts/arxiv_digest.py)：抓取、正文解析、裁图、组装与状态管理
+- [`scripts/arxiv_digest.py`](skill/daily-arxiv-digest/scripts/arxiv_digest.py)：公告归档、离线准备、正文解析、裁图、组装与状态管理
+- [`scripts/publication.py`](skill/daily-arxiv-digest/scripts/publication.py)：阶段保存、索引更新、发布与断点接续
 - [`tests/`](skill/daily-arxiv-digest/tests/)：元数据、公式渲染与组装契约测试
 
 依赖安装与具体命令见 [`references/running.md`](skill/daily-arxiv-digest/references/running.md)。
@@ -41,4 +42,5 @@
 ## 入选标准
 
 论文需同时满足“大型平台作者”和“已核实生产线上 A/B”。仅有离线实验、模拟实验或未核实机构归属的工作不会进入详细解读。
+
 

@@ -29,7 +29,6 @@ UTC = timezone.utc
 SHANGHAI = timezone(timedelta(hours=8), name="Asia/Shanghai")
 CATEGORY = "cs.IR"
 API_ENDPOINTS = ("https://export.arxiv.org/api/query", "https://arxiv.org/api/query")
-RECENT_LIST_URL = "https://arxiv.org/list/cs.IR/recent?skip=0&show=25"
 RSS_URL = "https://rss.arxiv.org/rss/cs.IR"
 USER_AGENT = "daily-arxiv-digest/3.0 (personal research digest)"
 ARXIV_ID_PATTERN = r"(?:[a-z-]+/\d{7}|\d{4}\.\d{4,5})(?:v\d+)?"
@@ -155,8 +154,8 @@ def parse_atom(payload: bytes) -> list[dict[str, Any]]:
     for entry in root.findall("a:entry", ns):
         abs_url = (entry.findtext("a:id", default="", namespaces=ns) or "").strip()
         versioned_id = extract_arxiv_id(abs_url)
-        if not versioned_id:
-            continue
+        if not re.fullmatch(r"(?:[a-z-]+/\d{7}|\d{4}\.\d{4,5})v\d+", versioned_id):
+            raise ValueError("API entry must provide an exact version ID")
         links = {
             node.get("type", ""): node.get("href", "")
             for node in entry.findall("a:link", ns)
@@ -210,6 +209,8 @@ def parse_rss(payload: bytes) -> tuple[list[dict[str, Any]], datetime, set[str]]
         if not match:
             raise ValueError("RSS item has an unsupported description")
         versioned_id, announce_type, abstract = match.groups()
+        if not re.fullmatch(r"(?:[a-z-]+/\d{7}|\d{4}\.\d{4,5})v\d+", versioned_id):
+            raise ValueError("RSS entry must provide an exact version ID")
         published = parsedate_to_datetime(
             item.findtext("pubDate", default="")
         ).astimezone(UTC)
@@ -258,150 +259,109 @@ def determine_window(
     return start, end
 
 
-def fetch_window(
-    start: datetime,
-    end: datetime,
-    *,
-    page_size: int,
-    max_pages: int,
-    primary_only: bool,
-    previous_rss_batch: str = "",
-    coverage: dict[str, Any] | None = None,
-    snapshot_dir: Path | None = None,
-) -> tuple[list[dict[str, Any]], list[str]]:
-    rss_failure = ""
-    rss_included = []
-    if not primary_only:
-        try:
-            payload, rss_url, _ = request_bytes(RSS_URL, attempts=2)
-            if snapshot_dir is not None:
-                atomic_write_bytes(snapshot_dir / "rss.xml", payload)
-            rss_papers, batch, skipped = parse_rss(payload)
-            previous = parse_time(previous_rss_batch)
-            if batch <= end and rss_papers:
-                rss_included = [
-                    paper for paper in rss_papers
-                    if paper["announce_type"] in {"new", "cross"}
-                    and parse_time(paper["published"]) <= end
-                ]
-                if coverage is not None:
-                    coverage.update(rss_batch=batch.isoformat(), rss_batch_complete=True,
-                                    announcement_date=batch.date().isoformat())
-                # Compare announcement dates, including old checkpoints that
-                # recorded build-time seconds within that same announcement day.
-                anchor = previous or start
-                connected = anchor.date() <= batch.date() and window_uses_only_skipped_days(
-                    anchor + timedelta(days=1) if previous else anchor, batch - timedelta(days=1), skipped
-                )
-                current = window_uses_only_skipped_days(batch + timedelta(days=1), end, skipped)
-                if connected and current:
-                    if coverage is not None:
-                        coverage.update(basis="announcement_batch", status="covered")
-                    return rss_included, [rss_url]
-                rss_failure = "RSS announcement dates do not cover the requested window"
-            else:
-                rss_failure = "RSS feed does not cover the requested window"
-        except Exception as exc:
-            rss_failure = str(exc)
-    collected: dict[str, dict[str, Any]] = {p["versioned_id"]: p for p in rss_included}
-    sources: list[str] = [RSS_URL] if rss_included else []
-    crossed_start = False
+def capture(workspace: Path, *, now: datetime | None = None) -> Path:
+    """Persist an official announcement before any state or review operation."""
+    payload, source, _ = request_bytes(RSS_URL, attempts=2)
+    papers, announcement, skipped = parse_rss(payload)
+    directory = workspace / "runtime" / "batches" / announcement.date().isoformat()
+    path = directory / "batch.json"
+    identity = {"announcement_at": announcement.isoformat(),
+                "skipped_days": sorted(skipped), "papers": papers}
+    if path.exists():
+        existing = load_json(path, None)
+        if any(existing[key] != value for key, value in identity.items()):
+            raise ValueError(f"Conflicting RSS announcement for {announcement.date()}")
+        return path
+    atomic_write_bytes(directory / "rss.xml", payload)
+    atomic_write_json(path, {**identity, "source": source,
+                            "rss_sha256": hashlib.sha256(payload).hexdigest(),
+                            "captured_at": (now or datetime.now(UTC)).astimezone(UTC).isoformat()})
+    return path
+
+
+def backfill(workspace: Path, start: datetime, end: datetime, *,
+             page_size: int = 100, max_pages: int = 20, primary_only: bool = False) -> Path:
+    """Save a successful API submission-window query independently of daily RSS."""
+    if start > end:
+        raise ValueError("Backfill start must be before end")
+    window = {"start": start.astimezone(UTC).isoformat(), "end": end.astimezone(UTC).isoformat()}
+    directory = workspace / "runtime" / "backfills" / json_hash({**window, "primary_only": primary_only})[:16]
+    path = directory / "history.json"
+    if path.exists():
+        return path
+    papers: dict[str, dict[str, Any]] = {}
+    sources, snapshots = [], []
     for page in range(max_pages):
-        params = {
-            "search_query": f"cat:{CATEGORY}",
-            "start": page * page_size,
-            "max_results": page_size,
-            "sortBy": "submittedDate",
-            "sortOrder": "descending",
-        }
+        params = {"search_query": f"cat:{CATEGORY}", "start": page * page_size,
+                  "max_results": page_size, "sortBy": "submittedDate", "sortOrder": "descending"}
         failures = []
-        entries: list[dict[str, Any]] = []
         for endpoint in API_ENDPOINTS:
             try:
-                payload, final_url, _ = request_bytes(endpoint, params=params)
-                if snapshot_dir is not None:
-                    atomic_write_bytes(snapshot_dir / f"api-{page:03d}.xml", payload)
+                payload, source, _ = request_bytes(endpoint, params=params)
                 entries = parse_atom(payload)
-                sources.append(final_url)
                 break
-            except Exception as exc:
+            except (RuntimeError, ValueError, ET.ParseError) as exc:
                 failures.append(str(exc))
-        if not entries:
-            if failures:
-                empty_source = certify_empty_window_from_recent_listing(start)
-                if empty_source:
-                    sources.append(empty_source)
-                    if coverage is not None:
-                        coverage.update(basis="recent_listing", status="covered")
-                    return list(collected.values()), sources
-                raise RuntimeError("arXiv API endpoints failed: " + " | ".join(failures))
-            crossed_start = True
-            break
-        oldest: datetime | None = None
+        else:
+            raise RuntimeError("arXiv API endpoints failed: " + " | ".join(failures))
+        snapshot = directory / f"api-{page:03d}.xml"
+        atomic_write_bytes(snapshot, payload)
+        snapshots.append(repository_path(snapshot, workspace))
+        sources.append(source)
+        oldest = None
         for paper in entries:
             published = parse_time(paper["published"])
             if published:
                 oldest = published if oldest is None else min(oldest, published)
-            if published and start <= published <= end:
+            if published and start <= published <= end and CATEGORY in paper["categories"]:
                 if not primary_only or paper["primary_category"] == CATEGORY:
-                    if CATEGORY in paper["categories"]:
-                        collected[paper["versioned_id"]] = paper
-        if oldest and oldest < start:
-            crossed_start = True
-            break
-        if len(entries) < page_size:
-            crossed_start = True
-            break
-        time.sleep(3)
-    if not crossed_start:
-        raise RuntimeError("pagination safety limit reached before the start of the window")
-    papers = sorted(collected.values(), key=lambda item: item["published"], reverse=True)
-    if rss_failure:
-        sources.insert(0, f"RSS unavailable: {rss_failure}")
-    if coverage is not None:
-        coverage.update(basis="submission_window", status="limited",
-                        note="API uses first submission time; historical cross-list announcements are not certified.")
-    return papers, sources
+                    papers[paper["versioned_id"]] = paper
+        if not entries or len(entries) < page_size or oldest and oldest < start:
+            atomic_write_json(path, {"window": window, "primary_only": primary_only,
+                                    "sources": sources, "source_paths": snapshots,
+                                    "papers": sorted(papers.values(), key=lambda item: item["published"], reverse=True)})
+            return path
+        if page + 1 < max_pages:
+            time.sleep(3)
+    raise RuntimeError("API page limit reached before the start of the backfill window")
 
 
-def certify_empty_window_from_recent_listing(start: datetime) -> str:
-    """Return the official listing URL only when it safely proves an empty window.
-
-    The listing lacks abstracts and exact submission timestamps, so it must never
-    be used to synthesize candidates. It is only a conservative empty-batch
-    fallback when the newest displayed announcement date is before the UTC date
-    on which the requested window starts.
-    """
-    from bs4 import BeautifulSoup
-
-    try:
-        payload, final_url, content_type = request_bytes(RECENT_LIST_URL, attempts=2)
-    except RuntimeError:
-        return ""
-    if "html" not in content_type.lower():
-        return ""
-    soup = BeautifulSoup(payload, "html.parser")
-    heading = next(
-        (node.get_text(" ", strip=True) for node in soup.select("h3") if "showing" in node.get_text()),
-        "",
-    )
-    match = re.search(r"(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun),\s+\d{1,2}\s+[A-Z][a-z]{2}\s+\d{4}", heading)
-    if not match:
-        return ""
-    latest = datetime.strptime(match.group(0), "%a, %d %b %Y").date()
-    return final_url if latest < start.astimezone(UTC).date() else ""
-
-
-def window_uses_only_skipped_days(
-    start: datetime, end: datetime, skipped: set[str]
-) -> bool:
-    day = start.astimezone(UTC).date()
-    last_day = end.astimezone(UTC).date()
-    while day <= last_day:
-        if day.strftime("%A").lower() not in skipped:
-            return False
+def announcement_coverage(batches: list[dict[str, Any]], state: dict[str, Any],
+                          start: datetime, end: datetime) -> dict[str, Any]:
+    """RSS certifies announcement dates; API submission windows cannot fill them."""
+    if not batches:
+        return {"basis": "announcement_batch", "status": "limited", "note": "No captured RSS batch."}
+    batches = sorted(batches, key=lambda item: item["announcement_at"])
+    latest = parse_time(batches[-1]["announcement_at"])
+    dates = {parse_time(item["announcement_at"]).date() for item in batches}
+    skipped = set.intersection(*(set(item["skipped_days"]) for item in batches))
+    previous = parse_time(state.get("last_rss_batch", ""))
+    day = previous.date() + timedelta(days=1) if previous else start.date()
+    missing = []
+    while day <= end.date():
+        if day not in dates and day.strftime("%A").lower() not in skipped:
+            missing.append(day.isoformat())
         day += timedelta(days=1)
-    return True
+    coverage = {"basis": "announcement_batch", "status": "limited" if missing else "covered",
+                "rss_batch": latest.isoformat(), "rss_batch_complete": True,
+                "announcement_date": latest.date().isoformat()}
+    if missing:
+        coverage.update(missing_announcement_dates=missing,
+                        note="Missing official announcement snapshots: " + ", ".join(missing))
+    return coverage
+
+
+def enqueue(workspace: Path, paper_path: Path, reason: str, *, now: datetime | None = None) -> Path:
+    paper = load_json(paper_path, None)
+    required = ("versioned_id", "title", "abstract", "authors", "categories", "abs_url", "pdf_url", "html_url")
+    if not isinstance(paper, dict) or any(not paper.get(key) for key in required):
+        raise ValueError("Enqueue requires complete paper metadata including original abstract and source URLs")
+    if not re.fullmatch(r"(?:[a-z-]+/\d{7}|\d{4}\.\d{4,5})v\d+", paper["versioned_id"]) or not reason.strip():
+        raise ValueError("Enqueue requires an exact version ID and a reason")
+    path = workspace / "runtime" / "inbox" / f"{paper['versioned_id'].replace('/', '_')}.json"
+    atomic_write_json(path, {"paper": paper, "reason": reason,
+                            "requested_at": (now or datetime.now(UTC)).astimezone(UTC).isoformat()})
+    return path
 
 
 @dataclass
@@ -430,56 +390,72 @@ class Paths:
         return self.workspace / "digests" / f"{self.run_date[:4]}-{self.run_date[4:6]}-{self.run_date[6:8]}" / "README.md"
 
 
-def prepare(
-    workspace: Path,
-    *,
-    initial_hours: int,
-    overlap_hours: int,
-    page_size: int,
-    max_pages: int,
-    primary_only: bool,
-    now: datetime | None = None,
-) -> Path:
+def prepare(workspace: Path, *, initial_hours: int = 72, overlap_hours: int = 6,
+            now: datetime | None = None) -> Path:
+    """Build one review run from durable sources, without network or rendering tools."""
     now = (now or datetime.now(UTC)).astimezone(UTC)
     paths = Paths(workspace, now.astimezone(SHANGHAI).strftime("%Y%m%d"))
     state = read_state(paths.state)
-    unfinished = unfinished_runs(workspace, state)
-    if unfinished:
-        raise ValueError("Resume unfinished publication before prepare: " + ", ".join(unfinished))
-    environment = check_environment()
-    if not environment["ok"]:
-        raise ValueError("Run check with the configured Python/KaTeX environment: " + json.dumps(environment))
-    skill = release_identity(Path(__file__).resolve().parent.parent)
-    start, end = determine_window(state, now, initial_hours, overlap_hours)
     if paths.prepared.exists():
         raise ValueError("run already exists; reuse its prepared.json or use an isolated workspace")
-    coverage: dict[str, Any] = {}
-    fetched, sources = fetch_window(
-        start, end, page_size=page_size, max_pages=max_pages, primary_only=primary_only,
-        previous_rss_batch=state.get("last_rss_batch", ""), coverage=coverage,
-        snapshot_dir=paths.run_dir / "sources",
-    )
-    screened = state.get("screened_versions", {})
-    pending = state.get("pending_versions", {})
-    merged = {key: item["paper"] for key, item in pending.items()}
+    unfinished = unfinished_runs(workspace, state)
+    if unfinished:
+        raise ValueError("Resume unfinished run before prepare: " + ", ".join(unfinished))
+    skill = release_identity(Path(__file__).resolve().parent.parent)
+    start, end = determine_window(state, now, initial_hours, overlap_hours)
+    screened, pending = state["screened_versions"], state["pending_versions"]
     delivered = state["digested_versions"]
-    merged.update({paper["versioned_id"]: paper for paper in fetched
-                   if paper["versioned_id"] not in screened and paper["versioned_id"] not in delivered})
+    fetched, batches, sources, source_paths = {}, [], [], []
+    previous = parse_time(state.get("last_rss_batch", ""))
+    coverage_start = previous.date() + timedelta(days=1) if previous else start.date()
+    saved = [(path, load_json(path, None)) for path in sorted((paths.base / "batches").glob("*/batch.json"))]
+    saved = [(path, batch) for path, batch in saved if parse_time(batch["announcement_at"]) <= end]
+    for index, (path, batch) in enumerate(saved):
+        new_papers = [paper for paper in batch["papers"] if paper["announce_type"] in {"new", "cross"}
+                      and paper["versioned_id"] not in screened and paper["versioned_id"] not in delivered]
+        for_coverage = parse_time(batch["announcement_at"]).date() >= coverage_start or index == len(saved) - 1
+        if not new_papers and not for_coverage:
+            continue
+        raw = path.with_name("rss.xml")
+        if hashlib.sha256(raw.read_bytes()).hexdigest() != batch["rss_sha256"]:
+            raise ValueError(f"Captured RSS differs from batch metadata: {raw}")
+        if for_coverage:
+            batches.append(batch)
+        sources.append(batch["source"])
+        source_paths += [repository_path(path, workspace), repository_path(raw, workspace)]
+        fetched.update({paper["versioned_id"]: paper for paper in new_papers})
+    for path in sorted((paths.base / "backfills").glob("*/history.json")):
+        history = load_json(path, None)
+        new_papers = [paper for paper in history["papers"] if parse_time(paper["published"]) <= end
+                      and paper["versioned_id"] not in screened and paper["versioned_id"] not in delivered]
+        if not new_papers:
+            continue
+        fetched.update({paper["versioned_id"]: paper for paper in new_papers})
+        sources += history["sources"]
+        source_paths += [repository_path(path, workspace), *history["source_paths"]]
+    merged = {key: item["paper"] for key, item in pending.items()}
+    merged.update(fetched)
+    intake = {}
+    for path in sorted((paths.base / "inbox").glob("*.json")):
+        item = load_json(path, None)
+        paper = item["paper"]; key = paper["versioned_id"]
+        requested = parse_time(item["requested_at"])
+        consumed_request = screened.get(key, {}).get("intake_requested_at")
+        if key in delivered or requested > now or consumed_request == item["requested_at"]:
+            continue
+        merged[key] = paper
+        intake[key] = {"reason": item["reason"], "requested_at": item["requested_at"]}
     candidates = list(merged.values())
     payload = {
-        "schema_version": SCHEMA,
-        "status": "prepared",
-        "category": CATEGORY,
-        "primary_only": primary_only,
-        "generated_at": now.isoformat(),
+        "schema_version": SCHEMA, "status": "prepared", "category": CATEGORY,
+        "primary_only": False, "generated_at": now.isoformat(),
         "window": {"start": start.isoformat(), "end": end.isoformat()},
-        "sources": sources,
-        "coverage": coverage,
-        "open_coverage_gaps": state["coverage_gaps"],
-        "state_sha256": json_hash(state),
+        "sources": list(dict.fromkeys(sources)), "source_paths": sorted(set(source_paths)),
+        "coverage": announcement_coverage(batches, state, start, end),
+        "open_coverage_gaps": state["coverage_gaps"], "state_sha256": json_hash(state),
         "skill": {"version": skill["version"], "fingerprint": skill["fingerprint"]},
-        "counts": {"fetched_in_window": len(fetched), "new_candidates": len(candidates)},
-        "candidates": candidates,
+        "counts": {"captured_candidates": len(fetched), "new_candidates": len(candidates)},
+        "intake": intake, "candidates": candidates,
     }
     atomic_write_json(paths.run_dir / "state-before.json", state)
     atomic_write_json(paths.prepared, payload)
@@ -728,7 +704,7 @@ def resolve_selected(prepared: dict[str, Any], requested: Iterable[str]) -> list
     by_version = {paper["versioned_id"].lower(): paper for paper in prepared.get("candidates", [])}
     by_base: dict[str, list[dict[str, Any]]] = {}
     for paper in prepared.get("candidates", []):
-        by_base.setdefault(paper["arxiv_id"].lower(), []).append(paper)
+        by_base.setdefault(base_arxiv_id(paper["versioned_id"]).lower(), []).append(paper)
     selected = []
     for value in requested:
         paper_id = extract_arxiv_id(value).lower()
@@ -768,6 +744,8 @@ def read_selected(
             for field in ("company_evidence", "online_ab_evidence"):
                 if len(str(item.get(field, "")).strip()) < 6:
                     raise ValueError(f"{versioned_id}: selection evidence field is missing: {field}")
+            for field in ("company_source", "online_ab_source"):
+                validate_evidence_source(selected_path.parent, versioned_id, item.get(field, {}))
     return selected
 
 
@@ -993,7 +971,7 @@ def validate_paper_metadata(metadata: Any) -> list[str]:
     if not isinstance(metadata, dict):
         return ["paper metadata must be a JSON object"]
     errors = []
-    expected = {"affiliations", "direction", "keywords", "abstract_translation"}
+    expected = {"affiliations", "direction", "keywords", "abstract_translation", "reading_guide"}
     missing = expected - set(metadata)
     extra = set(metadata) - expected
     if missing:
@@ -1023,6 +1001,15 @@ def validate_paper_metadata(metadata: Any) -> list[str]:
         errors.append("abstract_translation must be a non-empty string")
     elif not re.search(r"[\u4e00-\u9fff]", translation):
         errors.append("abstract_translation must contain Chinese text")
+    guide = metadata.get("reading_guide", {})
+    if not isinstance(guide, dict):
+        errors.append("reading_guide must be an object")
+    else:
+        for field in ("problem", "increment", "production_change"):
+            if not isinstance(guide.get(field), str) or not guide[field].strip():
+                errors.append(f"reading_guide.{field} is required")
+        if guide.get("priority") not in (1, 2, 3):
+            errors.append("reading_guide.priority must be 1, 2 or 3")
     return errors
 
 
@@ -1140,6 +1127,26 @@ def validate_figures(review: str, manifest: dict[str, Any], digest_dir: Path) ->
     return errors
 
 
+def validate_evidence_source(run_dir: Path, versioned_id: str, source: dict) -> Path:
+    path = (run_dir / source.get("path", "")).resolve()
+    paper_dir = (run_dir / "papers" / versioned_id).resolve()
+    if not path.is_relative_to(paper_dir) or not path.is_file() or not source.get("locator"):
+        raise ValueError(f"{versioned_id}: evidence requires a paper-specific source and locator")
+    if source.get("sha256") != hashlib.sha256(path.read_bytes()).hexdigest():
+        raise ValueError(f"{versioned_id}: evidence source hash missing or mismatched")
+    return path
+
+
+def screening_audit(prepared_path: Path, selected_path: Path) -> list[dict]:
+    prepared = load_json(prepared_path, {})
+    decisions = read_screening(prepared, selected_path)
+    candidates = {p["versioned_id"]: p for p in prepared["candidates"]}
+    excluded = [key for key, decision in decisions.items()
+                if decision["status"] == "excluded" and decision["stage"] == "abstract"]
+    sample = sorted(excluded, key=lambda key: hashlib.sha256(key.encode()).hexdigest())[:3]
+    return [{"paper": candidates[key], "decision": decisions[key]} for key in sample]
+
+
 def read_screening(prepared: dict[str, Any], selected_path: Path) -> dict[str, Any]:
     payload = load_json(selected_path, {})
     decisions = payload.get("decisions", {})
@@ -1168,12 +1175,7 @@ def read_screening(prepared: dict[str, Any], selected_path: Path) -> dict[str, A
                     raise ValueError(f"{key}: fulltext exclusion requires a readable gate source; otherwise pending")
                 if readable == "partial" and gate != "company":
                     raise ValueError(f"{key}: incomplete experiment text cannot establish no online A/B")
-                source_path = (selected_path.parent / source.get("path", "")).resolve()
-                allowed_root = (selected_path.parent / "papers" / key).resolve()
-                if not source_path.is_relative_to(allowed_root) or not source_path.is_file() or not source.get("locator"):
-                    raise ValueError(f"{key}: exclusion requires an existing, paper-specific source and locator")
-                if source.get("sha256") != hashlib.sha256(source_path.read_bytes()).hexdigest():
-                    raise ValueError(f"{key}: exclusion source hash missing or mismatched")
+                validate_evidence_source(selected_path.parent, key, source)
     return decisions
 
 
@@ -1205,13 +1207,10 @@ def escape_markdown_table_cell(value: Any) -> str:
 
 def render_overview_row(paper: dict[str, Any], metadata: dict[str, Any]) -> str:
     title = escape_markdown_table_cell(paper["title"])
-    affiliations = escape_markdown_table_cell("、".join(metadata["affiliations"]))
-    direction = escape_markdown_table_cell(metadata["direction"])
-    keywords = escape_markdown_table_cell("、".join(metadata["keywords"]))
-    return (
-        f"| [{title}]({paper['abs_url']}) | {affiliations} | "
-        f"{direction} | {keywords} |"
-    )
+    guide = metadata["reading_guide"]
+    cells = [str(guide["priority"])] + [escape_markdown_table_cell(guide[field])
+             for field in ("problem", "increment", "production_change")]
+    return f"| [{title}]({paper['abs_url']}) | " + " | ".join(cells) + " |"
 
 
 def validated_inputs(prepared_path: Path, selected_path: Path, digest_dir: Path):
@@ -1283,8 +1282,9 @@ def format_digest(prepared: dict[str, Any], date: str, overview_rows: list[str],
     if prepared.get("replay"):
         lines += ["", "> 历史快照回放预览，不发布、不推进正式状态；不证明快照外的召回完整性。"]
     if overview_rows:
-        lines += ["", "### 入选论文概览", "", "| 论文 | 组织 | 方向 | 关键词 |",
-                  "| --- | --- | --- | --- |", *overview_rows]
+        lines += ["", "### 入选论文概览", "", "优先级：1 优先读，2 按需读，3 留作参考。", "",
+                  "| 论文 | 优先级 | 解决的问题 | 方法增量 | 生产变更与证据 |",
+                  "| --- | --- | --- | --- | --- |", *overview_rows]
     lines += ["", "## 详细解读", "",
               "\n\n---\n\n".join(rendered_reviews) if rendered_reviews else "本次没有选择详细解读论文。", ""]
     return "\n".join(lines)
@@ -1302,6 +1302,10 @@ def publication_manifest(workspace: Path, prepared_path: Path, selected_path: Pa
             paths.append(optional)
     for folder in ("sources", "reviews"):
         paths += [p for p in (prepared_path.parent / folder).glob("*") if p.is_file()]
+    paths += [workspace / path for path in prepared.get("source_paths", [])]
+    for evidence in load_json(selected_path, {}).get("evidence", {}).values():
+        paths += [prepared_path.parent / evidence[field]["path"]
+                  for field in ("company_source", "online_ab_source")]
     for paper in selected:
         paper_dir = prepared_path.parent / "papers" / paper["versioned_id"]
         manifest = load_json(paper_dir / "manifest.json", {})
@@ -1401,6 +1405,9 @@ def finish(workspace: Path, prepared_path: Path, digest_path: Path, selected_pat
             state["pending_versions"].pop(key, None)
             state["screened_versions"][key] = {"title": paper["title"], "screened_at": completed_at,
                                                "decision": decision, "run_id": run_id}
+            intake = prepared.get("intake", {}).get(key)
+            if intake:
+                state["screened_versions"][key]["intake_requested_at"] = intake["requested_at"]
     for paper in selected:
         state["digested_versions"][paper["versioned_id"]] = {"title": paper["title"], "completed_at": completed_at,
             "digest": repository_path(digest_path, workspace), "commit": receipt["commit"]}
@@ -1423,10 +1430,12 @@ def finish(workspace: Path, prepared_path: Path, digest_path: Path, selected_pat
     if rss_batch and coverage.get("rss_batch_complete"):
         previous = parse_time(state.get("last_rss_batch", ""))
         state["last_rss_batch"] = max(rss_batch, previous or rss_batch).isoformat()
-    coverage_status = "covered" if coverage.get("status") == "covered" and not state["coverage_gaps"] else "limited"
+    coverage_status = coverage.get("status", "limited")
     run = {"status": "success" if not pending and coverage_status == "covered" else "partial",
            "publication_status": "verified", "screening_status": "pending" if pending else "complete",
-           "coverage_status": coverage_status, "coverage": coverage, "open_coverage_gaps": state["coverage_gaps"],
+           "coverage_status": coverage_status, "coverage": coverage,
+           "historical_coverage_status": "limited" if state["coverage_gaps"] else "covered",
+           "open_coverage_gaps": state["coverage_gaps"],
            "finished_at": completed_at, "category": CATEGORY, "skill": identity, "counts": counts,
            "selected_versions": [p["versioned_id"] for p in selected], "digest_path": manifest["digest_path"],
            "publication_commit": receipt["commit"], "publication_manifest_sha256": json_hash(manifest)}
@@ -1459,13 +1468,17 @@ def replay_snapshot(workspace: Path, snapshot: Path, run_date: str) -> Path:
     return paths.prepared
 
 
-def check_environment() -> dict[str, Any]:
+def check_environment(stage: str = "all") -> dict[str, Any]:
     import importlib.util
 
-    modules = ["requests", "bs4", "markdownify", "pymupdf", "PIL"]
+    requirements = {"capture": ["requests"],
+                    "review": ["requests", "bs4", "markdownify", "pymupdf", "PIL"],
+                    "publish": ["PIL"]}
+    modules = sorted({name for key, names in requirements.items()
+                      if stage in {key, "all"} for name in names})
     missing = [name for name in modules if importlib.util.find_spec(name) is None]
-    math_errors = validate_math_syntax([])
-    return {"ok": not missing and not math_errors, "missing_modules": missing,
+    math_errors = validate_math_syntax([]) if stage in {"publish", "all"} else []
+    return {"ok": not missing and not math_errors, "stage": stage, "missing_modules": missing,
             "math_errors": math_errors, "pdf_text_backend": "poppler" if shutil.which("pdftotext") else "pymupdf_text",
             "python": sys.executable, "node": shutil.which("node"),
             "node_modules": os.environ.get("DIGEST_NODE_MODULES") or os.environ.get("CODEX_PRIMARY_RUNTIME_NODE_MODULES"),
@@ -1473,8 +1486,10 @@ def check_environment() -> dict[str, Any]:
 
 
 def unfinished_runs(workspace: Path, state: dict[str, Any]) -> list[str]:
-    return sorted(path.parent.name for path in (workspace / "runtime" / "runs").glob("*/publication-manifest.json")
-                  if path.parent.name not in state["completed_runs"])
+    runs = workspace / "runtime" / "runs"
+    return sorted({path.parent.name for pattern in ("*/prepared.json", "*/publication-manifest.json")
+                   for path in runs.glob(pattern) if path.parent.name not in state["completed_runs"]
+                   and not load_json(path.parent / "prepared.json", {}).get("replay")})
 
 
 def init_state(workspace: Path, published_index: Path | None, new_history: bool) -> Path:
@@ -1550,7 +1565,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Prepare, review and publish a resumable arXiv cs.IR digest")
     parser.add_argument("--workspace", type=Path, default=Path.cwd())
     sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("check")
+    check = sub.add_parser("check")
+    check.add_argument("--stage", choices=("capture", "review", "publish", "all"), default="all")
     release = sub.add_parser("release")
     release.add_argument("--write", action="store_true", help="Maintainers only: record hashes after all edits")
     release.add_argument("--expect-version")
@@ -1560,12 +1576,22 @@ def build_parser() -> argparse.ArgumentParser:
     group.add_argument("--published-index", type=Path)
     group.add_argument("--new-history", action="store_true")
     sub.add_parser("status")
+    sub.add_parser("capture")
+    backfill_parser = sub.add_parser("backfill")
+    backfill_parser.add_argument("--start", type=parse_time, required=True)
+    backfill_parser.add_argument("--end", type=parse_time, required=True)
+    backfill_parser.add_argument("--page-size", type=int, default=100)
+    backfill_parser.add_argument("--max-pages", type=int, default=20)
+    backfill_parser.add_argument("--primary-only", action="store_true")
+    intake = sub.add_parser("enqueue")
+    intake.add_argument("--paper", type=Path, required=True)
+    intake.add_argument("--reason", required=True)
     prepare_parser = sub.add_parser("prepare")
     prepare_parser.add_argument("--initial-hours", type=int, default=72)
     prepare_parser.add_argument("--overlap-hours", type=int, default=6)
-    prepare_parser.add_argument("--page-size", type=int, default=100)
-    prepare_parser.add_argument("--max-pages", type=int, default=20)
-    prepare_parser.add_argument("--primary-only", action="store_true")
+    audit = sub.add_parser("screening-audit")
+    audit.add_argument("--prepared", type=Path, required=True)
+    audit.add_argument("--selected", type=Path, required=True)
     replay = sub.add_parser("replay")
     replay.add_argument("--snapshot", type=Path, required=True)
     replay.add_argument("--run-date", required=True)
@@ -1617,7 +1643,7 @@ def main() -> int:
     workspace = args.workspace.resolve()
     skill_root = Path(__file__).resolve().parent.parent
     if args.command == "check":
-        result = check_environment()
+        result = check_environment(args.stage)
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0 if result["ok"] else 2
     if args.command == "release":
@@ -1636,12 +1662,23 @@ def main() -> int:
             "last_discovery_at": state.get("last_discovery_at"), "last_rss_batch": state.get("last_rss_batch"),
             "last_covered_at": state.get("last_covered_at"), "open_gaps": len(state["coverage_gaps"]),
             "pending": len(state["pending_versions"]), "digested": len(state["digested_versions"]),
-            "unfinished_publications": unfinished_runs(workspace, state),
+            "unfinished_runs": unfinished_runs(workspace, state),
             "migration": state.get("migration")}, ensure_ascii=False))
         return 0
+    elif args.command == "capture":
+        result = capture(workspace)
+    elif args.command == "backfill":
+        if args.start is None or args.end is None:
+            raise ValueError("Backfill requires ISO timestamps for start and end")
+        result = backfill(workspace, args.start, args.end, page_size=args.page_size,
+                          max_pages=args.max_pages, primary_only=args.primary_only)
+    elif args.command == "enqueue":
+        result = enqueue(workspace, args.paper.resolve(), args.reason)
     elif args.command == "prepare":
-        result = prepare(workspace, initial_hours=args.initial_hours, overlap_hours=args.overlap_hours,
-                         page_size=args.page_size, max_pages=args.max_pages, primary_only=args.primary_only)
+        result = prepare(workspace, initial_hours=args.initial_hours, overlap_hours=args.overlap_hours)
+    elif args.command == "screening-audit":
+        print(json.dumps(screening_audit(args.prepared.resolve(), args.selected.resolve()), ensure_ascii=False, indent=2))
+        return 0
     elif args.command == "replay":
         result = replay_snapshot(workspace, args.snapshot.resolve(), args.run_date)
     elif args.command == "repair-coverage":

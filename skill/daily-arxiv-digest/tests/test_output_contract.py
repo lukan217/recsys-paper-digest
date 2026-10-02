@@ -1,4 +1,5 @@
 import importlib.util
+import hashlib
 import json
 from pathlib import Path
 import sys
@@ -25,6 +26,8 @@ METADATA = {
     "direction": "推荐召回｜多兴趣向量检索",
     "keywords": ["多兴趣召回", "集合预测", "动态检索"],
     "abstract_translation": "本文研究大规模推荐系统中的多兴趣召回，并报告离线实验与生产线上对照实验。",
+    "reading_guide": {"priority": 1, "problem": "召回覆盖不足", "increment": "集合预测与动态检索",
+                      "production_change": "替换多兴趣召回，点击率相对提升1.2%"},
 }
 
 
@@ -52,13 +55,13 @@ class PaperMetadataTests(unittest.TestCase):
     def test_overview_row_contains_link_and_compact_metadata(self):
         row = digest.render_overview_row(PAPER, METADATA)
         self.assertIn(f"[{PAPER['title']}]({PAPER['abs_url']})", row)
-        self.assertIn(METADATA["affiliations"][0], row)
-        self.assertIn(METADATA["direction"], row)
-        self.assertIn("、".join(METADATA["keywords"]), row)
+        self.assertIn(METADATA["reading_guide"]["problem"], row)
+        self.assertIn(METADATA["reading_guide"]["increment"], row)
+        self.assertIn(METADATA["reading_guide"]["production_change"], row)
 
     def test_overview_row_escapes_markdown_table_delimiters(self):
         paper = {**PAPER, "title": "Ranking | Retrieval"}
-        metadata = {**METADATA, "direction": "召回 | 排序"}
+        metadata = {**METADATA, "reading_guide": {**METADATA["reading_guide"], "problem": "召回 | 排序"}}
         row = digest.render_overview_row(paper, metadata)
         self.assertIn(r"Ranking \| Retrieval", row)
         self.assertIn(r"召回 \| 排序", row)
@@ -86,6 +89,15 @@ class PaperMetadataTests(unittest.TestCase):
         }
         with tempfile.TemporaryDirectory() as directory:
             selected_path = Path(directory) / "selected.json"
+            paper_dir = Path(directory) / "papers" / PAPER["versioned_id"]
+            paper_dir.mkdir(parents=True)
+            for field, filename, locator in (("company_source", "first-page.txt", "第1页作者机构"),
+                                             ("online_ab_source", "screening.txt", "第5节线上实验")):
+                source = paper_dir / filename
+                source.write_text(locator)
+                payload["evidence"][PAPER["versioned_id"]][field] = {
+                    "path": source.relative_to(Path(directory)).as_posix(), "locator": locator,
+                    "sha256": hashlib.sha256(source.read_bytes()).hexdigest()}
             selected_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
             selected = digest.read_selected(prepared, selected_path, require_evidence=True)
         self.assertEqual([PAPER["versioned_id"]], [paper["versioned_id"] for paper in selected])
