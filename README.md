@@ -9,6 +9,7 @@
 
 ## 日报与周报
 
+- [2026-10-02｜日报（1 篇）](digests/2026-10-02/README.md) · [来源覆盖与筛选记录](digests/2026-10-02/SCREENING.md)
 - [2026-10-01｜日报（1 篇）](digests/2026-10-01/README.md) · [来源覆盖与筛选记录](digests/2026-10-01/SCREENING.md)
 - [2026-09-30｜日报（3 篇）](digests/2026-09-30/README.md) · [来源覆盖与筛选记录](digests/2026-09-30/SCREENING.md)
 - [2026-09-29｜日报（1 篇）](digests/2026-09-29/README.md) · [来源覆盖与筛选记录](digests/2026-09-29/SCREENING.md)
