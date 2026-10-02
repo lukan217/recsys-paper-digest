@@ -1,0 +1,979 @@
+# PDF 第 1 页
+
+                                                              J OIN GR: Learning to Traverse Join Graphs for
+                                                                             Table Retrieval
+
+                                            Sandipan De1         Abhijit Chakraborty1 Sambaran Bandyopadhyay2                             Vivek Gupta1
+                                                                  Arizona State University1 Adobe Research, India2
+                                        sandipan@asu.edu, achakr40@asu.edu, samb.bandyo@gmail.com, vgupt140@asu.edu
+
+
+
+                                                               Abstract                               query may be impossible to generate. Table re-
+                                                                                                      trieval therefore narrows the schema before down-
+                                             Retrieving the right tables is a prerequisite for        stream schema linking and generation.
+arXiv:2610.01064v1 [cs.CL] 1 Oct 2026
+
+
+
+
+                                             Text-to-SQL over realistic databases. Dense                 The dominant approach is dense retrieval. A
+                                             table retrievers rank schema elements indepen-
+                                                                                                      question and schema elements are embedded into
+                                             dently, but this ignores a key source of evidence:
+                                             some required tables are not mentioned in the            a shared vector space, and tables are ranked by
+                                             question and become identifiable only through            semantic similarity to the question. This works
+                                             their join relationships to already relevant ta-         well when schemas are compact, table and column
+                                             bles. We introduce J OIN GR, a join-aware ta-            names are descriptive, and when questions refer di-
+                                             ble retrieval method that treats the database            rectly to the required tables. However, independent
+                                             join graph as the retrieval space. Columns are           retrieval struggles when queries require multi-hop
+                                             represented as graph nodes, while intra-table
+                                                                                                      joins, or when table names are abbreviated, overlap-
+                                             and foreign-key relationships are represented as
+                                             typed edges. Given a question, J OIN GR selects          ping, or meaningful only in relation to other tables.
+                                             semantically similar anchor tables, traverses            A bag-of-columns retriever has no mechanism for
+                                             join edges with a query-conditioned scorer, and          expressing that a table becomes relevant only after
+                                             aggregates the resulting edge deposits into ta-          another table has been selected.
+                                             ble scores. The scorer is a lightweight MLP                 We argue that this structural blindness, rather
+                                             on top of frozen query, node, and edge em-               than embedding quality, is a key constraint. To
+                                             beddings, trained with a pairwise margin loss            make schema relationships first-class, we posit Join
+                                             over gold tables. On BIRD and Spider datasets,
+                                                                                                      Graph: a graph representation in which columns
+                                             J OIN GR is competitive with the strongest re-
+                                             trieval baselines. On BEAVER, a challenging              are nodes and intra-table and foreign-key relation-
+                                             enterprise benchmark with multi-hop table re-            ships are typed edges.
+                                             quirements, J OIN GR substantially improves                 Structure alone is insufficient as it specifies table
+                                             recall over dense retrieval and re-ranking base-         connections but not their relevance to specific ques-
+                                             lines. Cross-domain experiments show that the            tions. Different questions from the same anchor
+                                             learned scorer transfers across benchmarks, in-          table may need different join edges. J OIN GR com-
+                                             dicating that the method captures reusable join-
+                                                                                                      bines semantic matching to select anchor tables and
+                                             graph traversal behavior.
+                                                                                                      a query-conditioned scorer to determine relevance
+                                        1    Introduction                                             in the join graph. The scorer assigns weights to
+                                                                                                      join edges, directing relevance flow along promis-
+                                        Modern text-to-SQL systems increasingly rely on               ing paths. Final table scores aggregate deposits
+                                        large language models to perform semantic pars-               from these query-specific walks. Figure 1 details
+                                        ing (Li et al., 2023; Pourreza and Rafiei, 2023).             the three-stage flow.
+                                        However, their success still depends on an up-                   We evaluate J OIN GR on Spider (Yu et al., 2018),
+                                        stream retrieval step: the model must have access             BIRD (Li et al., 2023), and BEAVER (Chen et al.,
+                                        to the schemas of the relevant table(s). In realistic         2024a), spanning various retrieval difficulties. Spi-
+                                        databases, the full schema is often too large to place        der offers a standard cross-domain setting where
+                                        in context, and irrelevant schema elements can in-            schemas are compact, and dense retrieval is strong.
+                                        duce spurious joins or hallucinated SQL (Maamari              BIRD features larger databases, but many queries
+                                        et al., 2024). Conversely, if even one required table         need only a few tables. BEAVER is a challenging
+                                        is missing from the retrieved context, the correct            enterprise benchmark with cryptic table names and
+
+                                                                                                  1
+
+
+# PDF 第 2 页
+
+  Q: What is the current building key, building street address, cit y, state, and postal code of the history department?
+  Gold: [' FCLT_BUILDING_ADDRESS', ' FCLT_ROOMS', ' FCLT_ORG_DLC_KEY', ' MASTER_DEPT_HIERARCHY', ' BUILDINGS' ]
+
+
+       (1) Semantic Anchor                               (2) Join Graph Traversal                                 (3) Aggregated Deposit to
+             Retrieval                             (Multi- hop Walk f rom Each Anchor)                                     Tables
+
+       Top Semantic Matches                                                                     FCL_ROOMS                Reranked Tables (Based on
+                                                                                                                              Deposit Scores)
+                                                           FCLT_BUILDING_ADDRESS
+
+                                 FCLT_BUILDING_ADDRESS_HIST                        FCLT_ROOMS
+  1 FCLT_BUILDING_ADDRESS_HIST                                                                                    1 FCLT_BUILDING_ADDRESS*
+
+  2 FCLT_BUILDING_ADDRESS*                                                                                        2 BUILDINGS*
+
+  3 FAC_BUILDING_ADDRESS                                                                                          3 FCLT_ROOMS
+
+  4 FCLT_BUILDING_HIST                                                                                            4 FCLT_ORG_DLC_KEY
+                                                                                                    SPACE_USAGE
+  5 BUILDINGS*                                                                                                    5 MASTER_DEPT_HIERARCHY
+                                      FAC_BUILDING_ADDRESS
+                                                                            FCLT_ORG_DLC_KEY                      6 ..
+
+   -    Gold + Anchor
+                                                                                                                  7 ..
+         Gold Table
+
+         Anchor Table
+                                      FCLT_BUILDING_HIST                              MASTER_DEPT_HIERARCHY
+         Other Table                                            BUILDINGS
+
+
+
+
+Figure 1: Overview of J OIN GR table retrieval for the example question. (1) Semantic retrieval selects the top-5
+anchor tables based on dense similarity between the query and table/column representations. (2) Starting from these
+anchors, J OIN GR performs query-conditioned multi-hop traversal over the join graph; edge thickness indicates
+traversal probability and node size reflects aggregated deposit received during propagation. Gold tables are
+highlighted in orange. (3) Deposits accumulated from all traversal paths are aggregated to produce final table scores.
+
+
+multi-hop table needs. This range lets us determine                                 (DW), showing that J OIN GR is competitive
+when structure-aware retrieval is needed: J OIN GR                                  when dense retrieval is strong and substan-
+should be competitive when semantic retrieval suf-                                  tially improves recall and perfect recall on
+fices and improve recall when relational structure                                  multi-hop enterprise schemas.
+is crucial.
+                                                                                   • We show that the learned scorer transfers
+   Our results support this view. On Spider and
+                                                                                     across benchmarks, supporting its use as a
+BIRD, J OIN GR is competitive with strong retrieval
+                                                                                     reusable traversal policy for new schemas with
+baselines in regimes where dense embedding simi-
+                                                                                     limited supervision.
+larity already performs well. On BEAVER, where
+independent retrieval and re-ranking methods strug-                         2       Problem Formulation
+gle, J OIN GR substantially improves recall and
+perfect recall. Moreover, scorers trained on one                            Let D = {D1 , . . . , Dn } denote a dataset of re-
+benchmark transfer to another without retraining,                           lational databases. For a database D ∈ D, let
+suggesting that the model learns to traverses join                          T (D) = {t  S1 , . . . , tm } denote its set of tables and
+graphs rather than memorizing dataset-specific ta-                          C(D) = i C(ti ) denote the set of all columns
+ble names.                                                                  across those tables. A natural-language ques-
+   Our contributions are:                                                   tion q associated with database D has a gold set
+                                                                            T g (q) ⊆ T (D) of tables required to construct the
+   • We formulate table retrieval as query condi-                           correct SQL query, and (when annotated) a gold
+     tioned traversal over a database join graph, en-                       set Kg (q) of join-key pairs (c, c′ ), where c ∈ C(ti )
+     abling retrieval of tables that are structurally                       and c′ ∈ C(tj ) for i ̸= j.
+     implied rather than directly mentioned.                                   The table retrieval task requires: given q, pro-
+   • We propose J OIN GR, an anchor-walk-                                   duce a ranked list of tables that contains all of
+     aggregate method that combines semantic re-                            T g (q) at as small a rank as possible.
+     trieval with learned propagation over join re-                            The above formulation treats table retrieval as a
+     lationships.                                                           ranking problem. However, ranking tables indepen-
+                                                                            dently ignores the fact that some tables necessary
+   • We evaluate on Spider, BIRD, and BEAVER                                to answer a query may not be immediately obvious
+
+                                                                        2
+
+
+# PDF 第 3 页
+
+from the query utterance; instead, they may become                                                                Table 2
+relevant only through their structural relationship            Table 1                                   node21
+to already identified tables. We therefore utilize the                                                     (k)
+
+database relational structure as the retrieval space                node11             node12
+for J OIN GR.                                                         (k)                (k)
+                                                                                                node22         node23
+3     J OIN GR
+                                                                                                              Intra- Edge
+                                                                node13        node14        node15
+J OIN GR retrieves tables by first constructing a                                                             Join- Edge
+structured search space from the schema and then
+performing learned traversal over that space. We             Figure 2: Example of the join graph constructed from a
+describe the join-graph representation, followed by          relational schema. Circular nodes denote key columns,
+the anchor–walk–aggregate retrieval procedure and            rectangular nodes denote non-key columns, solid edges
+training objective.                                          represent intra-table connectivity, and dashed edges rep-
+                                                             resent inter-table join relationships.
+3.1    Join Graph Construction
+We construct a single undirected graph GD =                  3.2.1 Encoding
+(V, E) over all databases in the dataset. Each col-
+                                                             J OIN GR operates in a shared embedding space for
+umn c ∈ C(D) for some D ∈ D is represented as a
+                                                             queries, nodes, and edges. Let φ(·) be a frozen
+node vc ∈ V with a node descriptor dv containing
+                                                             encoder. For query q, we compute q = φ(q) ∈ Rd .
+(i) the canonical name (db.table.column), (ii) a
+                                                             Offline, for each node v with descriptor dv , we com-
+short LLM-generated semantic name and purpose,
+                                                             pute v = φ(dv ) ∈ Rd . Similarly, for each edge e
+(iii) the data type, and (iv) a key flag is_key indi-
+                                                             with descriptor de , we compute e = φ(de ) ∈ Rd .
+cating whether c is either a primary or foreign key
+                                                             All vectors are ℓ2 -normalized so that dot products
+of the table. The relationship between two columns
+                                                             correspond to cosine similarities.
+is represented as an edge e = (vc , vc′ ) ∈ E with
+an edge descriptor de containing (i) the endpoint            3.2.2 Anchor Selection
+node identifiers and names, (ii) the edge type, and          The walk begins from tables that are semantically
+(iii) a short LLM-generated edge purpose describ-            close to the query. We first retrieve the nearest
+ing why the two columns are related. Edges are               nodes from the query embedding and map each
+typed as either intra or join. An intra edge connects        retrieved node to its parent table. Each candidate
+columns belonging to the same table, specifically            table is assigned a semantic table score
+between a key column and a non-key column or
+between two key columns. A join edge connects                                s(t | q) = max ⟨q, v⟩.
+                                                                                          v∈V (t)
+key columns from different tables that participate
+in a foreign-key relationship. Figure 2 illustrates          We use s(t | q) to rank candidate tables and ini-
+the resulting connectivity patterns induced by intra         tialize anchor deposits.1 For later use in the graph
+and join edges.                                              walk, we also define the query-dependent table rep-
+                                                             resentation
+3.2    Anchor → Walk → Aggregate
+While the join graph defines the space for possi-                    rt = vt∗ ,        vt∗ = arg max ⟨q, v⟩,
+                                                                                                    v∈V (t)
+ble connections, a query usually requires only a
+small part of the structure. J OIN GR retrieves this         where vt∗ is the embedding of the best-matching
+query-specific subgraph through a three stage pro-           node vt∗ in table t. The top-scoring tables are se-
+cess. First, it selects a small set of semantically          lected as anchors for graph traversal.
+relevant anchor tables using similarity between
+query and node embeddings. Second, it walks from             3.2.3 Learned Graph Walk
+these anchors along the join edges using a query-            From each anchor table, J OIN GR performs a
+conditioned scorer to decide which paths are most            bounded breadth-first walk of depth H over join
+relevant, and third, it aggregates the evidence ac-          edges. The walk maintains a non-negative deposit
+cumulated on the traversed edges into final table               1
+                                                                Max similarity avoids diluting a highly indicative column
+scores.                                                      among many unrelated columns in wide tables.
+
+
+                                                         3
+
+
+# PDF 第 4 页
+
+                                                                been expanded in the current anchor walk, ∆e is
+                           t1                                   added to its deposit for the next hop. We maintain
+                                                                a visited set for each anchor walk to prevent cycles.
+zf                                                              3.2.4 Aggregation
+                   e : ue → πe                                  The graph walk produces edge-level evidence, but
+           f                                  t2
+                   ∆e = zf αh πe                                the retrieval output is a ranked list of tables. We
+                                                                therefore project accumulated edge deposits back
+                                                                onto their endpoint tables. Let ∆e (q) denote the
+                           t3                                   total deposit accumulated on edge e across all an-
+                                                                chors and hops. The final table score is
+                                                                                          X
+Figure 3: Expansion in Join Graph. From frontier table                    ŝ(t | q) =               ∆e (q).
+f , J OIN GR scores outgoing join edges to neighbor t1 ,                            e: t∈endpoints(e)
+t2 and t3 , locally normalizes the scores, and propagates
+deposit.                                                        Tables are ranked in descending order of ŝ(t | q).
+                                                                3.2.5 Training
+at each frontier table, representing the amount of
+                                                                We train the edge scorer using supervised table
+relevance that has reached that table. At each hop,
+                                                                sets. Let P = T g (q) be the gold table set and
+the model distributes this deposit across the out-
+                                                                N = T (D) \ P the negatives. The table-level loss
+going join edges according to query-conditioned
+                                                                is
+transition scores.
+   Let f denote the frontier table at hop h, with                           1     X                            
+                                                                 Ltab =             max 0, m − ŝ(p) + ŝ(n) ,
+incoming deposit zf . For each outgoing join edge                        |P ||N |
+                                                                                  p∈P
+e = (f, t′ ), where t′ is the neighboring table, we                               n∈N
+form the feature vector
+                                                                with margin m.
+           xe = [ q ; e ; rf ; rt′ ; zf ; h ],                     When gold join keys Kg (q) are available, we
+                                                                also consider an edge-level variant that applies the
+where q is the query embedding, e is the edge                   same pairwise margin objective to deposits on gold
+embedding, rf and rt′ are the query-dependent                   and non-gold join edges. The main experiments
+table representations of the frontier and neighbor              use the table-level loss, since gold table sets are
+tables, respectively, zf is the incoming deposit, and           available in standard text-to-SQL benchmarks.
+h is the hop index.
+   A query-conditioned scorer sθ assigns a rele-                4   Experimental Setup
+vance score to each outgoing edge:
+                                                                Datasets. We evaluate J OIN GR on three text-to-
+                  ue = sθ (xe ) ∈ R.                            SQL benchmarks that offers varying degrees of
+                                                                table-retrieval complexity: Spider (Yu et al., 2018),
+For each frontier table f , the raw scores of its out-          BIRD (Li et al., 2023) and BEAVER (Chen et al.,
+going join edges Njoin (f ) are locally normalized              2024a). Table 1 summarizes dataset and join-graph
+with a softmax:                                                 statistics for each split. Figure 4 shows the distri-
+                          exp(ue )                              bution of the number of gold tables required per
+           πe = P                             .                 query.
+                     e′ ∈Njoin (f ) exp(ue′ )
+                                                                Encoders and baselines. We use two frozen sen-
+The deposit propagated onto edge e is                           tence embedders (Reimers and Gurevych, 2019),
+                 ∆e = zf · αh · πe ,                            all-MiniLM-L6-v2 (Wang et al., 2020b) and BGE-
+                                                                large-en-v1.5 (Xiao et al., 2024) to embed queries,
+where αh = σ(α̃h ) is a learned hop-specific decay              nodes, and edges. Our first baseline is the corre-
+coefficient. Figure 3 summarizes this local expan-              sponding Vanilla Retriever, which ranks each table
+sion step.                                                      by the maximum similarity between the query and
+   Edge deposits accumulate across all anchors and              any column in the table. This baseline isolates
+hops. If the neighboring table t′ has not already               semantic retrieval without graph expansion.
+
+                                                            4
+
+
+# PDF 第 5 页
+
+       Dataset                 Split #DB #Tab.         #Q      #N #Intra #Join       feature vector described in Section 3.2.3 to an un-
+       Spider Dev    20                           81 1034 441        492    63       normalized edge score. We use hidden dimension
+       Spider Train 166                          876 7000 4503      4704   793       64, dropout 0.3, Adam with learning rate 10−3 and
+       BIRD   Dev    11                           75 1534 798       3345   102
+       BIRD   Train 69                           522 9428 3539      4559   418
+                                                                                     weight decay 10−4 , gradient clipping at 1.0, and
+       BEAVER DW      1                           97 121 1530       3536   197       ReduceLROnPlateau scheduling. We set maximum
+                                                                                     walk depth H = 5. The sentence encoder and all
+Table 1: Dataset and join-graph statistics. #N denotes                               graph embeddings are frozen; only the edge scorer
+column nodes; intra edges connect columns within a ta-                               and hop-specific decay parameters are trained.
+ble, and join edges connect foreign-key-related columns
+                                                                                       Spider and BIRD use the standard train/dev split.
+across tables.
+                                                                                     Because BEAVER (DW) has only 121 queries, we
+                                                                                     report 5-fold cross-validation. Cross-domain ex-
+                                      1 table       2 tables    3 tables
+                                      4 tables     5+ tables
+                                                                                     periments train on one benchmark and evaluate on
+                                                                                     another without target-domain supervision.
+                        1
+
+                       0.8
+                                                                                     Metrics. We report precision (P@K), recall
+ Fraction of queries
+
+
+
+
+                                                                                     (R@K), and perfect recall (PR@K) at K ∈ {5, 15}.
+                       0.6                                                           PR@K is the strictest metric: it equals 1 iff every
+                                                                                     gold table is present within the first K elements,
+                       0.4
+                                                                                     and is the metric most directly tied to downstream
+                       0.2                                                           SQL accuracy.
+
+                        0                                                            5     Results
+                             Spider   Spider       BIRD        BIRD BEAVER
+                              Dev     Train         Dev        Train  DW
+                                                                                     5.1    Results on BEAVER (DW)
+Figure 4: Distribution of queries by number of required                              Table 2 reports results on BEAVER (DW), the most
+gold tables.                                                                         structurally challenging benchmark in our evalua-
+                                                                                     tion. Across both encoders, J OIN GR achieves the
+                                                                                     strongest overall retrieval performance. With BGE-
+   We compare against recent multi-table retrieval
+                                                                                     large-en-v1.5, J OIN GR improves R@15 from
+baselines. REaR (Agarwal et al., 2025) is a retrieve-
+                                                                                     0.697 for the vanilla retriever to 0.875, and PR@15
+and-rerank pipeline that refines initially retrieved
+                                                                                     from 0.339 to 0.645. With MiniLM, the gains are
+candidates using relation-aware signals. JAR (Chen
+                                                                                     similarly large, improving R@15 from 0.667 to
+et al., 2024b) is a join-aware re-ranking method
+                                                                                     0.873 and PR@15 from 0.273 to 0.653.
+that combines query-table relevance with table-
+table joinability and solves table selection as a                                       The gains are especially visible with the
+mixed-integer optimization problem. IterativeJAR                                     lightweight MiniLM encoder, where semantic re-
+(Boutaleb et al., 2025) replaces JAR’s global opti-                                  trieval is weaker. For example, J OIN GR improves
+mization step with a greedy iterative search proce-                                  R@5 from 0.385 to 0.528 and PR@5 from 0.066
+dure for better scalability. We report the available                                 to 0.182 over the vanilla retriever. This suggests
+DTR- and Contriever-based variants of these meth-                                    that structural traversal can compensate when em-
+ods where applicable.                                                                bedding quality alone is insufficient, reducing the
+                                                                                     dependence on stronger semantic encoders.
+   Finally, we include a heuristic J OIN GR variant
+that uses the same query-conditioned anchor–walk–                                       Because BEAVER (DW) contains only 121 an-
+aggregate pipeline but replaces the learned edge                                     notated queries, we report the in-domain trained
+scorer with fixed propagation weights. Compar-                                       model using 5-fold cross-validation. This limited
+ing dense retrieval, heuristic J OIN GR, and trained                                 evaluation size leads to noticeable fold-to-fold vari-
+J OIN GR isolates the contributions of semantic                                      ance, so we interpret the in-domain numbers as
+matching, graph expansion with fixed weights, and                                    evidence of the method’s potential under supervi-
+learned edge weighting.                                                              sion. The cross-domain setting provides an impor-
+                                                                                     tant complementary evaluation. A scorer trained
+Scorer implementation and training. The J O -                                        on BIRD and evaluated on BEAVER (DW) still
+IN GR scorer is a one-hidden-layer MLP with Lay-                                     achieves R@15 of 0.806 with BGE and 0.740 with
+erNorm, ReLU, and dropout, mapping the edge                                          MiniLM, matching other retrieval and re-ranking
+
+                                                                                 5
+
+
+# PDF 第 6 页
+
+baselines. This suggests that the scorer learns a                                      the lightweight MiniLM encoder. Compared with
+reusable scoring mechanism over join graphs.                                           the MiniLM vanilla retriever, J OIN GR improves
+   The comparison between the vanilla retriever,                                       R@5 from 0.886 to 0.909 and PR@15 from 0.936
+heuristic J OIN GR, and trained J OIN GR further iso-                                  to 0.951. This mirrors the trend observed on
+lates the contributions of semantic similarity, graph                                  BEAVER: when the semantic retriever is weaker,
+expansion, and learned edge scoring. The heuristic                                     query-conditioned join traversal provides a useful
+variant improves R@15 over the vanilla retriever                                       corrective signal.
+for both encoders, indicating that join-graph ex-                                         Alignment-based re-rankers are also strong on
+pansion alone recovers additional relevant tables.                                     BIRD: REaR performs query-aware cross-encoder
+However, trained J OIN GR substantially improves                                       reranking in its refine stage, while JAR and Iter-
+perfect recall over the heuristic variant, increasing                                  ativeJAR incorporate fine-grained query–schema
+PR@15 from 0.405 to 0.645 with BGE and from                                            alignment and coverage-based selection. These sig-
+0.430 to 0.653 with MiniLM. This indicates that                                        nals are well suited to BIRD, where many required
+learning how to distribute deposit is important for                                    tables are directly reflected in the utterance.
+recovering complete multi-hop table sets.
+                                                                                                                     P                   R                   PR
+                                                                                         Method
+                                                                                                             @5          @15     @5          @15     @5           @15
+                              P                   R                   PR
+  Method
+                      @5          @15     @5          @15     @5           @15                                    BGE-large-en-v1.5
+                           BGE-large-en-v1.5                                             Vanilla Retriever   0.349       0.127   0.918       0.983   0.830        0.964
+                                                                                         REaR                0.359       0.198   0.937       0.985   0.871        0.970
+  Vanila Retriever    0.352       0.175   0.476       0.697   0.124        0.339         J OIN GRH           0.300       0.123   0.789       0.951   0.650        0.921
+  REaR                0.347       0.179   0.474       0.684   0.174        0.364         J OIN GR            0.360       0.188   0.934       0.973   0.877        0.961
+  J OIN GRH           0.319       0.195   0.423       0.759   0.058        0.405         J OIN GRX→Y         0.346       0.126   0.901       0.973   0.818        0.962
+  J OIN GR            0.423       0.226   0.553       0.875   0.157        0.645
+  J OIN GRX→Y         0.384       0.206   0.514       0.806   0.149        0.529                                     all-MiniLM-L6-v2
+                              all-MiniLM-L6-v2                                           Vanilla Retriever   0.335       0.125   0.886       0.970   0.775        0.936
+                                                                                         REaR                0.354       0.189   0.923       0.969   0.846        0.942
+  Vanilla Retriever   0.279       0.169   0.385       0.667   0.066        0.273         J OIN GRH           0.325       0.122   0.858       0.945   0.762        0.917
+  REaR                0.247       0.134   0.340       0.445   0.116        0.215         J OIN GR            0.347       0.125   0.909       0.966   0.839        0.951
+  J OIN GRH           0.311       0.200   0.414       0.779   0.074        0.430         J OIN GRX→Y         0.338       0.125   0.883       0.966   0.787        0.951
+  J OIN GR            0.395       0.226   0.528       0.873   0.182        0.653
+  J OIN GRX→Y         0.314       0.187   0.429       0.740   0.107        0.397                                  Additional Baselines
+                           Additional Baselines                                          DTR                 0.376       0.144   0.851       0.970   0.701        0.934
+                                                                                         Contriever          0.366       0.145   0.825       0.974   0.654        0.949
+  DTR                 0.323       0.176   0.431       0.693   0.150        0.375         JARF (DTR)          0.402         –     0.897         –       –            –
+  Contriever          0.353       0.176   0.468       0.695   0.142        0.392         JARF (Contriever)   0.403         –     0.898         –       –            –
+  JARF (DTR)          0.113         –     0.155         –     0.067          –           JARIterative        0.355       0.127   0.930       0.980   0.864        0.961
+  JARF (Contriever)   0.303         –     0.392         –     0.125          –
+  JARIterative        0.379       0.180   0.515       0.719   0.198        0.397
+                                                                                       Table 3: Table retrieval results on BIRD. J OIN GRH is
+Table 2: Table retrieval results on BEAVER (DW). J O -                                 the heuristic version of our algorithm. For J OIN GRX→Y
+IN GR H is the heuristic version of our algorithm. For                                 we utilized the scorer trained on BEAVER dataset and
+J OIN GRX→Y we utilized the scorer trained on BIRD                                     evaluated on BIRD.
+dataset and evaluated on BEAVER.
+
+                                                                                       5.3     Results on SPIDER
+5.2     Results on BIRD
+                                                                                       Spider is the least structurally demanding bench-
+Table 3 reports results on BIRD. In comparison                                         mark in our evaluation: 94% of queries require only
+with BEAVER, BIRD is a high-recall setting for                                         one or two tables, and the schemas are well struc-
+dense retrieval: 84% queries require only one or                                       tured. For this dataset, retrieval is largely solved by
+two tables. As a result, the vanilla retriever is al-                                  direct query-schema similarity. Consequently, J O -
+ready strong, reaching R@15 of 0.983 and PR@15                                         IN GR remains close to the corresponding vanilla re-
+of 0.964 with BGE.                                                                     triever. With MiniLM, J OIN GR achieves R@15 of
+    In this setting, J OIN GR remains competitive.                                     0.748 compared with 0.752 for the vanilla retriever,
+With BGE, REaR achieves the strongest R@15                                             indicating that query-conditioned traversal does not
+and PR@15, while J OIN GR obtains the best P@5                                         disrupt simple retrieval. Existing alignment-based
+and PR@5. The heuristic variant underperforms,                                         baselines such as DTR, Contriever, JAR, and Itera-
+suggesting that fixed-weight graph expansion can                                       tiveJAR perform strongly on Spider, reflecting that
+over-explore when semantic retrieval already iden-                                     many required tables are directly recoverable from
+tifies most relevant tables.                                                           the query utterance. Full Spider results are reported
+    The benefit of learned traversal is clearer with                                   in Appendix C
+
+                                                                                   6
+
+
+# PDF 第 7 页
+
+5.4    Cross-Domain Transfer
+
+
+
+
+                                                                                                                                                     0.97
+                                                                                                                                           0.97
+                                                                                                                                 0.97
+                                                                                                                        (a)
+
+
+
+
+                                                                                                                                                                         0.96
+                                                                                0.95
+
+
+
+
+                                                                                                                                                               0.94
+                                                                                          0.93
+                                                                      0.91
+
+
+
+
+                                                                                                    0.81
+
+
+
+
+                                                                                                                                                                                   0.69
+The cross-domain rows, J OIN GRX→Y , in Tables 2,
+
+
+
+
+                                                                                                               0.67
+                                                                                                            0.53
+                                                                                                            0.53
+3, and 5 evaluate transfer without target-domain
+
+
+
+
+                                                                                                 0.49
+
+
+
+                                                                                                           0.5
+                                                                                       0.37
+                                                                   0.35
+supervision: the scorer is trained on dataset X and
+
+
+
+
+                                                                                                                                                                      0.26
+                                                                                                                                                                                0.24
+                                                                             0.19
+
+
+
+
+                                                                                                                                                            0.19
+                                                                                                                                                  0.13
+evaluated on dataset Y. This is crucial when anno-
+
+
+
+
+                                                                                                                              0.13
+                                                                                                                                        0.07
+tated examples are scarce, as a scorer from another
+domain can serve as an initial tool until local super-
+vision is collected.                                                                                                    (b)
+
+
+
+
+                                                                                1
+
+
+
+
+                                                                                                                                           1
+
+
+                                                                                                                                                               0.86
+                                                                                                                                                     0.9
+    Section 5.1 shows BEAVER (DW) results as
+
+
+
+
+                                                                                                                                 0.74
+
+
+
+
+                                                                                                                                                                         0.66
+                                                                                          0.7
+
+
+
+
+                                                                                                                                                                                   0.64
+strong evidence: despite limited supervision, the
+
+
+
+
+                                                                                                    0.52
+                                                                      0.43
+BIRD-trained scorer is competitive with in-domain
+
+
+
+
+                                                                                                             0.37
+                                                                                                            0.34
+                                                                   0.31
+
+
+
+
+                                                                                                 0.31
+
+
+
+                                                                                                           0.31
+                                                                                       0.28
+J OIN GR and other retrieval baselines, indicating
+
+
+
+
+                                                                                                           0.3
+
+
+
+
+                                                                                                                                                                                0.23
+                                                                                                                              0.19
+
+
+
+
+                                                                                                                                                                      0.18
+                                                                                                                                                            0.17
+                                                                             0.2
+
+
+
+
+                                                                                                                                                  0.12
+that the scorer learns reusable behavior rather than
+
+
+
+
+                                                                                                                                        0.07
+fitting only the source benchmark.
+    Transfer is less critical on BIRD and Spi-                     ALL 1                 2         3        4    5+           ALL 1                 2         3         4       5+
+der, where vanilla retrieval is strong. How-                                                  @5                                                     @15
+ever, BEAVER-trained scorers remain close to in-
+                                                                                                                Precision               Recall
+domain J OIN GR on these datasets. Overall, cross-
+domain results support using J OIN GR as a reusable          Figure 5: Precision and Recall @5, 15 by number of
+scoring mechanism that can be deployed before                gold tables: (a) BIRD, (b) BEAVER (DW).
+domain-specific supervision and then fine-tuned
+when local data justifies a domain-specific scorer.
+                                                             6.2      Semantic Anchors vs. Graph Expansion
+
+6     Analysis                                               We isolate the value of structured traversal by vary-
+                                                             ing the number of anchor tables on BEAVER (DW).
+                                                             All methods use MiniLM and are evaluated at
+6.1    Precision and Recall by Query Complexity
+                                                             K = 10. We use R@10 because BEAVER (DW)
+We analyze precision and recall by query complex-            queries can require up to seven tables.
+ity, using the number of required gold tables as a              The Vanilla Retriever returns tables directly from
+proxy for the join structure needed. Queries are             the semantic ranking. In contrast, J OIN GR starts
+bucketed into A LL, 1, 2, 3, 4, and 5+ required              from the same anchors but expands through the
+tables, reporting P/R at @5 and @15 for MiniLM-              join graph, allowing it to retrieve additional tables.
+J OIN GR. We focus on the BIRD-trained scorer in                Figure 6 compares the Vanilla Retriever, heuris-
+two settings: BIRD (Dev), with many queries an-              tic J OIN GR, and trained J OIN GR as the number of
+swerable from one or two tables, and BEAVER                  anchors increases from 1 to 7. The gap between
+(DW), where queries often need multi-hop rela-               Vanilla and the graph-based variants is largest when
+tional context. The BIRD scorer on BEAVER                    the anchor budget is small. This indicates that many
+avoids evaluating queries possibly seen during               relevant BEAVER (DW) tables are not among the
+BEAVER cross-validation.                                     top semantic matches to the query, but can be recov-
+   Figure 5 shows traversal preserves performance            ered once retrieval expands from a related anchor
+on simpler BIRD queries: for one- and two-table              through schema structure.
+buckets, recall remains high, indicating the learned            As the number of anchors grows, Vanilla recall
+walk doesn’t disrupt cases where semantic retrieval          improves because more semantically similar ta-
+identifies needed tables. BEAVER (DW) buck-                  bles are included directly, but it remains below the
+ets show why traversal is necessary for harder               graph-based methods. The heuristic variant cap-
+queries. As required table count grows, recall re-           tures much of the gain from adding structure, while
+mains higher, showing the walk recovers relevant             the trained scorer provides the best overall recall,
+tables even when retrieval becomes harder. The               especially at larger anchor budgets. This supports
+drop for 4- and 5+-table BEAVER queries reflects             the central design of J OIN GR: the join graph sup-
+the difficulty of following longer join paths without        plies the expansion space, and learned edge weight-
+target-domain supervision.                                   ing improves how relevance is distributed through
+
+                                                         7
+
+
+# PDF 第 8 页
+
+that space.                                                                 or their serialized forms. Join-aware meth-
+                                                                            ods (Chen et al., 2024b; Boutaleb et al., 2025;
+                         Vanilla        Heuristic         Trained
+                                                                            Agarwal et al., 2025) add structural signals during
+                                                                            retrieval or re-ranking. J OIN GR differs by using
+           0.6
+                                                                            the database join graph itself as the retrieval space.
+           0.4                                                              Graph-based retrieval. Graph retrieval has been
+    R@10
+
+
+
+
+                                                                            widely used in multi-hop QA and document re-
+           0.2
+                                                                            trieval (Zhang et al., 2022; Gutierrez et al., 2024;
+                                                                            Gutiérrez et al., 2025), where systems select an-
+            0
+                 1   2        3          4            5       6     7       chors and expand through edges to recover evi-
+                                  Number of anchors                         dence spread across multiple units. J OIN GR adapts
+                                                                            this idea to relational schemas, where columns and
+Figure 6: R@10 on BEAVER (DW) for different anchor
+                                                                            tables form a natural hierarchy and foreign-key
+budgets.
+                                                                            edges define possible retrieval paths.
+
+                                                                            Schema graphs for tabular reasoning. Graph-
+6.3         Failure Cases
+                                                                            based methods also appear for multi-table reason-
+We inspect the BEAVER queries on which Trained-                             ing. (Wang et al., 2025) uses schema graphs for
+J OIN GR misses at least one gold table at K=15.                            end-to-end QA/SQL generation, while (Safdarian
+The dominant failure mode is the long tail of “nar-                         et al., 2026) performs training-free schema linking
+rative” joins: questions like “Which department                             by predicting tables and returning shortest paths in
+occupies the most square footage?” require travers-                         a table-level graph. J OIN GR focuses on upstream
+ing four FK chains, and the third hop’s softmax fre-                        table retrieval, learning a traversal scorer over a
+quently splits mass across two plausible neighbours.                        column-level join graph, allowing retrieval through
+A second failure mode is anchor mis-selection:                              query-supported join paths.
+when the question vocabulary overlaps several ta-                              Concurrent anonymous work, CORE-T (Anony-
+bles (e.g., building, address, room), the top-5 an-                         mous, 2026) tackles open-book multi-table re-
+chors fail to include the eventual main table. Both                         trieval for text-to-SQL on pooled heterogeneous
+failure modes are mitigated through additional an-                          tables without database IDs or gold foreign keys. It
+chors or hops, at the cost of latency.                                      integrates offline LLM-generated metadata, a com-
+                                                                            patibility cache, and online dense retrieval with
+7          Related Work
+                                                                            LLM selection to produce compact, join-coherent
+Table retrieval and schema linking for text-                                table sets. Whereas, J OIN GR uses a learned scorer
+to-SQL. Text-to-SQL systems identify relevant                               for join-graph traversal.
+schema elements before generation, either within
+the parser or as an explicit upstream step (Wang                            8   Conclusion
+et al., 2020a; Guo et al., 2019; Pourreza and Rafiei,
+                                                                            We present J OIN GR, a table retriever using the
+2023). Parser- and prompting-based systems as-
+                                                                            database join graph as a search space. Retrieval
+sume the database schema for a question is pro-
+                                                                            starts from semantic anchors, follows join edges
+vided, then perform schema linking. Recent LLM-
+                                                                            with a query-conditioned scorer, and aggregates
+based pipelines make this step crucial as irrelevant
+                                                                            evidence into table scores. This design separates
+schema elements can distract generation or cause
+                                                                            semantic matching from structural expansion, al-
+spurious joins (Maamari et al., 2024). While dense
+                                                                            lowing use of both direct question matches and
+retrievers and prompt-based linkers rely on query to
+                                                                            schema connections. The main takeaway is that
+schema similarity, J OIN GR adds join-graph traver-
+                                                                            join structure guides retrieval, not just SQL gen-
+sal, considering structurally related tables during
+                                                                            eration. In settings where independent table sim-
+retrieval.
+                                                                            ilarity suffices, J OIN GR competes with standard
+Table representations and join-aware retrieval.                             retrievers. When tables connect through relational
+Table encoders (Herzig et al., 2021; Deng et al.,                           context, learned traversal aids recovery. J OIN GR
+2022), and dense retrievers (Izacard et al., 2022),                         exemplifies the principle: when information con-
+learn semantic representations of tables, columns,                          nects by structure, retrieval should use it.
+
+                                                                        8
+
+
+# PDF 第 9 页
+
+9    Limitations                                                Çağatay Demiralp, and Michael Stonebraker. 2024a.
+                                                                Beaver: an enterprise benchmark for text-to-sql.
+J OIN GR depends on a join graph being con-                     arXiv preprint arXiv:2409.02038.
+structable from the schema. For databases that lack
+declared foreign-key constraints, foreign keys must           Peter Baile Chen, Yi Zhang, and Dan Roth. 2024b. Is ta-
+be inferred, typically via heuristic name-matching              ble retrieval a solved problem? exploring join-aware
+                                                                multi-table retrieval. In Proceedings of the 62nd An-
+or an LLM pass, and the noise of that inference                 nual Meeting of the Association for Computational
+propagates into our edges. Second, our experi-                  Linguistics (Volume 1: Long Papers), pages 2687–
+ments use frozen encoders; we have not measured                 2699, Bangkok, Thailand. Association for Computa-
+the effect of fine-tuning the encoder jointly with              tional Linguistics.
+the scorer, and we expect that to be a useful but             Xiang Deng, Huan Sun, Alyssa Lees, You Wu, and
+tangential extension. Third, the LLM-generated de-              Cong Yu. 2022. Turl: Table understanding through
+scriptors used in node and edge text are a one-time             representation learning. SIGMOD Rec., 51(1):33–40.
+cost that scales linearly in the number of columns
+plus edges; on a 10,000-column schema this is                 Jiaqi Guo, Zecheng Zhan, Yan Gao, Yan Xiao, Jian-
+                                                                 Guang Lou, Ting Liu, and Dongmei Zhang. 2019. To-
+tractable but not free. Finally, our evaluation is re-           wards complex text-to-SQL in cross-domain database
+stricted to English-language questions and to three              with intermediate representation. In Proceedings of
+benchmarks; multilingual and lower-resource set-                 the 57th Annual Meeting of the Association for Com-
+tings remain unexplored.                                         putational Linguistics (ACL).
+
+10    Ethical Considerations                                  Bernal Jimenez Gutierrez, Yiheng Shu, Yu Gu, Michi-
+                                                                hiro Yasunaga, and Yu Su. 2024. HippoRAG: Neu-
+Table Retrieval is an enabling step for natural-                robiologically inspired long-term memory for large
+language access to enterprise databases, with corre-            language models. In The Thirty-eighth Annual Con-
+                                                                ference on Neural Information Processing Systems.
+sponding privacy implications: incorrect retrieval
+can disclose tables the user is not authorized to see,        Bernal Jiménez Gutiérrez, Yiheng Shu, Weijian Qi,
+while correct retrieval enables them to query data              Sizhe Zhou, and Yu Su. 2025. From RAG to memory:
+that may be sensitive. Our method is no more or                 Non-parametric continual learning for large language
+less prone to either failure than the baselines it com-         models. In Forty-second International Conference
+                                                                on Machine Learning.
+pares against; we recommend that any deployment
+compose J OIN GR with a downstream authorization              Jonathan Herzig, Thomas Müller, Syrine Krichene, and
+layer that is independent of the retrieval policy. We           Julian Martin Eisenschlos. 2021. Open domain ques-
+use LLMs only to generate schema descriptions, on               tion answering over tables via dense retrieval. In
+                                                                Proceedings of the 2021 Conference of the North
+data that the schema owner controls; no personal
+                                                                American Chapter of the Association for Computa-
+data leaves the database. AI writing assistants were            tional Linguistics (NAACL).
+used to polish the manuscript; all scientific claims,
+experimental design, and analysis were conducted              Gautier Izacard, Mathilde Caron, Lucas Hosseini, Sebas-
+and verified by the authors.                                    tian Riedel, Piotr Bojanowski, Armand Joulin, and
+                                                                Edouard Grave. 2022. Unsupervised dense informa-
+                                                                tion retrieval with contrastive learning. Transactions
+                                                                on Machine Learning Research (TMLR).
+References
+Rishita Agarwal, Himanshu Singhal, Peter Baile Chen,          Jinyang Li, Binyuan Hui, GE QU, Jiaxi Yang, Binhua
+  Manan Roy Choudhury, Dan Roth, and Vivek                       Li, Bowen Li, Bailin Wang, Bowen Qin, Ruiying
+  Gupta. 2025. Rear: Retrieve, expand and refine                 Geng, Nan Huo, Xuanhe Zhou, Chenhao Ma, Guo-
+  for effective multitable retrieval. arXiv preprint             liang Li, Kevin Chang, Fei Huang, Reynold Cheng,
+  arXiv:2511.00805.                                              and Yongbin Li. 2023. Can LLM already serve as
+                                                                 a database interface? a BIg bench for large-scale
+Anonymous. 2026. CORE-T: Coherent retrieval of ta-               database grounded text-to-SQLs. In Thirty-seventh
+  bles for text-to-sql.                                          Conference on Neural Information Processing Sys-
+Allaa Boutaleb, Bernd Amann, Rafael Angarita, and                tems Datasets and Benchmarks Track.
+  Hubert Naacke. 2025. Exploring multi-table retrieval
+  through iterative search. In EurIPS 2025 Workshop:          Karime Maamari, Fadhil Abubaker, Daniel Jaroslawicz,
+  AI for Tabular Data.                                          and Amine Mhedhbi. 2024. The death of schema
+                                                                linking? text-to-SQL in the age of well-reasoned
+Peter Baile Chen, Devin Yang, Weiyue Li, Fabian                 language models. In NeurIPS 2024 Third Table Rep-
+  Wenz, Yi Zhang, Nesime Tatbul, Michael Cafarella,             resentation Learning Workshop.
+
+
+                                                          9
+
+
+# PDF 第 10 页
+
+Mohammadreza Pourreza and Davood Rafiei. 2023.
+ DIN-SQL: Decomposed in-context learning of text-
+ to-SQL with self-correction. In Thirty-seventh Con-
+ ference on Neural Information Processing Systems.
+Nils Reimers and Iryna Gurevych. 2019. Sentence-
+  BERT: Sentence embeddings using Siamese BERT-
+  networks. In Proceedings of the Conference on Em-
+  pirical Methods in Natural Language Processing
+  (EMNLP).
+AmirHossein Safdarian, Milad Mohammadi, Ehsan Ja-
+ hanbakhsh Bashirloo, Mona Shahamat Naderi, and
+ Heshaam Faili. 2026. SchemaGraphSQL: Efficient
+ schema linking with pathfinding graph algorithms
+ for text-to-SQL on large-scale databases. In Find-
+ ings of the Association for Computational Linguis-
+ tics: EACL 2026, pages 2585–2599, Rabat, Morocco.
+ Association for Computational Linguistics.
+Bailin Wang, Richard Shin, Xiaodong Liu, Oleksandr
+  Polozov, and Matthew Richardson. 2020a. RAT-
+  SQL: Relation-aware schema encoding and linking
+  for text-to-SQL parsers. In Proceedings of the 58th
+  Annual Meeting of the Association for Computational
+  Linguistics (ACL).
+Wenhui Wang, Furu Wei, Li Dong, Hangbo Bao, Nan
+ Yang, and Ming Zhou. 2020b. Minilm: Deep self-
+ attention distillation for task-agnostic compression
+ of pre-trained transformers. Advances in neural in-
+ formation processing systems, 33:5776–5788.
+Xixi Wang, Miguel Costa, Jordanka Kovaceva, Shuai
+  Wang, and Francisco C. Pereira. 2025. Plugging
+  schema graph into multi-table QA: A human-guided
+  framework for reducing LLM reliance. In Findings
+  of the Association for Computational Linguistics:
+  EMNLP 2025, pages 5829–5842, Suzhou, China. As-
+  sociation for Computational Linguistics.
+Shitao Xiao, Zheng Liu, Peitian Zhang, Niklas Muen-
+  nighoff, Defu Lian, and Jian-Yun Nie. 2024. C-pack:
+  Packed resources for general chinese embeddings. In
+  Proceedings of the 47th international ACM SIGIR
+  conference on research and development in informa-
+  tion retrieval, pages 641–649.
+Tao Yu, Rui Zhang, Kai Yang, Michihiro Yasunaga,
+  Dongxu Wang, Zifan Li, James Ma, Irene Li, Qingn-
+  ing Yao, Shanelle Roman, Zilin Zhang, and Dragomir
+  Radev. 2018. Spider: A large-scale human-labeled
+  dataset for complex and cross-domain semantic pars-
+  ing and text-to-SQL task. In Proceedings of the Con-
+  ference on Empirical Methods in Natural Language
+  Processing (EMNLP).
+Jing Zhang, Xiaokang Zhang, Jifan Yu, Jian Tang, Jie
+   Tang, Cuiping Li, and Hong Chen. 2022. Subgraph
+   retrieval enhanced model for multi-hop knowledge
+   base question answering. In Proceedings of the 60th
+   Annual Meeting of the Association for Computational
+   Linguistics (Volume 1: Long Papers), pages 5773–
+   5784, Dublin, Ireland. Association for Computational
+   Linguistics.
+
+
+
+                                                          10
+
+
+# PDF 第 11 页
+
+A      Algorithms                                                                    Algorithm 2 Query-Conditioned Table Search
+                                                                                     Require: Query q, embedder, offline index, node embeddings, edge embed-
+Algorithm 1 constructs a navigation graph over all                                       dings, join graph, learned scorer S
+                                                                                     Require: Parameters: top-K, number of anchors A, max hops H
+databases in the dataset. Algorithm 2 performs                                       Ensure: Ranked list of tables
+query-conditioned graph traversal using offline se-                                  1: x ← Embed(q)
+                                                                                     2: C ← FAISS_Search(x, K)                                     ▷ candidate nodes
+mantic indexes and a learned edge scorer. Starting                                   3: A0 ← DeduplicateByTable(C)                         ▷ keep best node per table
+                                                                                     4: DE ← ∅                                                        ▷ edge deposits
+from retrieved anchor tables, the algorithm propa-                                   5: for all anchor table Ta ∈ A0 do
+                                                                                     6:     L ← {(Ta , sa )}                        ▷ current frontier: table → score
+gates relevance scores through join paths and ranks                                  7:     V ←∅                                                       ▷ visited tables
+tables based on accumulated traversal deposits.                                      8:     for h = 1 to H do
+                                                                                                   ′
+                                                                                     9:          L ←∅
+                                                                                     10:          for all (Tf , sf ) ∈ L do
+Algorithm 1 Abstract Join Graph Construction                                         11:              V ← V ∪ {Tf }
+                                                                                     12:              Ef ← OutgoingJoinEdges(Tf )
+Require: Tables T = {T1 , T2 , . . . , Tm }                                          13:              if Ef = ∅ then
+1: for all table T ∈ T do                                                            14:                  continue
+2:     C(T ): set of columns in T
+                                                                                     15:              end if
+3:     K(T ) ⊆ C(T ): set of key columns
+                                                                                     16:              for all e = (kf , kn ) ∈ Ef do
+4: end for
+Require: J : set of join relationships between key columns                           17:                  Construct feature vector:
+Ensure: Graph G = (V, E)                                                                                            
+5: V ← ∅, E ← ∅                                                                                           ϕ(e) =        x ; emb(e) ; MaxSim(Tn ),
+                                                         ▷ Add column nodes                                                                  
+6: for all table T ∈ T do                                                                                               MaxSim(Tf ) ; sf ; h
+7:     for all column c ∈ C(T ) do
+8:          Add node v(c) to V
+9:          Mark whether c ∈ K(T )                                                   18:            end for
+10:     end for                                                                      19:            r ← S(ϕ)
+11: end for                                                                          20:            p ← softmax(r)
+                                           ▷ Add intra-table navigation edges        21:            for all (e, Tn , pe ) ∈ (Ef , nbrTables(Ef ), p) do
+12: for all table T ∈ T do                                                           22:                d ← s f · αh · p e
+13:     N (T ) ← C(T ) \ K(T )                                                       23:                DE [e] ← DE [e] + d
+                                  ▷ Connect non-key columns to key columns           24:                if Tn ∈/ V then
+14:     for all n ∈ N (T ) do                                                        25:                    L′ [Tn ] ← L′ [Tn ] + d
+15:          for all k ∈ K(T ) do                                                    26:                end if
+16:              Add edge (v(n), v(k)) to E with type intra                          27:            end for
+17:          end for                                                                 28:        end for
+18:     end for                                                                      29:        L ← {(T, s) ∈ L′ | T ∈      / V}
+                                             ▷ Connect key columns pairwise          30:        if L = ∅ then
+19:     for all unordered pair (ki , kj ) ∈ K(T ) do                                 31:            break
+20:          Add edge (v(ki ), v(kj )) to E with type intra                          32:        end if
+21:     end for                                                                      33:     end for
+22: end for                                                                          34: end for
+                                                 ▷ Add inter-table join edges        35: DT ← AggregateTableDeposits(DE )
+23: for all join relationship between ka ∈ K(Ta ) and kb ∈ K(Tb ) do                 36: return RankTables(DT )
+24:     Add edge (v(ka ), v(kb )) to E with type join
+25: end for
+26: return G = (V, E)
+                                                                                            Hyperparameter                        Value
+                                                                                            Max BFS hops H                        5
+                                                                                            Scorer hidden dim                     64
+B      Hyperparameters                                                                      Dropout                               0.3
+                                                                                            Optimizer                             Adam
+Table 4 lists the hyperparameters used across all                                           Learning rate                         10−3
+main experiments, including values for anchor                                               Weight decay                          10−4
+                                                                                            Gradient clipping                     1.0
+candidates, number of anchors, BFS hops, MMR                                                LR scheduler                          ReduceLROnPlateau
+weight, model dimensions, optimization settings,                                              factor / patience                   0.5 / 3
+learning rate, weight decay, gradient clipping,                                             Margin m                              0.1
+                                                                                            Training epochs (BIRD)                20
+learning rate scheduler, margin, training epochs,                                           CV folds (BEAVER)                     5
+and cross-validation folds.
+                                                                                     Table 4: Hyperparameters used in all main experiments.
+C      Full Results on Spider
+Table 5 reports the complete Spider retrieval results                                BEAVER. Frozen encoders are from Hugging Face
+omitted from the main paper for space considera-                                     Hub checkpoints BAAI/bge-large-en-v1.5 and
+tions.                                                                               sentence-transformers/all-MiniLM-L6-v2.
+                                                                                     Full BFS-with-scorer evaluation runs at about
+D      Reproducibility
+                                                                                     40 queries/second on CPU once embeddings
+All training and evaluation use a single NVIDIA                                      are cached, making J OIN GR suitable for online
+H200 GPU (40 GB), completing in under one                                            LLM-front-end use.
+hour for BIRD and under five minutes per fold for
+
+                                                                                11
+
+
+# PDF 第 12 页
+
+                                 P                   R                PR
+Method
+                          @5         @15     @5          @15     @5        @15
+                         BGE-large-en-v1.5
+Vanilla Retriever        0.215       0.072   0.745       0.752   0.729   0.741
+REaR                     0.216       0.099   0.745       0.746   0.733   0.735
+J OIN GRHeuristic        0.209       0.072   0.715       0.747   0.699   0.736
+J OIN GR                 0.213       0.072   0.737       0.747   0.722   0.736
+J OIN GRBEAVER→SPIDER    0.210       0.072   0.721       0.747   0.705   0.736
+                         all-MiniLM-L6-v2
+Vanilla Retriever        0.216       0.072   0.749       0.752   0.735   0.740
+REaR                     0.216       0.121   0.748       0.750   0.734   0.737
+J OIN GRHeuristic        0.214       0.072   0.739       0.748   0.726   0.737
+J OIN GR                 0.216       0.072   0.747       0.748   0.735   0.737
+J OIN GRBEAVER→SPIDER    0.214       0.072   0.739       0.748   0.725   0.737
+                         Additional Baselines
+DTR                      0.284       0.101   0.958       0.998   0.930   0.994
+Contriever               0.417       0.143   0.970       0.994   0.928   0.987
+JARF (DTR)               0.419         –     0.978         –       –       –
+JARF (Contriever)        0.399         –     0.937         –       –       –
+IterativeJARContriever   0.293       0.099   0.975       0.985   0.959   0.975
+
+
+        Table 5: Table retrieval results on Spider.
+
+
+
+
+                                                                                 12
