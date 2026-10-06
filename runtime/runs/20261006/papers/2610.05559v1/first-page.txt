@@ -1,0 +1,64 @@
+         Cut Binary Cross Entropy: Efficient
+    Large-Vocabulary Loss and Gradient Kernels for
+              Sequential Recommendation
+
+
+                      Yaoyiran Li                Haowen Ning           Mohamed Hammad
+                     Google Cloud                    Google Cloud                  Google Cloud
+                 London, United Kingdom            Mountain View, USA            Mountain View, USA
+                   yaoyiran@google.com              hning@google.com              mibra@google.com
+
+
+
+
+
+        Abstract—Industrial sequential recommender systems operate   single-step next-item prediction is myopic and overfits to noisy
+      over massive item catalogs  (e.g., 105–107 items). Multi-label   clicks and arbitrary local order, models are increasingly trained2026
+     recommendation models are trained with Binary Cross-Entropy                                                                          to predict the next L items (e.g., L = 8) simultaneously [11],
+     (BCE) loss over the full vocabulary, but standard BCE materializes
+                                                                          [12]. This multi-label objective provides richer supervision     a dense [B, N, V ] logits tensor in High Bandwidth MemoryOct (HBM), incurring prohibitive O(BNV ) memory and fatal Out-  and captures multi-intent sessions. The standard training loss
+     Of-Memory (OOM) errors. While chunked loss optimizations exist   for multi-label classification is Binary Cross-Entropy (BCE)4
+       for Softmax Cross-Entropy in LLMs, large-scale multi-label BCE   evaluated over the entire item vocabulary (V  is the vocab size).
+      optimization remains unexplored across deep learning ecosystems.
+      We propose CutBCE, an exact, hardware-accelerated BCE loss
+                                                                   A. The Logits Memory Wall in Standard BCE     and gradient operator implemented in JAX and Pallas for large-
+      vocabulary workloads. CutBCE introduces (1) an exact fused    Given batch  size B, sequence  length N, and hidden
+      reformulation evaluating dense background loss and sparse target
+                                                             dimension D, the transformer backbone outputs activations      corrections; (2) a custom Vector-Jacobian Product (VJP) with[cs.LG]     a dedicated Pallas TPU backward kernel computing logit tiles A ∈RB×N×D. To compute BCE loss, these activations are
+      on-chip in both passes so logits and their gradients never reside   projected against an item embedding matrix E ∈RV ×D to
+      in HBM; (3) dynamic VMEM budgeting and sharding-aware  form a dense logits tensor: X = AET ∈RB×N×V . When
+       collective hoisting for distributed meshes; and (4) count-based   vocabulary size V reaches industrial scales (e.g., V = 876, 939
+      zero-overhead training metrics. On single-chip TPU v5e/v6e mini-
+                                                                           in the Yambda dataset [1], comprising 876,938 items and one      benchmarks, CutBCE eliminates OOM errors with up to 91.9%
+      speedup. On 8-chip TPU slice training for multi-label SASRec   padding token), materializing X creates a severe memory wall.
+      with 876k items (Yambda-50M), CutBCE reduces peak HBM     In distributed data-parallel training across an 8-chip TPU
+     by 65.7% (> 14 GiB saved per chip) and increases training   slice (2 × 4 topology), even with a moderate local batch
+      speed by 225.9% with comparable accuracy. CutBCE is open-                                                                         size Blocal = 16 (global batch B = 128), sequence length
+      sourced at https://github.com/AI-Hypercomputer/RecML/blob/
+                                    N = 256, and vocab size V = 876, 939, storing the single      main/recml/core/ops/binary cross entropy ops.py.
+        Index Terms—Binary Cross Entropy, Efficient Deep Learning,   local logits tensor Xlocal ∈R16×256×876,939 in 32-bit float
+      Sequential Recommendation, TPU Kernels, Pallas, JAX           requires 16 × 256 × 876, 939 × 4 B ≈13.38 GiB. While this
+                                                                    alone would consume nearly 83.6% of a 16 GiB accelerator’s
+                       I. INTRODUCTION AND MOTIVATION           memory (e.g., TPU v5e), even on a 32 GiB TPU v6e (Trillium),
+                                                                        allocating 13.38 GiB solely  for  logits leaves  insufficientarXiv:2610.05559v1    Sequential recommender systems are foundational to modern
+                                     HBM for model parameters, embeddings, optimizer states,
+       digital services, including e-commerce marketplaces, video
+                                                                    transformer activations, and compiler buffers, triggering fatal
+      streaming platforms, and app stores. These systems model
+                                                       Out-Of-Memory (OOM) crashes  at B =  128, N = 256
+      user interaction trajectories to predict future user actions
+                                                                         (as observed in Table III). Furthermore, standard autodiff in
+      over massive item catalogs containing hundreds of thousands
+                                                JAX [8], PyTorch, and Keras [7] retains X in HBM across
+      to  tens of millions of item IDs  [1],  [3],  [4]. Although
+                                                               forward and backward passes (alongside dense targets and
+      text-based generative Large Language Models (LLMs) have
+                                                     ∂L/∂X), overlapping directly with transformer activations.
+      demonstrated strong semantic reasoning capabilities for recom-
+     mendation [2], ID-based sequential models (such as SASRec [3]
+                                                                   B. Research Gap and Key Contributions
+     and BERT4Rec [4]) remain the industry mainstream due to sub-
+      millisecond serving latency via Approximate Nearest Neighbor    To mitigate logit materialization bottlenecks, recent works
+    (ANN) search and lightweight model architectures.            have explored chunked loss operators, such as Cut Cross
+        In industrial sequential recommendation, users frequently  Entropy (CCE)  [5], Liger Kernel [10], and Tokamax  [6].
+       interact with multiple related items in a single session. Because   However, existing efforts suffer from two key limitations:

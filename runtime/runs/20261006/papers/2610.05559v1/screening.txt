@@ -1,0 +1,304 @@
+# PDF 第 1 页
+
+                                                  Cut Binary Cross Entropy: Efficient
+                                            Large-Vocabulary Loss and Gradient Kernels for
+                                                     Sequential Recommendation
+                                                             Yaoyiran Li                             Haowen Ning                        Mohamed Hammad
+                                                           Google Cloud                             Google Cloud                          Google Cloud
+                                                      London, United Kingdom                     Mountain View, USA                    Mountain View, USA
+                                                        yaoyiran@google.com                       hning@google.com                      mibra@google.com
+arXiv:2610.05559v1 [cs.LG] 4 Oct 2026
+
+
+
+
+                                           Abstract—Industrial sequential recommender systems operate        single-step next-item prediction is myopic and overfits to noisy
+                                        over massive item catalogs (e.g., 105 –107 items). Multi-label       clicks and arbitrary local order, models are increasingly trained
+                                        recommendation models are trained with Binary Cross-Entropy          to predict the next L items (e.g., L = 8) simultaneously [11],
+                                        (BCE) loss over the full vocabulary, but standard BCE materializes
+                                        a dense [B, N, V ] logits tensor in High Bandwidth Memory            [12]. This multi-label objective provides richer supervision
+                                        (HBM), incurring prohibitive O(BN V ) memory and fatal Out-          and captures multi-intent sessions. The standard training loss
+                                        Of-Memory (OOM) errors. While chunked loss optimizations exist       for multi-label classification is Binary Cross-Entropy (BCE)
+                                        for Softmax Cross-Entropy in LLMs, large-scale multi-label BCE       evaluated over the entire item vocabulary (V is the vocab size).
+                                        optimization remains unexplored across deep learning ecosystems.
+                                           We propose CutBCE, an exact, hardware-accelerated BCE loss
+                                        and gradient operator implemented in JAX and Pallas for large-       A. The Logits Memory Wall in Standard BCE
+                                        vocabulary workloads. CutBCE introduces (1) an exact fused              Given batch size B, sequence length N , and hidden
+                                        reformulation evaluating dense background loss and sparse target
+                                        corrections; (2) a custom Vector-Jacobian Product (VJP) with
+                                                                                                             dimension D, the transformer backbone outputs activations
+                                        a dedicated Pallas TPU backward kernel computing logit tiles         A ∈ RB×N ×D . To compute BCE loss, these activations are
+                                        on-chip in both passes so logits and their gradients never reside    projected against an item embedding matrix E ∈ RV ×D to
+                                        in HBM; (3) dynamic VMEM budgeting and sharding-aware                form a dense logits tensor: X = AET ∈ RB×N ×V . When
+                                        collective hoisting for distributed meshes; and (4) count-based      vocabulary size V reaches industrial scales (e.g., V = 876, 939
+                                        zero-overhead training metrics. On single-chip TPU v5e/v6e mini-
+                                        benchmarks, CutBCE eliminates OOM errors with up to 91.9%
+                                                                                                             in the Yambda dataset [1], comprising 876,938 items and one
+                                        speedup. On 8-chip TPU slice training for multi-label SASRec         padding token), materializing X creates a severe memory wall.
+                                        with 876k items (Yambda-50M), CutBCE reduces peak HBM                   In distributed data-parallel training across an 8-chip TPU
+                                        by 65.7% (> 14 GiB saved per chip) and increases training            slice (2 × 4 topology), even with a moderate local batch
+                                        speed by 225.9% with comparable accuracy. CutBCE is open-            size Blocal = 16 (global batch B = 128), sequence length
+                                        sourced at https://github.com/AI-Hypercomputer/RecML/blob/
+                                        main/recml/core/ops/binary cross entropy ops.py.                     N = 256, and vocab size V = 876, 939, storing the single
+                                           Index Terms—Binary Cross Entropy, Efficient Deep Learning,        local logits tensor Xlocal ∈ R16×256×876,939 in 32-bit float
+                                        Sequential Recommendation, TPU Kernels, Pallas, JAX                  requires 16 × 256 × 876, 939 × 4 B ≈ 13.38 GiB. While this
+                                                                                                             alone would consume nearly 83.6% of a 16 GiB accelerator’s
+                                                    I. I NTRODUCTION AND M OTIVATION                         memory (e.g., TPU v5e), even on a 32 GiB TPU v6e (Trillium),
+                                                                                                             allocating 13.38 GiB solely for logits leaves insufficient
+                                           Sequential recommender systems are foundational to modern
+                                                                                                             HBM for model parameters, embeddings, optimizer states,
+                                        digital services, including e-commerce marketplaces, video
+                                                                                                             transformer activations, and compiler buffers, triggering fatal
+                                        streaming platforms, and app stores. These systems model
+                                                                                                             Out-Of-Memory (OOM) crashes at B = 128, N = 256
+                                        user interaction trajectories to predict future user actions
+                                                                                                             (as observed in Table III). Furthermore, standard autodiff in
+                                        over massive item catalogs containing hundreds of thousands
+                                                                                                             JAX [8], PyTorch, and Keras [7] retains X in HBM across
+                                        to tens of millions of item IDs [1], [3], [4]. Although
+                                                                                                             forward and backward passes (alongside dense targets and
+                                        text-based generative Large Language Models (LLMs) have
+                                                                                                             ∂L/∂X), overlapping directly with transformer activations.
+                                        demonstrated strong semantic reasoning capabilities for recom-
+                                        mendation [2], ID-based sequential models (such as SASRec [3]
+                                                                                                             B. Research Gap and Key Contributions
+                                        and BERT4Rec [4]) remain the industry mainstream due to sub-
+                                        millisecond serving latency via Approximate Nearest Neighbor           To mitigate logit materialization bottlenecks, recent works
+                                        (ANN) search and lightweight model architectures.                    have explored chunked loss operators, such as Cut Cross
+                                           In industrial sequential recommendation, users frequently         Entropy (CCE) [5], Liger Kernel [10], and Tokamax [6].
+                                        interact with multiple related items in a single session. Because    However, existing efforts suffer from two key limitations:
+
+
+# PDF 第 2 页
+
+  1) Exclusive Focus on Softmax Cross-Entropy: Prior and PyTorch/GPU) to optimize and hardware-accelerate exact
+     optimizations target Softmax Categorical Cross-Entropy BCE loss and gradients for large vocabularies.
+     (CE) for auto-regressive
+                     PV           LLMs with global partition JAX, Pallas, and Accelerator Kernels: JAX [8] compiles
+     functions (log v=1 exv ). In contrast, BCE evaluates numerical programs via XLA and provides functional trans-
+     independent Bernoulli negative log-likelihoods per class formations such as custom_vjp and shard_map. For fine-
+     with sparse positive targets (where the number of positive grained control over accelerator memory hierarchies, Pallas [9],
+     labels L ≪ V ). BCE efficiency optimization for large JAX’s kernel language, offers direct control over Vector
+     vocabularies remains unexplored across deep learning Memory (VMEM), Matrix Multiply Units (MXUs), Vector
+     ecosystems (e.g., PyTorch/GPU and JAX/TPU).                  Processing Units (VPUs), and DMA transfers on Google Cloud
+  2) PyTorch and GPU Centricity: Prior loss kernels (e.g., TPUs. While Pallas has been adopted for, e.g., attention and
+     Liger Kernel) rely on CUDA/Triton for Nvidia GPUs. In softmax CE kernels, Pallas kernels for large-vocabulary BCE
+     Google Cloud infrastructure, large-scale recommendation have been absent. CutBCE fills this gap with a custom Pallas
+     training is predominantly powered by JAX [8] on backward kernel optimized for TPU scratchpad hierarchies.
+     Tensor Processing Units (TPUs). Developing efficient, Sequential Recommendation Systems: Sequential recom-
+     distributed, sharding-aware custom loss kernels in JAX mender systems model user interaction trajectories over time.
+     and Pallas [9] presents distinct architectural requirements. Self-attentive architectures (SASRec [3] and BERT4Rec [4])
+  To bridge this gap, this paper introduces CutBCE, an exact, and LLM alignment methods (CALRec [2]) predict future user
+                                                                                                       5    7
+hardware-accelerated BCE loss operator implemented in JAX engagement over catalogs with 10 –10 item IDs. In industrial
+and Pallas. The key contributions of this work are as follows: applications, multi-intent sessions motivate training with multi-
+                                                                  label objectives [11], [12], making fast, memory-efficient BCE
+  • Fused Direct BCE Formulation: Exact mathematical
+                                                                  computation in JAX/Pallas crucial for scalable training.
+    decomposition of BCE loss into dense background and
+    sparse target correction.                                                            III. M ETHODOLOGY
+  • Custom VJP & Pallas TPU Kernel: A hybrid JAX/XLA              A. Mathematical Formulation of Fused Direct BCE
+    forward scan with a dedicated Pallas TPU backward kernel
+                                                                     Let a ∈ RD denote a model’s hidden representation at a
+    acting as an explicit rematerialization mechanism that
+                                                                  sequence position, and E ∈ RV ×D denote the item output
+    never materializes full logits in HBM.
+                                                                  embedding matrix. The logit for class v ∈ {1, . . . , V } is xv =
+  • Hardware-Aware Distributed Optimizations: Dynamic
+                                                                  a · eTv , and yv ∈ {0, 1} denotes the binary target. The standard
+    VMEM budgeting, hierarchical sequence chunking, and
+                                                                  BCE loss for predicted probability pv = σ(xv ) = 1+e1−xv is
+    sharding-aware collective hoisting across device meshes.
+  • Zero-Overhead Cut Metrics: Linear count-based confu-            L(xv , yv ) = −yv log(σ(xv )) − (1 − yv ) log(1 − σ(xv )). (1)
+    sion matrix computation directly during the forward pass
+                                                                  Substituting σ(xv ) into (1) yields L(xv , yv ) = xv + log(1 +
+    with zero auxiliary HBM overhead.
+                                                                  e−xv )−yv xv , but the term log(1+e−x ) is numerically unstable
+  • Empirical Demonstration: Rigorous validation on syn-
+                                                                  for large negative x as e−x overflows floating-point range.
+    thetic benchmarks and multi-label SASRec on the 876k-
+                                                                  Using the log-sum-exp identity x+log(1+e−x ) = max(x, 0)+
+    item Yambda dataset [1], demonstrating 65.7% HBM
+                                                                  log(1 + e−|x| ), we obtain the numerically stable formulation:
+    reduction and 225.9% speedup with comparable accuracy.
+                                                                          L(xv , yv ) = max(xv , 0) − yv xv + log(1 + e−|xv | )
+                    II. R ELATED W ORK                                                = L(x , 0) − y · x ,                       (2)
+                                                                                                 v         v    v
+Loss Optimization for Large Vocabularies: As vocabulary
+                                                                where L(xv , 0) = max(xv , 0) + log(1 + e−|xv | ) is the dense
+sizes scale, output projection and loss computation dominate
+                                                                background loss, and yv · xv is the sparse target correction
+training memory and compute budgets. While approximate
+                                                                (active only for positive targets yv = 1). The total loss over
+methods like negative sampling reduce computation by evalu-
+                                                                the whole item vocabulary is defined as follows:
+ating only a subset of negatives, they introduce sampling bias
+                                                                                 V
+and alter the optimization objective. For exact full-vocabulary              1 Xh                                 −|xv |
+                                                                                                                                       i
+training, Cut Cross Entropy (CCE) [5] pioneered vocabulary-      L  total =           max(x   v , 0) + log(1 +  e        ) − yv  · x v  . (3)
+                                                                             V v=1
+dimension chunking for LLM cross-entropy. In the GPU
+ecosystem, Liger Kernel [10] implemented Triton-based fused Vocabulary Chunking Algorithm: Rather than computing
+                                                                           B×N ×V
+kernels in PyTorch for LLM fine-tuning. In the TPU ecosystem, X ∈ R                  globally, CutBCE tiles the vocabulary into
+                                                                                                                               1
+Tokamax [6] provides Pallas-based linear softmax cross-entropy  blocks    of  size B V (block_v, e.g., BV = 4096). For each
+                                                                                                                                     B ×D
+for PyTorch. However, all existing chunked loss frameworks block j ∈ {0, . . . , ⌈V /BV ⌉ − 1}: (1) slice Ej ∈ R V                           ;
+                                                                                                                 T         B×N ×BV
+exclusively target Softmax Categorical Cross-Entropy with       (2)   compute     chunked   logits   X j =   AE  j  ∈    R               ; (3)
+global normalization. In contrast, multi-label recommendation accumulate the block’s loss into a running sum; and (4) discard
+evaluates independent Bernoulli negative log-likelihoods per      1 In practice, CutBCE flattens the batch and sequence dimensions into a
+class over the whole item vocabulary (L ≪ V ). To the best of single BN dimension and hierarchically tiles it (via sequence chunking and
+our knowledge, CutBCE is the first work (in both JAX/TPU inner kernel tiles of size BN = 128) to respect accelerator VMEM capacity.
+
+
+# PDF 第 3 页
+
+           TABLE I: Logit Memory Comparison.                              Listing 1: CutBCE drop-in usage in JAX/Keras 3.
+        Memory Footprint Standard BCE CutBCE                        from recml.core.ops import binary_cross_entropy_ops
+
+        Logits           [B, N, V ]   [BN, BV ] on-chip tile        # activations: [B,N,D], embeddings: [V,D], targets: [B,N,L]
+        Logit Gradient   [B, N, V ]   [BN , BV ] on-chip tile       loss = binary_cross_entropy_ops.cut_binary_cross_entropy(
+        Complexity       O(BN V )     O(BN BV )                         activations=activations, embeddings=embeddings,
+                                                                        targets=targets, weights=weights, block_v=4096,
+                                                                        mesh=mesh, act_spec=act_spec, emb_spec=emb_spec)
+Xj immediately. This reduces peak intermediate activation
+memory from O(BN V ) to O(BN BV ), achieving significant
+memory reductions.                                                  D. Zero-Overhead Cut Metrics for Training
+                                                                       Standard count-based metrics reconstruct the full [B, N, V ]
+B. Gradient Formulation and Custom VJP Rematerialization
+                                                                    logits during training, defeating memory savings. CutBCE
+   The analytical gradient of the BCE loss with respect to logit    introduces Cut Metrics: during the forward pass, it computes
+       ∂L
+xv is ∂x v
+           = V1 (σ(xv ) − yv ). Let Y denote the multi-hot target   TP, FP, FN, and TN counts of shape [B, N ] without materi-
+tensor. The gradients for activations A and embeddings E are        alizing [B, N, V ] logits. Standard classification metrics (such
+given as follows:                                                   as binary accuracy, precision, recall, and Fβ ) can then be
+          1                              1                          calculated directly from these aggregated counts with zero
+ ∇A L =     (σ(X) − Y)E,        ∇E L =     (σ(X) − Y)T A, (4)       auxiliary HBM overhead.
+          V                              V
+                                                                    Training vs. Evaluation Metrics: Cut Metrics are designed
+where A, X, and Y are viewed as 2D matrices with B and              exclusively for monitoring classification metrics during the
+N flattened into BN rows. Averaging the loss over the BN            training phase without logit reconstruction. In contrast, ranking-
+positions adds a factor of 1/(BN ) to both; in practice, padding    based evaluation metrics (e.g., our multi-label Hit@8, Sec-
+positions are excluded from this average.                           tion III-E) are evaluated during separate evaluation/test phases
+Breaking Memory Overlap via Custom VJP: In standard                 over full logits, completely decoupled from Cut Metrics.
+autodiff, the forward pass records intermediate activations onto
+a reverse tape, keeping the full [B, N, V ] logits resident in E. Multi-Label SASRec-BCE Application Pipeline
+HBM across forward and backward passes. CutBCE defines                We implement a causal, non-autoregressive multi-label
+a custom Vector-Jacobian Product (custom_vjp). In the sequential recommendation pipeline based on SASRec [3]
+forward pass, only A, E, and sparse [B, N, L] target IDs with a GPT-2 transformer backbone.
+(L ≪ V ) are retained; no multi-hot target tensor is materialized.
+                                                                   Task Formulation: The model predicts the next L = 8 items
+During backward pass, the custom kernel recomputes logits Xj
+                                                                   simultaneously. Input and target item IDs lie in ZB×N and
+chunk-by-chunk on the fly and accumulates gradients directly.
+                                                                   ZB×N ×L , respectively. For a user sequence of length n: (1) the
+As shown in Table I, no [B, N, V ] buffer is materialized in
+                                                                   test set uses the first n − 8 items as input and the last 8 items
+HBM, drastically lowering global peak memory.
+                                                                   as targets; (2) the dev set uses the first n − 17 items as input
+C. Hybrid Architecture and Pallas TPU Backward Kernel              and the following 8 items as targets; and (3) the training set
+                                                                   uses the first n − 26 items as input, where every non-padding
+  We engineer a Hybrid JAX/XLA Forward + Pallas TPU position is trained via CutBCE to predict its next 8 items. In all
+Backward architecture. The backward pass executes via a splits, the input is truncated to at most the N most recent items
+dedicated Pallas TPU kernel (_bce_bwd_kernel):                     and padded to length N . At evaluation, the hidden state at each
+  • Local VMEM Scratchpad Accumulation: Embedding                  user’s last non-padding position is projected to full-vocabulary
+     gradients ∇Ej L are accumulated in TPU VMEM across logits (RV , no negative sampling), and we report multi-label
+     inner kernel tiles (BN = 128, matching the TPU vector Hit@8: a user counts as a hit if at least one of the 8 held-out
+     lane width) before a single contiguous DMA write back next items appears among the top-8 ranked items.
+     to HBM, drastically reducing memory bus traffic.
+  • Dynamic VMEM Budgeting & Sequence Chunking:                                   IV. E XPERIMENTAL E VALUATION
+     CutBCE dynamically queries physical VMEM capacity Hardware Setup: Experiments are run on Google Cloud TPU
+     via TPU device info. When the total sequence dimension v6e (Trillium, 32 GiB HBM) and TPU v5e (16 GiB HBM)
+     BN exceeds safe scratchpad limits, the chunking dis- with JAX and Keras 3.
+     patcher (_bce_bwd_pallas_chunked_n) partitions
+     BN into outer sequence chunks processed sequentially A. Mini-Benchmark Experiments
+     in HBM.                                                          We benchmark isolated loss + gradient step time on a single
+  • Sharding-Aware Collective Hoisting: For distributed
+                                                                   TPU chip (TPU v6e/v5e) across 500 steady-state iterations
+     meshes (Data, FSDP, or Vocab Parallelism), dispatcher after JIT compilation. Here, “isolated loss + gradient” measures
+     _bce_bwd_sharded leverages jax.shard_map to the loss and backward gradient computation in isolation without
+     hoist weight replication constraints outside the loop, man- transformer backbone or optimizer overhead. Input tensors are
+     age per-shard vocab_offset, and perform collective generated synthetically: A ∼ N (0, I) of shape [B, N, D], E ∼
+     psum reductions across mesh axes.                             N (0, I) of shape [V, D], and target labels sampled uniformly
+
+
+# PDF 第 4 页
+
+TABLE II: Mini-Benchmark: Standard Keras BCE vs. CutBCE                       As shown in Table III: (1) 65.7% Training HBM Reduction:
+on a Single TPU v6e/v5e (D = 128, L = 8). Step times                       At global B = 64, N = 256, SASRec-BCE consumes
+averaged over 500 iterations.                                              22.37 GiB HBM per chip, whereas SASRec-CutBCE requires
+     Batch × SeqLen Vocab (V ) Keras (ms) CutBCE (ms) Speedup              only 7.67 GiB HBM (saving 14.70 GiB). (2) 225.9% Speedup:
+         Google Cloud TPU v6e (Trillium, 32 GiB HBM, Single Chip)          Training speed increases from 6.14 to 20.01 steps/second.
+     128 × 128        100,000     OOM          6.93          –             (3) Larger Batch and Seq Length: At global B = 128
+     32 × 32          100,000     1.43         0.93          +53.8%
+     32 × 32          200,000     2.86         1.49          +91.9%        or N = 512, standard BCE crashes with OOM, while CutBCE
+             Google Cloud TPU v5e (16 GiB HBM, Single Chip)                runs stably at 7.89–8.94 GiB HBM. (4) Meet Accuracy Target:
+     128 × 128        100,000    OOM        12.79           –
+     32 × 32          100,000    2.49       1.47            +69.4%         CutBCE achieves 0.183 Hit@8 vs 0.186 for standard BCE.
+     32 × 32          200,000    4.62       2.52            +83.3%
+                                                                                         V. C ONCLUSION AND O PEN S OURCE
+TABLE III: End-to-End Multi-Label SASRec on Yambda-50M
+                                                                              We presented CutBCE, an exact, memory-efficient BCE
+(V = 876, 939) on an 8-chip TPU v6e slice (2 × 4 Topology,
+                                                                           operator for large-vocabulary sequential recommendation fea-
+32 GiB HBM/chip).
+                                                                           turing fused direct BCE formulation, custom VJP remateri-
+   Batch × SeqLen Method           HBM (GiB)     Speed (steps/s)   Hit@8
+                                                                           alization with Pallas TPU backward kernels, sharding-aware
+   64 × 256       SASRec-BCE    22.37         6.14            0.186        collective hoisting, and count-based metrics. It achieves up
+   64 × 256       SASRec-CutBCE 7.67 (-65.7%) 20.01 (+225.9%) 0.183
+   128 × 256      SASRec-BCE    OOM              –                 –
+                                                                           to 225.9% training speedups, 65.7% HBM reduction, and
+   128 × 256      SASRec-CutBCE 7.89             15.82             0.166   unblocks large-batch, long-sequence training on 876k-item
+   64 × 512       SASRec-BCE    OOM              –                 –       catalogs. CutBCE is open-sourced as a modular JAX operator in
+   64 × 512       SASRec-CutBCE 7.89             15.61             0.192
+                                                                           RecML at https://github.com/AI-Hypercomputer/RecML/blob/
+   128 × 512      SASRec-BCE    OOM              –                 –
+   128 × 512      SASRec-CutBCE 8.94             10.74             0.211   main/recml/core/ops/binary cross entropy ops.py. It serves as
+                                                                           a drop-in replacement for Keras and JAX models, handling
+from [0, V ) of shape [B, N, L], with hidden dimension D =                 tile sizes, sharding, and Pallas kernel dispatch automatically.
+128 and L = 8 positive labels per position.                                LLMs assisted in improving the writing of this manuscript.
+Numerical Equivalence: At B = N = 32 and V = 100k,
+CutBCE matches standard Keras BCE on both TPU v5e and v6e                                ACKNOWLEDGMENT
+               −7                               −5                 We thank Google colleagues Zixiang Zhou, Aahil Mehta,
+within 1.1 × 10 relative loss error and 7.1 × 10 relative ℓ2
+error in ∇A L and ∇E L, i.e., negligible numerical differences. Yaohui Guo, Xiang Zhai, Wen Tang, and Eugene Ie for their
+Our open-source unit tests further check CutBCE against Keras technical advice and helpful discussions. We also thank the
+across unaligned N and V , padded and duplicate target IDs, anonymous reviewers for their constructive feedback.
+and Pallas and pure-JAX backends.                                                             R EFERENCES
+   As shown in Table II: (1) OOM Elimination: At B =
+                                                                 [1] A. Ploshkin, V. Tytskiy, A. Pismenny, V. Baikalov, E. Taychinov,
+128, N = 128, V = 100k, standard Keras BCE crashes with              A. Permiakov, D. Burlakov, E. Krofto, and N. Savushkin, “Yambda-
+OOM, while CutBCE executes smoothly in 6.93 ms (TPU v6e)             5B – A large-scale multi-modal dataset for ranking and retrieval,”
+and 12.79 ms (TPU v5e). (2) Speedups: At B = 32, N = 32,             arXiv:2505.22238, 2025.
+                                                                 [2] Y. Li, X. Zhai, M. Alzantot, K. Yu, I. Vulić, A. Korhonen, and M.
+CutBCE delivers 53.8%–91.9% speedups on TPU v6e and                  Hammad, “CALRec: Contrastive alignment of generative LLMs for
+69.4%–83.3% on TPU v5e. (3) Vocabulary Scaling: Speedup              sequential recommendation,” in Proc. RecSys ’24, 2024, pp. 422–432.
+improves as vocabulary grows due to high VMEM cache              [3] W.-C. Kang and J. McAuley, “Self-attentive sequential recommendation,”
+                                                                     in Proc. IEEE ICDM, 2018, pp. 197–206.
+locality and reduced HBM bandwidth roundtrips.                   [4] F. Sun, J. Liu, J. Wu, C. Pei, X. Lin, W. Ou, and P. Jiang, “BERT4Rec:
+                                                                     Sequential recommendation with bidirectional encoder representations
+B. Multi-Label SASRec Experiments on Yambda Dataset                  from transformer,” in Proc. ACM CIKM ’19, 2019, pp. 1441–1450.
+    We evaluate end-to-end training on Yambda-50M [1],                      [5] E. Wijmans, B. Huval, A. Hertzberg, V. Koltun, and P. Kraehenbuehl,
+                                                                                “Cut your losses in large-vocabulary language models,” in Proc. ICLR
+filtering out users with ≤ 30 interactions (retaining 9,074 users,              ’25, 2025.
+46.46M interactions, average sequence length 5,120.56, 876,938              [6] OpenXLA Contributors, “Tokamax: A GPU and TPU kernel library,”
+unique items). The model uses a 3-layer GPT-2 backbone (4                        2024. [Online]. Available: https://github.com/openxla/tokamax
+                                                                            [7] F. Chollet et al., “Keras,” 2015. [Online]. Available: https://keras.io
+attention heads, hidden dim D = 256) and is trained for                     [8] J. Bradbury et al., “JAX: Composable transformations of Python+NumPy
+300, 000 steps with AdamW (lr=5e − 4, 5, 000 warm-up steps).                     programs,” 2018. [Online]. Available: http://github.com/jax-ml/jax
+Distributed Setup: Training is conducted on an 8-chip                       [9] Google and JAX Contributors, Pallas: A JAX Kernel Language, 2024.
+                                                                                 [Online]. Available: https://docs.jax.dev/en/latest/pallas/index.html
+TPU v6e slice (2 × 4 topology) using Data Parallelism                      [10] P.-L. Hsu, Y. Dai, V. Kothapalli, Q. Song, S. Tang, S. Zhu, S. Shimizu,
+(keras.distribution.DataParallel), where each                                    S. Sahni, H. Ning, and Y. Chen, “Liger kernel: Efficient triton kernels
+chip receives 1/8 of the global batch (local batch Blocal = 8                    for LLM training,” arXiv:2410.10989, 2025.
+                                                                           [11] Q. Liu, J. Zhu, J. Wu, and T. Wu, “FANS: Fast non-autoregressive
+for global B = 64, and Blocal = 16 for global B = 128).                          sequence generation for item list continuation,” in Proc. ACM Web Conf.
+Validation (dev) and test evaluation pipelines run concurrently                  (WWW), 2023, pp. 3309–3318.
+on dedicated, physically independent TPU slices. Training, dev,            [12] L. Huang et al., “SessionRec: Next session prediction paradigm for
+                                                                                 generative sequential recommendation,” arXiv:2502.10157, 2025.
+and test execution never share or contend for TPU hardware.
