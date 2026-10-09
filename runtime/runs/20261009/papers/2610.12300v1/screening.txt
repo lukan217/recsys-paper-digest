@@ -1,0 +1,1013 @@
+# PDF 第 1 页
+
+                                                                      Compact and Efficient Indexes
+                                                                       for Learned Sparse Retrieval
+                                                 Franco Maria Nardini                          Luca Rizzo                Cosimo Rulli              Rossano Venturini
+                                                      ISTI–CNR                               University of Pisa             Linkup∗                 University of Pisa
+                                                      Pisa, Italy                                Pisa, Italy             Paris, France                  Pisa, Italy
+                                             francomaria.nardini@isti.cnr.it            l.rizzo11@studenti.unipi.it    cosimo@linkup.so         rossano.venturini@unipi.it
+
+
+
+                                           Abstract—This paper investigates how to substantially reduce            Despite their effectiveness, LSR vectors are hard to index:
+                                        the memory footprint of learned sparse retrieval indexes with-          their activated dimensions and weights depart from the skewed
+                                        out sacrificing the efficiency of state-of-the-art retrieval data
+arXiv:2610.12300v1 [cs.IR] 8 Oct 2026
+
+
+
+
+                                                                                                                Zipfian patterns that classical inverted indexes exploit [11]–
+                                        structures. Building on S EISMIC, we revisit both levels of its
+                                        design: the inverted index used to select candidates and the            [13], so traditional machinery struggles to deliver low-latency
+                                        forward index used to score them. For the inverted index, we            top-k retrieval. This was reflected in the 2023 Big ANN
+                                        replace costly per-block summaries with medoids, namely existing        Sparse Track [14], whose winning solutions were adaptations
+                                        documents elected as block representatives, collapsing the per-         of the graph-based H NSW [15] rather than inverted-index
+                                        block metadata from a sparse vector to a single document                engines. Since 2024, a wave of methods tailored to LSR—
+                                        identifier. For the forward index, we compress both components
+                                        and values. We reorder the vocabulary to place co-occurring             S EISMIC [16]–[19], B MP [20], D SP [21], and S INDI [22]—
+                                        components closer together and encode the resulting ∆-gaps              has cut retrieval latency from hundreds of milliseconds to
+                                        with D OT PACKING 8, a SIMD-friendly bit-packing scheme that            hundreds of microseconds while keeping search almost exact.
+                                        fuses decompression with dot-product evaluation; values are             For instance, S EISMIC answers queries on S PLADE-encoded
+                                        quantized with compact per-component 4-bit codebooks fitted to          M S M ARCO in about 200 µs single-threaded, yet requires a
+                                        each component’s distribution. We further introduce J UMP D OT,
+                                        a blocked dot-product kernel tailored for queries that contain          data structure of about 7 GiB. As latency enters the mi-
+                                        only a few non-zero entries. Our forward-index compression is           crosecond regime, memory rather than latency becomes the
+                                        independent of S EISMIC and can be plugged into any system              first-order bottleneck, echoing the history of inverted-index
+                                        relying on forward-index-based scoring, as we demonstrate by            compression [23], making the footprint of these structures the
+                                        integrating it into K ANN OLO. A comprehensive evaluation on            natural next frontier.
+                                        M S M ARCO with three state-of-the-art learned sparse encoders
+                                        shows that our solutions markedly improve the speed–space                  Modern LSR indexes typically follow a two-level design. A
+                                        trade-off of learned sparse retrieval: at equal accuracy, our           selector index rapidly identifies a small set of promising candi-
+                                        indexes answer queries up to 5.3× faster than the best competitor       date documents, while a forward index stores the sparse doc-
+                                        while using about 3× less memory, and in the most memory-               ument representations and supports the dot products needed
+                                        constrained regime, they remain up to 1.9× faster while using           to score the selected candidates. In S EISMIC, for example,
+                                        up to 3.9× less memory.
+                                           Index Terms—learned sparse retrieval, compression, efficiency.
+                                                                                                                the selector consists of pruned inverted lists equipped with
+                                                                                                                block summaries, whereas the forward index stores the sparse
+                                                                                                                vectors used to compute exact scores. Making learned sparse
+                                                                                                                retrieval compact, therefore, requires reducing the memory
+                                                                 I. I NTRODUCTION
+                                                                                                                footprint of both components.
+                                           Vector search is a core primitive in modern data-                       In this paper, we study how to make learned sparse re-
+                                        management and machine-learning systems, where applica-                 trieval indexes substantially more compact while preserving
+                                        tions from semantic search to retrieval-augmented generation            the efficiency achieved by state-of-the-art data structures. We
+                                        reduce to finding the vectors most similar to a query in a              build on S EISMIC and revisit its selector-index/forward-index
+                                        learned space. For text, learned sparse representations (LSR)           components. On the selector side, we propose a memory-
+                                        are especially attractive: they encode queries and documents in         efficient alternative to the costly block summaries used by
+                                        a high-dimensional space but activate only a few dimensions,            S EISMIC. In detail, we replace the summaries with medoids,
+                                        each with a non-zero weight [1]–[6]. LSR attains very high              i.e., existing documents selected as representatives of the cor-
+                                        effectiveness [3], [5], [7]–[9] while staying interpretable—            responding blocks. This reduces the per-block metadata from
+                                        active dimensions are vocabulary terms with contextualized              a sparse vector to a single document identifier. We also revisit
+                                        importance weights—and generalizing well out of domain                  the dot-product computation used during candidate reranking.
+                                        through learned query and document expansion, which mit-                While densified scoring [16] is effective for expanded-query
+                                        igates the classic vocabulary mismatch problem [3], [7], [10].          encoders, it becomes less suitable for inference-free retrievers,
+                                                                                                                where queries have a small support (i.e., contain only a
+                                          ∗ Work done while at ISTI–CNR, Pisa, Italy.                           few non-zero entries), and documents, conversely, are highly
+
+
+# PDF 第 2 页
+
+expanded. We introduce a blocked dot-product algorithm                • We design a compressed forward index for learned sparse
+(J UMP D OT) that combines support-proportional computation             vectors. We compress component identifiers by reordering
+with SIMD-friendly block matching, enabling query-driven                the vocabulary and encoding the resulting ∆-gaps with fine-
+skipping of non-matching document blocks. On the forward-               grained bit-packing extended to support SIMD-integrated
+index side, we build on the compression framework of Bruch              decoding and scoring over the short, locally variable sup-
+et al. [24] and further reduce the space needed to store docu-          ports of LSR vectors, yielding D OT PACKING 8 and D OT-
+ment vectors by compressing both their components and their             PACKING D P, their reference-compressed variants CD OT-
+values. For components, we exploit the fact that document               PACKING 8 and CD OT PACKING D P, and D OT PACKING 8-J,
+supports are stored as sorted sequences of identifiers: after           which integrates J UMP D OT with compressed-block skip-
+reordering the vocabulary to make co-occurring components               ping. We compress values with per-component quantization,
+closer, we encode the resulting ∆-gaps with SIMD-friendly               studying both uniform scalar and centroid-based 4-bit code-
+bit-packing schemes tailored to the short and locally variable          books. Being independent of the selector, this contribution
+sequences produced by learned sparse encoders. For values,              can be plugged into any forward-index-based retrieval en-
+we fit quantizers to the value distribution of each component;          gine.
+we study both uniform scalar quantization and centroid-based          • We conduct an extensive experimental evaluation on
+non-uniform quantization, with a particular focus on compact            M S M ARCO with three learned sparse encoders—
+4-bit representations. The resulting design targets the main            S PLADE, L I L SR, and S PLADE-v3—covering different spar-
+sources of memory consumption in modern learned sparse re-              sity regimes, and against state-of-the-art baselines (S INDI,
+trieval indexes while retaining the ability to efficiently identify     K ANN OLO , and S EISMIC ). The results show that our tech-
+and score candidates. Since the forward index is not specific to        niques improve the speed–space trade-off beyond S EISMIC:
+S EISMIC, our compression is orthogonal to the selector index           S EISMIC preserves practical query efficiency while mov-
+and can be plugged into other forward-index-based systems;              ing to substantially lower memory regimes, and the same
+we demonstrate this by integrating it into K ANN OLO [25], an           forward-index compression makes K ANN OLO markedly
+H NSW implementation supporting sparse vectors, which is the            more compact while retaining its latency profile without
+second-fastest solution in our experiments.                             sacrificing efficiency. On L I L SR, the J UMP D OT kernel
+    We conduct an extensive experimental evaluation on M S              and its compressed variant D OT PACKING 8-J further makes
+M ARCO [26] with three learned sparse encoders, S PLADE [2],            S EISMIC the fastest and most memory-efficient specialized
+L I L SR [27], and S PLADE-v3 [3], covering different spar-             method.
+sity regimes and query/document length values. We compare                                  II. R ELATED W ORK
+against state-of-the-art learned sparse retrieval indexes, includ-
+ing S INDI [22], K ANN OLO [25], and the original S EISMIC,              Learned sparse representations (LSR) encode queries and
+and evaluate latency, retrieval effectiveness, and memory con-        documents as high-dimensional, sparse vectors whose active
+sumption under multiple memory budgets.                               dimensions correspond to vocabulary terms [28]–[32]. The
+                                                                      S PLADE family [1]–[3], [7], together with models such as
+    The results show that our compressed indexes substan-
+                                                                      E PIC [4] and efficiency-oriented variants [33], has established
+tially improve the speed–space trade-off. At equal accuracy,
+                                                                      LSR as a state-of-the-art paradigm for first-stage text retrieval,
+S EISMIC is up to 5.3× faster than S INDI while using about
+                                                                      combining strong effectiveness with the interpretability and
+3× less memory; in the most memory-constrained regime, it
+                                                                      out-of-domain robustness afforded by learned term expan-
+remains up to 1.9× faster while using up to 3.9× less memory.
+                                                                      sion [5]. A more recent line further lowers query-time cost
+Moreover, applying the same forward-index compression to
+                                                                      through inference-free retrievers, which replace the query
+K ANN OLO nearly halves its memory footprint on S PLADE-v3
+                                                                      encoder with a learned token-impact lookup table, so that
+and reduces it by 41% on S PLADE, without any deterioration
+                                                                      no neural inference is run at query time [27], [34]. Across
+in efficiency.
+                                                                      these models, a common obstacle remains: LSR encoders
+    To summarize, the novel contributions of this paper are:          produce term distributions that depart markedly from the
+• We propose a medoid-based selector index for S EISMIC.              Zipfian patterns of natural text, which makes them difficult to
+  Instead of storing a synthetic per-block summary vector, we         serve efficiently with classical inverted-index machinery [11]–
+  select an existing document of the block as its representative,     [13].
+  collapsing the per-block metadata to a single document              S EISMIC and its descendants. S EISMIC [16]–[19] is the
+  identifier, thus shrinking the inverted index.                      state-of-the-art retrieval machinery for LSR. It exploits the
+• We introduce J UMP D OT , a blocked dot-product algorithm           concentration of importance exhibited by learned sparse
+  for regimes where only queries are extremely sparse, like           encoders—only a few coordinates of each vector dominate
+  inference-free retrievers, where queries contain only a few         the inner product—to organize every inverted list into ge-
+  non-zero entries while documents remain highly expanded.            ometrically cohesive blocks obtained through inner-product
+  J UMP D OT combines support-proportional computation with           clustering, and equips each block with a summary vector
+  SIMD-friendly block matching, enabling query-driven skip-           that conservatively upper-bounds the dot product attainable
+  ping of non-matching document blocks.                               by the documents it references. At query time, the summary
+
+
+# PDF 第 3 页
+
+acts as a selector: a block is fully evaluated via a forward     pruning [39] and cluster-skipping inverted indexes [40], [41];
+index storing the document vectors only when its summary         S INNAMON [12] applies this idea, together with a coordinate
+score survives a dynamic-pruning test. S EISMIC has since        sketch, to streaming sparse vectors.
+inspired several systems that refine the candidate-selection     Vector quantization and sketching. To reduce memory usage
+stage. Block-Max Pruning (B MP) [20] organizes the index         and accelerate distance computation, dense approximate search
+into blocks of documents equipped with max-impact bounds;        has long relied on lossy vector compression: product quan-
+Dynamic Superblock Pruning (D SP) [21] groups blocks into        tization [42] and its optimized [43], locally optimized [44],
+superblocks to prune at a coarser granularity; and S INDI [22]   anisotropic [45], and multiscale [46] variants, which compress
+is an approximate maximum-inner-product index that scans         entire vectors into compact codes. These techniques quan-
+impact-sorted lists with query and document-side pruning.        tize a vector jointly across its dimensions; in contrast, we
+Across these designs, the selector relies on auxiliary per-      quantize each coordinate independently with a per-component
+block metadata—summaries or impact bounds—whose stor-            codebook, exploiting the small vocabulary of LSR encoders
+age grows with the number of blocks and constitutes a sizable    to fit a dedicated quantizer to every term’s value distribu-
+fraction of the index; S INDI, moreover, stores component        tion. Closer to sparse retrieval, dimensionality reduction and
+identifiers and values uncompressed, which places it firmly      sketching reduce the number of non-zero coordinates while
+in the high-memory regime. Our work targets exactly this         approximately preserving inner products: random-projection
+overhead: rather than storing a synthetic summary vector per     and sampling-based sketches for inner-product estimation [47],
+block, we elect an existing document, the block medoid, as its   [48], the coordinate sketch of S INNAMON [12], and the Set
+representative, collapsing the per-block metadata to a single    α-MSS sketch used by S EISMIC [19] all reduce the effective
+identifier.                                                      dimensionality of sparse vectors prior to scoring.
+Toward compact indexes. As retrieval latency for LSR has
+                                                                                       III. M ETHODOLOGY
+entered the microsecond regime, memory has become the
+primary bottleneck. This mirrors the trajectory of classical        We consider a dataset X of sparse vectors xi ∈ X . Each
+inverted indexes, where achieving practical query times was      xi is composed of a set of components ci ∈ C and a set of
+followed by a sustained effort to reduce their space foot-       real—non-negative—values vi ∈ V weighting the importance
+print [23]. The forward index of learned sparse systems,         of ci in xi . We define si as the support of xi , namely the
+however, is still commonly stored either uncompressed or with    components in xi with vi ̸= 0. With this in mind, the vector
+a single, collection-wide scalar quantizer. Bruch et al. [24]    xi can be written as a set of pairs xi = {(cpi , vip ), p ∈ si }. In
+recently introduced D OT V BYTE, a SIMD-integrated codec         the following, when the index i is not needed in the discussion,
+that compresses forward-index components while supporting        we will refer to xi as x to ease notation. We also consider Vc =
+                                                                    (c)
+fast dot-product evaluation, establishing that compression and   {vj | j = 0, . . . , |VC |} as all the possible values associated
+scoring need not be decoupled. We build on this insight          with a component c ∈ C in X . As done for xi , when the
+along two axes. For components, we combine vocabulary            index i is not needed in the discussion, we will refer to ci as c.
+reordering via recursive graph bisection [35], [36] with bit-    Moreover, we also define qi as the sparse query vector, which
+level, SIMD-decodable bit-packing codecs [23] tailored to        is given to find its top-k nearest neighbors in X according to
+the short sequences of LSR vectors, fusing decompression         a given similarity function, e.g., cosine or dot product.
+and scoring within the vector units. For values, we move
+from collection-level to per-component quantization, fitting     A. S EISMIC
+the quantizer to each term’s value distribution. Because the        S EISMIC [16]–[19] is the state-of-the-art machinery for re-
+forward index is shared by several LSR systems, this part        trieval over learned sparse representations. Following the two-
+of our contribution can be plugged into other forward-index-     level design outlined in Section I, it combines a selector index,
+based retrieval engines.                                         which rapidly identifies a small set of promising candidate
+                                                                 documents for the query, with a forward index, which stores
+Approximate nearest neighbor search. A complementary
+                                                                 the sparse vectors xi ∈ X and supports the exact dot-product
+body of work casts sparse retrieval as approximate maxi-
+                                                                 computations needed to score those candidates. We describe
+mum inner product search and adapts data structures orig-
+                                                                 the two components in turn.
+inally devised for dense vectors. Graph-based indexes such
+as H NSW [15], its inner-product variant I P -N SW [37], and     Selector index. The selector is a pruned and blocked inverted
+D ISK A NN [38] build navigable proximity graphs over the        index. For each component c ∈ C, S EISMIC first builds the
+collection; the two winning solutions of the 2023 BigANN         inverted list Ic of the identifiers of all vectors xi with c ∈ si ,
+Sparse Track [14] were in fact adaptations of H NSW to sparse    sorted in decreasing order of value v. It then applies a three-
+vectors. We rely on K ANN OLO [25], an efficient H NSW           step procedure, each step governed by a hyper-parameter:
+implementation supporting both dense and sparse domains,         1) each Ic is truncated to λ entries on average, discarding the
+to build the graph-based baseline used in our evaluation.           postings that contribute least to the inner product;
+A second line partitions the collection into clusters and        2) each pruned list is partitioned into at most β geometrically-
+scans only those closest to the query, building on cluster          coherent blocks through a shallow, inner-product-based
+
+
+# PDF 第 4 页
+
+    variant of k-means: β centroids {µ(1) , . . . , µ(β) } are sam-   identifier. This implies that, from a memory consumption
+    pled uniformly at random from Ic , and each x ∈ Ic is             perspective, with the same space requirements, we can now
+    assigned to the block Bc,j ∗ whose centroid maximizes the         afford a finer blocking, i.e., more and smaller blocks per list,
+    dot product with it, j ∗ = arg max1≤r≤β ⟨x, µ(r) ⟩;               without paying the price of the increased storage that original
+3) each block B is equipped with a summary vector ϕ(B),               S EISMIC summaries would require. Since blocks are built by
+    defined component-wise as the largest value attained in-          using inner-product k-means, a natural choice is to pick as
+    side the block, ϕ(B)[c] = maxx∈B, c∈s(x) x[c] (and zero           the representative of B the member that is itself closest to the
+    otherwise).                                                       block centroid under the same similarity, i.e. the document
+   Since both query and data vectors are non-negative,                med(B) = arg maxx∈B ⟨x, B̄⟩, where
+⟨q, ϕ(B)⟩ ≥ ⟨q, x⟩ for every x ∈ B: the summary score is                                      B̄ = |B|1
+                                                                                                        X
+                                                                                                            x
+a conservative upper bound on the inner product attainable                                              x∈B
+inside the block. A block can therefore be safely skipped
+whenever ⟨q, ϕ(B)⟩ falls below the current top-k threshold.           is the component-wise mean of the block. We refer to med(B)
+The support of ϕ(B) is the union of its members’ supports,            as the medoid of B.
+which would inflate the index; S EISMIC thus (i) replaces ϕ(B)           Unlike ϕ(B), the medoid does not allow to define an upper
+with its α-mass subvector ϕ̃(B), keeping only the largest             bound on the dot product that can be achieved between the
+entries whose cumulative value covers a fraction α ∈ (0, 1]           incoming query and the documents of the block. For any query
+of ∥ϕ(B)∥1 , and (ii) scalar-quantizes the surviving values to        q, ⟨q, med(B)⟩ sits inside the spread of {⟨q, x⟩ : x ∈ B},
+a single byte by mapping [mB , MB ] to 256 equal-width bins,          and it is therefore an estimation of the block-max score
+where mB and MB are the per-block minimum and maximum.                maxx∈B ⟨q, x⟩—possibly arbitrarily smaller—rather than the
+                                                                      conservative overestimate that ϕ(B) provides. Blocks whose
+Forward index. The forward index stores the complete sparse
+                                                                      true maximum lies well above their medoid score can therefore
+vectors of the collection. When the selector decides that a
+                                                                      be wrongly skipped. To recover recall if this case happens, we
+block must be visited, S EISMIC retrieves the exact represen-
+                                                                      exploit the same heap-factor mechanism already exploited by
+tation of each of its documents from the forward index and
+                                                                      S EISMIC, which requires entering any block whose medoid
+computes the true inner product with the query, updating the
+                                                                      score exceeds heap_factor · θk , where θk is the running
+top-k heap accordingly.
+                                                                      top-k threshold and heap_factor ∈ (0, 1) is a bouncing
+Memory footprint. Making S EISMIC compact requires                    factor that compensates for the looser pruning signal.
+shrinking both parts. The forward index grows with the total             Similarly to what happens in S EISMIC, we begin scanning
+number of non-zero entries in the collection. The selector, in        each posting list by computing the dot product between the
+turn, adds one summary vector per block on top of the inverted        query and all the medoids in that list. As medoid vectors are
+lists: even though each summary is sketched and quantized,            stored in the forward index, we rely on standard dot product
+their number scales with the total number of blocks, and their        computation rather than on column-major SIMD scan over the
+cumulative size is far from negligible. On the S PLADE-on-M S         summary matrix as done by the original S EISMIC. This leads
+M ARCO index discussed in Section I—whose data structure              to several implications. First, we lose the ability to exploit
+occupies about 7 GiB—the roughly 5M block summaries,                  SIMD batching. Second, medoids are scattered in memory,
+each retaining around 100 non-zero components (∼400 bytes),           and every dot product computation incurs random forward-
+account for nearly half of the index. This observation drives         index accesses and L3 cache misses. A solution to the two
+our two contributions: we compress the selector by replacing          problems mentioned requires the use of prefetching, which
+summaries with medoids (Section III-B), and we compress               means we batch 8 medoids at a time, we issue all prefetches
+the forward index along both its components and its values            up front, and we then compute the 8 dot products, so that the
+(Sections III-D and III-E). The former is motivated by a natural      memory accesses run in parallel and are overlapped with the
+question: do we really need a synthetic per-block summary             computation on the same batch.
+ϕ(B) at all?
+                                                                      C. Efficient Dot Product Computation
+B. S EISMIC with medoids                                                 Since sparse vectors  P store only their non-zero entries, the
+   We answer the previous question negatively by replacing the        dot product ⟨q, x⟩ = p∈sq ∩sx q p · xp reduces to a weighted
+summary vector built by S EISMIC with an existing document            intersection of the two supports. We consider different ways
+from the block itself as its representative. By doing so, the         to implement it.
+per-block summary collapses to a single document identifier,          Merge-based dot product. Assume the components of q and
+whose coordinates are read on demand from the forward                 x are stored in strictly ascending order. The two (cpq , vqp )
+index, where they are already stored. This approach is based          and (cpx , vxp ) of the query and the document, respectively, are
+on the hypothesis that, for sufficiently small and coherent           traversed with a two-pointer merge: at each step we advance
+blocks, a single document is sufficient to discriminate relevant      the pointer with the smallest component index, and whenever
+blocks from irrelevant ones. As a consequence, the memory             the two indices coincide we accumulate the product q p · xp
+footprint shrinks from ∼400 bytes to a single 8-byte document         via an fma into a scalar accumulator. The procedure runs
+
+
+# PDF 第 5 页
+
+in O(|sq | + |sx |) time, touches only the non-zero entries           matching make it especially effective for short queries over
+of both operands, and has a memory footprint proportional             longer documents, where block-skipping discards most of the
+to the supports rather than to |C|. Its main drawback is              document at negligible cost.
+the poor predictability of its control-flow, which limits the
+effectiveness of vectorization and exposes the algorithm to           D. Forward Index Components Compression
+branch-mispredictions.                                                   Since sparse embedding vectors store only non-zero en-
+                                                                      tries, the component identifiers form a strictly increasing
+Densified dot product. This approach treats the sparse query
+                                                                      sequence. Our objective is to compress these sequences to
+as a dense vector. We allocate an array dq ∈ R|C| , initialized
+                                                                      achieve a performance profile comparable to the state-of-the-
+to zero, and scatter the query values into it: dq [cp ] ← v p
+                                                                      art D OT V BYTE [24] in dot-product evaluation speed, while
+for every p ∈ sq . P   The dot product with any document
+                                   p      p                           significantly reducing the average number of bits per com-
+x is then ⟨q, x⟩ =       p∈sx dq [cx ] · vx , i.e., a single linear   ponent. The analysis initially focuses on identifying the most
+scan over the document support in which each component
+                                                                      efficient compressors in terms of bits per integer. Subsequently,
+index cpx is used as a direct lookup into dq . The inner loop
+                                                                      it is crucial to evaluate the impact on end-to-end query
+becomes branch-free, vectorizes naturally (the lookups map
+                                                                      latency by integrating these compression techniques within the
+to gather instructions), and runs in |sx | per document, plus
+                                                                      S EISMIC framework.
+the densification of the query, amortized as it happens once
+                                                                         We first compress monotonic component sequences using
+per search. In terms of memory used, storing dq grows with
+                                                                      ∆-gaps encoding. To identify the most promising encoders,
+|C|. This is acceptable for moderate vocabularies, e.g., the
+                                                                      we treat all ∆-gaps as if generated by a unified zero-order
+∼30k WordPiece tokens of S PLADE, but starts to significantly
+                                                                      source, matching empirical frequencies to the encoders’ ideal
+degrade when |C| exceeds the L3 cache, since lookups become
+                                                                      distributions. By modeling embeddings and components as a
+essentially random accesses to main memory.
+                                                                      bipartite graph, we further optimize this distribution via Recur-
+J UMP D OT. The two dot product computation methods intro-            sive Graph Bisection (RGB) [35], which partitions components
+duced, i.e., merge-based and densified methods, sit at opposite       to yield a permutation that places co-occurring terms close to
+ends of a trade-off: while the former is compact but induces          each other. Using the Mackenzie et al. [36] implementation,
+branches in the computation, and it is hard to vectorize, the lat-    this reordering drops the empirical Shannon entropy from 8.29
+ter vectorizes naturally but pays an |C|-size memory footprint        to 6.92, the median gap (p50 ) from 72 to 13, and the p75 from
+that collapses once dq no longer fits in cache. J UMP D OT yields     202 to 63. Since a median gap of 13 requires only 4 bits,
+the best of both approaches. It retains the support-proportional      the byte-aligned D OT V BYTE (allocating 9 bits per element up
+footprint of the merge while recovering the vectorization of the      to 255) introduces a 5-bit overhead for half the components,
+dense scan. It works by storing the document x as a sequence          motivating transitioning to finer-granularity bit-level or bit-
+of fixed-size blocks of L consecutive non-zero entries. To            packing schemes.
+do so, we use L = 16 so that the L component indices,                    The reason above leads us to design a comprehensive
+stored as 16-bit integers, and the L half-precision values of         analysis of different encoders that follows the hierarchical
+a block require exactly one 64-byte cache line (unused slots          taxonomy by Pibiri and Venturini [23], which is organized
+in the last block are padded with zeroes). The dot product            around three primary levels of compression. In the first
+is then a two-pointer merge between the query terms and               level, we find integer codes encoding each component in-
+the document blocks: we scan the blocks of x in order as              dependently, including universal (E LIAS -γ, E LIAS -δ [49]),
+we advance through the sorted query terms. Using the per-             parametric (R ICE [50], E XPONENTIAL -G OLOMB, Z ETA [51]),
+block maximum component, we discard a block in a single               and byte-aligned (VB YTE) schemes. The second category
+comparison if its largest index is below the current query            comprises list-level compressors, which can be further divided
+component, stopping early once the query is exhausted. For            into two main approaches: block-based encoders and increas-
+each block that may contain a match, we broadcast the current         ing sequence-level encoders. The former encodes blocks of
+query component and compare it against all L component                components independently, as seen in B P 32 [52], the S IMPLE
+indices of the block with one SIMD instruction; the (at most          family [53], [54], and various PF OR D ELTA variants [55], [56].
+one) matching value is selected by masking, converted to              The latter exploits the monotonic nature of the data, and
+single precision, and accumulated through an fma into a               includes techniques such as E LIAS -FANO [57], [58], PAR -
+vector accumulator, which is horizontally reduced once all            TITIONED E LIAS -FANO [59], and B INARY I NTERPOLATIVE
+blocks have been processed. This collapses control flow to            C ODING [60]. The third level encompasses index compres-
+roughly one branch per block instead of one per entry, and            sors that leverage collection-wide redundancies, such as the
+resolves each query term against B document entries with a            clustered reference-based approach [61], adapted for forward
+single B-wide SIMD comparison, for a cost of ≈ |sq |+|sx |/L)         index components. Within the second category, SIMD-based
+vector operations. Like the merge, it touches only the non-zero       bit-packing encoders like S IMD -B P 128 [52] and Q MX [62] are
+entries and uses memory proportional to |sq | + |sx | rather than     of particular interest. These methods are especially relevant
+|C|, so it does not degrade for large vocabularies; unlike the        as they leverage SIMD instructions to enable low-latency
+merge, its predictable block-granular control flow and SIMD           dot product evaluation, potentially matching the efficiency
+
+
+# PDF 第 6 页
+
+of D OT V BYTE while delivering superior compression density                                    TABLE I
+due to a bit-packing approach.                                        B ITS PER INTEGER ON S PLADE - V 3–M S M ARCO FOR REORDERED
+                                                                    COMPONENT GAPS AND CLUSTERED REFERENCE - BASED COMPRESSION .
+   It is important to note that while traditional integer com-
+pression schemes are optimized for long inverted lists, the                   Codec                    BPI    Clustered BPI
+document embeddings in LSR models are relatively short: in                    E XPONENTIAL -G OLOMB    7.25            6.22
+the M S M ARCO S PLADE-v3 encoding, p50 , p75 , and p95 are                   Z ETA                    7.45            6.69
+166, 204, and 270, respectively.                                              D OT PACKING D P         7.50            6.73
+                                                                              D OT PACKING 8           8.24            7.35
+   This fine-grained nature introduces a new challenge for                    S IMPLE 16               8.35            7.68
+existing sequence encoders. Methods like O PT PF OR partition                 E LIAS -δ                8.42            7.74
+                                                                              E LIAS -γ                8.72            7.86
+sequences into blocks of 128 integers, assuming statistical                   S IMPLE 8 B              8.82            8.00
+regularity within that window. Similarly, SIMD-based en-                      O PT PF OR               8.94            9.27
+coders such as S IMD -B P 128 and Q MX utilize large blocks to                R ICE                    9.02            6.53
+                                                                              VB YTE                   9.32            9.26
+amortize metadata and maximize throughput. However, since                     Q MX                     9.77            8.53
+the median length of document embeddings is only 166 in the                   B P 32                   9.88            9.43
+S PLADE-v3 encoding of M S M ARCO, these techniques often                     D OT V BYTE              9.96           10.10
+                                                                              PF OR                   11.35            9.68
+group almost the entire sequence into a single block, failing to              S IMD -B P 128          12.25            9.85
+capture the local homogeneity of the data and leading to bit-
+waste. Consequently, we require encoders that balance density
+with high-speed scoring by adapting to the local characteristics
+of short sequences.                                                 tire sequence into an intermediate memory buffer before the
+                                                                    evaluator can compute the dot product. As our evaluations will
+Space compression evaluation. We conducted space simula-
+                                                                    show, even state-of-the-art SIMD decompressors fail to match
+tions using high-performance libraries (fastpfor-rs [63],
+                                                                    the performance of D OT V BYTE. This is because D OT V BYTE
+dsi-bitstream [64], and ds2i [65]) to identify the
+                                                                    is not merely a decoder but a SIMD-integrated scorer. The de-
+most efficient compression strategies. The first BPI column
+                                                                    coupling in traditional encoders introduces redundant memory
+of Table I reports results for reordered component gaps,
+                                                                    traffic, preventing the system from overcoming the memory
+whose pooled distribution has empirical Shannon entropy 6.92
+                                                                    wall and maximizing its throughput during search.
+bits per gap. As shown there, parametric scalar codecs like
+E XPONENTIAL -G OLOMB adapt well to the skewed remapped             SIMD-integrated scorer pipeline. Inspired by D OT V BYTE,
+distribution, approaching the entropy lower bound. Among            the integrated gather-driven pipeline adapts the previ-
+block-based schemes, S IMPLE 16 outperforms S IMPLE 8 B and         ously described densified dot product approach to the
+B P 32 by adjusting its bit-packing configuration more fre-         SIMD execution model. The key component is the AVX2
+quently, isolating outliers that would otherwise force larger       _mm256_i32gather_ps intrinsic: passing an __m256i
+blocks into inefficient bit-widths.                                 register of 8 decompressed identifiers retrieves 8 weights from
+   While O PT PF OR utilizes an exception-handling mechanism,       the densified query array. These weights are then multiplied
+its reliance on 128-integer blocks proves too coarse for the        by the corresponding embedding values and accumulated via
+high local variability of our dataset. Conversely, block-based      a Fused Multiply-Add (FMA) operation. Finally, a horizontal
+SIMD encoders like S IMD -B P 128 and Q MX exhibit the              reduction on the accumulator yields the dot product score.
+poorest density. S IMD -B P 128 operates on large blocks of         D OT PACKING 8. To extend the SIMD-integrated decoding and
+128 integers, a granularity too coarse for document vectors         scoring pipeline of D OT V BYTE to fine-grained bit-packing,
+averaging only 170 components: a single outlier forces the          we propose D OT PACKING 8, an encoder inspired by B P 32.
+entire block into a wider bit-width. Similarly, Q MX fails to       It is optimized to compress 8-element blocks and rapidly
+match S IMPLE 16 because its low-bitwidth selectors require         decompress them into a 256-bit SIMD register to match
+large sequences (e.g., 40 integers for b = 3) to saturate           the specifications of the 8-lane gather. Unlike S IMD -B P 128,
+the registers, a regularity that short document bursts cannot       which adopts a vertical layout by bit-packing contiguous
+provide.                                                            elements across independent streams to enable simple intra-
+   On strictly increasing sequences of remapped component           lane vpsrld, vpand, and vpor instructions to decode the
+identifiers of the S PLADE-v3 encoding of M S M ARCO, B I -         integers, D OT PACKING 8 utilizes a horizontal layout. In this
+NARY I NTERPOLATIVE C ODING achieves an excellent result            horizontal layout, ∆-gaps are stored consecutively in the
+of 7.06 bits per integer by exploiting dense local clusters         memory bitstream. We store the 4-bit selectors (encoding bit-
+via recursive partitioning, whereas E LIAS -FANO achieves 9.30      width b) separately from the payload. Since each eight-element
+bits per integer, failing to leverage proximity due to its fixed-   block occupies 8b bits, block starts are byte-aligned, and a
+bit allocation.                                                     single 128-bit load contains the entire block for b ≤ 16. Each
+   However, achieving high density is only half the problem.        loaded payload is broadcast to a 256-bit register and decoded
+Utilizing these encoders as standalone decoders follows a           via a deterministic Spread-Shuffle-Shift-Mask pipeline. The
+decompress-then-process paradigm: they reconstruct the en-          SIMD operations rely on specific masks retrieved from a
+
+
+# PDF 第 7 页
+
+precomputed table based on the block selector, resulting in           bits per integer than D OT PACKING 8, which achieves 8.24
+a fully branchless execution flow.                                    bits per integer. This shows that D OT PACKING D P closely
+D OT PACKING 8-J. While the 8-integer blocks produced by              approaches the entropy lower bound and confirms that a finer
+D OT PACKING 8 are natively suited for the gather-driven den-         granularity outweighs the metadata overhead.
+sified dot product, the layout also integrates seamlessly with        Clustered reference-based compression. To exploit struc-
+the J UMP D OT approach described in Section III-C, which is          tural redundancies across different embeddings, we employ
+inspired by and adapted from the V1 SIMD intersection algo-           a Clustered Reference-Based approach inspired by C LUS -
+rithm proposed by Lemire et al. [66]. Specifically, this blocked      TERED E LIAS -FANO [61]. The collection is partitioned using
+evaluation mode offers significant performance benefits for           bisecting k-means with IDF-weighted component supports to
+embedding models that typically generate sparse queries con-          group embeddings with shared components, giving less weight
+taining very few non-zero components. To support efficient            to globally frequent ones. For each cluster, a reference list
+block skipping, the layout of D OT PACKING 8-J stores the             R captures its most frequent components. Each embedding
+maximum component of each 8-integer block uncompressed in             is differentially encoded by splitting its components into a
+a header at the beginning of each compressed representation.          mapped part, consisting of the subset of its components that
+During query processing, the evaluator evaluates the query            appear in the reference list R associated with the cluster
+components one at a time, comparing each component with the           it belongs to, and a residual part for all remaining compo-
+precomputed block maxima. If the query component exceeds              nents. This effectively performs a dimensionality reduction
+the block’s maximum component count, the entire block is              for the mapped components since they are represented by
+skipped. In our horizontal layout, this skip is executed rapidly      their positions within R, reducing the coding universe from
+so as to completely avoid the decompression of the block              |C| to m = |R|. While a larger m increases coverage, the
+components. If the query component is instead less than               resulting expansion of the local universe toward the global
+or equal to the maximum, the block is decompressed and                vocabulary size |C| gradually erodes the space savings per
+evaluated in SIMD registers.                                          element. Crucially, for each individual embedding, this process
+Dynamic partitioning with D OT PACKING D P. While fixed-              yields two distinct, strictly increasing sequences that can be
+width blocks ensure regularity, local variability can lead to bit     compressed independently using any integer encoder.
+waste: a single large outlier forces the entire block to use a           While the original framework [61] employs PARTITIONED
+wider bit-width. To bridge this gap, we propose D OT PACK -           E LIAS -FANO to compress both mapped and residual portions
+ING D P, which treats vector partitioning as an optimization          of each embedding and relies on next_geq for intersection
+problem solved via Dynamic Programming (DP). Each block               with the query, this approach is suboptimal for short document
+uses an 8-bit selector for bit-width b and length l ≤ 16.             vectors. In a regime characterized by short sequences, the over-
+In D OT PACKING D P, variable lengths l lead to bit-unaligned         head of descending into the fine-grained, bit-level mechanics
+starts; since SIMD loads are byte-addressable, subsequent             of next_geq becomes counterproductive. While such skip-
+blocks may re-read bytes from previous payloads, destroying           ping structures are highly effective for exceptionally long lists
+the assumption that a single 128-bit load always captures the         where they can bypass massive blocks of unneeded data, in this
+next 8 elements. To sustain high-throughput scoring, we im-           low-cardinality regime, a bulk decompression mechanism that
+pose a hardware boundary constraint during DP: each segment           sweeps through the entire sequence is significantly faster than
+of up to 8 integers must fit entirely within a 128-bit loading        executing branch-heavy, element-by-element random accesses.
+window (s + min(l, 8) · b ≤ 128, where s is the bit-offset).             The second BPI column of Table I reports, for each encoder,
+For l > 8, this condition must hold for both the initial 8-           the weighted average cost of independently compressing the
+element block and the subsequent residual. This ensures that          mapped and residual sequences with that encoder. We fix
+each selector yields either a single register (for l ≤ 8) or a pair   the reference-list size to 512 components per cluster for all
+(for l > 8), both guaranteed to be perfectly contained within         methods. The weighted average of the Shannon entropies of
+at most two deterministic SIMD loads. The globally optimal            their pooled ∆-gap distributions is 5.85 bits per gap, with
+partitioning is identified by the recurrence:                         weights proportional to component counts. While partition-
+                                                                      ing significantly reduces the weighted entropy to 5.84, it
+                              n                               o
+       C[i, s′ ] =   min        C[i − l, s] + 8 + (l · bi,l )   (1)
+                   1≤l≤16                                             introduces a double indirection bottleneck during evaluation:
+                  s∈{0,...,7}
+                 safe(s,bi,l ,l)
+                                                                      mapped components represent local positions in R rather
+                                                                      than global identifiers. To access a global component, the
+where bi,l is the max bit-width in [i − l + 1, i], and s′ is the      system must first decode the mapped position, use it to
+resulting offset. During scoring, an overflow-buffered zipping        index the uncompressed reference list, and then retrieve the
+mechanism merges decoded chunks into eight-element SIMD               corresponding weight from the densified query array using
+batches, retaining unused elements for the next batch.                the global identifier. To extend the SIMD-integrated decoding
+   On the sparse embedding components of the S PLADE-v3               and scoring pipeline to clustered reference-based compres-
+encoding of M S M ARCO after remapping and ∆-gap encoding,            sion, we introduce CD OT PACKING 8 and CD OT PACKING D P,
+D OT PACKING D P achieves a tighter compression ratio of 7.50         which bypass scalar reference lookups through a double-
+
+
+# PDF 第 8 页
+
+gather SIMD strategy. A first integer gather on the reference                                    1.0
+
+
+
+
+                                                                      Accuracy@100 Accuracy@10
+                                                                                                                                                                               Scalar
+list R retrieves global identifiers; a second float gather then                                                                                                 0.98
+
+
+
+
+                                                                                                                                        Accuracy@k (nbits= 4)
+                                                                                                 0.8                                                                           K-Means
+uses them to fetch query weights for FMA multiplication and                                                                   Scalar
+                                                                                                                                                                0.95                                    0.944
+                                                                                                 0.6                          K-Means
+accumulation. This keeps the entire mapped evaluation within
+                                                                                                                                                                                                0.924
+SIMD registers, bridging reference-based space efficiency and                                                                                                   0.93
+                                                                                                 1.0                                                                                0.909
+hardware-accelerated scoring.                                                                                                                                   0.90
+                                                                                                                                                                       0.887
+                                                                                                 0.8                          Scalar
+E. Forward Index Values Compression                                                                                           K-Means                           0.88
+
+   Prior work on forward-index compression [24] quantizes                                        0.6
+                                                                                                       2   3    4    5    6     7   8                                          10                   100
+values with a single, distribution-agnostic scalar quantizer                                                   Bits per value                                                               k
+applied uniformly to the whole collection. Per-component
+quantization is substantially more accurate: each component           Fig. 1. Scalar and k-means quantization on S PLADE-M S M ARCO. Left:
+                                                                      Accuracy@k versus bits per value for k ∈ {10, 100} without oversampling.
+c has its own non-zero value distribution, so a quantizer fitted      Right: zoomed view at 4-bit quantization. Four bits recovers most of the 8-bit
+to the per-component value set Vc avoids the resolution loss          accuracy at half the memory. Results obtained on 1000 sampled queries.
+that a single global range incurs. This is affordable because the
+vocabulary of sparse encoders is small—S PLADE, for instance,
+inherits BERT’s WordPiece tokenizer with ≈ 30,000 tokens—             into a byte, they need to be widened to f32. Assuming to
+so the per-component metadata (a few scalars, or a short              employ up to AVX256 registers, we can fit up to 8 values.
+codebook, per c) is negligible compared to the forward index          Non-Uniform Quantization. Non-Uniform quantization
+itself.                                                               learns a codebook Bj = b0j , b1j , . . . , bnj with n = 2nbits for
+Scalar Quantization. Scalar quantization represents a value           each component j. A generic value vj is approximated as
+of component c as v ≈ v̄ = mc + wc k, where mc = min Vc ,             vj ≈ v̄j = b∗j where b∗j = arg mini ||bij − vj ||2 . For each
+Mc = max Vc , the step size is wc = (Mc − mc )/(2nbits −1),          component, we learn the codebook using a greedy version
+and the stored integer code is k = round (v − mc )/wc ∈               of univariate k-means, initialized with uniform quantization,
+{0, . . . , 2nbits − 1}. Let x̄ denote the vector x with its values   and iterate 10 times. Similarly to what we did for scalar
+quantized this way. The dot product with a query q becomes            quantization, we report the effectiveness of the non-uniform
+                      X                X                              quantization for different numbers of bits, for k = 10, 100.
+     ⟨q, x̄⟩ =             q c v̄ c =        q c mc + q c wc k c .    K-Means outperforms scalar quantization, especially on a low
+               c∈sq ∩sx           c∈sq ∩sx                            bit budget. We explicit the 4 bit case in Figure. As shown,
+Naı̈vely, each matched component now costs three multipli-            k-Means improves by 2 point the effectiveness with k = 10
+cations and one addition, against the single multiplication           thanks to its more precise representation of the centroids.
+of an f16 or f32 representation. However, q c mc and q c wc              We can exploit the same routine to efficiently extract the 4
+depend only on the query and can be precomputed once and              bits quantized codes that we presented for scalar quantization.
+stored in two |C|-sized arrays—the same densified layout              Given the reduced number of bits that we are considering,
+used in Section III-C—which comfortably fit in the lower              i.e., 4, we can use the densify approach for dot product
+cache levels. Each component then contributes a multiply-             computation. In this case, for each component j, we allocate
+add, but the two operations cannot be fused into a single             an array of size |C| · 2nbits that we name dq (dense query).
+fma because the outer fma is already consumed by the                  dq is populated by precomputing the dot product between the
+cross-component accumulation. The ReLU upstream of the                j-th component of the query qj and the codebooks of the j-
+S PLADE-style encoder enforces v ≥ 0, hence mc ≥ 0 for                th component. Hence, dj+i  q   = qj · bij ∀ i = 0, .., 2nbits − 1, ∀
+every component. Empirically, on S PLADE and S PLADE-v3               j = 0, .., |C|−1. The dot product consists of accumulating the
+the average mc is below 10−4 , so we drop the offset entirely         contributions from dq given the codebook of each document
+and quantize as v̄ = wc k. The inner loop then collapses to a         component. Implementation-wise, this is done with a gather
+single fma per matched component, which is the same cost              instruction on the dq array, by computing the access positions
+as f16 or f32, modulo the cost of widening codes to floats.           as j ∗2nbits +c, where j is the index of the component and c is
+   Figure 1 reports Accuracy@10 for scalar and k-means                the codebook index. These operations can be easily vectorized.
+quantization on the S PLADE encoding of M S M ARCO. Here,             The bottleneck of this implementation is the size of the dq
+Accuracy@10 measures the fraction of the exact top-10 near-           buffer, that is 2nbits times bigger than the densification array
+est neighbors that are preserved after quantization; we use           used for scalar quantization, which slows down the dot product
+this name to distinguish it from qrel-based Recall@10 of M S          computation by a 30% in a full-scan scenario.
+M ARCO. Four-bit quantization is the most attractive operating
+point: it halves the memory footprint of the 8-bit configuration                                                IV. E XPERIMENTAL E VALUATION
+at only a marginal accuracy cost. Moreover, 4-bit quantization          Our experimental evaluation is conducted on M S M ARCO,
+admits a particularly efficient SIMD implementation. The              a public English passage-retrieval benchmark comprising 8.8
+number of codes we can decode is bottlenecked by the regis-           million passages and 6,980 queries from the dev.small set.
+ters’ “widening” capability: once codes are correctly framed          We consider three state-of-the-art learned sparse encoders.
+
+
+# PDF 第 9 页
+
+•  S PLADE [7]. Each non-zero entry corresponds to the impor-                                     TABLE II
+   tance weight of a term in the BERT [67] WordPiece [68] vo-                         S UMMARY VS . M EDOIDS ON S PLADE .
+   cabulary, which contains ∼30,000 terms. S PLADE achieves
+                                                                             Target   Strategy    Inv. Idx (GiB)    Latency (µs)
+   MRR@10 = 38.3 on the M S M ARCO dev set. On M S
+   M ARCO, documents and queries contain, on average, 119                             Summary                1.87           162
+                                                                             90%
+   and 43 non-zero entries, respectively.                                             Medoids                0.47           438
+• L I L SR [27]. L I L SR belongs to the family of inference-free                     Summary                1.97           332
+                                                                             95%
+   learned sparse retrievers. In these models, query processing                       Medoids                0.67           794
+   avoids running a neural encoder at inference time, making
+   query representations inexpensive to compute. L I L SR uses
+   a S PLADE-like encoder for documents, while query-token            Medoids vs. Summary. The choice of block representative
+   scores are obtained from a learned lookup table. We use the        affects both inverted-index space and candidate-generation
+   big model [27], which achieves MRR@10 = 38.8 on M S                effectiveness. Table II compares medoids with the original
+   M ARCO. The resulting representations contain, on average,         S EISMIC summaries on S PLADE at target Accuracy@10 lev-
+   387 non-zero entries per document and 6 per query.                 els of 90% and 95%. To isolate the effect of the block
+• S PLADE -v3 [3]. S PLADE -v3 is a more recent and stronger          representative, both strategies use the same forward-index
+   member of the S PLADE family. It shares the same vo-               representation, with D OT PACKING 8-encoded components and
+   cabulary of S PLADE, but is trained with improved distil-          values quantized using 8-bit per-component scalar quantization
+   lation, hard-negative mining, and regularization, achieving        (2.13 GiB).
+   MRR@10 = 40.2 on the M S M ARCO dev set. Documents                    The results confirm that the medoids strategy achieves a
+   and queries contain, on average, 170 and 25 non-zero               substantial reduction in the memory footprint of the inverted
+   entries, respectively.                                             index compared to the summary strategy. On the other hand,
+                                                                      query latency is higher for medoids. This is expected, as
+Evaluation Metrics. We evaluate indexes along three di-
+                                                                      summaries provide a tighter upper bound on the score, en-
+mensions: query efficiency, search approximation quality, and
+                                                                      abling more aggressive block pruning. However, medoids are
+memory consumption. Query efficiency is measured as average
+                                                                      preferred in memory-constrained scenarios where reducing
+end-to-end retrieval latency in microseconds (µs), excluding
+                                                                      the RAM overhead of the inverted index is more critical
+query encoding time. Approximation quality is measured with
+                                                                      than absolute retrieval speed. We complement our analysis
+Accuracy@k, for k ∈ {10, 100}. Given the exact top-k results
+                                                                      by studying the approximation cababilities of summaries and
+computed by exhaustive search, Accuracy@k is the fraction
+                                                                      medoids. For every visited block, we compute the ratio of
+of those results returned by the approximate index. For each
+                                                                      the pruning score (query · summary or query · medoid) to
+target Accuracy@k, we report the fastest configuration among
+                                                                      the true block maximum at Accuracy@10 = 95% (k=10). We
+all tested hyperparameter combinations that achieves the target
+                                                                      first note that the summary (in its alpha-mass pruned form)
+under a given memory budget (M B), which is reported as a
+                                                                      is already non-conservative: it underestimates the true block
+multiple of the dataset size, i.e., the space required to store the
+                                                                      maximum in 68.7% of visited blocks, with a mean ratio of
+sparse vectors in the forward index by using 16-bit floating-
+                                                                      0.92. Replacing summaries with medoids under the same build
+point for values and 16-bit integers for component identifiers.
+                                                                      and query configuration lowers the mean ratio to 0.86, and
+All three encoders we consider build on the BERT vocabulary
+                                                                      Accuracy@10 drops from 95% to 90%. The medoid is a more
+of ∼30,000 terms, which implies |V | ≤ 216 and allows them
+                                                                      aggressive, but not qualitatively different, approximation of the
+to be represented with 16-bit integers.
+                                                                      block bound. To recover 95% accuracy with medoids, we relax
+Hardware Platform. All experiments are run on a server                the heap-factor from 0.9 to 0.7, obtaining the 794 µs / 2.8
+equipped with an Intel Core i9-9940X CPU clocked at 3.30              GiB configuration in Table VI (S PLADE, M B < 1, S EISMIC
+GHz (14 physical cores, 28 hardware threads) and 128 GiB              [new]). At this operating point, the engine scores 4.3× more
+of RAM. Query processing is single-threaded.                          documents per query (2,875 vs 664), which accounts for the
+Implementation. Our code is written in Rust 1.96.0-nightly.           higher latency.
+The forward index compression methods are integrated in               Forward Index Compression. We now isolate the effect
+vectorium, allowing for a seamless integration into both              of forward-index component encoding. Table III compares
+S EISMIC and K ANN OLO codebases. For S INDI, we use the              D OT V BYTE [24] with alternative forward-index component
+code released with the original paper,1 as, when privately            encodings (Section III-D) within the S EISMIC pipeline. For
+contacting the authors, they suggested to us that this is faster      each accuracy target, all methods use the same inverted index,
+than the SINDI version integrated in the vsag library.                pruning parameters, and candidate set, as well as identical
+A. Preliminary Ablation Study                                         vocabulary reordering and 8-bit fixed-point value quantization.
+                                                                      Only component encoding varies. Therefore, differences in
+   We now present a detailed comparison performed in isola-
+                                                                      latency are due only to the cost of decoding the forward index
+tion of the contributions introduced in Section III.
+                                                                      and computing exact dot products between the query and the
+    1 https://github.com/Roxanne0321/vsag                             candidate documents.
+
+
+# PDF 第 10 页
+
+                               TABLE III                                                          TABLE IV
+S PACE /L ATENCY TRADE - OFF OF DIFFERENT FORWARD INDEX ENCODINGS    E FFECT OF THE DOT PRODUCT KERNEL ON L I L SR FOR k = 10. L ATENCY
+                              ON S PLADE .                               (µS / QUERY ) VS MEMORY (G I B) AT A TARGET ACCURACY LEVEL .
+
+                           Forward Index           Latency (µs)                                        90%                                     95%                       99%
+                                                                       Method
+ Method                  GiB             BPE     90%   95%    99%                                 µs             GiB                µs                 GiB         µs              GiB
+
+ P LAIN - U 16           3.03          24.53     179   281   2,080     D ENSIFIED               858        15.7 1,253        16.6 3,068        23.1
+ D OT V BYTE             2.35 [-22.3%] 19.07     154   250   1,695     M ERGE                   628 [1.4×] 15.7   931 [1.3×] 16.6 2,307 [1.3×] 23.1
+                                                                       J UMP D OT               407 [2.1×] 16.0   594 [2.1×] 16.9 1,475 [2.1×] 23.4
+ CE XP -G OL             1.92 [-36.6%]   15.55   663 1,207 10,920
+                                                                       D OT PACKING 8         2,276                   6.6 4,703                         7.2          –                   –
+ CD OT PACKING D P       2.01 [-33.6%]   16.29   312   568  5,032      D OT PACKING 8-J         982 [2.3×]            7.5 1,986 [2.4×]                  8.0          –                   –
+ E XPONENTIAL -G OLOMB   2.03 [-33.1%]   16.42   734 1,280 11,757
+ CD OT PACKING 8         2.07 [-31.6%]   16.78   210   381  3,269
+ D OT PACKING D P        2.07 [-31.6%]   16.78   258   463  4,121
+ D OT PACKING 8          2.13 [-29.6%]   17.28   145   254  1,674    uct computation methods introduced in Section III-C. The
+                                                                     densified kernel remains the fastest option for S PLADE and
+                                                                     S PLADE-v3, where both queries and documents are expanded.
+   The first group of columns reports the space usage of             However, this strategy becomes less effective for L I L SR,
+the forward index. The column “GiB” is the total memory              where document encodings contain hundreds of non-zero
+occupied by the encoded forward index. In squared brackets,          entries, whereas query encodings contain only the tokens
+we report the relative space variation with respect to the           appearing in the input text, e.g., 6 on average on M S M ARCO.
+uncompressed P LAIN - U 16 representation. The column “BPE”          In this scenario, the densified kernel still pays the cost of scan-
+reports the average number of bits per vector entry, including       ning large document supports, even though only a few query
+both the compressed component identifier and the quantized           terms can contribute to the score. Therefore, the following
+value. The second group of columns reports query latency.            analysis compares the densified kernel, the merge kernel, and
+For each target Accuracy@10 in {90%, 95%, 99%}, we report            our J UMP D OT on L I L SR.
+the average per-query latency, in microseconds, obtained when           Table IV shows that J UMP D OT is consistently faster. With
+the corresponding forward index encoding is used inside the          the uncompressed forward index, it gives a stable 2.1×
+S EISMIC pipeline.                                                   speedup at all accuracy targets, with less than 2% memory
+   The results show that D OT PACKING 8 provides the best            overhead. As J UMP D OT is much faster M ERGE, we do not
+speed–space trade-off among the tested encodings. Compared           implement a D OT PACKING 8-compatible version of M ERGE.
+with the uncompressed P LAIN - U 16 representation, it reduces       The gain of D OT PACKING 8-J is even larger on D OT PACK -
+the forward index from 3.03 to 2.13 GiB, corresponding to a          ING 8: 2.3× at 90% and 2.4× at 95% Accuracy@10, at the
+29.6% space saving, while also improving latency at all accu-        cost of an 11–14% memory overhead caused by the need to
+racy targets. It is slightly faster than D OT V BYTE at 90% and      store the last component of each block in an uncompressed
+99% accuracy levels (145 vs. 154 µs and 1,674 vs. 1,695 µs),         format. Overall, the blocked dot product is preferable for
+and essentially tied at 95% (254 vs. 250 µs), while using 9.4%       inference-free retrievers, where queries are much sparser than
+less space. The more aggressively compressed variants further        documents. For expanded-query encoders such as S PLADE and
+reduce the index size, but this comes at a substantial latency       S PLADE-v3, we experimentally verify that the densified kernel
+cost. For instance, D OT PACKING D P reaches 2.07 GiB and            remains faster, so we use the blocked variant only for L I L SR
+16.78 BPE, but is slower than D OT PACKING 8 at all targets.         in the main comparison.
+By exploiting redundancies across embeddings via reference
+                                                                     B. Experimental Results
+lists, the clustered-reference variants CD OT PACKING 8 and
+CD OT PACKING D P achieve some of the lowest space foot-               We experimentally evaluate the following variants of S EIS -
+prints (down to 2.01 GiB). While they remain slower than             MIC and K ANN OLO. For S EISMIC , we include: 1) the original
+D OT PACKING 8, the double-gather strategy keeps their latency
+reasonable. The same trend is even more pronounced for
+                                                                                              k = 10                                                          k = 100
+E XPONENTIAL -G OLOMB and CE XP -G OL: although they ob-                           90
+                                                                                                                                          92
+                                                                                                                           Accuracy@100
+                                                                     Accuracy@10
+
+
+
+
+tain the smallest forward indexes, their scalar decoding makes                     88                                                     90
+exact reranking much slower. This confirms that compression                        86                                                     88
+                                                                                                                                          86
+ratio alone is not sufficient for learned sparse retrieval: the                    84
+                                                                                                                                          84
+                                                                                             Scalar (4-bit, 2.1 GB)                                           Scalar (4-bit, 2.2 GB)
+encoding must support efficient SIMD-friendly dot-product                          82        Centroid (4-bit, 2.1 GB)                     82                  Centroid (4-bit, 2.2 GB)
+evaluation. Overall, D OT PACKING 8 is the only method that                        80                                                     80
+                                                                                        1000       2000                                              2000        4000
+improves over D OT V BYTE in space while preserving, and in                             Query latency (µs)                                             Query latency (µs)
+some cases slightly improving, query latency. This evidence
+supports using D OT PACKING 8 as the method for compressing          Fig. 2. Latency–accuracy trade-off of 4-bit value quantization on S PLADE.
+components in the forward index in the next sections.                We compare scalar and centroid-based quantization for k = 10 and k = 100.
+                                                                     Both methods use the same compressed component representation and differ
+Dot Product Computation. We now evaluate the dot prod-               only in how values are quantized.
+
+
+# PDF 第 11 页
+
+S EISMIC with summaries and an uncompressed f16 forward           preserving summaries of S EISMIC, we further explore the
+index, and 2) S EISMIC [new], which differs in i) how block       summary energy η ∈ {0.4, 0.5, 0.6}; S EISMIC replaces the
+representatives are chosen, with summaries or with medoids,       quantized summaries with cluster medoids, which require no
+ii) the compression applied to the forward index, namely          additional parameter. At search time, we use the query cut
+no compression (f16) or D OT PACKING 8, and iii) the dot          qc ∈ {2, . . . , 12} and the heap factor h ∈ [0.7, 1.0] step 0.1
+product used. For K ANN OLO, we include: 1) the original          for the summary-based variants, h ∈ [0.4, 0.8] step 0.05 for
+K ANN OLO exploiting edge compression using StreamVByte,          the medoid-based ones.
+and 2) K ANN OLO [new], which also exploits D OT PACKING 8        Results. Table V reports the results of our evaluation. Among
+for forward index compression. We compare our solutions           the uncompressed baselines, S EISMIC is always the fastest one,
+with S INDI [22], S EISMIC [16], [17], and a sparse ver-          being from 1.6× to 7.5× faster than S INDI. K ANN OLO is also
+sion of H NSW implemented in the K ANN OLO [25] library,          consistently faster than S INDI, excluding the L I L SR dataset,
+which is much faster than the two winners of the BigANN           where K ANN OLO is the slowest solution. As previously
+Challenge@NeurIPS23, i.e., P YA NN and S H NSW [25]. We           reported in the literature [16], graph-based data structures
+also tested D SP, an improved version of B MP. D SP fails         struggle with heavily unbalanced sparsity patterns between
+to achieve accuracy values > 98% due to the query and             queries and documents. On S PLADE, S EISMIC [new] (MB
+document quantization applied during query processing. As its     ≥ 1) yields almost the same efficiency of S EISMIC, saving
+performance at lower recall levels always lags behind S INDI      up to 4.2 GiB. S EISMIC [new] can be compressed more
+(around 2× slower), we do not report it in our evaluation.        aggressively (MB < 1) by replacing summaries with medoids.
+We also include Q DRANT [69], a widely adopted production         This allows saving up to 5.4 GiB at the cost of a slowdown
+vector-search engine for exact search, configured with u8         of around 1.6–3.8×. K ANN OLO [new] is as fast as its base
+scalar quantization to minimize its memory footprint.             version, but it is 41% more memory-efficient, reducing space
+   We report the results on S PLADE, L I L SR, and S PLADE-       usage from 4.6 to 2.7 GiB.
+v3 for k ∈ {10, 100}. For each encoder and value of k,               On S PLADE-v3, we observe the same speed–space trade-off.
+we group configurations by memory budget, expressed as a          In the M B ≥ 1 regime, S EISMIC [new] is close to the latency
+multiple of the dataset size. We consider two scenarios i)        of the original S EISMIC, while consistently reducing the mem-
+memory budget ≥ 1 and memory budget < 1. S INDI stores            ory footprint. The gap becomes more visible as the accuracy
+component identifiers using 32-bit integers and values using      target increases: the original S EISMIC keeps an advantage in
+floating-point numbers; therefore, its memory consumption is      raw speed, but S EISMIC [new] achieves comparable accuracy
+always above 2× the dataset size in our setting. Our methods      with a substantially smaller index. When moving below the
+applying forward index compression are the only ones that can     dataset-size budget (M B < 1), the uncompressed S EISMIC
+achieve a memory budget < 1, together with Q DRANT. For           configuration is no longer applicable, whereas S EISMIC [new]
+each method, we perform a grid search on building and search      continues to reach the 90% and 95% targets for both values
+parameters. We report the fastest configuration that achieves     of k. This shows that the proposed compression and medoid-
+each accuracy target (90%, 95%, 99%) while respecting the         based selection move S EISMIC to a lower-memory regime
+memory budget.                                                    while preserving practical query efficiency. A similar trend
+                                                                  holds for K ANN OLO [new], which retains the latency profile
+Hyperparameters. For S INDI, we fix the window size to            of the original graph-based index at moderate accuracy while
+60,000 and enable index reordering. We explore the docu-          nearly halving its memory footprint.
+ment mass-retention ratio α ∈ [0.2, 1.0] step 0.2 at build-          On L I L SR, S EISMIC [new] benefits from the highly asym-
+ing time; at search time, we use the query term retention         metric sparsity pattern of inference-free retrieval. Thanks to
+ratio β ∈ [0.2, 1.0] step 0.2 and the candidate pool size         J UMP D OT and D OT PACKING 8-J kernels, it is both the fastest
+γ ∈ {50, 100, 150, 200, 300, 500, 700, 1000, 1500} for k=10,      and the most memory-efficient specialized method across
+{100, 150, 200, 300, 500, 700, 1000, 1500, 2000} for k=100.       the reported targets. Conversely, K ANN OLO and K ANN OLO
+Note that α=1.0 and β=1.0 disable document and query prun-        [new] are much less competitive, confirming that graph-based
+ing, respectively. These parameters were derived by extending     traversal is less robust when queries are extremely sparse,
+the original set provided by the authors [22]. For K ANN OLO,     and documents remain highly expanded, and are both slower
+we use M ∈ {8, 16, 32} and ef-construction=2000;                  than S INDI, even when equipped with the highly efficient
+at search time, we used ef-search ∈ [10, 16] step 1               D OT PACKING 8-J kernel.
+for k=10, [100, 160] step 10 for k=100, λ ∈ [0.01, 0.13]             Finally, Q DRANT confirms that generic exact sparse-vector
+step 0.01, where λ is the early termination parameter. In         search can be made compact, but its latency is two orders of
+K ANN OLO , edges are compressed using streamvbyte to yield       magnitude above specialized approximate LSR indexes.
+a fair comparison with the other methods [70]. For S EIS -
+MIC , at building time we explore the posting list length         C. Ultra Compact Index
+np ∈ {1000, 2000, 3000, 4000, 5000} (extended up to 12,000           We study how far the forward index can be compressed by
+on L I L SR), the centroid fraction ∈ {0.05, 0.1, 0.2}, and the   combining component compression with 4-bit value quantiza-
+maximum list-length factor ∈ {2, 3, 4, 6}. For the energy-        tion. This experiment revisits the memory bottleneck high-
+
+
+# PDF 第 12 页
+
+                                                                 TABLE V
+     P ER - QUERY LATENCY (µS ) AND MEMORY FOOTPRINT (G I B) AT 90/95/99% ACCURACY. M ETHODS IN BOLD ARE PROPOSED IN THIS WORK .
+
+                                                                 k = 10                                        k = 100
+             Mem. Budget Method                    90%           95%               99%            90%           95%            99%
+                                                  µs GiB         µs GiB           µs GiB         µs GiB         µs GiB         µs GiB
+                                        S PLADE on M S M ARCO — Memory Budget 1.0 = 4.0 GiB
+                           S INDI                773     9.7   1,131   9.7     2,204 10.2      1,968 10.2     2,746 10.7     4,604 10.7
+                           S EISMIC              197     4.1     275   5.8       621 7.8         739 7.3      1,129 8.4      2,862 8.4
+             ≥ 1.0
+                           K ANN OLO             299     4.6     431   4.6       999 4.9         823 4.6        942 4.6      2,512 4.9
+                           S EISMIC [new]        162     4.0     332   4.1       640 6.8         764 4.2      1,849 4.2      2,943 7.4
+                           Q DRANT                                            56,970     2.2                                56,690   2.2
+             < 1.0         S EISMIC [new]        438     2.6    794    2.8     2,337     3.8   1,178    2.9   2,116   3.0        –     –
+                           K ANN OLO [new]       301     2.7    434    2.7         –       –     776    2.7     900   2.7    4,350   3.1
+
+                                            L I L SR on M S M ARCO — Memory Budget 1.0 = 12.8 GiB
+                           S INDI          1,909 29.0 3,673 31.3               8,926 31.3      5,821   30.0 9,545 30.0 23,843 31.0
+                           S EISMIC          858 15.7 1,253 16.6               3,068 23.1      2,996   20.1 3,284 20.1 9,258 26.1
+             ≥ 1.0         K ANN OLO       5,779 13.3 27,642 13.3                  –    –      8,069   13.3 43,173 13.3     –    –
+                           S EISMIC [new]    463 8.9     690 10.9              1,475 23.4      1,447   13.8 1,657 13.8 8,792 21.6
+                           K ANN OLO [new] 3,312 13.5 17,161 13.5                  –    –      4,500   13.5 26,623 13.5     –    –
+                           Q DRANT                                         33,506 6.4                                       33,411   6.4
+             < 1.0         S EISMIC [new]    982         7.5 1,986     8.0 11,832 11.2         2,206    7.8 4,238     8.0        -     -
+                           K ANN OLO [new] 3,616         6.9 39,749    6.9      –    –         5,175    6.9 25,110    6.9        –     –
+
+                                       S PLADE-v3 on M S M ARCO — Memory Budget 1.0 = 6.0 GiB
+                           S INDI                931 13.9      1,494 13.9      2,150 13.9      2,156 13.9     3,112 13.9     5,357 15.4
+                           S EISMIC              158 8.6         199 9.0         462 11.1        981 9.2      1,281 10.6     3,114 11.1
+             ≥ 1.0
+                           K ANN OLO             445 6.4         636 6.4       2,327 6.4       1,425 6.4      1,657 6.4      7,729 6.4
+                           S EISMIC [new]        162 5.6         211 6.9         949 9.1         993 6.3      1,289 6.6      3,679 9.4
+                           Q DRANT                                            44,182     3.1                              44,280     3.1
+             < 1.0         S EISMIC [new]        594     3.7    978    3.7     3,324     5.4   1,517    3.7   2,441   4.1 12,676     5.4
+                           K ANN OLO [new]       417     3.4    782    3.4         –       –     924    3.4   1,402   3.4 20,531     3.7
+
+
+
+lighted in the introduction: the original S EISMIC index on                  regime far below that of the original S EISMIC design.
+S PLADE reaches microsecond-level latency, but requires about
+                                                                                         V. C ONCLUSIONS AND F UTURE W ORK
+7 GiB of memory to operate at high accuracy. Here, we push
+the total index footprint (forward plus inverted index) close                   We studied how to substantially reduce the memory foot-
+to 2 GiB, roughly half of the dataset-size budget, while still               print of learned sparse retrieval indexes without sacrificing ef-
+preserving about 90% Accuracy@10.                                            ficiency. Building on S EISMIC, we revisited both components
+   We compare the two value-quantization strategies described                of its two-level design. On the selector side, we replaced the
+in Section III-E. Scalar quantization assigns each value to                  costly per-block summaries with medoids, collapsing blocks
+one of 16 uniformly spaced bins for its component, whereas                   from sparse vectors into a single document identifier. On the
+centroid-based quantization learns 16 reconstruction values                  forward index side, we proposed a compression scheme that
+independently for each component. Both variants use the same                 acts on both components, encoded with D OT PACKING 8—a
+compressed component representation and the same S EISMIC                    SIMD-fused bit-packing of reordered ∆-gaps—and values,
+retrieval pipeline. Figure 2 reports the latency–accuracy trade-             quantized with compact per-component 4-bit codebooks. Our
+off for k = 10 and k = 100. Centroid quantization consistently               forward index contribution is orthogonal to S EISMIC and can
+improves the Pareto frontier: for k = 10, it reaches about                   be exploited by any system that relies on forward-index-
+90% Accuracy@10 with a total index footprint of 2.1 GiB,                     based candidate scoring. Our evaluation on M S M ARCO with
+while for k = 100 it exceeds 92% Accuracy@100 using 2.2                      three learned sparse encoders confirms that these techniques
+GiB. Scalar quantization is slightly faster in some low-latency              significantly improve the speed-space trade-off: S EISMIC is up
+configurations, but saturates earlier and does not reach the                 to 5.3× faster than S INDI while using about 3× less memory.
+same high-accuracy regime. Overall, 4-bit value quantization                 Moreover, in the most memory-constrained regime, it remains
+enables an ultra-compact index with a total index footprint                  up to 1.9× faster while using up to 3.9× less memory. As
+close to 2 GiB, corresponding to a memory budget of about                    future work, we intend to study whether multiple, or learned,
+0.5. Although this configuration is not meant to dominate the                block representatives can recover the tighter pruning signal of
+fastest high-memory operating points, it shows that learned                  summaries while retaining their compactness.
+sparse retrieval can remain practically effective in a memory
+
+
+# PDF 第 13 页
+
+                        ACKNOWLEDGMENTS                                          [11] J. Mackenzie, A. Trotman, and J. Lin, “Wacky weights in learned sparse
+                                                                                      representations and the revenge of score-at-a-time query evaluation,”
+   The authors were partially supported by the European                               arXiv preprint arXiv:2110.11540, 2021.
+Union’s Horizon Europe Research and Innovation program,                          [12] S. Bruch, F. M. Nardini, A. Ingber, and E. Liberty, “An approximate
+under the RenAI project (GA No. 101291378) and by the                                 algorithm for maximum inner product search over streaming sparse
+                                                                                      vectors,” ACM Transactions on Information Systems, vol. 42, no. 2, pp.
+ENRESFOOD project, funded under the FutureFoodS part-                                 42:1–42:43, 2024.
+nership. The project is co-funded by the Austrian Science                        [13] ——, “Bridging dense and sparse maximum inner product search,” ACM
+Fund (FWF; 10.55776/KIN4661525), The Dutch Ministry of                                Transactions on Information Systems, vol. 42, no. 6, pp. 151:1–151:38,
+                                                                                      2024.
+Agriculture, Fisheries, Food Security and Nature (BO-43-
+                                                                                 [14] H. V. Simhadri, M. Aumüller, M. Douze, D. Baranchuk, A. Ingber,
+219-026), the Italian Ministry of University and Research                             E. Liberty, G. Williams, B. Landrum, M. D. Manohar, M. Karjikar,
+(MUR), the German Federal Ministry of Research, Technology                            L. Dhulipala, M. Chen, Y. Chen, R. Ma, K. Zhang, Y. Cai, J. Shi,
+and Space (031B1717), and the European Union’s Horizon                                W. Zheng, Y. Chen, J. Yin, and B. Huang, “Results of the Big ANN:
+                                                                                      NeurIPS’23 competition,” in Proceedings of the 39th Conference on
+Europe research and innovation programme via FutureFoodS,                             Neural Information Processing Systems Datasets and Benchmarks Track
+the European Partnership for a Sustainable Future of Food                             (NeurIPS ’25), 2025.
+Systems (GA No. 101136361).                                                      [15] Y. A. Malkov and D. A. Yashunin, “Efficient and robust approxi-
+                                                                                      mate nearest neighbor search using hierarchical navigable small world
+   In accordance with IEEE guidelines on the use of generative                        graphs,” IEEE Transactions on Pattern Analysis and Machine Intelli-
+AI tools, we disclose that generative AI technologies, i.e.,                          gence, vol. 42, no. 4, pp. 824–836, 2020.
+Grammarly and ChatGPT 5.5 Instant, were used to assist in                        [16] S. Bruch, F. M. Nardini, C. Rulli, and R. Venturini, “Efficient inverted
+                                                                                      indexes for approximate retrieval over learned sparse representations,”
+grammar checking and language polishing during the prepa-                             in Proceedings of the 47th International ACM SIGIR Conference on
+ration of this paper. All research ideas, experiments, analyses,                      Research and Development in Information Retrieval (SIGIR ’24), 2024,
+and writing were conducted and critically reviewed by the                             pp. 152–162.
+                                                                                 [17] ——, “Pairing clustered inverted indexes with kNN graphs for fast
+authors. No part of the scientific content or creative reasoning                      approximate retrieval over learned sparse representations,” in Proceed-
+has been generated or substantially rewritten by generative AI                        ings of the 33rd ACM International Conference on Information and
+tools.                                                                                Knowledge Management (CIKM ’24), 2024, pp. 3642–3646.
+                                                                                 [18] S. Bruch, F. M. Nardini, C. Rulli, R. Venturini, and L. Venuta, “In-
+                              R EFERENCES                                             vestigating the scalability of approximate sparse retrieval algorithms
+                                                                                      to massive datasets,” in Proceedings of the 47th European Conference
+ [1] T. Formal, B. Piwowarski, and S. Clinchant, “SPLADE: Sparse lexical              on Information Retrieval (ECIR ’25), ser. Lecture Notes in Computer
+     and expansion model for first stage ranking,” in Proceedings of the 44th         Science, vol. 15574, 2025, pp. 437–445.
+     International ACM SIGIR Conference on Research and Development in           [19] S. Bruch, F. M. Nardini, C. Rulli, and R. Venturini, “Efficient sketching
+     Information Retrieval (SIGIR ’21), 2021, pp. 2288–2292.                          and nearest neighbor search algorithms for sparse vector sets,” arXiv
+ [2] T. Formal, C. Lassance, B. Piwowarski, and S. Clinchant, “SPLADE                 preprint arXiv:2509.24815, 2025.
+     v2: Sparse lexical and expansion model for information retrieval,” arXiv    [20] A. Mallia, T. Suel, and N. Tonellotto, “Faster learned sparse retrieval
+     preprint arXiv:2109.10086, 2021.                                                 with block-max pruning,” in Proceedings of the 47th International
+ [3] C. Lassance, H. Déjean, T. Formal, and S. Clinchant, “SPLADE-v3:                ACM SIGIR Conference on Research and Development in Information
+     New baselines for SPLADE,” arXiv preprint arXiv:2403.06789, 2024.                Retrieval (SIGIR ’24), 2024, pp. 2411–2415.
+ [4] S. MacAvaney, F. M. Nardini, R. Perego, N. Tonellotto, N. Goharian, and
+                                                                                 [21] P. Carlson, W. Xie, S. He, and T. Yang, “Dynamic superblock pruning
+     O. Frieder, “Expansion via prediction of importance with contextualiza-
+                                                                                      for fast learned sparse retrieval,” in Proceedings of the 48th International
+     tion,” in Proceedings of the 43rd International ACM SIGIR Conference
+                                                                                      ACM SIGIR Conference on Research and Development in Information
+     on Research and Development in Information Retrieval (SIGIR ’20),
+                                                                                      Retrieval (SIGIR ’25), 2025, pp. 3004–3009.
+     2020, pp. 1573–1576.
+ [5] T. Formal, C. Lassance, B. Piwowarski, and S. Clinchant, “Towards           [22] R. Li, X. Zhong, J. Jin, P. Cheng, W. Ni, Z. Shen, W. Jia, X. Wang,
+     effective and efficient sparse neural information retrieval,” ACM Trans-         H. T. Shen, and J. Song, “SINDI: An efficient index for sparse vector
+     actions on Information Systems, vol. 42, no. 5, pp. 116:1–116:46, 2024.          approximate maximum inner product search,” in Proceedings of the 42nd
+ [6] A. Yates, C. Lassance, S. MacAvaney, T. Nguyen, and Y. Lei, “Neural              IEEE International Conference on Data Engineering (ICDE ’26), 2026,
+     lexical search with learned sparse retrieval,” in Proceedings of the             pp. 2793–2806.
+     2024 Annual International ACM SIGIR Conference on Research and              [23] G. E. Pibiri and R. Venturini, “Techniques for inverted index compres-
+     Development in Information Retrieval in the Asia Pacific Region (SIGIR-          sion,” ACM Computing Surveys, vol. 53, no. 6, pp. 125:1–125:36, 2020.
+     AP ’24), 2024, pp. 303–306.                                                 [24] S. Bruch, M. Fontana, F. M. Nardini, C. Rulli, and R. Venturini,
+ [7] T. Formal, C. Lassance, B. Piwowarski, and S. Clinchant, “From                   “Forward index compression for learned sparse retrieval,” in Proceedings
+     distillation to hard negative sampling: Making sparse neural IR models           of the 48th European Conference on Information Retrieval (ECIR ’26),
+     more effective,” in Proceedings of the 45th International ACM SIGIR              ser. Lecture Notes in Computer Science, vol. 16484, 2026, pp. 444–451.
+     Conference on Research and Development in Information Retrieval             [25] L. Delfino, D. Erriquez, S. Martinico, F. M. Nardini, C. Rulli, and
+     (SIGIR ’22), 2022, pp. 2353–2359.                                                R. Venturini, “kANNolo: Sweet and smooth approximate k-nearest
+ [8] T. Nguyen, S. MacAvaney, and A. Yates, “A unified framework for                  neighbors search,” in Proceedings of the 47th European Conference
+     learned sparse retrieval,” in Proceedings of the 45th European Con-              on Information Retrieval (ECIR ’25), ser. Lecture Notes in Computer
+     ference on Information Retrieval (ECIR ’23), ser. Lecture Notes in               Science, vol. 15575, 2025, pp. 400–406.
+     Computer Science, vol. 13982, 2023, pp. 101–116.                            [26] T. Nguyen, M. Rosenberg, X. Song, J. Gao, S. Tiwary, R. Majumder,
+ [9] T. Nguyen, C. Rulli, F. M. Nardini, R. Venturini, and A. Yates, “Sparton:        and L. Deng, “MS MARCO: A human generated MAchine Reading
+     Fast and memory-efficient Triton kernel for learned sparse retrieval,”           COmprehension dataset,” in Proceedings of the Workshop on Cognitive
+     in Proceedings of the 49th International ACM SIGIR Conference on                 Computation: Integrating Neural and Symbolic Approaches, co-located
+     Research and Development in Information Retrieval (SIGIR ’26), 2026,             with the 30th Conference on Neural Information Processing Systems
+     pp. 4022–4027.                                                                   (CoCo@NIPS ’16), ser. CEUR Workshop Proceedings, vol. 1773, 2016.
+[10] N. Thakur, N. Reimers, A. Rücklé, A. Srivastava, and I. Gurevych,         [27] F. M. Nardini, T. Nguyen, C. Rulli, R. Venturini, and A. Yates,
+     “BEIR: A heterogeneous benchmark for zero-shot evaluation of infor-              “Effective inference-free retrieval for learned sparse representations,”
+     mation retrieval models,” in Proceedings of the 35th Conference on               in Proceedings of the 48th International ACM SIGIR Conference on
+     Neural Information Processing Systems Datasets and Benchmarks Track              Research and Development in Information Retrieval (SIGIR ’25), 2025,
+     (NeurIPS ’21), 2021.                                                             pp. 2936–2940.
+
+
+# PDF 第 14 页
+
+[28] H. Zamani, M. Dehghani, W. B. Croft, E. Learned-Miller, and J. Kamps,         [46] X. Wu, R. Guo, A. T. Suresh, S. Kumar, D. N. Holtmann-Rice, D. Sim-
+     “From neural re-ranking to neural ranking: Learning a sparse rep-                  cha, and F. Yu, “Multiscale quantization for fast similarity search,” in
+     resentation for inverted indexing,” in Proceedings of the 27th ACM                 Proceedings of the 31st Conference on Neural Information Processing
+     International Conference on Information and Knowledge Management                   Systems (NIPS ’17), 2017, pp. 5745–5755.
+     (CIKM ’18), 2018, pp. 497–506.                                                [47] D. P. Woodruff, “Sketching as a tool for numerical linear algebra,”
+[29] Y. Bai, X. Li, G. Wang, C. Zhang, L. Shang, J. Xu, Z. Wang, F. Wang,               Foundations and Trends in Theoretical Computer Science, vol. 10, no.
+     and Q. Liu, “SparTerm: Learning term-based sparse representation for               1–2, pp. 1–157, 2014.
+     fast text retrieval,” arXiv preprint arXiv:2010.00768, 2020.                  [48] M. Daliri, J. Freire, C. Musco, A. Santos, and H. Zhang, “Sampling
+[30] T. Zhao, X. Lu, and K. Lee, “SPARTA: Efficient open-domain question                methods for inner product sketching,” Proceedings of the VLDB En-
+     answering via sparse transformer matching retrieval,” in Proceedings of            dowment, vol. 17, no. 9, pp. 2185–2197, 2024.
+     the 2021 Conference of the North American Chapter of the Association          [49] P. Elias, “Universal codeword sets and representations of the integers,”
+     for Computational Linguistics: Human Language Technologies (NAACL-                 IEEE Transactions on Information Theory, vol. 21, no. 2, pp. 194–203,
+     HLT ’21), 2021, pp. 565–575.                                                       1975.
+[31] L. Gao, Z. Dai, and J. Callan, “COIL: Revisit exact lexical match in          [50] R. F. Rice, “Some practical aspects of the Rice algorithm,” Jet Propulsion
+     information retrieval with contextualized inverted list,” in Proceedings of        Laboratory, Tech. Rep. JPL Technical Memorandum 33-499, 1971.
+     the 2021 Conference of the North American Chapter of the Association          [51] P. Boldi and S. Vigna, “Codes for the World-Wide Web,” in Proceedings
+     for Computational Linguistics: Human Language Technologies (NAACL-                 of the 14th International Conference on World Wide Web (WWW ’05),
+     HLT ’21), 2021, pp. 3030–3042.                                                     2005, pp. 708–714.
+[32] J. Lin and X. Ma, “A few brief notes on DeepImpact, COIL, and                 [52] D. Lemire and L. Boytsov, “Decoding billions of integers per second
+     a conceptual framework for information retrieval techniques,” arXiv                through vectorization,” Software: Practice and Experience, vol. 45,
+     preprint arXiv:2106.14807, 2021.                                                   no. 1, pp. 1–29, 2015.
+[33] C. Lassance and S. Clinchant, “An efficiency study for SPLADE mod-            [53] J. Zhang, X. Long, and T. Suel, “Performance of compressed inverted
+     els,” in Proceedings of the 45th International ACM SIGIR Conference on             list caching in search engines,” in Proceedings of the 17th International
+     Research and Development in Information Retrieval (SIGIR ’22), 2022,               Conference on World Wide Web (WWW ’08), 2008, pp. 387–396.
+     pp. 2220–2226.                                                                [54] V. N. Anh and A. Moffat, “Index compression using 64-bit words,”
+[34] X. Shen, Z. Geng, and Y. Yang, “Exploring ℓ0 sparsification for                    Software: Practice and Experience, vol. 40, no. 2, pp. 131–147, 2010.
+     inference-free sparse retrievers,” in Proceedings of the 48th International   [55] M. Zukowski, S. Héman, N. Nes, and P. Boncz, “Super-scalar RAM-
+     ACM SIGIR Conference on Research and Development in Information                    CPU cache compression,” in Proceedings of the 22nd International
+     Retrieval (SIGIR ’25), 2025, pp. 2572–2576.                                        Conference on Data Engineering (ICDE ’06), 2006, pp. 59–71.
+[35] L. Dhulipala, G. Ottaviano, I. Kabiljo, S. Pupyrev, B. Karrer, and            [56] H. Yan, S. Ding, and T. Suel, “Inverted index compression and query
+     A. Shalita, “Compressing graphs and indexes with recursive graph                   processing with optimized document ordering,” in Proceedings of the
+     bisection,” in Proceedings of the 22nd ACM SIGKDD International                    18th International Conference on World Wide Web (WWW ’09), 2009,
+     Conference on Knowledge Discovery and Data Mining (KDD ’16), 2016,                 pp. 401–410.
+     pp. 825–834.                                                                  [57] P. Elias, “Efficient storage and retrieval by content and address of static
+[36] J. Mackenzie, M. Petri, and A. Moffat, “Faster index reordering with               files,” Journal of the ACM, vol. 21, no. 2, pp. 246–260, 1974.
+     bipartite graph partitioning,” in Proceedings of the 44th International       [58] R. M. Fano, “On the number of bits required to implement an associative
+     ACM SIGIR Conference on Research and Development in Information                    memory,” Massachusetts Institute of Technology, Project MAC, Tech.
+     Retrieval (SIGIR ’21), 2021, pp. 1910–1914.                                        Rep. Computer Structures Group Memo 61, 1971.
+[37] S. Morozov and A. Babenko, “Non-metric similarity graphs for maxi-            [59] G. Ottaviano and R. Venturini, “Partitioned Elias-Fano indexes,” in
+     mum inner product search,” in Proceedings of the 32nd Conference on                Proceedings of the 37th International ACM SIGIR Conference on
+     Neural Information Processing Systems (NeurIPS ’18), 2018, pp. 4721–               Research and Development in Information Retrieval (SIGIR ’14), 2014,
+     4730.                                                                              pp. 273–282.
+[38] S. Jayaram Subramanya, Devvrit, H. V. Simhadri, R. Krishnaswamy, and          [60] A. Moffat and L. Stuiver, “Binary interpolative coding for effective index
+     R. Kadekodi, “DiskANN: Fast accurate billion-point nearest neighbor                compression,” Information Retrieval, vol. 3, no. 1, pp. 25–47, 2000.
+     search on a single node,” in Proceedings of the 33rd Conference               [61] G. E. Pibiri and R. Venturini, “Clustered Elias-Fano indexes,” ACM
+     on Neural Information Processing Systems (NeurIPS ’19), 2019, pp.                  Transactions on Information Systems, vol. 36, no. 1, pp. 2:1–2:33, 2017.
+     13 771–13 781.                                                                [62] A. Trotman, “Compression, SIMD, and postings lists,” in Proceedings
+[39] F. Chierichetti, A. Panconesi, P. Raghavan, M. Sozio, A. Tiberi, and               of the 19th Australasian Document Computing Symposium (ADCS ’14),
+     E. Upfal, “Finding near neighbors through cluster pruning,” in Pro-                2014, pp. 50–57.
+     ceedings of the 26th ACM SIGMOD-SIGACT-SIGART Symposium on                    [63] “FastPFOR-rs,” https://github.com/fast-pack/FastPFOR-rs, accessed:
+     Principles of Database Systems (PODS ’07), 2007, pp. 103–112.                      2026-06-11.
+[40] I. S. Altingovde, E. Demir, F. Can, and Ö. Ulusoy, “Incremental cluster-     [64] “dsi-bitstream,” https://crates.io/crates/dsi-bitstream, accessed: 2026-06-
+     based retrieval using compressed cluster-skipping inverted files,” ACM             11.
+     Transactions on Information Systems, vol. 26, no. 3, pp. 15:1–15:36,          [65] “ds2i,” https://github.com/jermp/2i bench/tree/master/include/ds2i, ac-
+     2008.                                                                              cessed: 2026-06-11.
+[41] E. R. Cinar and I. S. Altingovde, “Exploiting cluster-skipping inverted       [66] D. Lemire, L. Boytsov, and N. Kurz, “SIMD compression and the
+     index for semantic place retrieval,” in Proceedings of the 46th In-                intersection of sorted integers,” Software: Practice and Experience,
+     ternational ACM SIGIR Conference on Research and Development in                    vol. 46, no. 6, pp. 723–749, 2016.
+     Information Retrieval (SIGIR ’23), 2023, pp. 1981–1985.                       [67] J. Devlin, M.-W. Chang, K. Lee, and K. Toutanova, “BERT: Pre-
+[42] H. Jégou, M. Douze, and C. Schmid, “Product quantization for nearest              training of deep bidirectional transformers for language understanding,”
+     neighbor search,” IEEE Transactions on Pattern Analysis and Machine                in Proceedings of the 2019 Conference of the North American Chapter
+     Intelligence, vol. 33, no. 1, pp. 117–128, 2011.                                   of the Association for Computational Linguistics: Human Language
+[43] T. Ge, K. He, Q. Ke, and J. Sun, “Optimized product quantization,” IEEE            Technologies (NAACL-HLT ’19), 2019, pp. 4171–4186.
+     Transactions on Pattern Analysis and Machine Intelligence, vol. 36,           [68] Y. Wu, M. Schuster, Z. Chen, Q. V. Le, M. Norouzi, W. Macherey,
+     no. 4, pp. 744–755, 2014.                                                          M. Krikun, Y. Cao, Q. Gao, K. Macherey, J. Klingner, A. Shah,
+[44] Y. Kalantidis and Y. Avrithis, “Locally optimized product quantization             M. Johnson, X. Liu, Ł. Kaiser, S. Gouws, Y. Kato, T. Kudo, H. Kazawa,
+     for approximate nearest neighbor search,” in Proceedings of the 2014               K. Stevens, G. Kurian, N. Patil, W. Wang, C. Young, J. Smith, J. Riesa,
+     IEEE Conference on Computer Vision and Pattern Recognition (CVPR                   A. Rudnick, O. Vinyals, G. Corrado, M. Hughes, and J. Dean, “Google’s
+     ’14), 2014, pp. 2329–2336.                                                         neural machine translation system: Bridging the gap between human and
+[45] R. Guo, P. Sun, E. Lindgren, Q. Geng, D. Simcha, F. Chern, and                     machine translation,” arXiv preprint arXiv:1609.08144, 2016.
+     S. Kumar, “Accelerating large-scale inference with anisotropic vector         [69] “Qdrant,” https://qdrant.tech, accessed: 2026-06-11.
+     quantization,” in Proceedings of the 37th International Conference on         [70] F. Benocci, L. Dahlmann, F. Gargiulo, T. Heuer, S. Martinico, F. M.
+     Machine Learning (ICML ’20), ser. Proceedings of Machine Learning                  Nardini, C. Rulli, and R. Venturini, “Lossless compression of proximity
+     Research, vol. 119, 2020, pp. 3887–3896.                                           graph indexes for efficient approximate nearest neighbors search,” in
+
+
+# PDF 第 15 页
+
+Proceedings of the 35th ACM International Conference on Information
+and Knowledge Management (CIKM ’26), 2026.
