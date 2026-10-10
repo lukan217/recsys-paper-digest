@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 from test_reliability import d
 from test_sources import RSS_ITEM
+import sources
 
 UTC = timezone.utc
 NOW = datetime(2026, 9, 14, 6, tzinfo=UTC)
@@ -14,7 +15,7 @@ NOW = datetime(2026, 9, 14, 6, tzinfo=UTC)
 
 class CaptureFlowTests(unittest.TestCase):
     def capture(self, root):
-        with patch.object(d, "request_bytes", return_value=(RSS_ITEM, d.RSS_URL, "rss")):
+        with patch.object(sources, "request_bytes", return_value=(RSS_ITEM, d.RSS_URL, "rss")):
             return d.capture(root, now=NOW)
 
     def test_backfill_outage_cannot_discard_captured_batch(self):
@@ -22,12 +23,12 @@ class CaptureFlowTests(unittest.TestCase):
             root = Path(td)
             batch_path = self.capture(root)
             before = batch_path.read_bytes()
-            with patch.object(d, "request_bytes", side_effect=RuntimeError("HTTP 429")):
+            with patch.object(sources, "request_bytes", side_effect=RuntimeError("HTTP 429")):
                 with self.assertRaisesRegex(RuntimeError, "API endpoints failed"):
                     d.backfill(root, datetime(2026,9,10,tzinfo=UTC), NOW)
             self.assertEqual(before, batch_path.read_bytes())
             d.init_state(root, None, True)
-            with patch.object(d, "request_bytes", side_effect=AssertionError("prepare must be offline")):
+            with patch.object(sources, "request_bytes", side_effect=AssertionError("prepare must be offline")):
                 prepared = d.load_json(d.prepare(root, now=NOW), {})
             self.assertEqual(["2609.12345v1"], [p["versioned_id"] for p in prepared["candidates"]])
             self.assertEqual("limited", prepared["coverage"]["status"])
@@ -48,7 +49,7 @@ class CaptureFlowTests(unittest.TestCase):
             root = Path(td); path = self.capture(root)
             before = path.read_bytes()
             changed = RSS_ITEM.replace(b"<lastBuildDate>Mon, 14 Sep", b"<lastBuildDate>Tue, 15 Sep")
-            with patch.object(d, "request_bytes", return_value=(changed, d.RSS_URL, "rss")):
+            with patch.object(sources, "request_bytes", return_value=(changed, d.RSS_URL, "rss")):
                 self.assertEqual(path, d.capture(root))
             self.assertEqual(before, path.read_bytes())
             self.assertEqual(RSS_ITEM, path.with_name("rss.xml").read_bytes())
@@ -56,7 +57,7 @@ class CaptureFlowTests(unittest.TestCase):
     def test_next_day_reuses_saved_source_even_when_network_is_unavailable(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td); self.capture(root); d.init_state(root, None, True)
-            with patch.object(d, "request_bytes", side_effect=AssertionError("offline")):
+            with patch.object(sources, "request_bytes", side_effect=AssertionError("offline")):
                 path = d.prepare(root, now=datetime(2026,9,15,6,tzinfo=UTC))
             self.assertEqual(1, len(d.load_json(path, {})["candidates"]))
 
@@ -87,29 +88,35 @@ class CaptureFlowTests(unittest.TestCase):
             second = d.load_json(d.prepare(root, now=datetime(2026,9,15,6,tzinfo=UTC)), {})
             self.assertEqual([], second["candidates"])
 
-    def test_enqueue_after_prepare_is_not_consumed_by_later_finish(self):
-        from test_durable_runs import fixture_run
+    def test_enqueue_after_prepare_is_not_consumed_by_later_completion(self):
         for old_request in (None, "2026-09-29T04:00:00+00:00"):
             with self.subTest(old_request=old_request), tempfile.TemporaryDirectory() as td:
-                root = Path(td); run, digest, manifest, receipt = fixture_run(root)
-                prepared = d.load_json(run / "prepared.json", {})
-                paper = prepared["candidates"][1]; key = paper["versioned_id"]
+                root = Path(td)
+                run = root / "runtime/runs/20260929"
+                paper = {"arxiv_id": "2609.00002", "versioned_id": "2609.00002v1",
+                         "title": "Previously excluded paper", "authors": ["Fixture"], "categories": ["cs.IR"],
+                         "abstract": "Synthetic metadata for an enqueue timing regression.",
+                         "abs_url": "https://arxiv.org/abs/2609.00002v1",
+                         "pdf_url": "https://arxiv.org/pdf/2609.00002v1",
+                         "html_url": "https://arxiv.org/html/2609.00002v1"}
+                key = paper["versioned_id"]
+                state = d.new_state()
+                prepared = {"candidates": [paper], "state_sha256": d.json_hash(state),
+                            "window": {"start": "2026-09-28T05:00:00+00:00",
+                                       "end": "2026-09-29T05:00:00+00:00"},
+                            "coverage": {"status": "covered"}}
                 if old_request:
                     prepared["intake"] = {key: {"requested_at": old_request, "reason": "Original request"}}
-                    d.atomic_write_json(run / "prepared.json", prepared)
-                    digest = d.assemble(run / "prepared.json", None, run / "selected.json")
-                    manifest = d.load_json(d.publication_manifest(root, run / "prepared.json", run / "selected.json", digest), {})
-                    commit = "c" * 40
-                    tree = {"commit_sha": commit, "tree": [{**item, "type": "blob"} for item in manifest["files"]]}
-                    d.atomic_write_json(receipt, d.verify_publication(root, manifest, tree, commit))
+                d.atomic_write_json(run / "prepared.json", prepared)
                 source = root / "paper.json"; d.atomic_write_json(source, paper)
                 requested = datetime(2026,9,29,6,tzinfo=UTC)
-                receipt_before = receipt.read_bytes()
                 d.enqueue(root, source, "New request after this run was prepared", now=requested)
-                d.require_receipt(root, manifest, d.load_json(receipt, {}))
-                self.assertEqual(receipt_before, receipt.read_bytes())
-                d.finish(root, run / "prepared.json", digest, run / "selected.json", receipt_path=receipt)
-                state = d.read_state(root / "runtime/state.json")
+                decisions = {key: {"status": "excluded", "stage": "abstract", "gate": "off_topic",
+                                   "reason": "Original screening decision"}}
+                state, _ = d.complete_run(state, prepared, decisions, run_id=run.name,
+                                          digest_path=None, manifest_hash="synthetic-manifest",
+                                          completed_at="2026-09-29T07:00:00+00:00")
+                d.atomic_write_json(root / "runtime/state.json", state)
                 recorded = state["screened_versions"][key]
                 if old_request:
                     self.assertEqual(old_request, recorded["intake_requested_at"])
@@ -135,7 +142,7 @@ class CaptureFlowTests(unittest.TestCase):
             state["screened_versions"]["2609.12345v1"] = {"screened_at": "2026-09-14T06:00:00+00:00"}
             d.atomic_write_json(root / "runtime/state.json", state)
             feed = RSS_ITEM.replace(b"Mon, 14 Sep", b"Tue, 15 Sep").replace(b"2609.12345", b"2609.12346")
-            with patch.object(d, "request_bytes", return_value=(feed, d.RSS_URL, "rss")):
+            with patch.object(sources, "request_bytes", return_value=(feed, d.RSS_URL, "rss")):
                 d.capture(root)
             prepared = d.load_json(d.prepare(root, now=datetime(2026,9,15,6,tzinfo=UTC)), {})
             self.assertEqual(["runtime/batches/2026-09-15/batch.json", "runtime/batches/2026-09-15/rss.xml"], prepared["source_paths"])
@@ -148,8 +155,8 @@ class CaptureFlowTests(unittest.TestCase):
             paper = {"versioned_id": "2609.12345v1", "published": "2026-09-14T05:00:00Z",
                      "categories": ["cs.IR"], "primary_category": "cs.IR"}
             responses = [(b"first page", d.API_ENDPOINTS[0], "atom"), RuntimeError("429"), RuntimeError("429")]
-            with patch.object(d, "request_bytes", side_effect=responses), \
-                 patch.object(d, "parse_atom", return_value=[paper]), patch.object(d.time, "sleep"):
+            with patch.object(sources, "request_bytes", side_effect=responses), \
+                 patch.object(sources, "parse_atom", return_value=[paper]), patch.object(sources.time, "sleep"):
                 with self.assertRaisesRegex(RuntimeError, "API endpoints failed"):
                     d.backfill(root, datetime(2026,9,10,tzinfo=UTC), NOW, page_size=1)
             self.assertEqual(1, len(list((root / "runtime/backfills").glob("*/api-000.xml"))))
@@ -158,3 +165,4 @@ class CaptureFlowTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+

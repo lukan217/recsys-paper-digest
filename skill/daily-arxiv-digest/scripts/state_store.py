@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 from typing import Any
 
-VERSION = "3.2.0"
+VERSION = "3.3.0"
 SCHEMA = 3
 
 
@@ -95,14 +95,14 @@ def repository_path(path: Path, root: Path) -> str:
         raise ValueError(f"Publication file is outside repository: {path}") from exc
 
 
-def make_publication_manifest(root: Path, digest: Path, paths: list[Path],
+def make_publication_manifest(root: Path, digest: Path | None, paths: list[Path],
                               run_id: str, skill: dict) -> dict:
     files = []
     for path in sorted(set(p.resolve() for p in paths)):
         data = path.read_bytes()
         files.append({"path": repository_path(path, root), "size": len(data), "sha": blob_sha(data)})
-    digest_path = repository_path(digest, root)
-    if digest_path not in {f["path"] for f in files}:
+    digest_path = repository_path(digest, root) if digest is not None else None
+    if digest_path is not None and digest_path not in {f["path"] for f in files}:
         raise ValueError("Publication manifest omits digest")
     return {"schema_version": SCHEMA, "run_id": run_id, "skill": skill,
             "digest_path": digest_path, "files": files}
@@ -129,19 +129,3 @@ def verify_publication(root: Path, manifest: dict, remote_tree: dict, commit: st
     return {"schema_version": SCHEMA, "status": "verified", "commit": commit,
             "manifest_sha256": json_hash(manifest), "run_id": manifest["run_id"],
             "digest_path": manifest["digest_path"], "files": manifest["files"]}
-
-
-def require_receipt(root: Path, manifest: dict, receipt: dict) -> None:
-    if receipt.get("status") != "verified" or receipt.get("manifest_sha256") != json_hash(manifest):
-        raise ValueError("Verified publication receipt missing or stale")
-    if not re.fullmatch(r"[0-9a-f]{40}", receipt.get("commit", "")):
-        raise ValueError("Publication receipt has no commit")
-    if receipt.get("files") != manifest["files"] or receipt.get("run_id") != manifest["run_id"]:
-        raise ValueError("Publication receipt does not match this run")
-    for file in receipt["files"]:
-        path = root / file["path"]
-        if repository_path(path, root) != file["path"]:
-            raise ValueError("Unsafe receipt path")
-        data = path.read_bytes()
-        if len(data) != file["size"] or blob_sha(data) != file["sha"]:
-            raise ValueError(f"Published input changed after verification: {file['path']}")

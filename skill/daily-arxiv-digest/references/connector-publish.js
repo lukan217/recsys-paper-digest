@@ -2,16 +2,23 @@
  * config = { repository: "owner/repo", branch: "main", workspace: "/absolute/repo",
  *   planPath: "/absolute/plan.json", python: "/absolute/python",
  *   publicationScript: "/absolute/skill/scripts/publication.py",
+ *   shell: "bash", // use "powershell" or "pwsh" on Windows
  *   environment: { PYTHONPATH: "...", DIGEST_NODE_MODULES: "..." } }
- * Generate the plan with publication.py first. After artifacts, generate a state
- * plan from a fresh exact remote snapshot and call this same function again.
+ * Generate a checkpoint or complete plan with publication.py first. A complete
+ * plan contains both artifacts and final state; publish it once, then verify.
  */
 async function publishConnectorPlan(config) {
-  const quote = value => "'" + String(value).replace(/'/g, "'\\''") + "'";
-  const environment = Object.entries(config.environment || {}).map(([key, value]) => `${key}=${value}`);
+  const shell = config.shell || "bash";
+  const powershell = /(?:^|[/\\])(?:powershell|pwsh)(?:\.exe)?$/i.test(shell);
+  const quote = value => "'" + String(value).replace(/'/g, powershell ? "''" : "'\\''") + "'";
+  const environment = Object.entries(config.environment || {});
   async function python(...args) {
+    const command = [config.python, ...args].map(quote).join(" ");
+    const cmd = powershell
+      ? [...environment.map(([key, value]) => `Set-Item -LiteralPath ${quote(`Env:${key}`)} -Value ${quote(value)}`), `& ${command}`].join("\n")
+      : ["env", ...environment.map(([key, value]) => `${key}=${value}`), config.python, ...args].map(quote).join(" ");
     const result = await tools.exec_command({
-      cmd: ["env", ...environment, config.python, ...args].map(quote).join(" "),
+      cmd, shell,
       max_output_tokens: 24000,
       yield_time_ms: 10000,
     });
@@ -21,10 +28,10 @@ async function publishConnectorPlan(config) {
   // Each response is independently JSON decoded, so a truncated tool response
   // stops execution instead of silently publishing shortened image bytes.
   async function readPlan(path) {
-    const size = Number(await python("-c", "from pathlib import Path; import sys; print(len(Path(sys.argv[1]).read_text()))", path));
+    const size = Number(await python("-c", "from pathlib import Path; import sys; print(len(Path(sys.argv[1]).read_text(encoding='utf-8')))", path));
     let source = "";
     for (let start = 0; start < size; start += 16384) {
-      const chunk = await python("-c", "from pathlib import Path; import json,sys; text=Path(sys.argv[1]).read_text(); start=int(sys.argv[2]); print(json.dumps(text[start:start+16384]))", path, String(start));
+      const chunk = await python("-c", "from pathlib import Path; import json,sys; text=Path(sys.argv[1]).read_text(encoding='utf-8'); start=int(sys.argv[2]); print(json.dumps(text[start:start+16384]))", path, String(start));
       source += JSON.parse(chunk);
     }
     return JSON.parse(source);
@@ -67,7 +74,8 @@ async function publishConnectorPlan(config) {
       tree_sha: createdTree, message: plan.message,
     })).sha;
     succeeded(await tools.mcp__codex_apps__github_update_ref({
-      repository_full_name: config.repository, branch_name: config.branch, sha: commit, force: false,
+      repository_full_name: config.repository, branch_name: config.branch, sha: commit,
+      expected_sha: plan.base_commit, force: false,
     }));
   }
   const published = await fetch(`git/commits/${commit}`);
@@ -80,3 +88,4 @@ async function publishConnectorPlan(config) {
     "verify", "--plan", config.planPath, "--remote-tree", treePath, "--commit", commit);
   return JSON.parse(result);
 }
+

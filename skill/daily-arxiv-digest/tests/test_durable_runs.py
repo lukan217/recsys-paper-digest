@@ -34,7 +34,7 @@ def fixture_run(root, coverage="covered"):
     selected = {"paper_ids": [papers[0]["versioned_id"]], "decisions": {
         papers[0]["versioned_id"]: {"status": "selected", "stage": "fulltext", "reason": "Synthetic qualifying evidence"},
         papers[1]["versioned_id"]: {"status": "excluded", "stage": "abstract", "gate": "off_topic", "reason": "Synthetic unrelated task"},
-        papers[2]["versioned_id"]: {"status": "pending", "stage": "fulltext", "reason": "Synthetic source unavailable"}},
+        papers[2]["versioned_id"]: {"status": "pending", "stage": "fulltext", "retry": "automatic", "reason": "Synthetic source unavailable"}},
         "evidence": {papers[0]["versioned_id"]: {"large_tech_company": "yes", "company": "Fixture platform",
             "company_evidence": "Synthetic PDF page 1", "online_ab": "yes", "online_ab_evidence": "Synthetic section 5 experiment"}}}
     d.atomic_write_json(run / "prepared.json", prepared)
@@ -73,48 +73,100 @@ def fixture_run(root, coverage="covered"):
 
 
 class DurableRunTests(unittest.TestCase):
-    def test_published_inputs_resume_in_empty_workspace_then_next_batch_uses_rss(self):
-        with tempfile.TemporaryDirectory() as old, tempfile.TemporaryDirectory() as fresh:
-            old, fresh = Path(old), Path(fresh)
-            run, digest, manifest, receipt = fixture_run(old)
-            # Simulate a crash after publishing artifacts but before saving state.
-            for file in manifest["files"]:
-                target = fresh / file["path"]; target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(old / file["path"], target)
-            new_run = d.Paths(fresh, "20260929").run_dir
-            shutil.copyfile(run / "publication-manifest.json", new_run / "publication-manifest.json")
-            d.atomic_write_json(d.Paths(fresh, "").state, d.load_json(new_run / "state-before.json", {}))
-            d.restore_review_evidence(fresh, new_run / "prepared.json", new_run / "selected.json")
-            commit = "b" * 40
-            tree = {"commit_sha": commit, "tree": [{**x, "type": "blob"} for x in manifest["files"]]}
-            new_receipt = new_run / "receipt.json"
-            d.atomic_write_json(new_receipt, d.verify_publication(fresh, manifest, tree, commit))
-            args = (fresh, new_run / "prepared.json", fresh / manifest["digest_path"], new_run / "selected.json")
-            d.finish(*args, receipt_path=new_receipt)
-            state_path = d.Paths(fresh, "").state; first_state = state_path.read_bytes()
-            d.finish(*args, receipt_path=new_receipt)
-            self.assertEqual(first_state, state_path.read_bytes(), "resumed finish must be idempotent")
-            state = d.read_state(state_path)
-            self.assertIn("2609.00001v1", state["digested_versions"])
-            self.assertNotIn("2609.00003v1", state["screened_versions"])
-            self.assertIn("2609.00003v1", state["pending_versions"])
-            self.assertEqual("2026-09-29T04:00:00+00:00", state["last_rss_batch"])
-            build = datetime(2026, 9, 30, 4, tzinfo=UTC)
-            batch = [{**PAPER, "announce_type": "new", "published": build.isoformat()}]
-            with patch.object(d, "request_bytes", return_value=(b"snapshot", d.RSS_URL, "")), \
-                 patch.object(d, "parse_rss", return_value=(batch, build, set())), \
-                 patch.object(d, "parse_atom", side_effect=AssertionError("API should not be needed")):
-                d.capture(fresh)
-                next_path = d.prepare(fresh, now=datetime(2026, 9, 30, 5, tzinfo=UTC))
-            self.assertEqual(["2609.00003v1"], [x["versioned_id"] for x in d.load_json(next_path, {})["candidates"]])
+    def transition(self, root, run, manifest, **overrides):
+        state = d.read_state(d.Paths(root, "").state)
+        prepared = d.load_json(run / "prepared.json", {})
+        decisions = d.read_screening(prepared, run / "selected.json")
+        args = {"run_id": run.name, "digest_path": manifest["digest_path"],
+                "manifest_hash": d.json_hash(manifest), "completed_at": "2026-09-29T06:00:00+00:00"}
+        args.update(overrides)
+        return d.complete_run(state, prepared, decisions, **args)
 
-    def test_limited_coverage_persists_gap_and_never_advances_covered_watermark(self):
+    def test_transition_is_pure_and_repeated_completion_is_idempotent(self):
         with tempfile.TemporaryDirectory() as td:
-            root = Path(td); run, digest, _, receipt = fixture_run(root, "limited")
-            result = d.finish(root, run / "prepared.json", digest, run / "selected.json", receipt_path=receipt)
-            state = d.read_state(d.Paths(root, "").state)
-            report = d.load_json(result, {})
-            self.assertEqual("verified", report["publication_status"])
+            root = Path(td); run, _, manifest, _ = fixture_run(root)
+            state_path = d.Paths(root, "").state
+            original = state_path.read_bytes()
+            new_state, report = self.transition(root, run, manifest)
+            self.assertEqual(original, state_path.read_bytes())
+            self.assertFalse((run / "run.json").exists())
+            self.assertIn("2609.00001v1", new_state["digested_versions"])
+            self.assertIn("2609.00002v1", new_state["screened_versions"])
+            self.assertNotIn("2609.00003v1", new_state["screened_versions"])
+            self.assertIn("2609.00003v1", new_state["pending_versions"])
+            prepared = d.load_json(run / "prepared.json", {})
+            decisions = d.read_screening(prepared, run / "selected.json")
+            again, second = d.complete_run(new_state, prepared, decisions, run_id=run.name,
+                digest_path=manifest["digest_path"], manifest_hash=d.json_hash(manifest),
+                completed_at="2026-10-01T06:00:00+00:00")
+            self.assertEqual(new_state, again)
+            self.assertEqual(report, second)
+            again["pending_versions"].clear()
+            second["counts"]["selected"] = 99
+            self.assertEqual(1, len(new_state["pending_versions"]))
+            self.assertEqual(1, new_state["completed_runs"][run.name]["counts"]["selected"])
+            with self.assertRaisesRegex(ValueError, "different inputs"):
+                d.complete_run(new_state, prepared, decisions, run_id=run.name,
+                    digest_path=manifest["digest_path"], manifest_hash="different",
+                    completed_at="2026-10-01T06:00:00+00:00")
+
+    def test_zero_selected_saves_screening_without_digest_or_index(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td); run, _, _, _ = fixture_run(root)
+            shutil.rmtree(root / "digests")
+            d.atomic_write_text(root / "README.md", "Existing index")
+            value = d.load_json(run / "selected.json", {})
+            value["paper_ids"] = []
+            value["evidence"] = {}
+            value["decisions"]["2609.00001v1"] = {
+                "status": "excluded", "stage": "abstract", "gate": "off_topic", "reason": "Synthetic unrelated task"}
+            d.atomic_write_json(run / "selected.json", value)
+            digest = d.assemble(run / "prepared.json", None, run / "selected.json")
+            self.assertIsNone(digest)
+            self.assertFalse((root / "digests").exists())
+            self.assertTrue((run / "SCREENING.md").is_file())
+            manifest = d.load_json(d.publication_manifest(root, run / "prepared.json", run / "selected.json", None), {})
+            self.assertIsNone(manifest["digest_path"])
+            self.assertNotIn("README.md", [entry["path"] for entry in manifest["files"]])
+            self.assertFalse(any(entry["path"].startswith("digests/") for entry in manifest["files"]))
+            self.assertEqual("Existing index", (root / "README.md").read_text())
+            state, report = self.transition(root, run, manifest)
+            self.assertEqual({}, state["digested_versions"])
+            self.assertEqual(2, len(state["screened_versions"]))
+            self.assertEqual("not_needed", report["delivery_status"])
+            self.assertEqual("pending", report["screening_status"])
+            preview = d.finish(root, run / "prepared.json", None, run / "selected.json", preview=True)
+            self.assertIsNone(d.load_json(preview, {})["digest_sha256"])
+
+    def test_selected_without_a_completed_digest_cannot_disappear_from_queue(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td); run, _, manifest, _ = fixture_run(root)
+            before = d.Paths(root, "").state.read_bytes()
+            with self.assertRaisesRegex(ValueError, "require a completed digest"):
+                self.transition(root, run, manifest, digest_path=None)
+            self.assertEqual(before, d.Paths(root, "").state.read_bytes())
+
+    def test_empty_covered_batch_and_failed_intake_have_distinct_results(self):
+        for coverage, status in (("covered", "success"), ("limited", "partial")):
+            with self.subTest(coverage=coverage), tempfile.TemporaryDirectory() as td:
+                root = Path(td); run, _, _, _ = fixture_run(root, coverage)
+                prepared = d.load_json(run / "prepared.json", {})
+                prepared["candidates"] = []
+                d.atomic_write_json(run / "prepared.json", prepared)
+                d.atomic_write_json(run / "selected.json", {"paper_ids": [], "decisions": {}})
+                self.assertIsNone(d.assemble(run / "prepared.json", None, run / "selected.json"))
+                manifest = d.load_json(d.publication_manifest(root, run / "prepared.json", run / "selected.json", None), {})
+                state, report = self.transition(root, run, manifest)
+                self.assertEqual(status, report["status"])
+                self.assertEqual(coverage, report["coverage_status"])
+                self.assertEqual("not_needed", report["delivery_status"])
+                self.assertEqual(0, report["pending_total"])
+                self.assertEqual({}, state["digested_versions"])
+
+    def test_limited_coverage_persists_gap_and_never_claims_complete_coverage(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td); run, _, manifest, _ = fixture_run(root, "limited")
+            state, report = self.transition(root, run, manifest)
             self.assertEqual("limited", report["coverage_status"])
             self.assertEqual("partial", report["status"])
             self.assertEqual(1, len(state["coverage_gaps"]))
@@ -123,7 +175,7 @@ class DurableRunTests(unittest.TestCase):
 
     def test_current_success_preserves_legacy_gap_and_covered_watermark(self):
         with tempfile.TemporaryDirectory() as td:
-            root = Path(td); run, _, _, receipt = fixture_run(root)
+            root = Path(td); run, _, manifest, _ = fixture_run(root)
             state_path = d.Paths(root, "").state
             state = d.read_state(state_path)
             gap = {"id": "legacy-gap", "start": "2026-09-25T00:00:00+00:00",
@@ -131,7 +183,6 @@ class DurableRunTests(unittest.TestCase):
             watermark = "2026-09-24T05:00:00+00:00"
             state.update(coverage_gaps=[gap], last_covered_at=watermark)
             d.atomic_write_json(state_path, state)
-            d.atomic_write_json(run / "state-before.json", state)
             prepared = d.load_json(run / "prepared.json", {})
             prepared.update(state_sha256=d.json_hash(state), open_coverage_gaps=[gap])
             d.atomic_write_json(run / "prepared.json", prepared)
@@ -139,13 +190,7 @@ class DurableRunTests(unittest.TestCase):
             selected["decisions"]["2609.00003v1"] = {
                 "status": "excluded", "stage": "abstract", "gate": "off_topic", "reason": "Synthetic unrelated task"}
             d.atomic_write_json(run / "selected.json", selected)
-            digest = d.assemble(run / "prepared.json", None, run / "selected.json")
-            manifest = d.load_json(d.publication_manifest(root, run / "prepared.json", run / "selected.json", digest), {})
-            commit = "c" * 40
-            tree = {"commit_sha": commit, "tree": [{**item, "type": "blob"} for item in manifest["files"]]}
-            d.atomic_write_json(receipt, d.verify_publication(root, manifest, tree, commit))
-            report = d.load_json(d.finish(root, run / "prepared.json", digest, run / "selected.json", receipt_path=receipt), {})
-            final_state = d.read_state(state_path)
+            final_state, report = self.transition(root, run, manifest)
             self.assertEqual("success", report["status"])
             self.assertEqual("covered", report["coverage_status"])
             self.assertEqual("limited", report["historical_coverage_status"])
@@ -155,21 +200,65 @@ class DurableRunTests(unittest.TestCase):
             self.assertEqual(watermark, final_state["last_covered_at"])
             self.assertEqual(prepared["window"]["end"], final_state["last_discovery_at"])
 
-    def test_missing_receipt_does_not_change_state(self):
+    def test_manual_pending_keeps_evidence_and_is_not_reported_as_complete(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td); run, _, manifest, _ = fixture_run(root)
+            value = d.load_json(run / "selected.json", {})
+            value["decisions"]["2609.00003v1"].update(retry="manual", reason="Version stamp needs visual identity review")
+            d.atomic_write_json(run / "selected.json", value)
+            prepared = d.load_json(run / "prepared.json", {})
+            requested_at = "2026-09-29T05:30:00+00:00"
+            prepared["intake"] = {"2609.00003v1": {"requested_at": requested_at}}
+            d.atomic_write_json(run / "prepared.json", prepared)
+            new_state, _ = self.transition(root, run, manifest)
+            pending = new_state["pending_versions"]["2609.00003v1"]
+            self.assertEqual("manual", pending["retry"])
+            self.assertEqual(requested_at, pending["intake_requested_at"])
+            prepared.update(candidates=[], state_sha256=d.json_hash(new_state), deferred_pending=["2609.00003v1"])
+            later_state, report = d.complete_run(new_state, prepared, {}, run_id="20260930", digest_path=None,
+                manifest_hash="later-run", completed_at="2026-09-30T06:00:00+00:00")
+            self.assertEqual(pending, later_state["pending_versions"]["2609.00003v1"])
+            self.assertEqual(0, report["counts"]["pending"])
+            self.assertEqual(1, report["pending_total"])
+            self.assertEqual(1, report["manual_pending"])
+            self.assertEqual("pending", report["screening_status"])
+
+    def test_finish_only_previews_and_never_changes_durable_state(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td); run, digest, _, _ = fixture_run(root)
             state_path = d.Paths(root, "").state; before = state_path.read_bytes()
-            with self.assertRaisesRegex(ValueError, "receipt"):
+            with self.assertRaisesRegex(ValueError, "preview-only"):
                 d.finish(root, run / "prepared.json", digest, run / "selected.json")
+            report = d.load_json(d.finish(root, run / "prepared.json", digest, run / "selected.json", preview=True), {})
+            self.assertFalse(report["state_updated"])
+            self.assertFalse(report["published"])
             self.assertEqual(before, state_path.read_bytes())
+
+    def test_retried_pending_preserves_consumed_enqueue_request(self):
+        state = d.new_state()
+        requested_at = "2026-09-28T05:00:00+00:00"
+        state["pending_versions"][PAPER["versioned_id"]] = {
+            "paper": PAPER, "retry": "automatic", "attempts": 1,
+            "intake_requested_at": requested_at,
+            "decision": {"status": "pending", "stage": "fulltext", "retry": "automatic", "reason": "Timeout"}}
+        prepared = {"candidates": [PAPER], "state_sha256": d.json_hash(state), "coverage": {"status": "covered"},
+                    "window": {"start": "2026-09-28T05:00:00+00:00", "end": "2026-09-29T05:00:00+00:00"}}
+        decisions = {PAPER["versioned_id"]: {"status": "pending", "stage": "fulltext", "retry": "manual",
+                                            "reason": "Downloaded source needs identity review"}}
+        updated, _ = d.complete_run(state, prepared, decisions, run_id="20260929", digest_path=None,
+            manifest_hash="retry-run", completed_at="2026-09-29T06:00:00+00:00")
+        pending = updated["pending_versions"][PAPER["versioned_id"]]
+        self.assertEqual(2, pending["attempts"])
+        self.assertEqual(requested_at, pending["intake_requested_at"])
+        self.assertEqual("manual", pending["retry"])
 
     def test_concurrent_state_change_is_rejected(self):
         with tempfile.TemporaryDirectory() as td:
-            root = Path(td); run, digest, _, receipt = fixture_run(root)
+            root = Path(td); run, _, manifest, _ = fixture_run(root)
             path = d.Paths(root, "").state; state = d.read_state(path); state["other_run"] = "new"
             d.atomic_write_json(path, state); before = path.read_bytes()
             with self.assertRaisesRegex(ValueError, "state changed"):
-                d.finish(root, run / "prepared.json", digest, run / "selected.json", receipt_path=receipt)
+                self.transition(root, run, manifest)
             self.assertEqual(before, path.read_bytes())
 
     def test_corrupt_or_missing_state_never_becomes_bootstrap(self):
@@ -258,7 +347,7 @@ class DurableRunTests(unittest.TestCase):
             digest = d.assemble(copied, None, copied.parent / "selected.json")
             with self.assertRaisesRegex(ValueError, "preview-only"):
                 d.publication_manifest(dest, copied, copied.parent / "selected.json", digest)
-            with self.assertRaisesRegex(ValueError, "Replay can only"):
+            with self.assertRaisesRegex(ValueError, "preview-only"):
                 d.finish(dest, copied, digest, copied.parent / "selected.json")
 
     def test_pdf_screen_and_fallback_use_local_text_extraction(self):
@@ -277,7 +366,7 @@ class DurableRunTests(unittest.TestCase):
             raw = doc.tobytes(); doc.close()
             shortlist = run / "shortlist.json"
             d.atomic_write_json(shortlist, {"paper_ids": [paper["versioned_id"]]})
-            with patch.object(d, "request_bytes", return_value=(raw, paper["pdf_url"], "application/pdf")):
+            with patch("review.request_bytes", return_value=(raw, paper["pdf_url"], "application/pdf")):
                 d.screen_candidates(run / "prepared.json", shortlist)
                 directory = run / "papers" / paper["versioned_id"]
                 result = d.pdf_to_markdown(paper, directory)

@@ -1,12 +1,13 @@
 """Publish a digest with Git, or produce the same transaction for a GitHub connector.
 
-The transaction has two commits: immutable publication inputs, then verified state.
+One final commit contains the reviewed inputs, optional digest and new state.
 Plans contain explicit file bytes; neither transport stages the working tree.
 """
 from __future__ import annotations
 
 import argparse
 import base64
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -14,8 +15,11 @@ import re
 import subprocess
 import tempfile
 
-import arxiv_digest as digest
-from state_store import blob_sha, json_hash, repository_path, verify_publication
+from common import UTC, atomic_write_bytes, atomic_write_json, atomic_write_text
+from edition import publication_manifest
+from review import read_screening
+from run_state import complete_run
+from state_store import blob_sha, json_hash, repository_path, validate_state, verify_publication
 
 
 def read_json(path: Path) -> dict:
@@ -23,9 +27,16 @@ def read_json(path: Path) -> dict:
 
 
 def describe(root: Path, path: Path) -> dict:
-    data = path.read_bytes()
-    return {"path": repository_path(path, root), "size": len(data),
+    return describe_bytes(repository_path(path, root), path.read_bytes())
+
+
+def describe_bytes(path: str, data: bytes) -> dict:
+    return {"path": path, "size": len(data),
             "sha": blob_sha(data), "content": base64.b64encode(data).decode("ascii")}
+
+
+def json_bytes(value: dict) -> bytes:
+    return (json.dumps(value, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
 
 def entries(tree: dict, commit: str) -> dict:
@@ -82,7 +93,7 @@ def checkpoint_paths(root: Path, prepared: Path | None, batch: Path | None,
 
 
 def update_index(root: Path, prepared: Path, selected: Path, text: str) -> Path:
-    """Regenerate modern entries from run records; retain legacy weekly entries."""
+    """Index delivered content only, retaining legacy weekly entries."""
     path = root / "README.md"
     marker = "## 日报与周报"
     if marker not in text:
@@ -91,43 +102,49 @@ def update_index(root: Path, prepared: Path, selected: Path, text: str) -> Path:
     following = re.search(r"\n## ", section)
     old, suffix = (section[:following.start()], section[following.start():]) if following else (section, "")
     records = {}
-    for line in old.splitlines():
+    section_lines = old.splitlines(keepends=True)
+    index_lines = []
+    for number, line in enumerate(section_lines):
         match = re.search(r"\]\(digests/(\d{4}-\d{2}-\d{2})/README\.md\)", line)
         if match:
-            records[match.group(1)] = line
-    sources = [(p.parent.name, read_json(p)["counts"]["selected"])
-               for p in (root / "runtime/runs").glob("*/run.json")]
-    sources.append((prepared.parent.name, len(read_json(selected)["paper_ids"])))
-    for run_id, count in sources:
-        date = f"{run_id[:4]}-{run_id[4:6]}-{run_id[6:]}"
-        directory = root / "digests" / date
-        if not (directory / "README.md").is_file():
-            continue
+            index_lines.append(number)
+            if not re.search(r"日报（0 篇）", line):
+                records[match.group(1)] = line.rstrip("\r\n")
+    run_id = prepared.parent.name
+    count = len(read_json(selected)["paper_ids"])
+    date = f"{run_id[:4]}-{run_id[4:6]}-{run_id[6:]}"
+    directory = root / "digests" / date
+    if not count:
+        records.pop(date, None)
+    elif (directory / "README.md").is_file():
         line = f"- [{date}｜日报（{count} 篇）](digests/{date}/README.md)"
         if (directory / "SCREENING.md").is_file():
             line += f" · [来源覆盖与筛选记录](digests/{date}/SCREENING.md)"
         records[date] = line
     body = "\n".join(records[key] for key in sorted(records, reverse=True))
-    digest.atomic_write_text(path, prefix + marker + "\n\n" + body + "\n" + suffix)
+    if index_lines:
+        replacement = []
+        for number, line in enumerate(section_lines):
+            if number == index_lines[0]:
+                replacement.append(body + "\n")
+            elif number not in index_lines:
+                replacement.append(line)
+        section = "".join(replacement)
+    else:
+        section = old.rstrip("\r\n") + "\n\n" + body + "\n"
+    atomic_write_text(path, prefix + marker + section + suffix)
     return path
 
 
-def check_state(root: Path, prepared: Path, phase: str, remote_tree: dict,
-                remote_state: bytes, manifest: dict | None) -> None:
+def check_state(prepared: Path, remote_tree: dict, remote_state: bytes) -> dict:
+    """Read authoritative state from the same commit used to build the plan."""
     remote_entry = {x["path"]: x for x in remote_tree["tree"]}.get("runtime/state.json", {})
     if remote_entry.get("sha") != blob_sha(remote_state) or remote_entry.get("size") != len(remote_state):
         raise ValueError("Remote state must be read from the same exact commit as its tree")
-    state = digest.validate_state(json.loads(remote_state))
-    saved = read_json(prepared)
-    local = digest.read_state(root / "runtime/state.json")
-    if phase == "state":
-        record = local["completed_runs"].get(prepared.parent.name, {})
-        if record.get("publication_manifest_sha256") != json_hash(manifest):
-            raise ValueError("State commit requires this run's verified finish")
-        if json_hash(state) not in {saved["state_sha256"], json_hash(local)}:
-            raise ValueError("Persistent remote state changed; reconcile before publishing state")
-    elif json_hash(state) != saved["state_sha256"] or json_hash(local) != saved["state_sha256"]:
+    state = validate_state(json.loads(remote_state))
+    if prepared.parent.name not in state["completed_runs"] and json_hash(state) != read_json(prepared)["state_sha256"]:
         raise ValueError("Persistent state changed since prepare; reconcile before publication")
+    return state
 
 
 def make_plan(root: Path, phase: str, commit: str, tree: dict, *,
@@ -137,65 +154,101 @@ def make_plan(root: Path, phase: str, commit: str, tree: dict, *,
               paths: list[Path] | None = None) -> dict:
     root = root.resolve()
     remote = entries(tree, commit)
-    manifest = None
+    already_complete = False
     if phase == "checkpoint":
         files = checkpoint_paths(root, prepared, batch, inbox, paths or [])
         if prepared:
             if remote_state is None:
                 raise ValueError("A prepared checkpoint requires exact remote state")
-            check_state(root, prepared, phase, tree, remote_state, None)
-    else:
+            state = check_state(prepared, tree, remote_state)
+            if prepared.parent.name in state["completed_runs"]:
+                raise ValueError("This run is complete; use publish to verify its existing commit")
+        descriptions = [describe(root, path) for path in files]
+    elif phase == "complete":
         if prepared is None or remote_state is None:
             raise ValueError("Publishing requires --prepared and exact remote state")
         run, selected, report = run_paths(root, prepared)
+        saved = read_json(prepared)
+        if saved.get("replay"):
+            raise ValueError("A replay is preview-only")
         manifest_path = run / "publication-manifest.json"
-        manifest = read_json(manifest_path) if manifest_path.exists() else None
-        check_state(root, prepared, phase, tree, remote_state, manifest)
-        if phase == "artifacts":
-            published = manifest is not None and remote.get(repository_path(manifest_path, root), {}).get("sha") == blob_sha(manifest_path.read_bytes())
-            if published:
-                verify_publication(root, manifest, tree, commit)
-                digest.restore_review_evidence(root, prepared, selected)
-            else:
+        state = check_state(prepared, tree, remote_state)
+        completed = state["completed_runs"].get(run.name)
+        if completed:
+            already_complete = True
+            manifest = read_json(manifest_path)
+            if completed.get("publication_manifest_sha256") != json_hash(manifest):
+                raise ValueError("This run was already committed with different inputs")
+            # A complete remote run already has all content and state. No PDF,
+            # materialization or new commit is needed after a lost response.
+            verify_publication(root, manifest, tree, commit)
+            files = [root / item["path"] for item in manifest["files"]] + [manifest_path, run / "run.json"]
+            descriptions = [describe(root, path) for path in sorted(set(files))]
+            descriptions.append(describe_bytes("runtime/state.json", remote_state))
+            for item in descriptions:
+                expected = remote.get(item["path"], {})
+                if expected.get("sha") != item["sha"] or expected.get("size") != item["size"]:
+                    raise ValueError(f"Completed run differs from remote: {item['path']}")
+        else:
+            has_digest = bool(read_json(selected)["paper_ids"])
+            if has_digest:
                 if remote_readme is None:
-                    raise ValueError("Artifact publication requires README bytes from the exact base commit")
+                    raise ValueError("Digest publication requires README bytes from the exact base commit")
                 expected = remote.get("README.md", {})
                 if expected.get("sha") != blob_sha(remote_readme) or expected.get("size") != len(remote_readme):
                     raise ValueError("Remote README must be read from the same exact commit as its tree")
                 update_index(root, prepared, selected, remote_readme.decode("utf-8"))
-            digest.finish(root, prepared, report, selected, preview=True)
-            if not published:
-                manifest_path = digest.publication_manifest(root, prepared, selected, report)
-                manifest = read_json(manifest_path)
-            files = [root / item["path"] for item in manifest["files"]] + [manifest_path]
-        else:
-            receipt = run / "receipt.json"
-            digest.require_receipt(root, manifest, read_json(receipt))
-            # State may advance only after the artifacts are present at this base.
-            verify_publication(root, manifest, tree, commit)
-            files = [root / "runtime/state.json", run / "run.json", receipt]
+            manifest_path = publication_manifest(root, prepared, selected, report if has_digest else None)
+            manifest = read_json(manifest_path)
+            manifest_hash = json_hash(manifest)
+            # Reuse the completion time when a send failed before its reply.
+            draft = read_json(run / "run.json") if (run / "run.json").is_file() else {}
+            completed_at = (draft["finished_at"] if draft.get("publication_manifest_sha256") == manifest_hash
+                            else datetime.now(UTC).isoformat())
+            next_state, record = complete_run(state, saved, read_screening(saved, selected),
+                run_id=run.name, digest_path=manifest["digest_path"], manifest_hash=manifest_hash,
+                completed_at=completed_at)
+            atomic_write_json(run / "run.json", record)
+            files = [root / item["path"] for item in manifest["files"]] + [manifest_path, run / "run.json"]
+            if has_digest:
+                files.append(root / "README.md")
+            descriptions = [describe(root, path) for path in sorted(set(files))]
+            # The staged state is part of this transaction, not local history.
+            descriptions.append(describe_bytes("runtime/state.json", json_bytes(next_state)))
+    else:
+        raise ValueError("Publication phase must be checkpoint or complete")
     return {"schema_version": 1, "phase": phase, "base_commit": commit,
             "base_tree": tree["sha"], "prepared": repository_path(prepared, root) if prepared else None,
+            "already_complete": already_complete,
             "message": f"digest: {phase} {prepared.parent.name if prepared else 'capture'}",
-            "files": [describe(root, path) for path in sorted(set(files))]}
+            "files": sorted(descriptions, key=lambda item: item["path"])}
 
 
 def verify_plan(root: Path, plan: dict, tree: dict, commit: str) -> dict:
-    """Verify exact bytes; only an artifact receipt may advance local state."""
-    files = [{k: item[k] for k in ("path", "size", "sha")} for item in plan["files"]]
-    contract = {"files": files, "run_id": plan.get("prepared"), "digest_path": files[0]["path"]}
-    verify_publication(root, contract, tree, commit)
-    result = {"phase": plan["phase"], "commit": commit, "verified_files": len(files),
-              "state_saved": plan["phase"] == "state"}
-    if plan["phase"] == "artifacts":
-        prepared = root / plan["prepared"]
-        run, selected, report = run_paths(root, prepared)
-        manifest = read_json(run / "publication-manifest.json")
-        receipt = run / "receipt.json"
-        digest.atomic_write_json(receipt, verify_publication(root, manifest, tree, commit))
-        digest.restore_review_evidence(root, prepared, selected)
-        digest.finish(root, prepared, report, selected, receipt_path=receipt)
-        result["next_phase"] = "state"
+    """Read back the single transaction, then synchronize local state."""
+    remote = entries(tree, commit)
+    planned = {}
+    for item in plan["files"]:
+        data = base64.b64decode(item["content"], validate=True)
+        if repository_path(root / item["path"], root) != item["path"]:
+            raise ValueError("Unsafe publication path")
+        if len(data) != item["size"] or blob_sha(data) != item["sha"]:
+            raise ValueError(f"Plan bytes differ: {item['path']}")
+        expected = remote.get(item["path"], {})
+        if expected.get("sha") != item["sha"] or expected.get("size") != item["size"]:
+            raise ValueError(f"Remote bytes differ or missing: {item['path']}")
+        planned[item["path"]] = data
+    result = {"phase": plan["phase"], "commit": commit, "verified_files": len(planned),
+              "state_saved": plan["phase"] == "complete",
+              "already_complete": plan.get("already_complete", False)}
+    if plan["phase"] == "complete":
+        state = validate_state(json.loads(planned["runtime/state.json"]))
+        run_id = Path(plan["prepared"]).parent.name
+        record = state["completed_runs"][run_id]
+        atomic_write_bytes(root / "runtime/state.json", planned["runtime/state.json"])
+        result.update(digest_path=record["digest_path"], counts=record["counts"],
+                      delivery_status="published" if record["digest_path"] else "not_needed",
+                      new_delivery=bool(record["digest_path"]) and not result["already_complete"])
     return result
 
 
@@ -259,19 +312,14 @@ def transact(repo: GitRepository, phase: str, *, prepared: Path | None = None,
     base = repo.fetch()
     plan = make_plan(repo.root, phase, base, repo.tree(base),
                      remote_state=repo.state(base) if prepared else None,
-                     remote_readme=repo.git("show", f"{base}:README.md") if phase == "artifacts" else None,
+                     remote_readme=repo.git("show", f"{base}:README.md") if phase == "complete" else None,
                      prepared=prepared, batch=batch, inbox=inbox, paths=paths)
     commit = repo.send(plan)
     return verify_plan(repo.root, plan, repo.confirm(commit), commit)
 
 
 def publish(repo: GitRepository, prepared: Path) -> dict:
-    run_paths(repo.root, prepared)
-    state = digest.read_state(repo.root / "runtime/state.json")
-    if prepared.parent.name not in state["completed_runs"]:
-        transact(repo, "artifacts", prepared=prepared)
-    # Covers a crash after finish and before the second push, without rewriting outputs.
-    return transact(repo, "state", prepared=prepared)
+    return transact(repo, "complete", prepared=prepared)
 
 
 def main() -> int:
@@ -286,7 +334,7 @@ def main() -> int:
             command.add_argument("--inbox", type=Path)
             command.add_argument("--paths", type=Path, nargs="*", default=[])
         if name == "plan":
-            command.add_argument("--phase", choices=("checkpoint", "artifacts", "state"), required=True)
+            command.add_argument("--phase", choices=("checkpoint", "complete"), required=True)
             command.add_argument("--base-commit", required=True)
             command.add_argument("--remote-tree", type=Path, required=True)
             command.add_argument("--remote-state", type=Path)
@@ -310,7 +358,7 @@ def main() -> int:
                              remote_state=args.remote_state.read_bytes() if args.remote_state else None,
                              remote_readme=args.remote_readme.read_bytes() if args.remote_readme else None,
                              prepared=prepared, batch=args.batch, inbox=args.inbox, paths=args.paths)
-            digest.atomic_write_json(args.output, plan)
+            atomic_write_json(args.output, plan)
             result = {"plan": str(args.output), "phase": plan["phase"], "files": len(plan["files"])}
         else:
             repo = GitRepository(root, args.remote, args.branch)
@@ -322,3 +370,4 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+

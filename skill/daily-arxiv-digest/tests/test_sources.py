@@ -12,6 +12,7 @@ SPEC = importlib.util.spec_from_file_location("arxiv_digest_sources", SCRIPT)
 digest = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = digest
 SPEC.loader.exec_module(digest)
+import sources
 
 
 RSS_ITEM = b"""<?xml version="1.0" encoding="UTF-8"?>
@@ -44,7 +45,7 @@ EMPTY_ATOM = b"""<?xml version="1.0" encoding="UTF-8"?>
 
 class RssParsingTests(unittest.TestCase):
     def test_capture_preserves_rss_metadata_without_state(self):
-        with tempfile.TemporaryDirectory() as td, patch.object(digest, "request_bytes", return_value=(RSS_ITEM, digest.RSS_URL, "rss")) as request:
+        with tempfile.TemporaryDirectory() as td, patch.object(sources, "request_bytes", return_value=(RSS_ITEM, digest.RSS_URL, "rss")) as request:
             path = digest.capture(Path(td))
             batch = digest.load_json(path, {})
             paper = batch["papers"][0]
@@ -55,7 +56,7 @@ class RssParsingTests(unittest.TestCase):
             request.assert_called_once_with(digest.RSS_URL, attempts=2)
 
     def test_backfill_uses_api_only_and_records_successful_empty_window(self):
-        with tempfile.TemporaryDirectory() as td, patch.object(digest, "request_bytes", return_value=(EMPTY_ATOM, digest.API_ENDPOINTS[0], "atom")) as request:
+        with tempfile.TemporaryDirectory() as td, patch.object(sources, "request_bytes", return_value=(EMPTY_ATOM, digest.API_ENDPOINTS[0], "atom")) as request:
             path = digest.backfill(Path(td), datetime(2026,9,10,tzinfo=timezone.utc), datetime(2026,9,14,tzinfo=timezone.utc))
             history = digest.load_json(path, {})
             self.assertEqual([], history["papers"])
@@ -66,7 +67,7 @@ class RssParsingTests(unittest.TestCase):
     def test_dated_empty_rss_is_saved_without_api(self):
         item = RSS_ITEM[RSS_ITEM.index(b"    <item>"):RSS_ITEM.index(b"    </item>") + 12]
         feed = RSS_ITEM.replace(item, b"").replace(b"<channel>", b"<channel><pubDate>Mon, 14 Sep 2026 05:00:00 +0000</pubDate>")
-        with tempfile.TemporaryDirectory() as td, patch.object(digest, "request_bytes", return_value=(feed, digest.RSS_URL, "rss")) as request:
+        with tempfile.TemporaryDirectory() as td, patch.object(sources, "request_bytes", return_value=(feed, digest.RSS_URL, "rss")) as request:
             path = digest.capture(Path(td))
             self.assertEqual([], digest.load_json(path, {})["papers"])
             request.assert_called_once()
@@ -74,3 +75,4 @@ class RssParsingTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+

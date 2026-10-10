@@ -1,0 +1,241 @@
+"""Deterministic reader artifacts from reviewed papers."""
+from __future__ import annotations
+
+import json
+import hashlib
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+from state_store import blob_sha, make_publication_manifest, release_identity, repository_path
+from common import Paths, UTC, atomic_write_json, atomic_write_text, load_json
+from review import lint_markdown_math, read_screening, read_selected, sources_unchanged, validate_figures, validate_paper_metadata, validate_review_structure
+
+
+def render_paper_card(paper: dict[str, Any], metadata: dict[str, Any]) -> str:
+    authors = "、".join(paper.get("authors", []))
+    affiliations = "、".join(metadata["affiliations"])
+    keywords = "、".join(metadata["keywords"])
+    return "\n".join([
+        f"# {paper['title']}",
+        "",
+        "## 📄 论文信息",
+        "",
+        f"> - 🔗 **论文链接**：[{paper['title']}]({paper['abs_url']})",
+        f"> - 👥 **作者**：{authors}",
+        f"> - 🏢 **组织**：{affiliations}",
+        f"> - 🧭 **方向**：{metadata['direction']}",
+        f"> - 🔑 **关键词**：{keywords}",
+        f"> - 📝 **摘要**：{metadata['abstract_translation'].strip()}",
+    ])
+
+
+def render_review(paper: dict[str, Any], metadata: dict[str, Any], review: str) -> str:
+    return f"{render_paper_card(paper, metadata)}\n\n{review.strip()}"
+
+
+def escape_markdown_table_cell(value: Any) -> str:
+    return "<br>".join(str(value).splitlines()).replace("|", r"\|")
+
+
+def render_overview_row(paper: dict[str, Any], metadata: dict[str, Any]) -> str:
+    title = escape_markdown_table_cell(paper["title"])
+    guide = metadata["reading_guide"]
+    cells = [str(guide["priority"])] + [escape_markdown_table_cell(guide[field])
+             for field in ("problem", "increment", "production_change")]
+    return f"| [{title}]({paper['abs_url']}) | " + " | ".join(cells) + " |"
+
+
+def validated_inputs(prepared_path: Path, selected_path: Path, digest_dir: Path):
+    prepared = load_json(prepared_path, {})
+    selected = read_selected(prepared, selected_path, require_evidence=True)
+    decisions = read_screening(prepared, selected_path)
+    rows, reviews = [], []
+    for paper in selected:
+        key = paper["versioned_id"]
+        manifest = load_json(prepared_path.parent / "papers" / key / "manifest.json", {})
+        if manifest.get("status") != "visual_review_passed":
+            raise ValueError(f"{key} requires visual review")
+        if not manifest.get("restored_from_verified_run") and (
+            not sources_unchanged(manifest) or
+            manifest.get("visual_review", {}).get("source_hashes") != manifest.get("source_hashes")
+        ):
+            raise ValueError(f"{key}: source bytes changed since visual review; materialize and review again")
+        review_path = prepared_path.parent / "reviews" / f"{key}.md"
+        metadata = load_json(prepared_path.parent / "reviews" / f"{key}.json", None)
+        review = review_path.read_text(encoding="utf-8") if review_path.is_file() else ""
+        errors = (validate_paper_metadata(metadata) + validate_review_structure(review)
+                  + lint_markdown_math(review) + validate_figures(review, manifest, digest_dir))
+        if errors:
+            raise ValueError(f"{key}: {'; '.join(errors)}")
+        card = render_paper_card(paper, metadata)
+        if errors := lint_markdown_math(card):
+            raise ValueError(f"{key} information card: {'; '.join(errors)}")
+        rows.append(render_overview_row(paper, metadata))
+        reviews.append(render_review(paper, metadata, review))
+    return prepared, selected, decisions, rows, reviews
+
+
+def assemble(prepared_path: Path, output: Path | None, selected_path: Path) -> Path | None:
+    if output is None:
+        output = Paths(prepared_path.parents[3], prepared_path.parent.name).digest
+    prepared, selected, decisions, rows, reviews = validated_inputs(prepared_path, selected_path, output.parent)
+    screening = format_screening(prepared_path, selected_path, prepared, decisions)
+    atomic_write_text(prepared_path.parent / "SCREENING.md", screening)
+    if not selected:
+        return None
+    atomic_write_text(output, format_digest(prepared, prepared_path.parent.name, rows, reviews, decisions))
+    atomic_write_text(output.parent / "SCREENING.md", screening)
+    return output
+
+
+def format_screening(prepared_path: Path, selected_path: Path, prepared: dict, decisions: dict) -> str:
+    lines = [f"# {prepared_path.parent.name} 来源覆盖与筛选记录", "",
+             f"- 来源覆盖：{prepared.get('coverage', {}).get('status', 'unknown')}",
+             f"- 历史未补齐缺口：{len(prepared.get('open_coverage_gaps', []))}",
+             f"- 挂起待核实：{len(prepared.get('deferred_pending', []))}",
+             f"- Skill：{prepared.get('skill', {}).get('version', 'unknown')}", ""]
+    evidence = load_json(selected_path, {}).get("evidence", {})
+    for paper in prepared.get("candidates", []):
+        key = paper["versioned_id"]; item = decisions[key]
+        lines += [f"- `{key}`｜{item['status']}｜{item['reason']}"]
+        if item["status"] == "pending":
+            lines += [f"  - 后续处理：{item.get('retry', 'automatic')}"]
+        if item.get("source"):
+            lines += [f"  - 证据位置：{item['source']['locator']}"]
+        if key in evidence:
+            lines += [f"  - 机构：{evidence[key].get('company_evidence', '')}",
+                      f"  - 线上实验：{evidence[key].get('online_ab_evidence', '')}"]
+    return "\n".join(lines) + "\n"
+
+
+def format_digest(prepared: dict[str, Any], date: str, overview_rows: list[str],
+                  rendered_reviews: list[str], decisions: dict[str, Any] | None = None) -> str:
+    if not rendered_reviews:
+        raise ValueError("No completed reviews: save screening results without generating a digest")
+    lines = [f"# 搜广推论文速递｜{date[:4]}-{date[4:6]}-{date[6:8]}", "", "## 今日概览", "",
+             f"- 抓取窗口：{prepared.get('window', {}).get('start', '')} 至 {prepared.get('window', {}).get('end', '')}",
+             f"- cs.IR 候选：{len(prepared.get('candidates', []))}",
+             f"- 大厂线上 A/B 论文：{len(rendered_reviews)}"]
+    if decisions is not None:
+        current_pending = sum(x["status"] == "pending" for x in decisions.values())
+        deferred = len(prepared.get("deferred_pending", []))
+        manual = deferred + sum(x["status"] == "pending" and x.get("retry") == "manual" for x in decisions.values())
+        lines.append(f"- 待核实：{current_pending + deferred}（含挂起 {manual}）")
+    if prepared.get("coverage", {}).get("announcement_date"):
+        lines.append(f"- RSS 公告日期（UTC）：{prepared['coverage']['announcement_date']}")
+    if prepared.get("coverage", {}).get("status") != "covered":
+        lines += ["", "> 覆盖说明：本次未认证公告完整性；入选结论仅针对已取得的候选，缺口保留补查。"]
+    if prepared.get("open_coverage_gaps"):
+        lines += ["", f"> 历史尚有 {len(prepared['open_coverage_gaps'])} 个公告覆盖缺口。"]
+    if prepared.get("replay"):
+        lines += ["", "> 历史快照回放预览，不发布、不推进正式状态；不证明快照外的召回完整性。"]
+    if overview_rows:
+        lines += ["", "### 入选论文概览", "", "优先级：1 优先读，2 按需读，3 留作参考。", "",
+                  "| 论文 | 优先级 | 解决的问题 | 方法增量 | 生产变更与证据 |",
+                  "| --- | --- | --- | --- | --- |", *overview_rows]
+    lines += ["", "## 详细解读", "",
+              "\n\n---\n\n".join(rendered_reviews), ""]
+    return "\n".join(lines)
+
+
+def publication_manifest(workspace: Path, prepared_path: Path, selected_path: Path, digest_path: Path | None) -> Path:
+    digest_dir = digest_path.parent if digest_path else Paths(workspace, prepared_path.parent.name).digest.parent
+    prepared, selected, decisions, rows, reviews = validated_inputs(prepared_path, selected_path, digest_dir)
+    if prepared.get("replay"):
+        raise ValueError("A replay is preview-only")
+    require_current_release(prepared)
+    if bool(selected) != bool(digest_path):
+        raise ValueError("Selected papers require a completed digest; an empty run cannot publish a digest")
+    if digest_path and digest_path.read_text(encoding="utf-8") != format_digest(prepared, prepared_path.parent.name, rows, reviews, decisions):
+        raise ValueError("Digest changed or is stale; assemble again before publication")
+    screening_path = prepared_path.parent / "SCREENING.md"
+    if not screening_path.is_file() or screening_path.read_text(encoding="utf-8") != format_screening(prepared_path, selected_path, prepared, decisions):
+        raise ValueError("Screening record missing or stale; assemble again before publication")
+    paths = [prepared_path, selected_path, prepared_path.parent / "state-before.json", screening_path]
+    if digest_path:
+        paths.append(digest_path)
+        if (digest_path.parent / "SCREENING.md").is_file():
+            paths.append(digest_path.parent / "SCREENING.md")
+    for folder in ("sources", "reviews"):
+        paths += [p for p in (prepared_path.parent / folder).glob("*") if p.is_file()]
+    paths += [workspace / path for path in prepared.get("source_paths", [])]
+    for evidence in load_json(selected_path, {}).get("evidence", {}).values():
+        paths += [prepared_path.parent / evidence[field]["path"]
+                  for field in ("company_source", "online_ab_source")]
+    for paper in selected:
+        paper_dir = prepared_path.parent / "papers" / paper["versioned_id"]
+        manifest = load_json(paper_dir / "manifest.json", {})
+        paths += [Path(x["path"]) for x in manifest.get("selected_figures", [])]
+        evidence = {key: manifest[key] for key in ("status", "checks", "visual_review", "source_url", "figure_omission_reason")
+                    if key in manifest}
+        evidence["versioned_id"] = paper["versioned_id"]
+        evidence["selected_figures"] = [{**x, "path": repository_path(Path(x["path"]), workspace)}
+                                        for x in manifest.get("selected_figures", [])]
+        atomic_write_json(paper_dir / "review-evidence.json", evidence)
+        paths.append(paper_dir / "review-evidence.json")
+    # Preserve source text for auditable exclusions without uploading every PDF.
+    for decision in load_json(selected_path, {}).get("decisions", {}).values():
+        if decision.get("source"):
+            paths.append(prepared_path.parent / decision["source"]["path"])
+    value = make_publication_manifest(workspace, digest_path, paths, prepared_path.parent.name, prepared.get("skill", {}))
+    path = prepared_path.parent / "publication-manifest.json"
+    atomic_write_json(path, value)
+    return path
+
+
+def require_current_release(prepared: dict) -> dict:
+    skill = release_identity(Path(__file__).resolve().parent.parent)
+    identity = {"version": skill["version"], "fingerprint": skill["fingerprint"]}
+    if prepared.get("skill") != identity:
+        raise ValueError("Run uses another skill release; replay in isolation instead of mixing versions")
+    return identity
+
+
+def finish(workspace: Path, prepared_path: Path, digest_path: Path | None, selected_path: Path,
+           *, preview: bool = False) -> Path:
+    """Validate a local preview. Durable completion belongs only to the publisher."""
+    if not preview:
+        raise ValueError("finish is preview-only; complete runs through the verified publisher")
+    digest_dir = digest_path.parent if digest_path else Paths(workspace, prepared_path.parent.name).digest.parent
+    prepared, selected, decisions, rows, reviews = validated_inputs(prepared_path, selected_path, digest_dir)
+    if bool(selected) != bool(digest_path):
+        raise ValueError("Selected papers require a completed digest; an empty run cannot publish a digest")
+    if digest_path and (not digest_path.is_file() or digest_path.read_text(encoding="utf-8") !=
+                        format_digest(prepared, prepared_path.parent.name, rows, reviews, decisions)):
+        raise ValueError("digest differs from current inputs; run assemble again")
+    # An isolated historical preview may use current validators without publishing.
+    identity = prepared.get("skill", {}) if prepared.get("replay") else require_current_release(prepared)
+    report = prepared_path.parent / "preview-run.json"
+    atomic_write_json(report, {
+        "status": "validated_preview", "published": False, "state_updated": False,
+        "selected_versions": [paper["versioned_id"] for paper in selected],
+        "counts": {status: sum(item["status"] == status for item in decisions.values())
+                   for status in ("selected", "excluded", "pending")},
+        "coverage": prepared.get("coverage", {}), "skill": identity,
+        "digest_sha256": hashlib.sha256(digest_path.read_bytes()).hexdigest() if digest_path else None,
+        "checked_at": datetime.now(UTC).isoformat(),
+    })
+    return report
+
+
+def restore_review_evidence(workspace: Path, prepared_path: Path, selected_path: Path) -> Path:
+    prepared = load_json(prepared_path, {})
+    publication = load_json(prepared_path.parent / "publication-manifest.json", {})
+    files = {x["path"]: x for x in publication.get("files", [])}
+    for paper in read_selected(prepared, selected_path, require_evidence=True):
+        directory = prepared_path.parent / "papers" / paper["versioned_id"]
+        path = directory / "review-evidence.json"
+        expected = files.get(repository_path(path, workspace), {})
+        data = path.read_bytes()
+        if expected.get("sha") != blob_sha(data) or expected.get("size") != len(data):
+            raise ValueError("Review evidence differs from the published manifest")
+        evidence = json.loads(data)
+        if evidence.get("versioned_id") != paper["versioned_id"] or evidence.get("status") != "visual_review_passed":
+            raise ValueError("Invalid prior review evidence")
+        for figure in evidence.get("selected_figures", []):
+            target = workspace / figure["path"]
+            if repository_path(target, workspace) != figure["path"]:
+                raise ValueError("Unsafe evidence asset path")
+            figure["path"] = str(target.resolve())
+        atomic_write_json(directory / "manifest.json", {**evidence, "paper": paper, "restored_from_verified_run": True})
+    return prepared_path.parent

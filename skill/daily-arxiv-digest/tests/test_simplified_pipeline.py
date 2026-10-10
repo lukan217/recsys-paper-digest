@@ -8,6 +8,8 @@ from unittest.mock import patch
 import pymupdf
 import requests
 from test_reliability import d
+import review
+import sources
 from test_sources import RSS_ITEM, EMPTY_ATOM
 
 UTC = timezone.utc
@@ -86,7 +88,7 @@ class SourceTests(unittest.TestCase):
     def test_extraction_is_reused_but_changed_bytes_invalidate_review(self):
         with tempfile.TemporaryDirectory() as td:
             root=Path(td);pdf(root)
-            with patch.object(d,'extract_pdf_text',wraps=d.extract_pdf_text) as extract:
+            with patch.object(review,'extract_pdf_text',wraps=d.extract_pdf_text) as extract:
                 d.pdf_source(PAPER,root)
                 material=d.pdf_to_markdown(PAPER,root)
                 self.assertEqual(1,extract.call_count)
@@ -98,7 +100,7 @@ class SourceTests(unittest.TestCase):
             self.assertIsNone(d.reusable_materialization(manifest,PAPER))
             with self.assertRaisesRegex(ValueError,'Source bytes changed'):
                 d.approve_visual_review(manifest,'1','Cannot reuse an old inspection after mutation.')
-            with patch.object(d,'extract_pdf_text',wraps=d.extract_pdf_text) as extract:
+            with patch.object(review,'extract_pdf_text',wraps=d.extract_pdf_text) as extract:
                 d.pdf_to_markdown(PAPER,root)
                 self.assertEqual(1,extract.call_count)
             # Even a still-readable PDF with the same ID has different review bytes.
@@ -110,7 +112,7 @@ class SourceTests(unittest.TestCase):
             run=Path(td);directory=run/'papers'/PAPER['versioned_id'];directory.mkdir(parents=True);pdf(directory)
             d.atomic_write_json(run/'prepared.json',{'candidates':[PAPER]})
             d.atomic_write_json(run/'selected.json',{'paper_ids':[PAPER['versioned_id']]})
-            with patch.object(d,'request_bytes',side_effect=RuntimeError('HTTP 404')):
+            with patch.object(review,'request_bytes',side_effect=RuntimeError('HTTP 404')):
                 d.materialize(run/'prepared.json',Path(d.__file__).parent.parent,run/'selected.json')
             result=d.load_json(directory/'manifest.json',{})
             self.assertEqual('awaiting_visual_review',result['status'])
@@ -131,19 +133,19 @@ class StartupAndNetworkTests(unittest.TestCase):
     def test_404_once_temporary_failures_bounded(self):
         def response(code):
             r=requests.Response();r.status_code=code;r.url='https://arxiv.org/html/2609.12345v1';r._content=b'ok';return r
-        with patch('requests.get',return_value=response(404)) as get, patch.object(d.time,'sleep'):
+        with patch('requests.get',return_value=response(404)) as get, patch.object(sources.time,'sleep'):
             with self.assertRaises(RuntimeError):d.request_bytes('https://arxiv.org/html/2609.12345v1',attempts=3)
             self.assertEqual(1,get.call_count)
-        with patch('requests.get',side_effect=[response(503),response(200)]) as get,patch.object(d.time,'sleep'):
+        with patch('requests.get',side_effect=[response(503),response(200)]) as get,patch.object(sources.time,'sleep'):
             self.assertEqual(b'ok',d.request_bytes('https://arxiv.org/rss',attempts=3)[0]);self.assertEqual(2,get.call_count)
-        with patch('requests.get',return_value=response(503)) as get,patch.object(d.time,'sleep'):
+        with patch('requests.get',return_value=response(503)) as get,patch.object(sources.time,'sleep'):
             with self.assertRaises(RuntimeError):d.request_bytes('https://arxiv.org/rss',attempts=3)
             self.assertEqual(3,get.call_count)
 
     def test_prepare_is_offline_and_resume_precedes_a_new_run(self):
         with tempfile.TemporaryDirectory() as td:
             root=Path(td);d.atomic_write_json(root/'runtime/state.json',d.new_state())
-            with patch.object(d,'check_environment',side_effect=AssertionError('not needed')), patch.object(d,'request_bytes',side_effect=AssertionError('offline')):
+            with patch.object(d,'check_environment',side_effect=AssertionError('not needed')), patch.object(sources,'request_bytes',side_effect=AssertionError('offline')):
                 d.prepare(root,now=datetime(2026,9,30,5,tzinfo=UTC))
             self.assertEqual(['20260930'],d.unfinished_runs(root,d.new_state()))
             with self.assertRaisesRegex(ValueError,'Resume unfinished'):
@@ -151,3 +153,4 @@ class StartupAndNetworkTests(unittest.TestCase):
 
 
 if __name__ == '__main__':unittest.main()
+
