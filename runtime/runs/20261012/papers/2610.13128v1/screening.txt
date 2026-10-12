@@ -1,0 +1,1220 @@
+# PDF 第 1 页
+
+                                                   Locate, Judge, Read: Role-Specialized Tool Agents
+                                        over a Knowledge-Point Index for Open-Domain Multimodal Document QA
+
+                                                          Wenlin Lin                                       Fanzhe Wei
+                                                          Metask Lab                                       Metask Lab
+                                                  linwenlin.virhum@gmail.com                            whyer1@gmail.com
+
+
+
+                                                            Abstract                              model calls rather than corpus size. To make
+                                                                                                  these numbers checkable, we serve the three
+                                          We address question answering over large                indexed benchmarks as read-only knowledge
+arXiv:2610.13128v1 [cs.AI] 9 Oct 2026
+
+
+
+
+                                          heterogeneous document collections: thou-               bases (free registration) and release all prompts
+                                          sands of PDFs with tables and figures (open-            and the runner code, so that retrieval recall can
+                                          domain M3DocVQA), chart-dense long reports              be reproduced without any model and answer
+                                          (MMLongBench-Doc) and multi-document                    accuracy with one’s own: https://github.
+                                          news corpora (MultiHop-RAG). A system must              com/metask-ai/knowforge-bench.
+                                          first find the right passages and then read them;
+                                          current retrieval-augmented agents give one         1   Introduction
+                                          model both kinds of tools and let it schedule
+                                          itself. We present KnowForge, a pipeline sep-       Answering a question over thousands of documents
+                                          arated by job: knowledge construction into          requires two different skills that pull in opposite
+                                          a hybrid-retrieval knowledge-point index; a         directions. Finding the right passages is an open-
+                                          Locator agent that can only search; a code-         ended search problem: there is always another
+                                          scheduled bridge judge that forces the miss-
+                                                                                              query to try. Extracting the answer from a found
+                                          ing second hop; a typed, size-bounded evi-
+                                          dence pool that merges every search’s rank-
+                                                                                              passage is a closed reading problem: it requires
+                                          ing; a Deep Reader agent that can only read         opening a table, looking at a figure, or reading
+                                          text, images and tables; and a synthesizer          the paragraph around a hit, and it stops when the
+                                          with a format checker. With a self-hosted           answer is in hand. Agentic RAG systems give
+                                          Qwen3.6-35B-A3B (3B active), KnowForge              a single model both kinds of tools and a round
+                                          reaches F1 47.5 on the full M3DocVQA (2,441         budget and let the model schedule itself (Li et al.,
+                                          questions, 3,368 PDFs): +11.0 over the pub-         2025a,b, 2026). We find that when the two skills
+                                          lished M3DocRAG system (ColPali + Qwen2-
+                                                                                              share one loop, the model systematically prefers
+                                          VL-7B, 36.5) and +7.1 over one-shot retrieve-
+                                          and-answer on the same index and model;             the one with the immediate reward: it searches
+                                          53.5 with DeepSeek-V4-Flash. On the multi-          again rather than reading deeper. In our controlled
+                                          document MultiHop-RAG it reaches 73.5 accu-         comparison, a single agent with every tool and
+                                          racy, above the strongest published RAG and         eight rounds made 34% more searches, read half
+                                          GraphRAG results (71.2 with Llama-3.1-70B)          as often, never opened a reading tool on 74% of
+                                          and the original GPT-4 baseline (56.0). On          questions, and scored 1.9 F1 lower than two agents
+                                          the single-document MMLongBench-Doc the
+                                                                                              with disjoint tools and four rounds each (§5.2).
+                                          pipeline lifts the same 3B-active model by 12.2
+                                          points, from 34.8 in one shot to 47.0, to the
+                                                                                                 Prior systems take one of three routes.
+                                          level of GPT-4o reading page images (46.3);         Single-pass retrieve-then-read systems such as
+                                          only frontier vision-language models and RL-        M3DocRAG (Cho et al., 2024) and HiKEY (Shin
+                                          trained readers score higher. Per-job ablations     et al., 2026) retrieve once and answer; they cannot
+                                          on the full benchmarks attribute the gain: the      recover the second document of a multi-hop ques-
+                                          Deep Reader is worth 3.8, 9.8 and 0 points on       tion or open a figure they did not retrieve. Single-
+                                          the three corpora, tracking how visual each is;     agent iterative systems (Search-o1 (Li et al., 2025a),
+                                          merging both agents into one with all tools and
+                                                                                              WebThinker (Li et al., 2025b), DeepRead (Li et al.,
+                                          twice the rounds loses 1.9 F1 because it keeps
+                                          searching instead of reading; a round-budget        2026), SimpleDoc (Jain et al., 2025)) let one model
+                                          sweep shows a step at four Locator rounds and       holding every tool decide when to search and when
+                                          a plateau beyond, and query latency scales with     to read; we show below that such a model prefers to
+
+
+# PDF 第 2 页
+
+search. Multi-agent systems split roles by modality        are separate agents with physically disjoint tool
+(MDocAgent (Han et al., 2025b)) or, most recently,         sets, the second hop is forced by a code-level
+by explore/refine/reflect stages on a single long doc-     bridge judge rather than left to the model, and the
+ument (MARDoc (Chen et al., 2026), MAGE-RAG                hand-off between them is a typed, size-bounded
+(Zuo et al., 2026)), but keep overlapping tool sets,       evidence pool that merges every search’s ranking
+leave the second hop to the model, and report no           so that figures and tables are not ranked out by
+full-benchmark measurement of what each role is            text (§3).
+worth (Table 1). Our step is to separate by job with     • Results against the published systems on
+physically disjoint tools, force the second hop in         three public benchmarks with a self-hosted
+code, hand over through a typed evidence pool, and         35B mixture-of-experts model (3B active): full
+quantify each part against the published systems           open-domain M3DocVQA F1 47.5 vs. 36.5 for
+on three full public benchmarks.                           M3DocRAG (Cho et al., 2024) (+11.0) and
+   This paper argues that the unit of design for           40.4 for one-shot retrieve-and-answer on the
+a document-QA agent should be the job, not the             same index and model (+7.1); MultiHop-RAG
+round. We describe KnowForge, a system whose               accuracy 73.5 vs. 71.2 for the strongest pub-
+pipeline is a chain of six jobs, each with its own         lished GraphRAG result (Llama-3.1-70B, Han
+tools and its own stopping rule (Figure 1):                et al., 2025a) and 56.0 for the original GPT-4
+1. Knowledge construction and hybrid retrieval             baseline (Tang and Yang, 2024); on the single-
+   (offline). Documents become Markdown (OCR               document MMLongBench-Doc, +12.2 points on
+   where needed), split into text, image, table and        the same model (34.8→47.0), bringing a 3B-
+   example fragments; images and tables get VLM            active model level with GPT-4o reading page
+   descriptions; atomic knowledge points are ex-           images (46.3, Ma et al., 2024b; §5.1). The same
+   tracted and linked by typed relations; everything       design on DeepSeek-V4-Flash reaches 53.5 on
+   is indexed for BM25 and dense retrieval with            M3DocVQA (§5.1, §5.6, §5.7).
+   bounded graph expansion.                              • Per-job attribution of the gain, all on the full
+2. Locator. An agent whose only tools search and           benchmarks: the Deep Reader is worth 3.8 F1
+   enumerate (search, list books, table of contents,       on M3DocVQA, 9.8 points on MMLongBench-
+   table lookup). It cannot read.                          Doc and 0 on text-only MultiHop-RAG, tracking
+3. Bridge judge. A code-level step that asks, af-          how visual the corpus is; role separation itself
+   ter locating, whether the evidence covers every         is worth 1.9 F1 against a single agent with ev-
+   hop of the question and, if not, issues one tar-        ery tool and twice the rounds; hybrid retrieval
+   geted follow-up search for the missing “bridge”         is worth 2.5 F1 inside the pipeline while typed
+   document.                                               graph expansion is neutral; a 12-configuration
+4. Multi-list ranked merge. All searches are               round-budget sweep shows a plateau below four
+   merged into one 30K-token evidence pool that            Locator rounds, a step at four and nothing beyond
+   is typed: text, images, tables and examples are         (§5.2–§5.5).
+   ranked in separate sub-pools with their own           • Cost and open verification. Query latency is
+   caps, because text hits score higher than me-           proportional to model calls and almost indepen-
+   dia hits and a single ranked list evicts figures        dent of corpus size (§5.8); the three indexed
+   and tables first.                                       benchmarks are served as read-only knowledge
+5. Deep Reader. An agent whose only tools read             bases (free account) with all prompts and runner
+   (fragment context, read image, read table, media        code, so retrieval can be re-measured with no
+   context). It has no search tool, so it cannot           model and answers re-run with any model (§8).
+   escape back into searching.
+6. Answer. A synthesizer produces the answer             2   Related Work
+   from the pool and the reader’s notes; a format        Multimodal document QA. M3DocVQA (Cho
+   checker normalises it to the benchmark’s answer       et al., 2024) is the open-domain setting we target:
+   convention.                                           2,441 multi-hop questions over 3,368 Wikipedia-
+   Our contributions are:                                derived PDFs. The accompanying M3DocRAG
+• A design principle and its realisation. The            system retrieves pages with ColPali (Faysse et al.,
+  unit of design for a document-QA agent is the          2025) and answers with Qwen2-VL-7B in one pass
+  job, not the round: Locator and Deep Reader
+
+
+# PDF 第 3 页
+
+                                                  follow-up search
+
+
+
+
+    1 Knowledge                                                                                     4 Ranked merge
+                                                                3 Bridge judge                                                                                    6 Answer
+    construction                    2 Locator                                                     typed pool, 30K cap             5 Deep Reader
+                                                              code-scheduled; ≤2                                                                                 synthesizer +
+     offline; hy-                 up to L rounds                                                      (img 3K / tab               up to R rounds
+                                                              follow-up searches                                                                                format checker
+      brid index                                                                                       3K / ex 2K)
+                                search_knowledge             no tools                                                           fragment_context             answer from pool +
+PDF/HTML/MD →                   list_books, book_toc                                              every search’s ranked         read_media (1 asset /        notes
+                                                             “is every hop covered?”
+Markdown                        list_tables,                                                      list                          call)                        benchmark answer
+                                                             names the bridge
+fragments: text,                query_table,                                                      merged, deduplicated,         media_context,               convention
+                                                             entity
+image, table, example           get_table, list_media,                                            trimmed by type               find_figure                  (span / Yes-No /
+VLM captions;                   find_figure                                                                                     no search tool               refusal class)
+knowledge points;
+typed relations; BM25 +
+dense + 1-hop
+
+
+Figure 1: The KnowForge pipeline. Stages 2 and 5 are agents with disjoint tool sets (blue); 1, 3 and 6 are code-
+scheduled (grey; 3 and 6 make one fixed model call each); 4 is the typed, size-bounded merge of all searches from
+stages 2–3 (orange).
+
+System                            Multi-round        Roles split by          Disjoint tool sets    Forced 2nd hop   Typed evidence pool   Open-domain full-set eval   Per-role ablation
+M3DocRAG (Cho et al., 2024)            –                    –                        –                   –                  –                           ✓                    –
+HiKEY (Shin et al., 2026)              –                    –                        –                   –                  –                           ✓                    ◦
+SimpleDoc (Jain et al., 2025)          ✓                    –                        –                   –                  –                           –                    ◦
+Search-o1 (Li et al., 2025a)           ✓        stage (model-triggered)              ◦                   –                  –                           –                    ◦
+WebThinker (Li et al., 2025b)          ✓        stage (model-triggered)             ✓                    –                  ◦                           –                    ◦
+DeepRead (Li et al., 2026)             ✓                    –                        –                   –                  –                           –                    ◦
+MDocAgent (Han et al., 2025b)          –               modality                     ✓                    –                  –                           –                    ✓
+MARDoc (Chen et al., 2026)             ✓        explore / refine / reflect          n/r                  ◦                  ◦                           –                    ◦
+MAGE-RAG (Zuo et al., 2026)            ✓                    –                        –                   –                  ◦                           –                    ◦
+KnowForge (ours)                       ✓         job (code-scheduled)               ✓                    ✓                  ✓                           ✓                    ✓
+
+
+Table 1: Design comparison with the closest systems, from their published descriptions. ◦ = partial; n/r = not
+reported; “open-domain full-set eval” = results on the complete M3DocVQA corpus in one index (single-document
+systems marked –).
+
+
+(EM 31.4 / F1 36.5). HiKEY (Shin et al., 2026)                                                    gent (Han et al., 2025b) splits agents by modality;
+is the closest later open-domain system, with hi-                                                 SimpleDoc (Jain et al., 2025), MAGE-RAG (Zuo
+erarchical parsing and hybrid retrieval but a sin-                                                et al., 2026), MARDoc (Chen et al., 2026) and
+gle pass and no agent (EM 27.5 with a different                                                   DocAgent (Sun et al., 2025) iterate or split roles
+reader). Scores of 60+ on M3DocVQA (Wang                                                          on a single long document. HiKEY, MARDoc and
+et al., 2025; He et al., 2026) are on a 633-question                                              MAGE-RAG appeared as preprints in May–July
+subset and not comparable. MMLongBench-Doc                                                        2026, shortly before our experiments, without re-
+(Ma et al., 2024b) is the single-long-document com-                                               leased code; we compare designs in Table 1 and,
+plement (GPT-4o 46.3, RL-trained 8B agents 49.7                                                   for HiKEY, the published number. Our split is by
+(Lin et al., 2026), frontier vision-language models                                               job, tools are disjoint, the second hop is forced
+57–62); MultiHop-RAG (Tang and Yang, 2024)                                                        by code, and every job is ablated on open-domain
+is a text-only multi-document benchmark whose                                                     corpora.
+strongest published RAG/GraphRAG numbers are
+                                                                                                  Graph-structured RAG. Our knowledge-point
+70–71 (Han et al., 2025a). Visual-retrieval lines
+                                                                                                  nodes descend from proposition retrieval (Chen
+(Faysse et al., 2025; Yu et al., 2025; Tanaka et al.,
+                                                                                                  et al., 2024; Wang, 2025); zero-LLM similarity
+2025; Ma et al., 2024a) retrieve page images; we
+                                                                                                  edges from HippoRAG (Gutiérrez et al., 2024),
+take the text route (OCR plus VLM descriptions
+                                                                                                  KGP (Wang et al., 2024), and LinearRAG (Zhuang
+of figures and tables), which Dong et al. (2025b,a)
+                                                                                                  et al., 2025); bounded expansion from a retrieved
+find more stable for open models.
+                                                                                                  seed from KG2 RAG (Zhu et al., 2025). Systematic
+Agentic and multi-stage RAG. Search-o1 (Li                                                        evaluations (Han et al., 2025a; Xiang et al., 2026;
+et al., 2025a) and WebThinker (Li et al., 2025b)                                                  Gutiérrez et al., 2025) find that graph structure does
+separate a reasoning chain from a retrieval or ex-                                                not beat strong embedding RAG on factual QA; our
+ploration sub-process, but control passes by model                                                index ablation agrees (§5.5).
+tokens and the sub-process is not a reading agent;
+DeepRead (Li et al., 2026) gives one agent both
+a Retrieve and a ReadSection tool and is the nat-
+ural foil for our physical tool isolation; MDocA-
+
+
+# PDF 第 4 页
+
+3     Method                                            tity the question chains through; if a hop is missing
+                                                        it names the missing entity and one follow-up query
+3.1   Knowledge construction and hybrid
+                                                        is issued for it. This is code-scheduled, bounded to
+      retrieval
+                                                        one or two extra searches, and fires on roughly half
+Input files are converted to Markdown (marker for       of M3DocVQA questions. It exists because 78%
+PDF with OCR fallback for scanned pages; a text         of the documents missed by the earlier version of
+extractor for HTML; native for Markdown). The           the pipeline were second-hop “bridge” documents.
+Markdown is split into fragments typed as text, im-
+age, table, or example. Each image and table frag-      Why code and not the model. The Locator
+ment receives a description from a vision-language      could in principle ask itself the same question. In
+model so that it participates in text retrieval; the    practice it stopped as soon as it had material about
+original asset is kept for reading. From text frag-     the first entity: the name of the second document
+ments an LLM extracts atomic knowledge points           only becomes known after reading the first, and
+(title, one-sentence summary, source fragment). Re-     the agent that has just declared “located” does not
+lations between knowledge points are typed (same-       reopen the search. Making the check a fixed step
+topic, extends, contrasts, supports, prerequisite) by   after the Locator’s stop costs one short model call
+recalling similar points with embeddings and let-       (about 300 output tokens) and removes the decision
+ting an LLM assign the type only to recalled pairs.     from the loop. On the full M3DocVQA the judge
+For M3DocVQA this yields 332K nodes and 299K            fires on 48% of questions and issues 1.1 follow-up
+edges (133K typed) over roughly 200K fragments.         queries on average; on MultiHop-RAG, where ev-
+    Retrieval is hybrid: BM25 over an inverted index    ery non-null question needs two to four articles, it
+and dense retrieval over an HNSW index are fused,       is the single largest source of the 14.5-point rise in
+and the top-8 anchors are expanded by one hop           “all evidence found”. A variant that let the judge
+along typed relations; each hit carries its adjacent-   also drop evidence it thought irrelevant lost 3.1 F1
+fragment context and any figures or tables adjacent     on the 300-question subset and was abandoned: a
+to it. One retrieval round makes no LLM call.           judge that only adds cannot hurt recall; one that
+                                                        also removes can.
+3.2   Locator
+                                                        3.4   Multi-list ranked merge
+The Locator receives the question, the corpus
+overview, and a tool set that can only find:            Every search made by the Locator and the bridge
+search, list_books, book_toc, list_tables,              judge returns a ranked list. The lists are merged
+query_table, get_table. It runs up to L rounds          into one evidence pool that is handed, unchanged,
+and stops when it declares the evidence located. It     to the Deep Reader and the synthesizer (the bridge
+never sees a reading tool.                              judge sees its first 8K characters). Two design
+                                                        decisions matter.
+Why a separate agent rather than a phase. An
+earlier version kept one agent and asked it, in the     Cap. The earlier pipeline (M4) handed the reader
+prompt, to spend its first rounds locating and the      only the first 12K tokens, which two searches al-
+rest reading. The instruction had almost no ef-         ready exceed: of the 1,063 fragments the M4 reader
+fect: on M3DocVQA the agent spent its budget            opened, 865 came from the first search, and only
+on searching and read figures on a small minority       24 of 1,710 multi-search questions ever read a later-
+of image questions, and the single-agent baseline       search fragment. Replaying the M4 queries offline,
+P0 in §5.2 reproduces the pattern with the current      a 12K cap keeps the answer-bearing fragment visi-
+prompts (74% of questions never see a reading           ble in 89.4% of questions, 20K in 95.8%, 30K in
+tool). Searching is open-ended and rewarded im-         99.0%; we set 30K.
+mediately by new material; reading is bounded and
+                                                        Typing. When the pool is full, blocks must be
+costs a round without new hits. A model given both
+                                                        evicted, and text fragments score systematically
+will search. The Locator therefore does not have
+                                                        higher than image, table and example fragments
+the choice: its tool set contains nothing that reads.
+                                                        (a caption matches a question less literally than
+3.3   Bridge judge                                      a paragraph), so a single ranked list evicts media
+                                                        first. In the M4 run the answer-bearing fragment
+After the Locator stops, a fixed prompt asks the
+                                                        sat at rank 1 in 58.5% of questions and within the
+model whether the fragments found cover every en-
+
+
+# PDF 第 5 页
+
+top 8 in 91.7%; the remaining 8.3% sat at rank           Yes/No). Benchmarks differ only in this last layer
+9 or lower and were mostly figures, tables and           and in one rule paragraph in the agent prompts; the
+examples (28% of answer-bearing fragments were           tools are identical.
+tables, 12% images), exactly what table and figure
+questions need. The pool is therefore split into four    4   Experimental Setup
+sub-pools ranked separately (images 3K, tables 3K,       Benchmarks. M3DocVQA (Cho et al., 2024):
+examples 2K, text the remainder); within a sub-          2,441 questions, 3,368 PDFs, one shared index;
+pool the top-3 hits of each search are protected         EM and token F1; 980 multi-hop questions; ev-
+and the lowest-scoring unprotected block is evicted      idence modality text/table/image. A stratified
+first; expansion blocks and media attached to a text     300-question subset (mid300) is used for sweeps.
+hit travel with it. In simulation the typed pool keeps   MMLongBench-Doc (Ma et al., 2024b): 1,082
+the answer visible for 93.7% of questions against        questions over 135 long PDFs (one index per doc-
+86% for “top-5 per search”.                              ument, as the task is closed-domain), 223 of them
+3.5   Deep Reader                                        unanswerable; scored with the benchmark’s model-
+                                                         judge protocol (we report the judge accuracy and,
+The Deep Reader receives the evidence pool               in parentheses, strict accuracy where the judge
+(§5.3) and a tool set that can only read:                score equals 1). MultiHop-RAG (Tang and Yang,
+fragment_context, read_media (one image                  2024): 2,556 questions over 609 news articles, four
+or table per call, answered by a VLM),                   types (inference, comparison, temporal, null); the
+media_context, find_figure, list_media. It               official has_intersection accuracy.
+runs up to R rounds. It has no search tool; an
+earlier version that kept search available saw the       Models. Unless stated otherwise every text step
+reader defect back to searching on 66 of 76 calls.       runs on a self-hosted Qwen3.6-35B-A3B (FP8,
+                                                         4×RTX 4090, sglang); image reading uses the
+What the reader receives. The reader does not            same model’s vision input. DeepSeek-V4-Flash
+see the Locator’s conversation. It receives the          (API) is used for the model-axis experiment;
+question and the typed evidence pool (§5.3) ren-         Qwen2-VL-7B for the same-model reproduction
+dered as numbered material blocks, each search           of the M3DocRAG baseline.
+hit with its adjacent context and any figures or
+tables attached to it as “[fig N ]” handles with         Systems. S4: one-shot search-and-answer on our
+page labels and fragment ids. Its tools take those       index (one hybrid search, answer). M5: the full
+ids: fragment_context expands a hit to its neigh-        pipeline with L=4, R=4. P0: the single-agent
+bours or returns the full VLM description of a           baseline (ReAct-style): one agent holding every
+figure whose caption was truncated in the pool;          tool of both roles, 8 rounds, with the same judge,
+read_media sends one asset at a time with a single       pool, synthesizer and checker as M5, so that the
+explicit question to the vision model and returns        only difference is that one model schedules search-
+the answer verbatim (the prompt asks for the lo-         ing and reading itself. P1: the iterative-retrieval
+cation of the evidence in the image and a one-line       baseline: Locator, judge, pool and synthesizer but
+answer, and forbids using knowledge outside the          no Deep Reader, i.e. multi-round search that never
+image); media_context returns the caption and            opens a figure, table or context window. L+R vari-
+body text on the page of a figure, because for an        ants change only the round caps. Index variants
+image fragment the “adjacent” fragments are other        replace hybrid retrieval by dense-only (VEC) or
+images, not its caption. Every result is appended        switch off graph expansion (S3).
+to the same pool, so the synthesizer later sees both
+                                                         Runs and noise. Repeated full runs differ by at
+what was found and what was read.
+                                                         most 0.3 F1 with symmetric flips (179:184), so full-
+3.6   Answer                                             set differences above 1.4 F1 are outside noise; on
+                                                         mid300 the paired standard error is 2.0 F1. Every
+A synthesizer writes the answer from the pool and
+                                                         number in the paper comes from a single full run
+the reader’s notes. A format checker then rewrites
+                                                         unless a repeat is stated. For paired comparisons we
+it into the benchmark’s convention (shortest ex-
+                                                         report the per-question win:loss count, a two-sided
+act span; “Not answerable” or “Insufficient infor-
+                                                         exact sign test on it, and a 95% paired bootstrap
+mation” where the benchmark has such a class;
+                                                         interval of the mean difference (2,000 resamples).
+
+
+# PDF 第 6 页
+
+                                      F1    Doc@all   Search/q   Read/q   No-read   L+R             F1    Doc found   R@all   Loc calls   Read calls
+S4 one-shot                          40.4      73.3         1         0     100%
+P1: no Deep Reader                   43.7      83.3      3.52         0     100%    0+0 (S4)       43.1        71.0    83.0           –           –
+P0: one agent, all tools, 8 rounds   45.6      86.0      4.81      0.34      74%    1+0            44.7        78.0    87.7        2.11           0
+M5: two agents, 4+4                  47.5      84.6      3.58      0.71      58%    1+1            46.4        77.3    87.6        2.09        0.24
+                                                                                    2+2            46.7        80.7    90.1        2.45        0.38
+                                                                                    3+3            46.2        82.0    90.5        3.08        0.48
+Table 2: Role ablation on full M3DocVQA. Search/q                                   4+4 (3 runs)   50.9        83.8    91.5   3.45–3.58   0.67–0.73
+and Read/q are mean tool calls per question; No-read                                5+5            49.2        83.7    91.1        3.98        0.85
+is the share of questions on which no reading tool was                              6+6            50.6        84.0    91.7        4.45        0.90
+ever called. P0 finds documents slightly better than M5
+and answers worse.                                                                  Table 3: Round-cap sweep on mid300 (Qwen3.6). Caps
+                                                                                    are upper bounds; the last two columns are mean calls
+                                                                                    actually made. Single-role cuts (4+1, 1+4, 3+4, 4+3)
+5      Results                                                                      are in Figure 3 and Appendix C.
+
+5.1       Main result and comparison with
+          published systems                                                         questions, and lands 1.9 F1 below M5 (215:157;
+                                                                                    CI [0.5, 3.4], p = 0.005) despite finding slightly
+Figure 2 places our results against the published
+                                                                                    more documents (86.0 vs 84.6). M5 always runs
+systems; our claim is on the two multi-document
+                                                                                    a reader and gains on every modality bucket (im-
+benchmarks. On the full M3DocVQA the pipeline
+                                                                                    age 29.5 vs 27.8, table 40.0 vs 37.8, text 60.5 vs
+reaches EM 39.5 / F1 47.5 against 31.4 / 36.5
+                                                                                    58.9). Reads per question go 0→0.34→0.71 across
+for M3DocRAG (44.6 / 53.5 with DeepSeek-V4-
+                                                                                    P1→P0→M5 and F1 follows monotonically. Re-
+Flash); every later full-set system with a 7B reader
+                                                                                    moving the Deep Reader from M5 costs 3.8 F1
+reports EM ≤ 27.5 (Shin et al., 2026), while our
+                                                                                    (149:247; CI [2.3, 5.3], p < 10−5 ), concentrated on
+index with a 7B reader in one shot gives 31.7 / 38.0.
+                                                                                    table questions (−5.5) and on questions whose sup-
+On MultiHop-RAG, 73.5 is above the strongest
+                                                                                    porting document was already the top-1 hit (−6.5):
+published RAG and GraphRAG results (70.3 and
+                                                                                    the document was found, nobody read it.
+71.2). On the single-document MMLongBench-
+Doc the pipeline lifts the same 35B-A3B model by                                    5.3    The evidence pool: cap and typing
+12.2 points, from 34.8 in one shot to 47.0 (§5.7),                                  M5 differs from M4 (Table 6) in the bridge judge
+which puts a 3B-active open model level with GPT-                                   and the pool: +1.9 F1 on the full set (206:155; CI
+4o reading page images (46.3); the systems above it                                 [0.5, 3.3], p = 0.003), +3.6 on documents found,
+are RL-trained readers or frontier vision-language                                  with table +2.3, image +1.7 and multi-hop +2.2.
+models, whose advantage is in reading charts na-                                    The cap itself is neutral: the 811 questions whose
+tively rather than in retrieval, which a single 50-                                 materials exceed 30K gain as much as the 1,630
+page document does not require.                                                     that do not (28.9→30.6 vs 53.9→56.0); the pool’s
+   Three factors separate on M3DocVQA (Table 6).                                    value is that the reader sees everything up to 30K
+With index and one-shot procedure fixed, the 35B                                    instead of the first 12K. Typing is what makes the
+model gains 2.4 F1 over the 7B reader (238:181                                      larger pool safe: on the 300-question subset a single
+flips). With the model fixed, the pipeline gains 7.1                                ranked list with cosine eviction (pool v1) scored
+F1 over one-shot (95% CI [5.5, 8.8]; 447:255 at a                                   23.3 F1 on the questions that hit the cap, against
+0.05 margin, sign test p < 10−12 ), raises the share                                30.6 for the typed pool, because tables were evicted
+of questions with all supporting documents found                                    below text of the same search.
+from 73.3% to 84.6% and with the answer span
+visible from 66.4% to 77.2%. Since our index with                                   5.4    Round budget: a step, then a plateau
+the 7B reader already exceeds the published visual-                                 Table 3 and Figure 3 show two different curves.
+retrieval system, the gain over M3DocRAG is not                                     Retrieval improves smoothly and saturates: docu-
+a stronger reader.                                                                  ments found 71→77→81→82→84, then 84 at any
+5.2       Which job earns the gain?                                                 larger cap. Answer quality is flat at 46.2–46.7 for
+                                                                                    caps 1+1 through 3+3, steps to 50.9 at 4+4 (three
+Table 2 is a ladder of reading effort. P1 (iterative re-                            repeats, range 0.4; the 4.4-point gap to the 1–3
+trieval, nobody reads) is +3.3 over one-shot, almost                                plateau is well outside the ±2 paired error), and
+all retrieval. P0 (single agent, every tool, twice the                              stays at 49.2–50.6 for 5+5 and 6+6 while calls and
+rounds) searches 34% more than M5, reads half                                       latency keep growing (+25% time from 4+4 to 6+6).
+as often, never opens a reading tool on 74% of                                      Single-role cuts locate the step: Locator 4→3 or
+
+
+# PDF 第 7 页
+
+                            M3DocVQA, open-domain, 3,368 docs (F1)                                                  MultiHop-RAG, 609 docs (accuracy)                                                 MMLongBench-Doc, single doc (accuracy)
+                      60                                                         53.5                      80                                                    73.5   74.1                                                                     62
+                                                                                                                                                  70.3    71.2
+                                                                       47.5                                                    67                                                            60                                           53.3
+                                                                                                                                                                                                                                   49.7
+                                                    38      40.4                                           60       56                                                                                                 46.3   47
+                                        36.5
+
+
+
+
+                                                                                              accuracy
+
+
+
+
+                                                                                                                                                                               accuracy
+                      40                                                                                                                                                                                        38.4
+                                                                                                                                                                                             40 34.8 35
+     F1
+
+
+
+
+                             23.7                                                                          40
+                      20                                                                                                                                                                     20
+                                                                                                           20
+
+                        0                                                                                    0                                                                                    0
+                                                                                   h                                                                                                                   t    t     .                   r
+                           RA
+                             G
+                                   RA
+                                      G          7B
+                                                         t3
+                                                            5B        5B       las                                RA
+                                                                                                                    G        8B    8B       70
+                                                                                                                                               B        5B         35
+                                                                                                                                                                      B                              ho gen   -st   -4o M5 -R1 AG tie
+                        xt      oc           ot                    53       5F                                            G    G2        AG          53         P1                                1-s ocA RAG GPT ours Doc E-R fron
+                      Te      3D        1 -sh       -s ho      s M        M                                 T-4         RA oRA         R          s M       r s                              rs      D     c               -   G
+                                     rs            1       ou
+                                                              r        rs                                GP                 pp    ap
+                                                                                                                                     h
+                                                                                                                                             ou
+                                                                                                                                                r        ou                               ou       M 3D  o               M    A
+                            M      ou           rs                  ou                                                                                                                                                 M     M
+                                             ou                                                                          Hi    Gr                                                                      M
+
+
+
+Figure 2: Published systems (grey) and ours (red; self-hosted 35B-A3B unless marked Flash). M3DocVQA and
+MultiHop-RAG are multi-document (full sets); MMLongBench-Doc is one document per question. Sources: Text
+RAG and M3DocRAG (Cho et al., 2024); HiKEY (Shin et al., 2026) reports EM only (27.5 with a 7B reader vs.
+our 7B one-shot 31.7); GPT-4 RAG (Tang and Yang, 2024); RAG / HippoRAG2 (Llama-3.1-8B) and GraphRAG
+local (Llama-3.1-70B) (Han et al., 2025a); MDocAgent, M3DocRAG-style (“M3DocRAG-st.”) and MM-Doc-R1
+(RL-trained Qwen3-8B) (Lin et al., 2026); GPT-4o reading pages (Ma et al., 2024b); MAGE-RAG (Zuo et al.,
+2026); “frontier” = best 2026 public-leaderboard entry (Qwen3.6 Plus). On MMLongBench-Doc the pipeline lifts
+the same 35B-A3B model from 34.8 to 47.0 (+12.2), level with GPT-4o; the systems above it read charts with
+frontier or RL-trained vision models. Settings are not equalised; per-configuration numbers in Appendix B.
+
+
+                                             answer F1
+                                                                                                                          90
+                                                                                                                                                         we keep it only because it costs 45 ms per round.
+ answer F1 (mid300)
+
+
+
+
+                                          single-role cuts                             4+3
+                      50
+                                                                                                                                  retrieval (%)
+
+
+
+
+                                                  1+4                    3+4                                                                             5.6     Model axis
+                                                                                       4+1
+                                                                                                                          80                             On the same 300 questions, one-shot→M5 gains
+                      45
+                                                                                       documents found
+                                                                                                                                                         7.8 F1 with Qwen3.6 (43.1→50.9) and 6.1–6.9
+                                                                                       union recall R@all
+                                                                                                                          70
+                                                                                                                                                         with DeepSeek-V4-Flash (47.2→54.1 / 53.3). The
+                      40                                                                                                                                 document-found rate is identical for both models
+                                0+0         1+1         2+2        3+3         4+4           5+5            6+6
+                                               round caps: Locator + Reader                                                                              in one shot (71.0) and rises to 82–84 for both in the
+                                                                                                                                                         pipeline: the retrieval layer is model-independent,
+Figure 3: Round-cap sweep on mid300 (Table 3). Re-                                                                                                       and the pipeline’s gain is a shift of about the same
+trieval (right axis) rises and saturates; answer F1 (left                                                                                                size on both. On the full set Flash reaches 53.5 (Fig-
+axis) is flat for caps 1–3, steps up at 4+4 and does not
+                                                                                                                                                         ure 2), 6.0 above Qwen3.6 at the same pipeline, so
+rise at 5+5 or 6+6. Single-role cuts show the Reader cap
+matters below 3 and the Locator cap below 4.
+                                                                                                                                                         the design does not need a weak model to show its
+                                                                                                                                                         effect. An earlier version of the pipeline run in full
+                                                                                                                                                         with DeepSeek-V4-Pro reached F1 51.1 against
+4→1 costs about 2 F1; Reader 4→1 costs 3.3, 4→3                                                                                                          50.8 for Flash on the same version, so the two API
+nothing. With at most three hops, three effective                                                                                                        models sit in one band and we kept the cheaper one.
+searches plus one re-search is the smallest budget                                                                                                       At the small end, Qwen2-VL-7B driven through
+that covers the worst case. The model uses only                                                                                                          the same multi-round protocol did worse than its
+part of any cap (mean Locator calls 3.5 at a cap of                                                                                                      own one-shot (mid300 37.4 vs 40.6) and Qwen3-
+4; the Reader is idle on 55–76% of questions).                                                                                                           VL-8B only tied it (41.5–42.3 vs 41.3): the pipeline
+                                                                                                                                                         found them 9 more points of documents, but they
+5.5                       Index factors inside the pipeline
+                                                                                                                                                         could not convert the extra evidence. The protocol
+Keeping M5 fixed and changing only the in-                                                                                                               assumes a model that can follow a tool-call for-
+dex: dense-only retrieval drops F1 to 45.0 (−2.5,                                                                                                        mat across rounds; below that threshold the gain is
+155:226; CI [−4.0, −1.1], p = 0.007) with first-                                                                                                         retrieval-only.
+search R@8 78.8→72.5; switching off typed graph
+expansion gives 47.0 (−0.5, 180:201; p = 0.56),                                                                                                          5.7     Transfer to other corpora
+first-search recall slightly up and answer visibility                                                                                                    Table 4 runs the same four configurations on two
+slightly down. Hybrid retrieval is a real component                                                                                                      corpora of different structure. On MMLongBench-
+of the pipeline; graph expansion is neutral here, in                                                                                                     Doc, S4 has no image tool and is a reference row;
+line with recent evaluations of graph RAG on fac-                                                                                                        the fair comparison is across the three same-tool
+tual QA (Han et al., 2025a; Xiang et al., 2026), and                                                                                                     configurations. Going from 1+1 to 4+4 gains
+
+
+# PDF 第 8 页
+
+                                                  S4           1+1      M5 4+4     P1 no reader
+                    MMLongBench-Doc (1,082 q; judge acc., strict in parentheses)
+                    All                34.8 (32.8) 41.5 (38.8) 47.0 (44.1)          37.2 (35.0)
+                    Answerable (859)          16.6           24.9           31.7           19.9
+                    Unanswerable (223)        95.1           92.4           91.9           93.3
+                    Table (143)               22.4           37.8           46.9           26.6
+                    Chart (107)               15.0           21.5           32.7           16.8
+                    Figure (185)              16.8           23.8           29.2           19.5
+                    Pure text (131)           25.2           28.2           32.8           30.5
+                    MultiHop-RAG (2,556 q; official accuracy)
+                    All                         68.2           70.8         73.5          74.1
+                    Inference (816)             94.0           93.9         95.2          96.1
+                    Comparison (856)            44.3           50.1         53.7          54.4
+                    Temporal (583)              51.5           54.9         59.5          60.2
+                    Null (301)                  98.3           97.7         98.0          97.0
+                    All evidence found          50.6           60.0         65.1          65.6
+                    False refusals            18.1%          14.1%         9.8%         10.6%
+
+Table 4: Transfer. Same tools, same prompts up to one benchmark-specific rule paragraph and the answer-format
+checker. On the chart-heavy MMLongBench-Doc the Deep Reader is the largest single factor; on the text-only
+MultiHop-RAG it contributes nothing and the cheaper P1 ties M5.
+
+
+5.5 points (CI [3.4, 7.5], p < 10−5 ); removing             MMLongBench-Doc in detail. The answerable
+the Deep Reader loses 9.8 (136:38; CI [7.6, 12.2],          questions split 499 single-page and 360 cross-page.
+p < 10−14 ) and P1 even falls below 1+1 (55:96):            Every configuration is far better on single-page
+on a corpus of charts and tables, searching more            questions (M5 43% vs 25% judge accuracy, Ap-
+without reading does not help. The 12.2-point gain          pendix E); on cross-page questions the best configu-
+brings the 3B-active model level with GPT-4o read-          ration reaches 25% and the one-shot baseline 11%,
+ing page images (46.3 accuracy / 44.9 F1 against            so the pipeline helps there too, but merging evi-
+our 47.0 / 41.4); frontier vision-language models           dence that lives on two pages, typically a chart on
+that read the whole document natively score 57–62           one and its legend or a total on another, remains the
+(§5.1), an advantage in chart reading rather than           main weakness. Refusals dominate the error mass:
+retrieval, which a single 50-page document does             of the 859 answerable questions, one-shot refuses
+not need. On MultiHop-RAG the ordering changes:             475 and M5 274, and the 201-question difference is
+P1 ties M5 (74.1 vs 73.5, 115:129; CI of the dif-           a larger part of M5’s gain than the questions it turns
+ference [−1.8, 0.6], p = 0.41), while M5 beats              from wrong to right. Reading is the mechanism:
+one-shot by 5.4 (243:106, p < 10−12 ) and 1+1 by            M5 calls read_media on 0.50 questions on average
+2.7 (174:104, p < 10−4 ). Every article is short and        and never on 636 of 1,082, against 0.27 and 788 for
+lands whole in the 30K pool, so there is nothing for        1+1 and none for P1; the Chart bucket, where the
+a reader to open; the gain comes from the Locator’s         answer is a value read off a plot, moves from 15
+extra rounds and the bridge judge, which raise the          to 33. Earlier versions of the pipeline on the same
+share of questions with all evidence found from             questions scored 46.2, 44.3 and 45.4 with Qwen3.6
+50.6% to 65% and lift the evidence-hungry com-              and 49.0 and 48.7 with DeepSeek-V4-Flash, so the
+parison and temporal types by 9–10 points. The              current version sits at the top of the band rather
+strongest published numbers are 70.3 (HippoRAG2,            than being an outlier; GPT-4o reading page im-
+Llama-3.1-8B) and 71.2 (GraphRAG local search,              ages sits at 46.3 accuracy / 44.9 F1, MM-Doc-R1
+Llama-3.1-70B) (Han et al., 2025a), the original            at 49.7 / 46.1 with an RL-trained Qwen3-8B (Lin
+GPT-4 baseline 56.0 (Tang and Yang, 2024); com-             et al., 2026), and frontier vision-language models
+parisons are indicative only, since retrieval units         at 57–62 on 2026 leaderboards.
+and contexts differ.
+                                                            MultiHop-RAG in detail. The four question
+   Across the three corpora the Deep Reader is
+                                                            types behave very differently. Inference questions
+worth +3.8, +9.8 and 0, tracking how much evi-
+                                                            are at 94–96% under every configuration even
+dence lives in figures and tables, while Locator plus
+                                                            though they have the lowest all-evidence recall
+judge is positive everywhere: jobs can be switched
+                                                            (R@all 73.0, Appendix E): the answer is reach-
+on per corpus.
+
+
+# PDF 第 9 页
+
+System (serial, 100 q)     p50 / p90     first event   answer start   calls    F1    Corpus scale. Growing the corpus 42×
+Qwen3.6 one-shot          4.6 / 19.6 s           –            1.7 s     2     31.1
+Qwen3.6 pipeline M5      27.3 / 65.3 s        1.2 s          23.5 s    ≈9     43.2   (80→3,368 PDFs; 3.7K→200K fragments) raises
+Flash API one-shot        6.0 / 13.4 s           –            2.4 s     2     39.3
+Flash API pipeline M5    31.9 / 47.2 s        1.7 s          27.6 s    ≈9     50.5
+                                                                                     one retrieval round by 7% (0.113→0.121 s). The
+                                                                                     cost of scale is accuracy, not time: on the same 54
+Table 5: Serial latency on the first 100 mid300 questions,                           questions one-shot R@8 falls 99.4→78.1 and F1
+one question at a time, no other load. “First event” is the                          38.1→31.9 as distractors grow, which is why the
+first tool call (what a user would see first); “answer start”                        second-hop search exists.
+is the first synthesizer token. The 27 s of the pipeline is
+nine model calls of 3–4.6 s; the API model is slower per                             Index construction. It is a one-time cost: 138M
+call but has a tighter p90 because the self-hosted server                            model tokens, 202K embeddings and 17K OCR
+is shared with production traffic.                                                   pages for M3DocVQA (about 12 hours), 20M to-
+                                                                                     kens for MMLongBench-Doc, 3.1M for MultiHop-
+able without every evidence article. Null questions,                                 RAG (Appendix D).
+which have no answer in the corpus, are at 97–
+                                                          6 Analysis
+98%: the conservative answer convention works.
+The gain is entirely in comparison and temporal           Where the remaining errors are. Of the
+questions, which need two or three articles and a         M3DocVQA questions whose supporting docu-
+judgement across them: 44→54 and 52→60 from               ment is the first hit yet F1 < 0.5, a 100-question
+one-shot to the pipeline. The mechanism is visible        sample classified by DeepSeek-V4-Flash and inde-
+in retrieval: first-search R@8 actually falls from        pendently re-checked by a second LLM reviewer
+73.9 to 61.0 when the Locator is allowed several          with the full traces (88% agreement; Appendix G)
+rounds, because its first query becomes a targeted        attributes 31 to misreading or not opening an im-
+sub-question rather than the whole question, but          age, 23 to answer granularity the token-F1 metric
+the union over all searches rises from 76.7 to 84.2       penalises (“rifle” vs “gun”), 19 to the wrong field
+and the share of questions with every evidence ar- in the right document, 13 to refusing with the an-
+ticle found from 50.6 to 65.1. False refusals fall        swer present in the text, 9 to the wrong table row or
+from 409 (18.1% of non-null questions) to 220             column and 5 to multi-hop assembly. With retrieval
+(9.8%); 149 questions that one-shot refused are           at 92% recall, more than half of the residual loss is
+answered correctly by the pipeline. The original          not retrieval.
+GPT-4 RAG baseline is 56.0 (89.0 with gold ev-
+idence) and the strongest published numbers are           A worked example. Appendix F traces one two-
+70.3 for HippoRAG2 with Llama-3.1-8B and 71.2             document question through all four configurations.
+for GraphRAG local search with Llama-3.1-70B             “Which    driver with a time/retired of +1 lap in the
+(Han et al., 2025a); a third of the remaining gap         Trenton Twin Indy of 1979 has won the Indy 500 the
+to the gold ceiling is reasoning over the evidence        most times?” (gold: Rick Mears). The race page’s
+rather than finding it. Two prompt variants that          prose names the winners; the “+1 lap” finishers ex-
+pushed the model to always conclude Yes or No             ist only in the results table, stored as an image. One-
+when two articles agree reduced refusals further but      shot answers from the prose (“Al Unser”, wrong,
+lost 12.9 points on a 31-question smoke set by forc- 2 s). The iterative-retrieval baseline P1 searches the
+ing conclusions on questions whose gold answer            race page four times, and its bridge judge, reason-
+was a name; we kept the conservative prompt.              ing from the prose, asks for the Indy 500 wins of
+                                                          the wrong three drivers; the follow-up search does
+5.8 Efficiency                                            retrieve the List of Indianapolis 500 winners, but
+Query latency. Measured serially, one-shot takes          with nobody reading the table the answer is again
+4.6 s (p50) and the full pipeline 27.3 s with self-      “Al   Unser”. The full pipeline runs the same Locator
+hosted Qwen3.6 (6.0 and 31.9 s with the Flash API;        and  judge, then the Deep Reader opens the results
+Table 5). The pipeline makes about nine model             table with read_media and reads the four +1-lap
+calls of 3–4.6 s each; its four retrieval rounds, 0.12 s  finishers (Dallenbach, Mears, Sneva, Ongais); with
+each end to end, are 2% of the total (timed one stage     the winners list already in the pool the synthesizer
+at a time: embedding 40 ms, BM25 18, HNSW 8, answers “Rick Mears” (46 s under the 4-way har-
+graph expansion 45, context 30).                          ness). The single-agent P0 also solves this question,
+                                                          by reading the table right after its first search; the
+
+
+# PDF 第 10 页
+
+point of Table 2 is that on average it does so far      Round budgets are upper bounds. The sweep
+less often.                                             in §5.4 is often read as “more rounds help until
+                                                        four”. The usage data (Appendix C) says some-
+False refusals. On the two benchmarks with an
+                                                        thing narrower: from a cap of 3 upward the Locator
+unanswerable class the pipeline still refuses too
+                                                        reaches its cap on only 44–57% of questions, the
+often on answerable questions (MultiHop-RAG
+                                                        Reader makes no call on 55–76%, and the amount
+9.8%, MMLongBench-Doc 274 of 859), although
+                                                        of reading depends only on the Reader’s own cap
+the multi-round configuration halves the rate rela-
+                                                        (0.24, 0.38, 0.48, 0.67–0.73, 0.85, 0.90 calls per
+tive to one-shot (18.1%→9.8%; 475→274). The
+                                                        question for caps 1–6), not on the Locator’s. Nei-
+residual is the price of the conservative answer con-
+                                                        ther cap alone explains the step from 3+3 to 4+4
+vention; relaxing it trades the unanswerable bucket
+                                                        (+4.7 F1): with the other cap at 4, the Locator’s
+one for one.
+                                                        fourth round is worth 2.3 and the Reader’s 0.6, al-
+Honest boundaries. (i) Cross-page questions on          though the Reader’s fourth round raises reads by
+MMLongBench-Doc stay low under every configu-           half (0.47→0.67–0.73) while its cap-hit rate moves
+ration (10–22% of 358); merging evidence across         only from 23% to 17–18%. Raising both caps fur-
+pages is a shared weakness. (ii) Graph expansion        ther raised reads again and F1 not at all. The model
+is neutral here. (iii) The round-cap plateau was        appears to stop early when it can see that little bud-
+measured on one model whose loop shows the re-          get remains, and to read more when it has room,
+maining budget; the reader stops early when little      up to a point. This is an observation about one
+remains rather than being cut off. (iv) Closed-book     model in a loop that displays the remaining budget,
+scores on M3DocVQA are non-trivial for strong           not a general law; the threshold will move with the
+models (Flash 43.0, Qwen3.6 32.2) because the           model and the loop design.
+corpus is Wikipedia; we therefore report gains over
+                                                        What the graph layer is for. The knowledge-
+the same model’s one-shot rather than over closed-
+                                                        point graph (typed relations between atomic state-
+book.
+                                                        ments) was built for browsing and summarisation
+7   Discussion                                          in the product, and we tested whether it also helps
+                                                        retrieval. Inside the pipeline, expanding the top hits
+Which model can drive this pipeline. The pro-           along typed edges is neutral (+0.5 F1, p = 0.56):
+tocol asks the model to emit one JSON object            it slightly raises answer visibility on single-hop
+per round, to stop with a placeholder rather than       questions and slightly lowers first-search recall on
+an answer, and to keep a thought to one or two          the rest by displacing BM25 hits from a fixed-size
+sentences. Qwen3.6-35B-A3B and DeepSeek-V4-             list. Hybrid lexical-plus-dense retrieval, by con-
+Flash follow it; Qwen2-VL-7B and Qwen3-VL-8B            trast, is worth 2.5 F1 inside the pipeline while only
+do not reliably: on the 300-question subset 113         0.5 in one shot: multi-round search converts better
+of 300 runs of the 7B ended in a forced stop of         ranking into found documents, because the Locator
+both agents, and their multi-round scores (37.4 and     decides what to read from the first few hits. We
+41.5–42.3) did not beat their own one-shot (40.6        report the neutral result rather than dropping the
+and 41.3) even though the pipeline found them 9         component, since its cost is 45 ms per round and
+more points of documents. The extra evidence was        its value may differ on corpora with denser cross-
+there and could not be converted. Prompt choice         document relations than a sample of Wikipedia.
+is also model-dependent: the official M3DocRAG
+answer template was the best of three prompts for       Deployment. The same six-job chain is the
+the 7B model and the worst for the 35B model            question-answering path of the product the corpora
+(−3.3 F1 on the subset, −1.4 on the full set in-        were indexed with; the benchmark harness differs
+side the pipeline), and a “positive phrasing” rewrite   from the product only in the answer-format checker
+that removed every prohibition from the prompts         and one rule paragraph per benchmark. The design
+lost 4.6 on the subset. We therefore did not tune       decision that carried over most directly is the dis-
+prompts per model, and report the protocol thresh-      joint tool set: in production the reader agent has no
+old as a limitation: below it, the gain of the design   search tool for the same reason as in the benchmark.
+is retrieval-only.                                      The 27-second latency is acceptable for a research
+                                                        assistant and not for a chat interface; the first vis-
+                                                        ible event at 1.2 s and the streamed synthesis are
+
+
+# PDF 第 11 页
+
+what make it usable.                                    Limitations
+Outlook. The pipeline’s gain is largest where           The main line runs on one self-hosted model, but
+the model is weakest at scheduling itself, and          the pipeline is validated in full on two model fami-
+the jobs are simple enough that each could be           lies: Qwen3.6-35B-A3B and DeepSeek-V4-Flash
+served by a smaller or specialised model: a Locator     (F1 47.5 and 53.5 on M3DocVQA; 47.0 and 49.0
+needs query reformulation and stopping, a Reader        on MMLongBench-Doc), with DeepSeek-V4-Pro
+needs tool discipline and vision, a judge needs one     run in full on the earlier pipeline version (51.1,
+structured decision. Whether a set of small, job-       in the same band as Flash). Smaller open mod-
+specialised agents can match a large general model      els (Qwen2-VL-7B, Qwen3-VL-8B) were run on
+on this task is the natural next experiment; the per-   the 300-question subset only, where the multi-
+stage model overrides in the released runner are        round protocol did not beat their own one-shot;
+there to make it easy to run.                           the claims therefore hold for models that can fol-
+                                                        low a multi-round tool protocol, and the round-
+8   Open Verification                                   cap plateau in particular was measured only on
+The three benchmark indexes are served read-only        Qwen3.6. M3DocVQA is Wikipedia-derived and
+by the product’s retrieval API to anyone with a         partially memorised by large models, which is why
+free account (an API key plus the index identi-         we anchor on one-shot rather than closed-book.
+fiers). We release the identifiers, fetch scripts for   MMLongBench-Doc is scored by a model judge
+the official question sets, the scoring scripts, all    (we use our own Qwen3.6 as judge, following the
+prompts, and a reference runner that takes one          benchmark’s protocol) and judge choice moves
+configuration file (model endpoint, API address,        scores by 2–3 points. Latency figures are for one
+index identifier) and produces a scored run. A          hardware configuration and one serial client. We
+third party can recompute document recall from          did not tune prompts per benchmark beyond one
+the search endpoint alone, run the reference agent      rule paragraph and the format checker, and we re-
+with their own model, or score their own agent          port a prompt variant that helped on a smoke test
+against the same indexes. The served indexes were       and hurt on the full set as a negative result in the
+rebuilt from the same converted documents and ex-       appendix.
+tracted knowledge points as our runs, with figure
+                                                        Ethics Statement
+descriptions and typed relations regenerated by the
+same model family; on the 299-question MultiHop-        The benchmarks are used under their licences
+RAG subset with the same Qwen3.6 endpoint, the          (MMLongBench-Doc data CC BY-NC 4.0,
+released runner scores 73.9 against 71.9 for our        research use;        MultiHop-RAG ODC-BY;
+in-process harness (16:10 flips), inside the run-       M3DocVQA from Wikipedia content). The
+to-run band. Our model endpoint is not exposed          public indexes are labelled for research use, require
+and we redistribute neither documents nor raw out-      a free account and are rate-limited. No private
+puts; images are read by downloading the asset into     documents were used.
+the third party’s own model. Repository: https:
+//github.com/metask-ai/knowforge-bench.
+                                                        References
+9   Conclusion                                          Kaifeng Chen, Hongtao Liu, Qiyao Peng, Jian Yang,
+                                                          Yongqiang Liu, Xiaochen Zhang, and Qing Yang.
+Splitting a document-QA agent by job, with dis-           2026. MARDoc: A memory-aware refinement agent
+joint tools and code-scheduled hand-offs, beats           framework for multimodal long document QA. arXiv
+one-shot retrieval by 7 F1 on the full M3DocVQA           preprint arXiv:2606.05749.
+and the published systems on both multi-document
+                                                        Tong Chen, Hongwei Wang, Sihao Chen, Wenhao Yu,
+benchmarks, and makes each job’s value measur-            Kaixin Ma, Xinran Zhao, Hongming Zhang, and
+able: the reader matters where evidence is visual,        Dong Yu. 2024. Dense X retrieval: What retrieval
+the locator and forced second hop everywhere, ex-         granularity should we use?   In Proceedings of
+tra rounds and the graph layer nowhere.                   EMNLP. ArXiv:2312.06648.
+
+                                                        Jaemin Cho, Debanjan Mahata, Ozan Irsoy, Yujie
+                                                           He, and Mohit Bansal. 2024. M3DocRAG: Multi-
+                                                           modal retrieval is what you need for multi-page
+
+
+# PDF 第 12 页
+
+  multi-document understanding.        arXiv preprint      Xiaoxi Li, Jiajie Jin, Guanting Dong, Hongjin Qian, Yu-
+  arXiv:2411.04952.                                          tao Zhu, Yongkang Wu, Ji-Rong Wen, and Zhicheng
+                                                             Dou. 2025b. WebThinker: Empowering large rea-
+Kuicai Dong, Yujing Chang, Xin Deik Goh, Dexun Li,           soning models with deep research capability. In Ad-
+  Ruiming Tang, and Yong Liu. 2025a. Benchmarking            vances in Neural Information Processing Systems
+  retrieval-augmented multimodal generation for doc-         (NeurIPS). ArXiv:2504.21776.
+  ument question answering. In Advances in Neural
+  Information Processing Systems (NeurIPS) Datasets        Zhanli Li, Huiwen Tian, Lvzhou Luo, Yixuan Cao, and
+  and Benchmarks Track. ArXiv:2505.16470.                    Ping Luo. 2026. DeepRead: Document structure-
+                                                             aware reasoning to enhance agentic search. arXiv
+Kuicai Dong, Yujing Chang, Xin Deik Goh, Dexun               preprint arXiv:2602.05014.
+  Li, Ruiming Tang, and Yong Liu. 2025b. MM-
+  DocIR: Benchmarking multimodal retrieval for             Jiahang Lin, Kai Hu, Binghai Wang, Yuhao Zhou, Zhi-
+  long documents.    In Proceedings of EMNLP.                 heng Xi, Honglin Guo, Shichun Liu, Junzhe Wang,
+  ArXiv:2501.08828.                                           Shihan Dou, Enyu Zhou, Hang Yan, Zhenhua Han,
+                                                              Tao Gui, Qi Zhang, and Xuanjing Huang. 2026. MM-
+Manuel Faysse, Hugues Sibille, Tony Wu, Bilel Om-             Doc-R1: Training agents for long document visual
+ rani, Gautier Viaud, Céline Hudelot, and Pierre              question answering through multi-turn reinforcement
+ Colombo. 2025. ColPali: Efficient document re-               learning. arXiv preprint arXiv:2604.13579.
+ trieval with vision language models. In International
+ Conference on Learning Representations (ICLR).            Xueguang Ma, Sheng-Chieh Lin, Minghan Li, Wenhu
+ ArXiv:2407.01449.                                           Chen, and Jimmy Lin. 2024a. Unifying multimodal
+                                                             retrieval via document screenshot embedding. In
+Bernal Jiménez Gutiérrez, Yiheng Shu, Yu Gu, Michi-          Proceedings of EMNLP. ArXiv:2406.11251.
+  hiro Yasunaga, and Yu Su. 2024. HippoRAG: Neu-
+  robiologically inspired long-term memory for large       Yubo Ma, Yuhang Zang, Liangyu Chen, Meiqi Chen,
+  language models. In Advances in Neural Information         Yizhu Jiao, Xinze Li, Xinyuan Lu, Ziyu Liu, Yan Ma,
+  Processing Systems (NeurIPS). ArXiv:2405.14831.            Xiaoyi Dong, et al. 2024b. MMLongBench-Doc:
+                                                             Benchmarking long-context document understanding
+Bernal Jiménez Gutiérrez, Yiheng Shu, Weijian Qi,            with visualizations. In Advances in Neural Infor-
+  Sizhe Zhou, and Yu Su. 2025. From RAG to memory:           mation Processing Systems (NeurIPS) Datasets and
+  Non-parametric continual learning for large language       Benchmarks Track. ArXiv:2407.01523.
+  models. In International Conference on Machine
+  Learning (ICML). ArXiv:2502.14802.                       Jaehyun Shin, Hyunjae Shim, Sangwoo Park, Min-
+                                                              joon Seo, and Heuiseok Lim. 2026. HiKEY: Hi-
+Haoyu Han, Yu Wang, Harry Shomer, Kai Guo, Jiayuan            erarchical multimodal retrieval for open-domain
+  Ding, Yongjia Lei, Mahantesh Halappanavar, Ryan A.          document question answering. arXiv preprint
+  Rossi, Subhabrata Mukherjee, Xianfeng Tang, et al.          arXiv:2605.29606.
+  2025a. RAG vs. GraphRAG: A systematic evaluation
+  and key insights. arXiv preprint arXiv:2502.11371.       Li Sun, Liu He, Shuyue Jia, Yangfan He, and Chenyu
+                                                             You. 2025. DocAgent: An agentic framework for
+Siwei Han, Peng Xia, Ruiyi Zhang, Tong Sun, Yun               multi-modal long-context document understanding.
+  Li, and Huaxiu Yao. 2025b. MDocAgent: A multi-              In Proceedings of EMNLP.
+  modal multi-agent framework for document under-
+  standing. arXiv preprint arXiv:2503.13964.               Ryota Tanaka, Taichi Iki, Taku Saito, Kyosuke Nishida,
+                                                             and Jun Suzuki. 2025. VDocRAG: Retrieval-
+Xin He, Yili Wang, Wenqi Fan, Qing Li, Qing-                 augmented generation over visually-rich documents.
+  gang Zhang, Yi Chang, and Xin Wang. 2026.                  In IEEE/CVF Conference on Computer Vision and
+  HVM-GraphRAG: Holistic-view multimodal graph               Pattern Recognition (CVPR). ArXiv:2504.09795.
+  RAG on complex documents.     arXiv preprint
+  arXiv:2607.24861.                                        Yixuan Tang and Yi Yang. 2024. MultiHop-RAG:
+                                                             Benchmarking retrieval-augmented generation for
+Chelsi Jain, Yiran Wu, Yifan Zeng, Jiale Liu, Shengyu        multi-hop queries. arXiv preprint arXiv:2401.15391.
+  Dai, Zhenwen Shao, Qingyun Wu, and Huazheng
+  Wang. 2025. SimpleDoc: Multi-modal document un-          Jingjin Wang. 2025. PropRAG: Guiding retrieval with
+  derstanding with dual-cue page retrieval and iterative      beam search over proposition paths. In Proceedings
+  refinement.                                                 of EMNLP. ArXiv:2504.18070.
+Xiaoxi Li, Guanting Dong, Jiajie Jin, Yuyao Zhang,         Yu Wang, Nedim Lipka, Ryan A. Rossi, Alexa Siu,
+  Yujia Zhou, Yutao Zhu, Peitian Zhang, and Zhicheng         Ruiyi Zhang, and Tyler Derr. 2024. Knowledge
+  Dou. 2025a. Search-o1: Agentic search-enhanced             graph prompting for multi-document question an-
+  large reasoning models. In Proceedings of EMNLP.           swering. In Proceedings of the AAAI Conference on
+  ArXiv:2501.05366.                                          Artificial Intelligence. ArXiv:2308.11730.
+
+
+# PDF 第 13 页
+
+Yue Wang, Xin Zhou, and Yuan Fang. 2025. BookRAG:        tool result is followed by a one-line reminder of the
+  A hierarchical structure-aware index-based approach    same stopping rule; we found in-context reminders
+  for RAG on complex documents. arXiv preprint
+                                                         far more effective than rules at the top of the system
+  arXiv:2512.03413.
+                                                         prompt for the models used.
+Zhishang Xiang, Chuanjie Wu, Qinggang Zhang,
+  Shengyuan Chen, Zijin Hong, Xiao Huang, and Jin-       Locator rules (English rendering).
+  song Su. 2026. When to use graphs in RAG: A com-
+                                                              You are in the locating stage: your only task is to
+  prehensive analysis for graph retrieval-augmented           find the books and fragments that hold the answer;
+  generation. In International Conference on Learning         do not dig into details. Use search_knowledge
+  Representations (ICLR). ArXiv:2506.05690.                   to search; use list_books to see which books the
+                                                              library has and book_toc to see a book’s struc-
+Shi Yu, Chaoyue Tang, Bokai Xu, Junbo Cui, Jun-               ture. As soon as a search result clearly carries the
+  hao Ran, Yukun Yan, Zhenghao Liu, Shuo Wang,                answer (or results largely repeat what you already
+  Xu Han, Zhiyuan Liu, and Maosong Sun. 2025.                 have), stop with {"thought": ..., "final":
+  VisRAG: Vision-based retrieval-augmented genera-            "ok"}; details are handled in the next stage. Do
+  tion on multi-modality documents. In International          not try to answer the question in this stage.
+  Conference on Learning Representations (ICLR).              For enumeration or counting questions (“how
+  ArXiv:2410.10594.                                           many figures / tables / photos does this docu-
+                                                              ment have”) do not count by searching: use
+Xiangrong Zhu, Yuexiang Xie, Yi Liu, Yaliang Li, and          list_media to get the full list of figures and
+  Wei Hu. 2025. Knowledge graph-guided retrieval              tables (filterable by kind or page); the list is
+  augmented generation. In Proceedings of NAACL.              the material. For questions that name a figure
+  ArXiv:2502.06864.                                           or table number (“Figure 5”, “Table 3”) use
+                                                              find_figure to locate that page and its media
+Luyao Zhuang, Shengyuan Chen, Yilin Xiao, Huachi              fragment rather than guessing with search. When
+  Zhou, Yujing Zhang, Hao Chen, Qinggang Zhang,               the question has two or more parts or compares
+  and Xiao Huang. 2025. LinearRAG: Linear graph re-           two sides, both sides must be located before you
+                                                              stop; one side alone does not count as located.
+  trieval augmented generation on large-scale corpora.
+  arXiv preprint arXiv:2510.10114.
+                                                         Bridge judge (verbatim, English).
+Yilong Zuo, Xunkai Li, Jing Yuan, Qiangqiang Dai,
+                                                              You audit whether collected materials
+  Hongchao Qin, and Ronghua Li. 2026. MAGE-RAG:               are sufficient to answer a question that
+  Multigranular adaptive graph evidence for agentic           may need TWO hops. A “bridge entity” is a
+  multimodal RAG in long-document QA. arXiv                   person/place/work/organization that the
+  preprint arXiv:2606.15906.                                  materials reveal as the answer to the
+                                                              FIRST part of the question, while the
+A    Agent prompts                                            question then asks something ABOUT that
+                                                              entity (its county, founder, release
+The agent-side prompts are written in Chinese be-             year, genre, ...).        That entity’s
+                                                              own document must be retrieved to
+cause the deployed system serves Chinese users;               answer.     Decide: If the materials
+the answer-side prompts (guardrail appended to                already contain the final answer, or
+the question, bridge judge, format checker) are in            the question is single-hop, output
+                                                              need_more=false.    If a bridge entity
+English because the benchmarks are English. We                is identified but its own document has
+give faithful English renderings here; the verbatim           NOT been retrieved yet (the materials
+                                                              only mention it in passing), output
+originals are released with the code. Every con-              need_more=true with 1-2 short search
+figuration in the paper uses these texts unchanged            queries that retrieve that entity’s
+except for the one benchmark-specific rule para-              document plus the asked attribute (e.g.
+                                                              “Bay Lake Florida county”). Also output
+graph and the format checker noted below.                     need_more=true if the question names
+                                                              a second document/title that none of
+Shared loop protocol (both agents). The                       the searched queries targeted. Never
+model answers each round with a JSON object                   repeat a query already searched. Output
+{"thought": ..., "tool": ..., "args":                         JSON only: {"need_more": true|false,
+                                                              "bridge_entities":    [...], "queries":
+...} or stops with {"thought": ..., "final":                  [...], "reason": "<one sentence>"}
+"ok"}. The rules state that the thought is one or
+two sentences, that the agent must never write the       The judge receives the question, the list of queries
+answer text in the loop (it is generated by the syn-     already searched, and the first 8K characters of the
+thesizer from the collected materials and any an-        collected materials. Follow-up queries are capped
+swer written here is discarded), and that the agent      at two and deduplicated against queries already
+should stop as soon as the materials suffice. Every      issued.
+
+
+# PDF 第 14 页
+
+Deep Reader rules (English rendering).                     Yes or No; for questions about order, earliest or
+     You are in the deep-reading stage: the locat-
+                                                           latest, compare the Published dates at the top of
+     ing stage has found the relevant materials (see       each article.” MMLongBench-Doc uses no extra
+     the material summary in the task); your job is        paragraph.
+     to get every detail. Content transcribed verba-
+     tim in the materials (table rows, text copied from    Guardrail appended to every             question
+     figures) may be trusted directly; stop when it suf-
+     fices. Visual attributes (counts, colours, posi-      (M3DocVQA version, verbatim).
+     tions, expressions, chart values whose captions
+                                                               Answer requirements: Respond in English.
+     were cropped) must be looked at: pass the fig-
+                                                               Base your answer on the documents in
+     ure’s fragment_id (one or several) and one ex-
+                                                               this knowledge base; analyze as usual.
+     plicit question to read_media and trust what it
+                                                               Every question in this benchmark IS
+     sees; caption text is only a summary and is not
+                                                               answerable from the knowledge base —
+     evidence. Use fragment_context for the text
+                                                               never reply ‘Not answerable’, ‘not
+     around a hit and query_table for exact table val-
+                                                               found’ or ‘no information’: if the
+     ues. You have no search tool: the materials are
+                                                               evidence is partial, commit to the
+     those given in the task, and your whole job is
+                                                               single most likely answer supported by
+     to read them deeply; read before you conclude,
+                                                               what you found; for yes/no questions
+     and never assert “not present” from a caption.
+                                                               answer yes or no. End your reply with
+     The descriptions under “related figures/tables” are
+                                                               a single line ‘FINAL ANSWER: <answer>’
+     truncated and the answer may be in the cut part;
+                                                               where <answer> is the shortest exact
+     read the full description with fragment_context
+                                                               form copied from the document:         a
+     first. When the question names a page, select fig-
+                                                               single value/name/phrase with no extra
+     ures by their page label and read all figures on
+                                                               or explanatory words; keep units, %
+     that page, aggregating per-figure results yourself.
+                                                               signs and file extensions exactly as
+     If read_media answers “not in the image”, try
+                                                               written; colors as color names; integers
+     another candidate; only after reading may you
+                                                               as digits; if the question asks for two
+     conclude that the question is unanswerable.
+                                                               or more things, a JSON list with one
+     Before reading a figure whose identity is un-             element per thing in the order asked. If
+     certain (number, topic), use media_context to             your analysis states the value, FINAL
+     see the caption and body text on its page, or             ANSWER must be that value.
+     find_figure by number. For counting ques-
+     tions with a list_media list in the materials,        The MMLongBench-Doc version drops the “every
+     pass every fragment_id in the list (at most 40) to
+     read_media in one call phrased as a yes/no test       question is answerable” sentence; the MultiHop-
+     and count the per-figure results; never estimate      RAG version replaces it with the article-header,
+     from a few.                                           date-comparison, Yes/No and ‘Insufficient informa-
+                                                           tion’ conventions.
+Single-agent rules for P0. P0 uses the two-stage
+narrative of an earlier single-agent version (“your        Format checker (M3DocVQA version, verba-
+tool rounds are a scarce budget; spend the first           tim).
+2–3 on locating, the rest on deep reading; when
+                                                               You check the last line ‘FINAL ANSWER:
+results largely repeat what you have, locating is              ...’    of an answer written for an
+done and you must switch to reading rather than re-            open-domain document QA benchmark in
+searching”), plus the enumeration, figure-number,              which EVERY question has an answer.
+                                                               You get the question and the full
+two-sided and truncated-caption rules above. Its               answer text. Rewrite only the FINAL
+tool set is the union of both roles’ tools and its             ANSWER value, never add information that
+                                                               is not in the answer text.        Rules:
+round cap is 8. Judge, pool, synthesizer and                   1.     Never output a refusal (‘Not
+checker are identical to M5.                                   answerable’, ‘None’, ‘N/A’, ‘not found’,
+                                                               ‘no information’ or any sentence saying
+Benchmark-specific          rule       paragraph.              the answer is missing). If the current
+M3DocVQA (all questions answerable): “The                      FINAL ANSWER is a refusal but the text
+                                                               names a candidate value/entity for what
+answer to this question is certainly in the knowl-             the question asks, FINAL ANSWER must be
+edge base: when evidence is partial give the most              that candidate. If the text gives no
+likely answer the materials support; for yes/no                candidate at all, keep the FINAL ANSWER
+                                                               as it is. 1b. For yes/no questions
+questions answer yes or no.” MultiHop-RAG:                     the value is exactly ‘yes’ or ‘no’ as
+“This benchmark has insufficient-evidence ques-                concluded by the text. 2. Shortest exact
+                                                               form, copied VERBATIM as a substring
+tions: when the materials truly cannot answer,                 of the text: no explanatory or extra
+stop with Insufficient information rather than                 words; never start with an article;
+forcing an answer; when they can, give the shortest            never paraphrase; if the text gives
+                                                               both a full phrase and its abbreviation,
+entity or value; yes/no questions are answered                 use the full phrase unless the question
+
+
+# PDF 第 15 页
+
+     asks for the abbreviation; keep units, %          C    Round-cap sweep: usage
+     signs and file extensions exactly; keep
+     original capitalization; colors as plain          Cutting one role at a time (single-role lines in Ta-
+     color names; integer counts as digits
+     only; ranges as written. 2b. If the
+                                                       ble 3): Locator 4→3 costs 2.3 F1 and 4→1 costs
+     answer text has no ‘FINAL ANSWER’ line            2.1; Reader 4→3 costs 0.6 and 4→1 costs 3.3; cut-
+     at all, derive it from the text’s own             ting both to 3 costs 4.7. The costs are not additive:
+     conclusion only. 3. If the question
+     asks for two or more things, output a
+                                                       the two single cuts at 3 sum to 2.9, while cutting
+     JSON list with one element per thing,             both together costs 4.7, so each role’s fourth round
+     in the order asked. Output JSON only:             matters more when the other role is also short of
+     {"final": "<value>"} or {"final": ["a",
+     "b"]}.                                            rounds.
+
+The MMLongBench-Doc checker instead requires           D    Index construction cost
+exactly ‘Not answerable’ whenever the text says        The resulting M3DocVQA graph has 332K
+the premise does not match the document or the in-     knowledge-point nodes and 299K edges, 133K of
+formation is absent (“a wrong answer is worse than     them typed. Tokens per Markdown character are
+‘Not answerable’ ”); the MultiHop-RAG checker          2.4 (M3DocVQA), 1.7 (MMLongBench-Doc) and
+maps every refusal to exactly ‘Insufficient informa-   0.6 (MultiHop-RAG): PDF corpora with figures
+tion’ and yes/no to ‘Yes’/‘No’. The checker sees       cost three to four times more to index than clean
+only the question and the answer text, never the       text, and pre-processing alone is 30–41% of the
+materials, so it can only shorten or normalise, not    PDF cost.
+add.
+Negative results on prompts. Two alternatives
+                                                       E    Transfer benchmark details
+were tested on the 35B model and rejected: the         Refusals. On MultiHop-RAG the format checker
+official M3DocRAG text_rag template in place           maps every refusal to ‘Insufficient information’.
+of our synthesizer (−3.3 F1 on mid300, −1.4 on         The pipeline predicted it on 705 / 612 / 515 / 532
+the full set inside the multi-round pipeline), and     questions (S4 / 1+1 / M5 / P1), of which 409 / 318
+a “positive phrasing” rewrite that removed every       / 220 / 240 were on answerable questions. Prompt
+prohibition (−4.6 on mid300). On the 7B model          variants that reduced refusals further did so by forc-
+the official template was the best of the three, so    ing conclusions and lost more on comparison ques-
+prompt choice is model-dependent and we did not        tions than they gained (Appendix A).
+reuse the small model’s prompt on the large one.
+Two MultiHop-RAG variants that forced a Yes/No         F   Worked example
+conclusion when two articles agree were −12.9 on
+                                                       Question (M3DocVQA; supporting documents
+a 31-question smoke set and were reverted before
+                                                       1979 Trenton Twin Indy and List of Indianapolis
+the full run.
+                                                       500 winners; gold “Rick Mears”): Which driver
+B    Full M3DocVQA tables                              with a time/retired of +1 lap in the Trenton Twin
+                                                       Indy of 1979 has won the Indy 500 the most times?
+Pool cap. Of the 2,441 questions, 811 exceeded         The race page’s prose describes the two races and
+the 30K-token pool and were trimmed; M5 gains          names the leaders; the “Time/Retired” column ex-
+over M4 on both groups (untrimmed 53.9→56.0,           ists only in the results table, which is stored as an
+trimmed 28.9→30.6), so the cap itself is neutral       image fragment. All traces below are taken verba-
+and the value of the pool is that the reader sees      tim from the run records.
+everything up to 30K rather than the first 12K.
+                                                       S4 one-shot (2.1 s). One hybrid search with the
+Noise. Three full runs of the 4+4 configuration        question retrieves the race page (plus three unre-
+on mid300 give 51.1 / 50.7 / 50.9; two full-set runs   lated hits). The synthesizer answers from the prose:
+of the earlier pipeline differ by 0.3 F1 with sym-     “Al Unser”. Wrong.
+metric flips (179:184). The per-question paired F1
+standard deviation is 0.344, giving a paired stan-     P1 iterative retrieval, no reader (39.6 s, 6
+dard error of ±2.0 on 300 questions and ±0.7 on        searches). Locator: “1979 Trenton Twin Indy re-
+the full set.                                          sults +1 lap retired” → “. . . results table +1 lap fin-
+                                                       ishers” → “. . . full results +1 lap driver” → “ ‘1979
+
+
+# PDF 第 16 页
+
+Config    Description                                    R@1/3/8 (1st search)   R@all    Doc found        Ans. visible      EM           F1             vs. ref.     Time p50
+S0        closed book, Qwen2-VL-7B                                         –        –               –                 –     17.2     22.0
+S0        closed book, Qwen3.6                                             –        –               –                 –     26.8     32.2
+S0        closed book, Flash                                               –        –               –                 –     35.6     43.0
+S1        dense only, one shot                                 53.5/72.5/80.3    82.6            71.4              66.6     32.8     39.7                                 4.3s
+S3        dense+BM25, one shot                                 56.3/77.4/84.5    86.3            75.6              68.3     33.3     40.6       176:156 vs S1
+S4v1      dense+BM25+graph, one shot, our prompt               56.3/75.0/82.0    84.5            73.3              66.4     33.3     40.2       174:165 vs S1
+S4        same index, official M3DocRAG template               56.3/75.0/82.0    84.5            73.3              66.4     33.1     40.4       222:210 vs S1             2.3s
+S4        same, Qwen2-VL-7B                                    56.3/75.0/82.0    84.5            73.3              66.4     31.7     38.0                                 3.1s
+M4        pipeline, 12K pool, no judge                         56.9/72.4/78.7    89.6            81.0              73.9     37.7     45.6                               40.7s
+M5        full pipeline                                        57.2/72.7/78.8    91.6            84.6              77.2     39.5     47.5       206:155 vs M4           38.2s
+M5OFF     M5 with official template                                                                                                  46.1
+M5VEC     M5 on dense-only index                               51.1/66.3/72.5    89.9            81.8              75.4     37.3     45.0       155:226 vs M5           41.1s
+M5S3      M5 without graph expansion                           57.3/74.9/80.7    92.2            85.5              76.5     38.9     47.0       180:201 vs M5             38s
+P0        single agent, all tools, 8 rounds                    56.9/72.2/78.4    92.3            86.0              77.8     38.0     45.6       157:215 vs M5           34.6s
+P1        M5 without Deep Reader                                     –/–/78.7    90.9            83.3              76.4     35.8     43.7       149:247 vs M5             23s
+M5        full pipeline, Flash                                 57.1/72.1/78.2    91.3            84.0              75.5     44.6     53.5       315:163 vs M5           27.0s
+M4        pipeline, Flash                                                                                                   41.7     50.8                               19.1s
+
+
+Table 6: All full-set M3DocVQA runs (2,441 questions). “vs. ref.” gives question flips won:lost against the named
+reference. Time is the median per question under the 4-way concurrent harness; serial latencies are in §5.8.
+
+
+F1 by bucket                    image         table   text   multi    single      Cap L+R        Loc. calls   Loc. at cap   Read calls    Zero reads   Read at cap    p50 / p90
+                                                                                  0+0                    –            –             –              –           –       4s / 24s
+S0 closed, Qwen3.6                22.2        25.1    40.9    21.9      39.1      1+0                 2.11         100%             0           100%           –      10s / 38s
+                                                                                  1+1                 2.09         100%          0.24            76%         70%      18s / 60s
+S0 closed, Flash                  29.1        35.6    54.8    32.6      50.0      2+2                 2.45          70%          0.38            67%         40%      27s / 80s
+S1 dense one shot                 24.6        28.4    54.2    28.5         –      3+3                 3.08          56%          0.48            63%         22%     33s / 102s
+S3 hybrid one shot                25.6        30.7    54.8    31.1         –      1+4                 2.15         100%          0.77            58%         19%      23s / 88s
+                                                                                  3+4                 3.11          57%          0.72            59%         20%     30s / 102s
+S4 one shot (official)            23.5        30.4    53.7    27.7      49.0      4+3                 3.55          52%          0.47            68%         23%     33s / 108s
+S4 one shot, 7B (official)        25.8        28.3    49.3    27.7      44.9      4+1                 3.49          49%          0.25            75%         66%      31s / 76s
+                                                                                  4+4 (3 runs)   3.45–3.58          51%     0.67–0.73         55–60%      17–18%     35s / 110s
+M4                                27.8        37.7    58.6    34.4      53.1      5+5                 3.98          45%          0.85            55%         16%     41s / 139s
+M5                                29.5        40.0    60.5    36.6      54.9      6+6                 4.45          44%          0.90            57%         15%     44s / 143s
+M5S3                              29.6        40.3    59.7    37.5      53.4
+P0                                27.8        37.8    58.9    34.9      52.9
+P1                                27.2        34.5    59.0    34.9      49.7
+                                                                                  Table 8: Actual tool usage under each round cap
+M5, Flash                         35.9        51.3    64.7    46.2         –      (mid300, Qwen3.6, 4-way concurrent harness). Locator
+                                                                                  calls include the bridge judge’s follow-up searches (at
+Table 7: M3DocVQA F1 by evidence modality and                                     most 2). The Deep Reader makes no call on 55–76% of
+hop count. Bucket sizes: image 940, table 1,265, text                             questions under every cap; its call count depends only
+1,216 (a question can carry several evidence modalities),                         on its own cap, not on the Locator’s.
+multi-hop 980, single-hop 1,461; – = not computed for
+that run.
+                                                                                 evicted. Synthesizer: identifies the four drivers
+                                                                                 from the read table, looks up their Indy 500 wins
+Trenton Twin Indy’ ‘+1 lap’ driver”, all landing on                              in the winners list already in the pool, and answers
+the race page. Bridge judge: need_more=true, rea-                                “Rick Mears” (four wins). Correct.
+son “the materials identify the drivers who finished
++1 lap (Bobby Unser, Gordon Johncock, Al Unser,                                   P0 single agent, all tools (31.9 s, 5 searches, 2
+Johnny Rutherford) but do not contain their Indy                                  read calls). Search, then read_media on the re-
+500 win counts”; the candidate list is inferred from                              sults table immediately, then a search for the four
+the prose and is wrong. Follow-ups “Bobby Unser                                   names’ Indy 500 wins, a second read, two more
+Indy 500 wins” and “Gordon Johncock Indy 500                                      searches; bridge judge follow-ups for Dallenbach
+wins” retrieve the List of Indianapolis 500 winners.                              and Sneva; answer “Rick Mears”. Correct, and
+Pool: 25K characters, nothing evicted. Synthesizer:                               faster than M5 on this question. This is the hon-
+a long argument about which drivers were probably                                 est counterpart of Table 2: a single agent can read
+a lap down, ending in “Al Unser”. Wrong.                                          early; on average it reads half as often as the Deep
+                                                                                  Reader and never on 74% of questions.
+M5 full pipeline (46.0 s, 6 searches, 2 read calls).
+The same four Locator searches and the same                                       G        Error attribution sample
+(wrong) judge candidates; the follow-up search re-
+                                                                                  From the M5 run, 414 questions have their support-
+trieves the winners list. Deep Reader: read_media
+                                                                                  ing document as the first search hit yet F1 < 0.5. A
+on three table images, then on one more; the Race 6
+                                                                                  random 100 were classified into seven classes by
+results table returns the “+1 Lap” rows in positions
+                                                                                  DeepSeek-V4-Flash from the question, gold, pre-
+4–7: Wally Dallenbach, Rick Mears, Tom Sneva,
+                                                                                  diction and trace, then re-checked independently
+Danny Ongais. Pool: 26.6K characters, nothing
+
+
+# PDF 第 17 页
+
+Corpus                    Source   Docs        Markdown chars   Images   OCR pages     Embeddings   Pre-proc. tokens   Extraction tokens (text / mm)   Total tokens
+M3DocVQA             1.02 GB PDF   3,368               57.7M    12,556        17,223      201,957            44.3M                   72.1M / 21.7M           138M
+MMLongBench-Doc      666 MB PDF      135               11.8M     7,189         3,657       34,234             8.4M                     6.7M / 5.2M            20M
+MultiHop-RAG      5 MB Markdown      609                5.2M         0             0        7,608                0                        3.1M / 0           3.1M
+
+
+Table 9: One-time index construction cost by corpus, from the system’s usage ledger. Pre-processing covers file
+classification and heading-tree extraction; extraction covers knowledge-point extraction (text) and image/table
+description (multimodal, “mm”). Relation typing runs on recalled pairs only and is included in the text figure. Wall
+clock: M3DocVQA about 12 hours at the highest concurrency preset; MMLongBench-Doc a median of 120 s per
+document (6.6 hours in total at the normal preset); MultiHop-RAG 62 minutes.
+
+
+MMLongBench-Doc (judge acc.)               n     S4     1+1     M5       P1
+Single-page                          499         25      35      43      26
+Cross-page                           360         11      19      25      18
+Unanswerable                         223         95      92      92      93
+Format Int                           299         16      22      29      21
+Format Str                           250         24      35      43      26
+Format Float                         159         25      36      45      30
+Format List                          151         11      20      26      13
+Source Text                          298         20      29      33      26
+Source Table                         217         17      34      40      23
+Source Chart                         178         15      24      31      17
+Source Figure                        301         14      23      30      18
+Source Layout                        118         15      19      30      16
+
+Table 10: MMLongBench-Doc by position, answer for-
+mat and evidence source (the benchmark’s own bucket
+protocol, in which a question with several sources
+counts in each). Earlier runs of the previous pipeline
+version on the same questions scored 46.2 / 44.3 / 45.4
+(Qwen3.6) and 49.0 / 48.7 (Flash).                                               MultiHop-RAG, M5                  n     R@1        R@3        R@8        R@all
+                                                                                 Inference                     816        20.5       38.8       58.3         73.0
+                                                                                 Comparison                    856        32.4       47.6       60.4         91.6
+by a second LLM reviewer (Claude) with the same                                  Temporal                      583        30.4       50.3       65.6         88.9
+                                                                                 All non-null                2,255        27.6       45.1       61.0         84.2
+material. The two passes agreed on 88 questions.
+All 12 disagreements were of one kind: 11 image                                  Table 11: MultiHop-RAG document-level retrieval for
+questions on which the system refused (“not an-                                  the full pipeline: recall of gold evidence articles in
+swerable”, “not found”) were labelled C (image                                   the first search (R@k) and in the union of all searches
+not read) by the first pass and F (refusal) by the                               (R@all). The official benchmark reports chunk-level
+second; we keep C, because the failure is that the                               Hits@k (best published: 0.747 at k=10 with a reranker),
+                                                                                 so the two are not directly comparable. Inference ques-
+figure was never opened, and reserve F for refusals
+                                                                                 tions have low first-search recall because they typically
+whose answer was present in the retrieved text. One                              need three or four articles.
+synonym case (“spear gun” for “harpoon”) was
+moved from C to E. Final counts: C misread or
+unopened image 31; E correct answer at a granu-
+larity the metric penalises 23; A wrong field in the
+right document 19; F refusal with the gold in the
+text materials 13; B wrong table row or column
+9; D multi-hop assembly 5; G other 0. By modal-
+ity: text questions are dominated by A and E, table
+questions by B and A, image questions by C.
