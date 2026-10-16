@@ -1,0 +1,2075 @@
+# PDF 第 1 页
+
+                                         Preprint
+
+
+
+
+                                         I NFORMATION -G AIN C ALIBRATED O N -P OLICY D IS -
+                                         TILLATION FOR D EEP S EARCH AGENTS
+
+                                          Chenxi Li1∗ , Xueyang Feng2∗ , Songyang Liu3 , Chenxu Wang3 , Xiaoying Tang1 ,
+                                          Chaozhuo Li4† , Litian Zhang3
+                                          1
+                                            The Chinese University of Hong Kong, Shenzhen, 2 Renmin University of China,
+                                          3
+                                            Beijing University of Posts and Telecommunications,
+                                          4
+                                            Beijing Academy of Artificial Intelligence (BAAI)
+                                          ChenxiLi lcx@outlook.com, lichaozhuo1991@gmail.com
+
+
+                                                                                       A BSTRACT
+arXiv:2610.20664v1 [cs.IR] 14 Oct 2026
+
+
+
+
+                                                    On-policy distillation (OPD) has recently emerged as a promising approach for
+                                                    transferring the capabilities of large agents to compact students. In deep search,
+                                                    where agents iteratively retrieve external evidence, a teacher’s preference among
+                                                    plausible queries before retrieval may not predict which queries will return use-
+                                                    ful evidence. Standard OPD nevertheless supervises each student query from the
+                                                    preceding context alone, inducing a failure mode we term evidence-blind supervi-
+                                                    sion (EBS). To understand this, we regroup the OPD objective by interaction turns
+                                                    and reveal two implicit priors: a budget prior that allocates supervision by token
+                                                    volume, and a direction prior that favors tokens preferred by the teacher, neither
+                                                    of which accounts for the evidence returned by the current query. Our empirical
+                                                    analysis shows that both priors contribute to EBS in practice: the first search turn
+                                                    accounts for 51.1% of total absolute information gain but receives only 18.0% of
+                                                    the supervision budget, while 43.7% of search queries have teacher rewards that
+                                                    disagree in sign with post-retrieval information utility. To mitigate this, we pro-
+                                                    pose IG-OPD, which uses post-retrieval information gain (IG) to calibrate both
+                                                    priors: reallocating supervision toward information-critical turns while calibrat-
+                                                    ing query preferences using the utility of retrieved evidence. Experiments on six
+                                                    multimodal search benchmarks show that IG-OPD improves average accuracy by
+                                                    3.4 and 1.7 percentage points for 2B and 4B students over standard OPD, enabling
+                                                    the 4B student to surpass its 8B teacher on MMSearch and BrowseComp-VL.
+
+
+                                         1   I NTRODUCTION
+                                         Real-world queries often require knowledge beyond a model’s pretrained parametric memory, such
+                                         as time-sensitive facts and long-tailed entities (Lewis et al., 2020; Mallen et al., 2023; Jiang et al.,
+                                         2024). To address this, search agents equip Large Multimodal Models (LMMs) with external search
+                                         tools to iteratively reason over retrieved evidence. However, acquiring these capabilities typically
+                                         requires large-scale agentic reinforcement learning (RL) on heavyweight models (e.g., MMSearch-
+                                         R1 (Wu et al., 2025), OpenSearch-VL (Chen et al., 2026), and HyperEyes (Li et al., 2026b)), making
+                                         the agents expensive to train and deploy. Thus, on-policy distillation (OPD) offers a natural route to
+                                         transfer such RL-acquired capabilities to compact students by supervising the student’s own rollouts
+                                         with dense teacher signals derived from a reverse-KL objective. Previous work on OPD focused
+                                         mainly on single-turn settings such as mathematics and coding, emphasizing stabilizing training
+                                         under high-variance rewards (Hao et al., 2026; Xie et al., 2026; Jin et al., 2026) or combining OPD
+                                         with outcome-based RL (Tan et al., 2026; Xu et al., 2025). Recent work has extended OPD to multi-
+                                         turn settings, such as embodied reasoning and web navigation, focusing primarily on mitigating
+                                         error accumulation across interaction turns (Wang et al., 2026b; Li et al., 2026a; Zhou et al., 2026a).
+                                         Despite their success, these approaches typically derive their supervision of each student action us-
+                                         ing the preceding context alone, without accounting for the subsequent environmental feedback.
+                                         This consequence-agnostic supervision becomes problematic in deep search, where we observe a
+                                             Work done during an internship at BAAI. ∗ Equal contribution. † Corresponding author.
+
+
+
+                                                                                             1
+
+
+# PDF 第 2 页
+
+Preprint
+
+
+
+
+                  (a) Case of EBS                                           (b) OPD: Evidence-Blind                                (c) IG-OPD: Evidence-Aware
+                         Question: What kind of people
+                         can go to this building without
+                         buying a ticket?
+                              Gold: children ≤ 18                 Student         Search Query             Evidence      Student         Search Query                Evidence
+   Search Query
+                <text_search>”十和田市現代美術館無                                                                                                                 it works!
+                                                                                                 Not how I’d search...
+                料入場 要求"</text_search>                                                            Did it work?
+    Student                                                         OPD
+                                                                                                                           IG-                                       IG
+                                                                                                                           OPD
+   OPD Supervision
+                  Score this query: −1.54                                           Teacher                                                  Teacher
+                                                                                             ···                                                   ···
+                  You should query like: "Towada Art Center..."
+     Teacher
+                                                                  Student   a₁        o₁              aₜ          oₜ     Student    a₁        o₁              aₜ          oₜ
+                                             Informative query
+  ` Environment Feedback                     is mis-penalized     Rollout                                                Rollout
+
+                Info: "children 18 and under: free…"
+                                                                            r(a₁)                r(a₁, ..., aₜ)                  r(a₁, o₁)             r(a₁, o₁, ..., aₜ, oₜ)
+     Evidence
+
+
+
+Figure 1: Illustration of evidence-blind supervision in OPD for search agents. (a) EBS example
+shows that a useful search query is mis-penalized even though it subsequently retrieves the gold evi-
+dence. (b) Standard OPD supervises the agent’s actions without considering the returned evidence.
+(c) IG-OPD enables evidence-aware supervision by incorporating post-retrieval information gain.
+
+recurring failure mode: a search question may admit several plausible queries that differ in wording,
+language, or retrieval path, but their usefulness still depends on the evidence they actually retrieve.
+Even a query preferred by the teacher might yield little useful evidence, while a less favored one
+could retrieve the evidence needed to answer the question. Yet standard OPD still scores the stu-
+dent’s query using teacher–student token likelihoods conditioned only on the pre-retrieval context,
+so the resulting score may not reflect the query’s realized utility. It can therefore penalize a useful
+query simply because the teacher preferred a different one. Figure 1 illustrates a case: the student
+correctly identifies the “Towada Art Center” and issues a Japanese query about free admission. Stan-
+dard OPD still scores it at −1.54, favoring the teacher’s wording even though the teacher’s query
+retrieves no useful evidence. The student’s query, by contrast, retrieves the gold evidence, yet the
+supervision ignores it. We refer to this failure mode as evidence-blind supervision (EBS).
+To understand this issue, we regroup the OPD objective by interaction turns, revealing two implicit
+priors that govern supervision allocation and update direction (see Appendix A.1 for the derivation):
+                                                                            T
+                                                                            X        nt    1 X            πT
+                                                   JOPD = Eτ ∼πS                         ·            log                                                                      (1)
+                                                                            t=1
+                                                                                     N
+                                                                                    |{z}   nt             πS
+                                                                                              i∈turnt | {z }
+                                                                   direction priorbudget prior
+                                           P
+where nt is the token count of turn t, N = t nt is the trajectory length, and the log-ratio between
+teacher πT and student πS is evaluated at each student-sampled token. Under this formulation,
+(i) the budget prior nt /N allocates each turn’s share of supervision by raw token volume, so a
+verbose synthesis turn can outweigh a concise search turn even when the latter contributes more
+to finding the answer. Our empirical analysis in Section 4.1 confirms this effect: the first search
+turn accounts for 51.1% of the total information criticality, yet receives only 18.0% of OPD’s token
+budget. Meanwhile, (ii) the direction prior log ππTS favors queries closer to the teacher’s preference,
+regardless of whether they retrieve useful evidence. Empirically, we find that roughly 43.7% of
+query supervision is inconsistent with post-retrieval information utility. Together, these limitations
+naturally motivate a key question: How can we seamlessly integrate information available from
+post-retrieval evidence into the OPD process without distorting or destabilizing training dynamics?
+Building upon these, we introduce information gain (IG) as a lightweight post-retrieval signal to
+mitigate the two priors in EBS. Therefore, we propose Information-Gain Calibrated On-Policy
+Distillation (IG-OPD), a novel OPD framework for evidence-aware supervision. Specifically,
+IG-OPD employs Information-Guided Turn-Credit Calibration (ITC) to adjust the budget prior by
+information criticality, and Information-Guided Query-Preference Calibration (IQC) to reweight the
+direction prior by information utility. Extensive experiments in a live web environment demonstrate
+that IG-OPD improves average accuracy by +3.4 and +1.7 for 2B and 4B students, respectively.
+It also boosts the gold-evidence hit rate by 14.7% relatively, with the 4B student surpassing its 8B
+teacher on MMSearch and BrowseComp-VL. To summarize, our main contributions are as follows:
+
+ • We identify and formalize EBS, a systematic failure mode of OPD in deep search agents where
+   supervision is assigned without considering retrieved evidence, showing how supervision as-
+   signed before retrieval can under-credit information-critical turns and penalize useful queries.
+
+
+                                                                                       2
+
+
+# PDF 第 3 页
+
+Preprint
+
+
+
+
+    • We propose IG-OPD, an evidence-aware OPD framework that uses post-retrieval information
+      to calibrate OPD’s two priors through complementary mechanisms: ITC reallocates cross-turn
+      budgets by information criticality, while IQC calibrates query preferences with evidence utility.
+    • Across six multimodal search benchmarks, IG-OPD improves average accuracy over OPD by
+      3.4 and 1.7 percentage points for the 2B and 4B students, respectively. The 4B student also
+      surpasses its 8B teacher on MMSearch and BrowseComp-VL, with zero inference overhead.
+
+2      R ELATED W ORK
+Multimodal search agents. Multimodal search agents extend question answering beyond paramet-
+ric memory by retrieving related web evidence. Recent systems mainly use reinforcement learning
+(RL) to optimize multi-step retrieval and reasoning (Zhang et al., 2025; Lin et al., 2025; Hong et al.,
+2025). For example, MMSearch-R1 and WebWatcher train search policies with GRPO (Wu et al.,
+2025; Geng et al., 2026), while OpenSearch-VL combines multi-hop training data with safeguards
+against cascading tool errors (Chen et al., 2026). However, sparse outcome rewards complicate
+credit assignment and make training costly, motivating more sample-efficient supervision.
+On-policy distillation. On-policy distillation (OPD) provides dense teacher feedback on student-
+generated trajectories, offering a sample-efficient approach to capability transfer. Existing studies
+mainly address three vulnerabilities in OPD. Training instability arises from high-variance distilla-
+tion rewards, motivating reward normalization (Hao et al., 2026), reward clipping (Ko et al., 2026),
+and proximal teacher distributions (Xie et al., 2026). Indiscriminate imitation overlooks differ-
+ences in uncertainty and supervision quality across tokens and trajectories. To solve this, related
+methods introduce entropy-aware objectives (Jin et al., 2026), token selection (Huang et al., 2025;
+Xu et al., 2026b), or selective filtering and reweighting (Li et al., 2026c; Zheng et al., 2026). In
+multi-turn agents, compounding errors and distribution shift further undermine teacher guidance
+as early mistakes alter subsequent interactions (Zhou et al., 2026b; Liao et al., 2026). TCOD pro-
+gressively extends the distillation horizon (Wang et al., 2026b), while teacher intervention steers
+trajectories toward more reliable guidance (Li et al., 2026a). SOD and SAGE instead adapt super-
+vision across steps or turns to mitigate unreliable signals on diverging histories (Zhong et al., 2026;
+Zhou et al., 2026a). Besides, other approaches combine distillation with RL objectives (Xu et al.,
+2025; 2026a; Zhang et al., 2026), with ATOD gradually shifting from OPD to RL (Tan et al., 2026).
+While these strategies refine supervision delivery from various angles, they fundamentally suffer
+from evidence blindness in multi-hop search: supervising student actions without considering the
+post-retrieval utility of generated queries, ultimately giving rise to EBS. To overcome this, IG-OPD
+leverages information gain as a post-retrieval signal to calibrate both turn budgets and update direc-
+tions, effectively rectifying the misalignment between OPD priors and realized evidence utility.
+
+3      P RELIMINARIES
+3.1     P ROBLEM F ORMULATION : M ULTI -T URN S EARCH AGENTS
+Following Wang et al. (2026a), we consider a dataset D = {(x, y ⋆ )}, where each query x = (q, v)
+pairs a textual question q with an optional image v, and y ⋆ is the gold answer. Starting from x, the
+agent iteratively alternates between internal deliberation and tool invocation (e.g., text search,
+crop) until concluding with a final response, yielding a multi-turn rollout τ = (τ1 , . . . , τT ). Each
+intermediate turn τt = (ht , at , ot ) (t < T ) encapsulates a chain of thought ht in <think>, a
+tool call at in <tool call>, and the resulting evidence ot . For the final turn τT = (hT , ŷ), the
+search agent will organize and reason over collected evidence to produce a final synthesis response
+ŷ wrapped in <response>. Because observations are externally produced by the environment,
+training losses are computed exclusively on tokens generated by the student policy. To better for-
+malize IG-OPD in the next section, we denote Ht as the cumulative interaction history after turn t,
+initialized with H0 = x. Moreover, we use It to index the generated tokens in turn t, with nt = |It |
+                                 PT
+and total trajectory length N = t=1 nt . For each token i ∈ It , ut,i denotes the sampled token and
+zt,i its complete conditioning prefix, which incorporates all preceding context and observations.
+3.2     O N -P OLICY D ISTILLATION
+On-policy distillation (OPD) transfers knowledge from a frozen teacher πT to a student πS with pa-
+rameters θ on the student’s own rollouts τ ∼ πS (· | x). Here, the teacher supervises on the student’s
+
+
+                                                    3
+
+
+# PDF 第 4 页
+
+Preprint
+
+
+
+
+state distribution rather than on fixed demonstrations, thereby eliminating the exposure gap of offline
+distillation. The objective of OPD is the reverse KL divergence DKL πS (· | zt,i ) ∥ πT (· | zt,i )
+averaged over student-generated tokens. Following standard practice in large-scale agent distilla-
+tion (Wang et al., 2026b), we instantiate the objective using the sampled token log-likelihood ratio:
+                                           T X
+                                      h1 X
+                                                     OPD
+                                                          i
+                                                                   OPD         πT (ut,i | zt,i )
+          LbOPD (θ) = − Ex∼D, τ ∼πS                Dt,i     ,    Dt,i   ≡ log                    .  (2)
+                                        N t=1                                  πS (ut,i | zt,i )
+                                                i∈It
+
+Regrouping Eq. 2 by interaction turns recovers the objective decomposition in Eq. 1, revealing two
+                             OPD
+implicit priors. Crucially, Dt,i   depends solely on the prefix zt,i and never consults the observation
+ot returned by turn t, giving rise to the failure mode of EBS. To mitigate this, we show how to
+leverage realized post-retrieval evidence to dynamically calibrate this OPD objective in Section 4.
+
+4     I NFORMATION -G AIN C ALIBRATED O N -P OLICY D ISTILLATION
+Eq. 1 shows that vanilla OPD determines both how much each turn is supervised (nt /N ) and in
+which direction tokens are pushed (log ππTS ) via quantities fixed before search execution. IG-OPD
+preserves the dense teacher signal while calibrating both priors with a posterior signal available
+upon observation return. We first define this post-retrieval information gain gt and elaborate on the
+practical effects of EBS (Sec. 4.1), then recalibrate turn supervision budgets (ITC, Sec. 4.2) and
+adjust query update directions (IQC, Sec. 4.3). Finally, Sec. 4.4 synthesizes the overall objective.
+4.1   D IAGNOSING E VIDENCE -B LIND S UPERVISION WITH I NFORMATION G AIN
+
+Post-retrieval information gain. We quantify the value of a search turn by how much its evidence
+changes belief about the gold answer, following IGPO (Wang et al., 2026a). Given the interaction
+history Ht after the t-th observation, we compute length-normalized log-likelihood of the reference
+answer y ⋆ = (y1⋆ , . . . , yL
+                             ⋆
+                               ) under the teacher and convert it into a stabilized confidence potential:
+                                 L
+                             1X
+                                   log πT yj⋆ | Ht , y<j
+                                                      ⋆
+                                                                                       
+                   ℓ̄t =                                   ,    Φt = log exp(ℓ̄t ) + ϵ ,                  (3)
+                            L j=1
+where ϵ = 10−3 prevents numerical instability in the logarithm as token probabilities approach
+zero. The information gain of turn t is defined as the potential change induced by its observation:
+gt = Φt − Φt−1 for t < T , with Φ0 evaluated on the initial query H0 = x. Intuitively, a higher
+gt indicates that the evidence conveys more valuable information. Moreover, these turn-level gains
+telescope to the net confidence change, anchoring the calibration against collapse (Ng et al., 1999).
+                                                                                                             OPD Supervision Share         |Turn-IG| Share
+Empirical Diagnosis of EBS. Standard OPD assigns its su-                                    60
+                                                                     Normalized share (%)
+
+
+
+
+                                                                                                      51.1%
+pervision before evidence arrives, naturally prompting us to                                                                                        47.6%
+
+                                                                                            40
+ask: How does EBS manifest in practice, and how severely                                                            33.9%
+
+do the two priors mismatch the posterior information util-                                  20   18.0%
+                                                                                                                13.8%                   13.4%
+ity? To examine this, we roll out a student agent (Qwen3-                                                                   7.2% 9.4%       5.6%
+
+VL-2B-Instruct (Bai et al., 2025)) on the MMSearch bench-                                   0
+                                                                                                    Turn 1       Turn 2      Turn 3     Turn 4+ Response Turn
+mark (Jiang et al., 2024), collecting 300 multi-turn trajecto-                                                  IG > 0
+                                                                                             0.75             Reward < 0
+ries spanning roughly 1,300 interaction turns. For each turn,
+we compute both the dense reverse-KL OPD reward scored                                       0.50
+                                                                      Information Gain
+
+
+
+
+by the teacher (OpenSearch-VL-8B (Chen et al., 2026)) and                                    0.25
+
+its post-retrieval information gain gt . Notably, we centralize                              0.00
+the OPD rewards by subtracting their mean across candidate                                  −0.25
+                                                                                                                                                     IG < 0
+rollouts to offset the negative bias inherent to sampled RKL.                                                                                      Reward > 0
+                                                                                            −0.50
+
+To assess the budget prior, we treat each turn’s magnitude |gt | −0.75
+
+as its information criticality and compare its normalized share        −1.5 −1.0  −0.5  0.0   0.5    1.0 1.5
+against the default budget ratio nt /N , thus revealing a Turn-             Centered OPD Teacher Reward
+level EBS. As shown in Figure 2 (Top), the first search turn
+accounts for 51.1% of the total |gt | on average, yet receives Figure 2: Empirical analysis of EBS
+only 18.0% of the supervision budget, yielding just 0.35 units under standard OPD’s budget prior
+of supervision per unit of information. In contrast, the final (Top) and direction prior (Bottom).
+response turn, which primarily synthesizes and organizes previously collected evidence, absorbs
+47.6% of the budget despite contributing zero information gain. These imply that informative turns
+can suffer from supervision starvation, while verbose turns dominate update gradient.
+
+
+                                                       4
+
+
+# PDF 第 5 页
+
+Preprint
+
+
+
+
+To assess the direction prior, we treat each query’s realized signed gt as an empirical post-retrieval
+information utility and contrast it with the centered OPD reward, uncovering a severe Query-level
+EBS. As illustrated in Figure 2 (Bottom), roughly 43.7% of the search turns fall into the second and
+fourth quadrants, where the prior OPD reward and post-retrieval gt disagree in sign. Specifically,
+19.8% of search queries retrieve useful evidence (gt > 0) yet are penalized, while 23.9% retrieve
+misleading evidence (gt < 0) yet are rewarded. These results show that inherent teacher preference
+prior to retrieval is not a faithful proxy for actual evidence utility, causing beneficial search actions
+to be penalized while misleading ones are falsely reinforced.
+These empirical findings naturally motivate us to use IG as a post-retrieval signal and propose
+IG-OPD to address each symptom in turn, using |gt | to recalibrate the budget (ITC) and the sign of
+gt to recalibrate the direction (IQC). We will also discuss the reliability of IG gt in Section 5.5.
+
+4.2   I NFORMATION -G UIDED T URN -C REDIT C ALIBRATION
+
+The budget prior nt /N in Eq. 1 implicitly assumes the longest turn to dominate the distillation. In
+deep search, the final response turn, which merely consolidates collected evidence, is typically far
+longer than the search turns that acquired it. Consequently, the critical search behavior receives
+the least supervision, dictated by token volume rather than information value. ITC replaces this
+length-induced weight with an information-induced one by first normalizing each turn to remove
+token-length bias, and then modulating it using the turn’s posterior information magnitude:
+                                                                      T
+                                   1 + λ tanh(|gt |/σg )              X
+                         qt = PT                                  ,         qt = 1,                  (4)
+                                 j=1 [1 + λ tanh(|gj |/σg )]          t=1
+
+where σg is the batch root-mean-square and λ controls how strongly IG magnitude reshapes the
+budget. The tanh prevents a single extreme-gain turn from monopolizing the budget, while the ad-
+ditive constant guarantees that every turn, including the response, retains a baseline share of teacher
+supervision, so answer synthesis remains distilled rather than discarded. Setting λ = 0 recovers a
+uniform per-turn budget qt = 1/T , which we use as an equal-turn ablation; our default is λ = 0.1.
+To implement qt without changing the trainer’s existing token-level loss reduction, we rescale each
+sampled token’s OPD reward by the ratio between its calibrated and original turn-level shares:
+                                                    T          T
+                  N qt OPD                       1 X X ITC X  1 X OPD 
+        AITC
+         t,i =        Dt,i ,        so that            At,i =     qt    Dt,i .                       (5)
+                  nt                             N t=1        t=1
+                                                                     nt
+                                                           i∈It                       i∈It
+
+Compared to Eq. 1, ITC leaves the direction prior untouched and replaces only the budget prior
+nt /N with qt . ITC deliberately uses the absolute gain: whether helpful or harmful, a large |gt |
+means the turn mattered and merits more supervision, while its sign is handled separately by IQC.
+
+4.3   I NFORMATION -G UIDED Q UERY-P REFERENCE C ALIBRATION
+
+Within a search turn τt , the direction prior (log ππTS ) is computed before evidence arrives, pushing
+every token toward the teacher’s wording. Therefore, a student query that brings decisive evidence
+can still be suppressed. IQC mitigates this by using the signed gain gt as a post-retrieval calibration
+signal. The correction applies only to action-critical tokens (e.g., tool names, arguments, and the
+query string), excluding formatting tokens like <tool call>. We denote this set by Mt ⊆ It
+with mt = |Mt |. Since gt is a property of the whole tool call rather than individual tokens, we treat
+at as one macro-action with realized utility gt and split the correction evenly over Mt :
+                                             αk gt           X IQC
+                        AIQC
+                          t,i = 1[i ∈ Mt ]          ,            At,i = αk gt .                     (6)
+                                               mt
+                                                            i∈Mt
+
+The second identity ensures that the total correction assigned to a search decision equals its scaled
+realized gain, regardless of the exact number of tokens used to express the action. This uniform allo-
+cation operates directly at the macro-action level, ensuring robust credit assignment across the entire
+tool invocation while preventing length-induced token biases. Accordingly, a positive gt increases
+the OPD signal on the decision tokens, whereas a negative gt decreases it, correcting the teacher’s
+pre-retrieval preferences when they disagree with the utility observed after retrieval.
+
+
+                                                   5
+
+
+# PDF 第 6 页
+
+Preprint
+
+
+
+
+Cosine-ramped evidence coefficient. Early in training, as the student explores search space, raw
+posterior signals exhibit high natural variance. Rather than over-fitting to early noisy rollouts, we
+introduce a cosine schedule (further analyzed in Section 5.5) to smoothly transition the student from
+initial exploration to evidence-calibrated refinement over steps k = 0, . . . , K:
+                                          αmax h          k i
+                                    αk =         1 − cos π        ,                                (7)
+                                             2               K
+
+Power-posterior interpretation. The additive form of Eq. 6 is not an arbitrary reward bonus.
+Consider an idealized sequence-level OPD objective, where the unmodified per-trajectory
+                                                                                      P     reward
+is log pT (τ | x) − log pS (τ | x), and write Ψt = exp(Φt ). By telescoping, adding αk t gt yields:
+                                                       X                   pT (τ | x) ΨT −1 (τ )αk
+           log pT (τ | x) − log pS (τ | x) + αk              gt = log                              + const,   (8)
+                                                         t
+                                                                                  pS (τ | x)
+
+i.e., the student is distilled toward a generalized power posterior p̃T,k (τ | x, y ⋆ ) ∝ pT (τ |
+x) ΨT −1 (τ )αk that tilts the teacher’s prior over trajectories by a confidence pseudo-likelihood of
+the gold answer, with αk acting as a likelihood power. IQC can therefore be read as distilling from
+a teacher whose preferences have been updated by the evidence the student actually retrieved. Our
+practical objective departs from this idealized form in three ways: the budget is calibrated by ITC, Ψt
+is a length-normalized pseudo-likelihood rather than a full sequence likelihood, and the correction
+is assigned to Mt at the macro-action level. The full derivation is deferred to Appendix A.3.
+
+4.4   OVERALL O BJECTIVE
+
+Combining the two calibrations gives the per-token advantage used to train IG-OPD:
+
+                                      N qt OPD                                       αk gt
+                       At,i =             Dt,i                   +        1[i ∈ Mt ]                          (9)
+                                       n                                              mt
+                                      | t {z }                            |     {z       }
+                                ITC: IG-calibrated turn credit       IQC: posterior evidence correction
+
+During each update, we treat these calibrated advantages as fixed supervision signals for sampled
+tokens. We then optimize the student using the following token-level policy-gradient surrogate:
+                                           "                                             #
+                                             1  XX
+            LbIG-OPD (θ) = −Ex∼D, τ ∼πS,θk              sg(At,i ) log πS,θ (ut,i | zt,i ) ,    (10)
+                                             N t
+                                                                 i∈It
+
+where θk denotes the policy used to sample the rollout and sg stops gradients through the advantage.
+Thus, ITC reallocates the normalized teacher-supervision budget across turns, while IQC reinforces
+or suppresses sampled query tokens according to the signed post-retrieval gain. The IQC scores sum
+to αk gt within each search turn, independently of qt , and the gains telescope across turns. Comput-
+ing gt and qt requires only one additional lightweight teacher scoring pass of the reference answer
+per turn but no additional rollouts. The training procedure is given in Algorithm 1 in Appendix A.4.
+
+5     E XPERIMENT
+5.1   E XPERIMENT S ETUP
+
+Benchmarks & Metrics. We evaluate on six multimodal web-search benchmarks spanning single-
+hop factual lookup, multi-hop retrieval, and long-horizon deep search: SimpleVQA (Cheng et al.,
+2025), LiveVQA (Fu et al., 2025), MMSearch (Jiang et al., 2024), MMSearch+ (Tao et al., 2026),
+FVQA test split (Wang et al., 2017), and BrowseComp-VL (Geng et al., 2026). Following Chen
+et al. (2026), we report accuracy judged against reference answers by GPT-4o.
+Baselines. To evaluate the effectiveness of our proposed IG-OPD, we utilize several methods span-
+ning from RL to OPD for comparison, including vanilla decoding, SFT, GRPO (Shao et al., 2024),
+IGPO (Wang et al., 2026a), OPD (Agarwal et al., 2024), and TCOD (Wang et al., 2026b).
+Implementation Details. We adopt OpenSearch-VL-8B (Chen et al., 2026) as the teacher agent.
+To optimize efficiency and supervision quality, we optimize its tool set and further fine-tune it
+
+
+                                                             6
+
+
+# PDF 第 7 页
+
+Preprint
+
+
+
+
+Table 1: Performance on six multimodal search benchmarks. All benchmarks are out-of-distribution
+with respect to our training data. Bold and underline mark the best and second-best score.
+
+                                              Multimodal Search QA
+ Method                                                                                           Avg.
+                    SimpleVQA LiveVQA MMSearch MMSearch+ FVQA BrowseComp-VL
+ Direct Reasoning
+ GPT-5                 61.6        44.4        35.1          19.1        54.4        48.6         43.9
+ Gemini-2.5-Pro        63.0        60.3        39.8          14.5        60.7        43.1         46.9
+ Claude-4-Sonnet       50.9        38.5        18.7           4.0        35.3        29.3         29.5
+ Agentic Workflow — OpenSearch-VL-8B (Teacher)
+ GRPO Enhanced        71.6       66.0        64.3            19.5        70.7        44.7         56.1
+ Agentic Workflow — Qwen3-VL-2B-Instruct (Student)
+ Zero-Shot           21.0         8.0         14.7            1.8         8.0         1.3          9.1
+ SFT                 57.0        52.7         51.0           12.2        57.0        29.0         43.2
+ GRPO                61.7        52.0         53.7           10.8        60.3        31.7         45.0
+ IGPO                60.3        53.7         55.3           12.2        61.0        33.3         46.0
+ OPD                 62.3        52.0         55.7           11.0        62.0        33.0         46.0
+ TCOD                63.0        53.3         57.7           10.4        61.7        31.3         46.2
+ IG-OPD (Ours)       62.7        56.3         62.0           14.4        63.7        37.3         49.4
+ Agentic Workflow — Qwen3-VL-4B-Instruct (Student)
+ Zero-Shot           58.0        51.3         49.3            9.0        57.0        24.0         41.4
+ SFT                 65.0        61.3         54.0           16.7        64.7        38.0         50.0
+ GRPO                66.7        62.3         60.3           15.3        65.0        41.7         51.9
+ IGPO                66.0        63.7         61.0           17.2        66.7        43.3         53.0
+ OPD                 66.7        63.7         62.0           16.2        67.7        43.7         53.3
+ TCOD                63.7        63.3         59.7           16.2        67.3        42.7         52.2
+ IG-OPD (Ours)       67.7        65.0         66.7           17.6        67.3        45.7         55.0
+
+
+
+with GRPO to elevate the distillation ceiling (Appendix B.1). Our students are Qwen3-VL-2B/4B-
+Instruct (Bai et al., 2025), which share the teacher’s vocabulary. Before distillation, we cold-start
+the student agent via SFT on 10K trajectories sampled from SearchVL-SFT-36k to equip the student
+with basic agentic search capability. We then perform OPD training using 4K difficulty-stratified
+samples sourced from Search-VL-RL-8K (Chen et al., 2026), VDR-Bench-2K (Zeng et al., 2026),
+and FVQA train split (Wang et al., 2017). Notably, both training and evaluation are conducted in a
+live web environment, with search actions served by the Serper and Jina APIs. All training runs are
+executed on 8 × NVIDIA H100 GPUs. Unless stated otherwise, IG-OPD uses λ = 0.1, αmax = 10,
+and a K = 60-step cosine schedule. Appendix B.3 provides full training and implementation details.
+
+5.2   C AN IG-OPD T RANSFER D EEP -S EARCH C APABILITY TO C OMPACT S TUDENTS ?
+Table 1 reports results on all six benchmarks for both student scales.
+IG-OPD achieves the best average at both scales and lets a 4B student rival its 8B teacher.
+Under the same cold-start model and training sources, IG-OPD improves average accuracy over
+vanilla OPD by 3.4 points at 2B (49.4 vs. 46.0) and by 1.7 points at 4B (55.0 vs. 53.3), ranking
+first on five of the six benchmarks in both student groups. Notably, the 4B student surpasses the 8B
+teacher on MMSearch (66.7 vs. 64.3) and BrowseComp-VL (45.7 vs. 44.7), effectively matching
+the teacher’s capability overall with half the scale. Although the teacher provides dense supervision,
+IQC calibrates query-level signals using evidence actually retrieved by the student rather than relying
+solely on the teacher’s prior preference for query wording. The student effectively breaks the OPD
+ceiling, allowing the student to outperform its teachers. Both IG-OPD students also outperform
+all direct-reasoning frontier models (e.g., 49.4 for our 2B student vs. 46.9 for Gemini-2.5-Pro),
+confirming that these benchmarks genuinely require active retrieval rather than parametric recall.
+Gains concentrate on search-intensive benchmarks where EBS is most consequential. Com-
+pared with OPD, IG-OPD achieves the largest gains on search-intensive benchmarks: MMSearch
+(+6.3 at 2B / +4.7 at 4B), BrowseComp-VL (+4.3 / +2.0), LiveVQA (+4.3 / +1.3), and MMSearch+
+(+3.4 / +1.4). In contrast, on shallow-search benchmarks with limited retrieval steps, IG-OPD main-
+tains consistently competitive performance (e.g., SimpleVQA and FVQA). This directly confirms
+
+
+                                                  7
+
+
+# PDF 第 8 页
+
+Preprint
+
+
+
+
+Table 2: Component ablation on MMSearch                                                                                  62.0
+
+
+
+
+                                                MMSearch acc. (%)
+(2B student). The IQC-only variant isolates                         62                                            61.0
+                                                                                60.0   59.7           60.0 60.3                 59.7
+query calibration, while the remaining rows                                                   59.0
+                                                                    60
+progressively build IG-OPD from OPD.                                     58.3
+                                                                    58
+ Variant                      Acc.       ∆                                              vanilla OPD
+                                                                    56
+ OPD (budget nt /N )           55.7      –
+                                                                          0     0.1    0.2    0.3       0  1    5 10 15
+ + IQC only (no ITC)           56.7   +1.0                                                             0% ~5% ~27%~55%~80%
+                                                                          (a) ITC sensitivity (λ)     (b) IQC sensitivity (αmax )
+ + turn normalization (λ=0)    58.3   +2.6
+ + ITC with signed gt          59.3   +3.6
+                                               Figure 3: Sensitivity on MMSearch (2B student). (a)
+ + ITC with |gt | (default)    60.0   +4.3
+                                               ITC strength λ with IQC disabled. (b) IQC strength
+ + IQC (= IG-OPD)              62.0   +6.3
+                                               αmax with ITC at its default, with secondary x-ticks
+                                               indicating relative correction magnitude to OPD.
+
+our intuition: with fewer search turns, there is minimal supervision budget to misallocate (ITC) and
+few query directions to correct (IQC). As trajectories involve more search turns, vanilla OPD accu-
+mulates severe supervision misalignment (Figure 2), making our calibration increasingly crucial.
+Calibrating supervision helps where a turn curriculum and outcome rewards do not. TCOD’s
+turn scheduling offers marginal gains at 2B (46.2 vs. 46.0) and underperforms OPD at 4B (52.2 vs.
+53.3), suggesting that delaying supervision alone is insufficient without calibrating credit magnitude
+or direction. Outcome-based GRPO also trails OPD at both scales (45.0/51.9), consistent with the
+difficulty of assigning credit through sparse trajectory-level rewards. Crucially, IGPO (incorporating
+IG into policy optimization) reaches only 46.0 at 2B and 53.0 at 4B, trailing IG-OPD by 3.4 and
+2.0 points. Although its turn-level feedback improves over outcome-based GRPO, it only matches
+OPD at 2B and falls slightly below it at 4B. These results suggest that the benefit of information gain
+depends on how it enters the learning signal: using it to calibrate dense teacher supervision preserves
+token-level guidance while adjusting supervision according to retrieved evidence. In our setting, this
+combination of ITC and IQC is more effective than using IG as a turn-level policy reward.
+
+5.3   W HICH C ALIBRATION M ATTERS ?
+Both priors are harmful, and their corrections are complementary. Table 2 isolates and pro-
+gressively combines the components of IG-OPD. Replacing the length-induced budget nt /N with
+a uniform per-turn budget improves OPD by 2.6 points (58.3), surpassing TCOD (57.7); the token-
+volume prior is harmful even before information gain is introduced. Modulating this budget by
+the realized information magnitude adds 1.7 points (60.0), with absolute gain outperforming signed
+gain (59.3). This supports using magnitude to determine how much a turn is supervised, while IQC
+handles direction. IQC alone yields a 1.0-point gain (56.7), whereas adding it after ITC contributes
+2.0 points (62.0). The two calibrations thus address distinct but coupled failure modes: ITC reallo-
+cates supervision toward informative turns but cannot correct a teacher-disfavored query, while IQC
+corrects its direction but is less effective when the original budget under-credits search turns.
+IG-OPD is robust to λ and benefits from a moderate evidence coefficient. Figure 3(a) shows
+that any λ ∈ [0.1, 0.3] outperforms the uniform budget, with the best result at λ = 0.1 and a gentle
+decline thereafter (59.7, 59.0); since tanh(·) ≤ 1, even λ = 0.3 bounds the ratio between the most
+and least credited turns by 1.3, so ITC reshapes rather than overturns the teacher’s supervision. Fig-
+ure 3(b) shows that accuracy increases monotonically with αmax up to 10 (60.0→62.0), at which
+point the IQC correction amounts to roughly half of the OPD signal, and drops to 59.7 at αmax = 15
+as excessively large corrections disrupt the underlying dense teacher prior, confirming that poste-
+rior calibration acts best as a complementary guidance rather than a complete replacement. These
+observations suggest that the posterior evidence should remain a moderate correction.
+
+5.4   D OES IG-OPD R ESOLVE E VIDENCE -B LIND S UPERVISION ?
+
+We now return to the two symptoms in Figure 2 and measure them again after calibration.
+ITC shifts supervision budget from token volume to information criticality. Figure 4(a) con-
+trasts the length-induced share nt /N with the ITC budget qt . Under the prior, the response turn
+
+
+                                                             8
+
+
+# PDF 第 9 页
+
+Preprint
+
+
+
+                                                                                                                                                                       Time / step    Peak memory
+
+
+
+
+                                                                            Gold-evidence hit rate (%)
+                                 OPD prior nt /N                                                                                                                           (s)            (GB)
+
+
+
+Supervision share (%)
+                                                                   47.6                                  40                                                                   443
+                                 ITC budget qt                                                                                     any search                           397        80        75.3
+                                                                                                                                                                400                     68.1
+                        40
+
+                                20.8     20.4     20.2      19.5     19.1                                20                                                                          40
+                             18.0                                                                                                                               200
+                        20             13.8              13.4                                                                      first search
+                                                7.2
+                                                                                                                       IG-OPD
+                                                                                                                       OPD
+                                                                                                                                                                  0                      0
+                        0                                                                                0
+                                                                                                                                                                       OPD IG-               OPD IG-
+                              S1        S2       S3      S4+ Resp.                                            10       20   30   40             step                       OPD                   OPD
+                             (a) Per-turn supervision share                                                   (b) Search quality analysis                                    (c) Training costs
+
+Figure 4: IG-OPD effectively mitigates evidence-blind supervision. (a) Per-turn supervision share
+under OPD prior nt /N and ITC budget qt . (b) Gold-evidence retrieval rate across training (first and
+any search turns). (c) Training time per step and peak GPU memory for OPD and IG-OPD.
+
+absorbs 47.6% of supervision while the third search turn receives 7.2%; under ITC, the four search
+groups receive 19.5%–20.8% each (80.9% total vs. 52.4%), ordered by their realized information
+magnitude (Search 1 highest). The response turn retains 19.1% (near uniform share 1/T ), ensuring
+answer synthesis is distilled rather than discarded via the additive constant in Eq. 4.
+IQC improves search quality and precision. Figure 4(b) tracks how often a rollout’s searches
+retrieve the gold evidence during training. IG-OPD raises the hit rate of the first search from 12.9%
+to 16.9% and of any search from 34.1% to 39.1% by step 40, with the gap widening as αk ramps
+up, while the number of searches per rollout stays essentially unchanged (4.35 vs. 4.26). Calibrated
+supervision therefore improves the queries the student issues rather than their number, consistent
+with the 4B student’s advantage over its teacher on the multi-hop benchmarks in Sec. 5.2.
+Evidence calibration adds modest training overhead. Figure 4(c) compares training costs of
+OPD and IG-OPD on the same hardware. Time per step rises from 397 to 443 seconds (+11.6%),
+while peak GPU memory increases from 68.1 to 75.3 GB (+10.6%). This cost arises during training,
+where post-retrieval information gain is evaluated to calibrate supervision. The increase is moderate
+relative to the performance gains reported above. At inference, the student follows the same search
+workflow without computing information gain, so IG-OPD adds no inference overhead.
+5.5                      I S P OST-R ETRIEVAL IG R ELIABLE , AND W HY R AMP I T ?
+
+IG reliably reflects the final outcome, but its predictive direction depends on search posi-
+tion. Since IG drives both calibrations, Table 3 assesses its alignment with final-answer correct-
+ness. Agreement reaches 82.2% on the first search and 70.0% on later ones. The errors exhibit
+clear position asymmetry: positive IG on the first search strongly predicts success (87.5%), whereas
+negative IG on later searches correctly predicts failure            Table 3: Results of IG reliability.
+(85.7%). Focusing on the top 30% largest gains raises both
+rates to ∼90%. Early on, a positive jump from low potential                         IG> 0        IG< 0
+Φt is decisive; later, small fluctuations are mostly verifica- Search position → correct → wrong
+tion noise, while large drops signal misleading evidence.       First search         87.5%       76.2%
+                                                                                                                                    Later searches                           54.3%            85.7%
+The cosine ramp prevents early search suppression.
+Early in distillation, weak student retrievals yield predom-
+                                                                                                                                  Turns / trajectory
+
+
+
+
+                                                                                                                                                         6.06
+                                                                                                                                                                      5.94
+inantly negative IG. Unramped IQC (αmax at step 0) turns                                                                                           6.0                                         5.78
+                                                                                                                                                         5.93                     5.73
+this into a general search penalty, dropping average roll-                                                                                                            5.82
+out length from 6.06 to 5.29 turns over the first 40 steps on                                                                                      5.5                            5.63
+                                                                                                                                                            fixed α = αmax
+training set (Figure 5). The cosine ramp keeps IQC weak                                                                                                     cosine ramp αk                     5.29
+                                                                                                                                                   5.0
+initially while the student acquires teacher search behavior,
+                                                                                                                                                         1–10     11–20          21–30        31–40
+ensuring IG refines rather than suppresses search once fully                                                                                                    Training step window
+active (preserving 5.78 turns). The ramp thus acts as a cur-
+                                                                                                                                      Figure 5: Results of search suppression.
+riculum from imitation to evidence-calibrated distillation.
+
+6                       C ONCLUSION
+We have presented IG-OPD, a novel distillation framework designed to address Evidence-Blind
+Supervision (EBS) in deep search agents. By diagnosing the structural mismatches in traditional
+On-Policy Distillation (OPD), IG-OPD introduces two synergistic, evidence-aware calibrations:
+
+
+                                                                                                                   9
+
+
+# PDF 第 10 页
+
+Preprint
+
+
+
+
+Information-guided Turn-credit Calibration (ITC), which reallocates supervision based on localized
+information gain rather than token length, and Information-guided Query-preference Calibration
+(IQC), which aligns query update directions with the realized utility of retrieved evidence. Extensive
+evaluation across six OOD multimodal search benchmarks demonstrates that IG-OPD significantly
+outperforms existing distillation and reinforcement learning baselines. Notably, our 4B student ef-
+fectively bridges the capacity gap, rivaling and even surpassing its 8B teacher without incurring
+inference-time overhead. Moving forward, extending post-retrieval evidence calibration to other
+environments represents a highly promising direction for further scaling autonomous web agents.
+
+AI U SE S TATEMENT
+
+We used generative AI tools to support literature discovery, code development and debugging,
+exploratory analysis of experimental results, figure and table preparation, and language editing.
+The authors independently verified the relevant literature, implementations, numerical results, and
+manuscript content. All methodological choices, scientific claims, and conclusions were made by
+the authors, who take full responsibility for the final manuscript and its accompanying artifacts.
+
+R EPRODUCIBILITY S TATEMENT
+
+We provide the detailed derivation and complete IG-OPD algorithm in Appendix A. The agent en-
+vironment, teacher preparation, training configurations, and data construction procedures are docu-
+mented in Appendix B, while the rollout and evaluation prompts are reproduced in Appendix C. The
+benchmark setup, evaluation metrics, baselines, and sampling protocol are described in Section 5.
+
+R EFERENCES
+Rishabh Agarwal, Nino Vieillard, Yongchao Zhou, Piotr Stanczyk, Sabela Ramos Garea, Matthieu
+  Geist, and Olivier Bachem. On-policy distillation of language models: Learning from self-
+  generated mistakes. In International Conference on Learning Representations, volume 2024,
+  pp. 21246–21263, 2024.
+
+Shuai Bai, Yuxuan Cai, Ruizhe Chen, Keqin Chen, Xionghui Chen, Zesen Cheng, Lianghao
+  Deng, Wei Ding, Chang Gao, Chunjiang Ge, et al. Qwen3-vl technical report. arXiv preprint
+  arXiv:2511.21631, 2025.
+
+Shuang Chen, Kaituo Feng, Hangting Chen, Wenxuan Huang, Dasen Dai, Quanxin Shou, Yunlong
+  Lin, Xiangyu Yue, Shenghua Gao, and Tianyu Pang. Opensearch-vl: An open recipe for frontier
+  multimodal search agents. arXiv preprint arXiv:2605.05185, 2026.
+
+Xianfu Cheng, Wei Zhang, Shiwei Zhang, Jian Yang, Xiangyuan Guan, Xianjie Wu, Xiang Li,
+  Ge Zhang, Jiaheng Liu, Yuying Mai, et al. Simplevqa: Multimodal factuality evaluation for
+  multimodal large language models. In 2025 IEEE/CVF International Conference on Computer
+  Vision (ICCV), pp. 4637–4646. IEEE, 2025.
+
+Mingyang Fu, Yuyang Peng, Dongping Chen, Zetong Zhou, Benlin Liu, Yao Wan, Zhou Zhao,
+ Philip S Yu, and Ranjay Krishna. Seeking and updating with live visual knowledge. In D. Bel-
+ grave, C. Zhang, H. Lin, R. Pascanu, P. Koniusz, M. Ghassemi, and N. Chen (eds.), Advances in
+ Neural Information Processing Systems, volume 38, Main Conference. Curran Associates, Inc.,
+ 2025. doi: 10.52202/085713-2513.
+
+Xinyu Geng, Peng Xia, Zhen Zhang, Xinyu Wang, Qiuchen Wang, Ruixue Ding, Chenxi Wang,
+  Jialong Wu, Kuan Li, Yida Zhao, Huifeng Yin, Yong Jiang, Pengjun Xie, Fei Huang, Huaxiu Yao,
+  Yi R. Fung, and Jingren Zhou. Webwatcher: Breaking new frontiers of vision-language deep
+  research agent. In C. Vondrick, B. Hariharan, C. Raffel, L. Pinto, D. Yang, and A. Faust (eds.),
+  International Conference on Learning Representations, volume 2026, pp. 61240–61271, 2026.
+
+Dongze Hao, Zhiwei Jin, Chen Chen, and Haonan Lu. Stabilizing on-policy distillation for mllm
+  reasoning with global normalization. arXiv preprint arXiv:2606.09091, 2026.
+
+
+                                                 10
+
+
+# PDF 第 11 页
+
+Preprint
+
+
+
+
+Jack Hong, Chenxiao Zhao, ChengLin Zhu, Weiheng Lu, Guohai Xu, and Xing Yu. Deepeyesv2:
+  Toward agentic multimodal model. arXiv preprint arXiv:2511.05271, 2025.
+Haiduo Huang, Jiangcheng Song, Yadong Zhang, and Pengju Ren. Selectkd: Selective token-
+  weighted knowledge distillation for llms. arXiv preprint arXiv:2510.24021, 2025.
+Dongzhi Jiang, Renrui Zhang, Ziyu Guo, Yanmin Wu, Jiayi Lei, Pengshuo Qiu, Pan Lu, Zehui
+  Chen, Chaoyou Fu, Guanglu Song, et al. Mmsearch: Benchmarking the potential of large models
+  as multi-modal search engines. arXiv preprint arXiv:2409.12959, 2024.
+Woogyeol Jin, Taywon Min, Yongjin Yang, Swanand Ravindra Kadhe, Yi Zhou, Dennis Wei,
+ Nathalie Baracaldo, and Kimin Lee. Entropy-aware on-policy distillation of language models.
+ arXiv preprint arXiv:2603.07079, 2026.
+Jongwoo Ko, Sara Abdali, Young Jin Kim, Tianyi Chen, and Pashmina Cameron. Scaling reasoning
+  efficiently via relaxed on-policy distillation. arXiv preprint arXiv:2603.11137, 2026.
+Patrick Lewis, Ethan Perez, Aleksandra Piktus, Fabio Petroni, Vladimir Karpukhin, Naman Goyal,
+  Heinrich Küttler, Mike Lewis, Wen-tau Yih, Tim Rocktäschel, et al. Retrieval-augmented gener-
+  ation for knowledge-intensive nlp tasks. Advances in neural information processing systems, 33:
+  9459–9474, 2020.
+Gengsheng Li, Mao Zheng, Mingyang Song, Ruiqi Liu, Tianyu Yang, Jie Sun, Qiyong Zhong,
+  Haiyun Guo, Junfeng Fang, Dan Zhang, et al. On-policy distillation with curriculum turn-level
+  guidance for multi-turn agents. arXiv preprint arXiv:2606.15912, 2026a.
+Guankai Li, Jiabin Chen, Yi Xu, Xichen Zhang, and Yuan Lu. Hypereyes: Dual-grained
+  efficiency-aware reinforcement learning for parallel multimodal search agents. arXiv preprint
+  arXiv:2605.07177, 2026b.
+Yuying Li, Leqi Zheng, Yongzi Yu, Wenrui Zhou, Xuchang Zhong, Xing Hu, Jing Jin, Hangjie Yuan,
+  and Tao Feng. Filter, then reweight: Rethinking optimization granularity in on-policy distillation.
+  arXiv preprint arXiv:2606.02684, 2026c.
+Baohao Liao, Hanze Dong, Christof Monz, Xinxing Xu, Li Dong, and Furu Wei. Multi-turn on-
+  policy distillation with prefix replay. arXiv preprint arXiv:2607.04763, 2026.
+Minhua Lin, Zongyu Wu, Zhichao Xu, Hui Liu, Xianfeng Tang, Qi He, Charu Aggarwal, Xiang
+ Zhang, and Suhang Wang. A comprehensive survey on reinforcement learning-based agen-
+ tic search: Foundations, roles, optimizations, evaluations, and applications. arXiv preprint
+ arXiv:2510.16724, 2025.
+Alex Mallen, Akari Asai, Victor Zhong, Rajarshi Das, Daniel Khashabi, and Hannaneh Hajishirzi.
+  When not to trust language models: Investigating effectiveness of parametric and non-parametric
+  memories. In Proceedings of the 61st annual meeting of the association for computational lin-
+  guistics (volume 1: Long papers), pp. 9802–9822, 2023.
+Andrew Y. Ng, Daishi Harada, and Stuart Russell. Policy invariance under reward transformations:
+  Theory and application to reward shaping. In International Conference on Machine Learning, pp.
+  278–287, 1999.
+Zhihong Shao, Peiyi Wang, Qihao Zhu, Runxin Xu, Junxiao Song, Xiao Bi, Haowei Zhang,
+  Mingchuan Zhang, YK Li, Yang Wu, et al. Deepseekmath: Pushing the limits of mathemati-
+  cal reasoning in open language models. arXiv preprint arXiv:2402.03300, 2024.
+Qitai Tan, Zefang Zong, Yang Li, and Peng Chen. Atod: Annealed turn-aware on-policy distillation
+  for multi-turn autonomous agents. arXiv preprint arXiv:2606.27814, 2026.
+Xijia Tao, Teng Yihua, Xinxing Su, Xinyu Fu, Jihao Wu, Chaofan Tao, Ziru Liu, Haoli Bai, Rui Liu,
+  and Lingpeng Kong. Mmsearch-plus: Benchmarking provenance-aware search for multimodal
+  browsing agents. In C. Vondrick, B. Hariharan, C. Raffel, L. Pinto, D. Yang, and A. Faust (eds.),
+  International Conference on Learning Representations, volume 2026, pp. 70385–70422, 2026.
+
+
+                                                 11
+
+
+# PDF 第 12 页
+
+Preprint
+
+
+
+
+Guoqing Wang, Sunhao Dai, Guangze Ye, Zeyu Gan, Wei Yao, Yong Deng, Xiaofeng Wu, et al. In-
+  formation gain-based policy optimization: A simple and effective approach for multi-turn search
+  agents. In International Conference on Learning Representations, volume 2026, pp. 104502–
+  104529, 2026a.
+Jiaqi Wang, Wenhao Zhang, Weijie Shi, Yaliang Li, and James Cheng. Tcod: Exploring tem-
+   poral curriculum in on-policy distillation for multi-turn autonomous agents. arXiv preprint
+   arXiv:2604.24005, 2026b.
+Peng Wang, Qi Wu, Chunhua Shen, Anthony Dick, and Anton Van Den Hengel. Fvqa: Fact-based
+  visual question answering. IEEE transactions on pattern analysis and machine intelligence, 40
+  (10):2413–2427, 2017.
+Jinming Wu, Zihao Deng, Wei Li, Yiding Liu, Bo You, Bo Li, Zejun Ma, and Ziwei Liu. Mmsearch-
+   r1: Incentivizing lmms to search. arXiv preprint arXiv:2506.20670, 2025.
+Zhengpeng Xie, Li Lyna Zhang, Zeke Xie, and Mao Yang. Trust region policy distillation. arXiv
+  preprint arXiv:2607.04751, 2026.
+Hongling Xu, Qi Zhu, Heyuan Deng, Jinpeng Li, Lu Hou, Yasheng Wang, Lifeng Shang, Ruifeng
+  Xu, and Fei Mi. Kdrl: Post-training reasoning llms via unified knowledge distillation and rein-
+  forcement learning. arXiv preprint arXiv:2506.02208, 2025.
+Shicheng Xu, Liang Pang, Yunchang Zhu, Jia Gu, Zihao Wei, Jingcheng Deng, Feiyang Pan, Huawei
+  Shen, and Xueqi Cheng. Rlkd: Distilling llms’ reasoning via reinforcement learning. In Proceed-
+  ings of the AAAI Conference on Artificial Intelligence, volume 40, pp. 34151–34159, 2026a.
+Yuanda Xu, Hejian Sang, Zhengze Zhou, Ran He, Zhipeng Wang, and Alborz Geramifard. Tip:
+  Token importance in on-policy distillation. arXiv preprint arXiv:2604.14084, 2026b.
+Yu Zeng, Wenxuan Huang, Zhen Fang, Shuang Chen, Yufan Shen, Yishuo Cai, Xiaoman Wang,
+  Zhenfei Yin, Lin Chen, Zehui Chen, et al. Vision-deepresearch benchmark: Rethinking visual and
+  textual search for multimodal large language models. arXiv preprint arXiv:2602.02185, 2026.
+Wenlin Zhang, Xiaopeng Li, Yingyi Zhang, Pengyue Jia, Yichao Wang, Huifeng Guo, Yong Liu,
+ and Xiangyu Zhao. Deep research: A survey of autonomous research agents. arXiv preprint
+ arXiv:2508.12752, 2025.
+Zhaoyang Zhang, Shuli Jiang, Yantao Shen, Yuting Zhang, Dhananjay Ram, Shuo Yang, Zhuowen
+  Tu, Wei Xia, and Stefano Soatto. Reinforcement-aware knowledge distillation for llm reasoning.
+  arXiv preprint arXiv:2602.22495, 2026.
+Binbin Zheng, Xing Ma, Yiheng Liang, Jingqing Ruan, Xiaoliang Fu, Kepeng Lin, Benchang Zhu,
+  Ke Zeng, and Xunliang Cai. Scope: Signal-calibrated on-policy distillation enhancement with
+  dual-path adaptive weighting. arXiv preprint arXiv:2604.10688, 2026.
+Qiyong Zhong, Mao Zheng, Mingyang Song, Xin Lin, Jie Sun, Houcheng Jiang, Xiang Wang, and
+  Junfeng Fang. Sod: Step-wise on-policy distillation for small language model agents. arXiv
+  preprint arXiv:2605.07725, 2026.
+Yuhang Zhou, Lizhu Zhang, Yifan Wu, Mingyi Wang, Bo Peng, Jiayi Liu, Xiangjun Fan, and
+  Zhuokai Zhao. Sage-opd: Selective agent-guided intervention for multi-turn on-policy distil-
+  lation. arXiv preprint arXiv:2606.19659, 2026a.
+Yuhang Zhou, Kai Zheng, Haoling Li, Dengyun Peng, Can Xu, and Jingjing Chen. Turnopd: Mak-
+  ing on-policy distillation turn-aware for efficient long-horizon agent training. arXiv preprint
+  arXiv:2607.05804, 2026b.
+
+
+
+
+                                               12
+
+
+# PDF 第 13 页
+
+Preprint
+
+
+
+
+A PPENDIX C ONTENTS
+
+A    Method Details and Derivations. . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .          14
+    A.1     Turn-wise Decomposition of OPD . . . . . . . . . . . . . . . . . . . . . . . . . . . . .            14
+    A.2     Policy-gradient Surrogate and Gradient Flow . . . . . . . . . . . . . . . . . . . . . . .           15
+    A.3     Power-posterior Interpretation . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .      16
+    A.4     Complete IG-OPD Algorithm . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .           17
+
+B    Implementation Details . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .       18
+    B.1     Agent Environment and Teacher Training . . . . . . . . . . . . . . . . . . . . . . . . .            18
+    B.2     OPD Data Construction . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .       19
+    B.3     Training Configurations . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .     20
+
+C    Prompts. . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .   22
+    C.1     System Prompt . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .     22
+    C.2     Judge Prompt . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .    23
+    C.3     Tool Scheme . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .     23
+
+D    Case Study . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .   26
+
+E    Ethics Statement . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .     28
+
+
+
+
+                                                       13
+
+
+# PDF 第 14 页
+
+Preprint
+
+
+
+
+A     M ETHOD D ETAILS AND D ERIVATIONS
+A.1    T URN - WISE D ECOMPOSITION OF OPD
+
+Interaction and token notation. For an input x, the student produces a trajectory τ =
+(a1 , o1 , . . . , aT −1 , oT −1 , aT ), where at is a policy-generated search action for t < T , ot is the cor-
+responding tool observation, and aT is the final response. We write Ht−1 for the history available
+immediately before at and Ht = (Ht−1 , at , ot ) for the history after the observation is returned. Each
+action is represented autoregressively by generated tokens. Let It denote their positions, nt = |It |,
+                 PT
+and N =             t=1 nt . For i ∈ It , ut,i is the sampled token and zt,i is its complete prefix. Tool
+observations enter later prefixes as context, but are not generated by the policy and therefore do not
+receive token loss.
+
+From prefix matching to sampled-token OPD. OPD matches the student to a frozen teacher on
+prefixes visited by the student itself. At a fixed prefix z, the reverse-KL objective is
+                                                              X                          πS (u | z)
+                 K(z) = DKL (πS (· | z) ∥ πT (· | z)) =             πS (u | z) log                  ,      (11)
+                                                                                         πT (u | z)
+                                                              u∈V
+
+where V is the vocabulary. Define the sampled teacher–student log-probability gap
+                              DOPD (u, z) = log πT (u | z) − log πS (u | z).                               (12)
+For u ∼ πS (· | z), this is an unbiased one-sample estimator of the negative prefix divergence:
+                                 Eu∼πS (·|z) DOPD (u, z) = −K(z).
+                                                       
+                                                                                                (13)
+Sampling therefore replaces the vocabulary-wide sum with the token already generated during the
+on-policy rollout. Averaging these samples over all generated positions gives
+                                                                            
+
+                                               1 T X
+                                                X                              
+                                                              πT (ut,i | zt,i ) 
+                      LbOPD = −Ex, τ ∼πS (·|x)           log                   .                         (14)
+                                                                   t,i | zt,i ) 
+                                               N
+                                                t=1 i∈It | πS (u
+                                                                                
+                                                                  {z          }
+                                                                              OPD
+                                                                             Dt,i
+
+                     OPD
+At every position, Dt,i   > 0 means that the teacher assigns the sampled token greater probability
+                           OPD
+than the student, whereas Dt,i   < 0 expresses the opposite preference. The signal is dense because
+every generated position supplies one such comparison.
+
+Regrouping by interaction turns. Equation 14 uses a single mean over the concatenated gener-
+ated sequence. Partitioning its indices by turn and multiplying each inner sum by nt /nt gives the
+exact identity
+                                                                     !
+                 1 X X OPD X nt 1 X OPD
+                             Dt,i =                           Dt,i
+                N t                      t
+                                            N nt
+                        i∈It                            i∈It
+                                                         "                               #
+                                        X nt               1 X         πT (ut,i | zt,i )      (15)
+                                     =                             log                     .
+                                         t
+                                                N          nt          πS (ut,i | zt,i )
+                                              |{z}            i∈It
+                                            budget prior |             {z                }
+                                                           turn-mean teacher signal (direction prior)
+
+Let
+                                      nt                   1 X OPD
+                               bOPD
+                                t   =     ,     D̄tOPD =          Dt,i .                          (16)
+                                      N                   nt
+                                                             i∈It
+
+Then the trajectory score is simply t bOPD    D̄tOPD . The coefficient bOPD
+                                    P
+                                          t                             t   is the budget prior: equal
+token weighting allocates supervision to a turn in direct proportion to its length. The turn-mean
+signal D̄tOPD is the direction prior: it determines whether the sampled action is moved toward or
+away from the teacher’s preference.
+
+
+                                                      14
+
+
+# PDF 第 15 页
+
+Preprint
+
+
+
+
+The timing of a search interaction makes the second prior explicit. Let Ft− be the information
+available when at is sampled and Ft = σ(Ft− , ot ) the information available after tool execution.
+                               OPD
+Every prefix zt,i and every Dt,i    is Ft− -measurable. In contrast, the realized utility of the action
+is determined after ot arrives and is Ft -measurable. Standard OPD therefore fixes both bOPD  t    and
+D̄tOPD before observing the evidence produced by the search action.
+IG-OPD replaces these two quantities separately. ITC substitutes a normalized posterior budget qt
+for bOPD
+     t   , while IQC adds a signed post-retrieval correction on the tokens that specify at . The token
+multiplier implementing the budget substitution follows directly from Eq. 15:
+                         qt      N qt        1 XX             OPD
+                                                                      X
+                  wt = OPD =          ,                  wt Dt,i   =     qt D̄tOPD .               (17)
+                       bt         nt         N t                       t
+                                                        i∈It
+
+Thus λ = 0 yields qt = 1/T and assigns every turn exactly the same aggregate OPD budget,
+independently of its number of generated tokens.
+
+A.2   P OLICY- GRADIENT S URROGATE AND G RADIENT F LOW
+
+Score-function form of sampled OPD. The stop-gradient operation separates score construction
+from policy optimization. To see the resulting gradient, consider the negative KL at a fixed prefix,
+                         Jz (θ) = Eu∼πθ (·|z) [log πT (u | z) − log πθ (u | z)] .                 (18)
+Differentiating the categorical expectation gives
+                         X                                X
+             ∇θ Jz (θ) =      ∇θ πθ (u | z)DθOPD (u, z) −   πθ (u | z)∇θ log πθ (u | z)
+                           u                                   u
+                      = Eu∼πθ DθOPD (u, z)∇θ log πθ (u | z) ,
+                                                                
+                                                                                          (19)
+                                  P
+because the second sum equals u ∇θ πθ (u | z) = 0. Let θ̄ denote the fixed behavior parameters
+used to draw a token, and define the local surrogate
+                    Jzsur (θ; θ̄) = Eu∼πθ̄ (·|z) sg Dθ̄OPD (u, z) log πθ (u | z) .
+                                                                              
+                                                                                          (20)
+Evaluated at the behavior policy, ∇θ Jzsur (θ; θ̄)vertheta=θ̄ = ∇θ Jz (θ)vertheta=θ̄ . The detached
+value is therefore the coefficient of a policy gradient; its effect enters through ∇θ log πθ .
+
+Calibrated per-token score. At update k, trajectories are sampled from the behavior policy πθk .
+The teacher and behavior-policy log probabilities define
+                           OPD
+                          Dt,i = log πT (ut,i | zt,i ) − log πθk (ut,i | zt,i ).                  (21)
+Let Mt ⊆ It contain the action-critical tokens of search action at , and let mt = |Mt |. Combining
+ITC and IQC gives
+                                        N qt OPD                  αk gt
+                                At,i =      D      + 1[i ∈ Mt ]         .                      (22)
+                                         nt t,i                    mt
+                                                                                    OPD
+Both qt and gt are computed from the frozen teacher and are detached along with Dt,i      . For one
+trajectory, the corresponding log-probability surrogate is
+                                         1 XX
+                        Lsur (θ; τ ) = −           sg(At,i ) log πθ (ut,i | zt,i ),            (23)
+                                         N t
+                                                 i∈It
+
+where sg denotes stop-gradient. At θ = θk , substitution of Eq. 22 yields
+                                   X qt X
+                                                  OPD
+                     ∇θ Lsur = −                Dt,i   ∇θ log πθ (ut,i | zt,i )
+                                     t
+                                       n t
+                                           i∈It
+                                   αk X gt X                                                      (24)
+                                −                        ∇θ log πθ (ut,i | zt,i ).
+                                    N t:m >0 mt
+                                             t          i∈Mt
+
+The first line assigns total OPD coefficient qt to turn t. The second line applies the signed evidence
+correction only to the tokens specifying the search decision. A positive gt increases their sampled
+log-probabilities; a negative gt decreases them. Retrieval, reference answer scoring, and the com-
+putation of qt remain outside the autograd graph, while the student parameters are updated through
+the two displayed log-probability gradients.
+
+
+                                                   15
+
+
+# PDF 第 16 页
+
+Preprint
+
+
+
+
+Clipped on-policy implementation. During optimization, the actor uses the likelihood ratio
+ρt,i (θ) = πθ (ut,i | zt,i )/πθk (ut,i | zt,i ) and the clipped surrogate
+                                 1 X X               n                                         o
+                Lclip (θ) = −                    min ρt,i Abt,i , clip(ρt,i , 1 − δ, 1 + δ)A
+                                                                                           bt,i , (25)
+                                Z
+                                    τ ∈B t,i∈It
+
+where A bt,i = sg(At,i ), δ is the clipping threshold, and Z counts valid generated tokens in the
+reduction batch. At θ = θk , ρt,i = 1 and the gradient reduces to Eq. 24. Away from the behavior
+policy, clipping bounds the change contributed by each sampled token. Padding positions, tool
+observations, and prompt tokens are removed by the generation mask before the normalizer Z is
+computed.
+The two calibrations enter this surrogate through distinct algebraic paths: qt rescales the dense OPD
+coefficient on all generated tokens in the turn, whereas gt contributes an additive signed coefficient
+on Mt . IQC is placed outside the ITC multiplier, so its aggregate score is set by the realized
+information change rather than by the length-derived or calibrated OPD budget.
+
+A.3   P OWER - POSTERIOR I NTERPRETATION
+
+Trajectory factorization. Let Penv denote the tool environment. The trajectory distribution in-
+duced by a policy π factorizes as
+                            "T −1                                    #
+                              Y
+               pπ (τ | x) =       π(at | Ht−1 )Penv (ot | Ht−1 , at ) π(aT | HT −1 ).      (26)
+                                t=1
+
+The student and teacher act in the same environment. Hence the environment transition terms cancel
+in their trajectory likelihood ratio:
+                                                    T
+                                      pT (τ | x) X         πT (at | Ht−1 )
+                                log              =     log                 .                           (27)
+                                      pS (τ | x)   t=1
+                                                           πS (at | Ht−1 )
+This is the sequence-level counterpart of summing the token gaps in Eq. 12.
+
+Evidence-conditioned target distribution.                  Write Ψt = exp(Φt ) and set gT = 0 for the final
+response. The post-retrieval gains telescope:
+                                      T
+                                      X −1          T
+                                                    X −1
+                         G(τ ) =             gt =         (Φt − Φt−1 ) = ΦT −1 − Φ0 .                  (28)
+                                      t=1           t=1
+
+At training step k, augment the sequence-level OPD score with this net information change:
+                           pT (τ | x)      X           pT (τ | x)ΨT −1 (τ )αk
+             Rk (τ ) = log            + αk    gt = log                        − α k Φ0 .               (29)
+                           pS (τ | x)                        pS (τ | x)
+                                                    t<T
+
+The term −αk Φ0 depends on (x, y ⋆ ) but not on the sampled trajectory. Define the normalized
+evidence-conditioned teacher target
+                                    pT (τ | x)ΨT −1 (τ )αk
+            peT,k (τ | x, y ⋆ ) =                                        Zk = Eτ ∼pT ΨT −1 (τ )αk .
+                                                                                                
+                                                           ,                                           (30)
+                                          Zk (x, y ⋆ )
+For fixed (x, y ⋆ ) and αk , both Zk and Φ0 are independent of the student parameters. Expanding the
+reverse KL gives
+                         −Eτ ∼pS [Rk (τ )] = DKL (pS ∥ peT,k ) − log Zk + αk Φ0 .                 (31)
+Minimizing the gain-augmented sequence objective is therefore equivalent, up to constants indepen-
+dent of the student, to reverse-KL distillation from peT,k . The target retains the teacher trajectory
+prior and tilts it by the post-retrieval answer potential.
+The same result can be written as a product of local evidence updates:
+                                                                  −1
+                                                                 TY
+                                     ΨT −1 (τ )αk = Ψα
+                                                     0
+                                                       k
+                                                                       exp(αk gt ).                    (32)
+                                                                 t=1
+
+
+                                                            16
+
+
+# PDF 第 17 页
+
+Preprint
+
+
+
+
+Each returned observation contributes the multiplicative factor exp(αk gt ): useful evidence raises
+the trajectory’s target mass, while misleading evidence lowers it. For any two trajectories τ and τ ′ ,
+their odds under the calibrated target satisfy
+                                                                             αk
+                            peT,k (τ | x, y ⋆ )
+                                                               
+                                                   pT (τ | x) ΨT −1 (τ )
+                                                 =                               .              (33)
+                           peT,k (τ ′ | x, y ⋆ )   pT (τ ′ | x) ΨT −1 (τ ′ )
+At αk = 0, the target is the teacher trajectory distribution. As the cosine schedule increases αk ,
+post-retrieval answer confidence contributes progressively more strongly to trajectory ranking. The
+token-level IQC term realizes this evidence tilt on the decision tokens of each search action, while
+ITC supplies the complementary posterior turn budget.
+
+A.4   C OMPLETE IG-OPD A LGORITHM
+
+Reference-answer probes and masks. The frozen teacher scores only reference-answer tokens
+under the initial context and each post-observation history, using teacher forcing rather than gen-
+erating another answer. Their mean log-likelihood yields the potential and adjacent differences gt
+defined in the main text. The response has gT = 0 but retains a positive ITC budget. For a search ac-
+tion at , IQC masks select the parsed tool-name and supported argument-value spans, mapped back
+to generated-token positions; reasoning, wrapper tags, and observations are excluded.
+
+ Algorithm 1     Information-Gain Calibrated OPD
+ Input: frozen teacher πT , initialized student πθ , training pairs (x, y ⋆ ), ITC strength λ, IQC
+ strength αmax , ramp horizon K, and clipping threshold δ.
+       1. At update k, sample a prompt batch and generate tool-interleaved rollouts with the be-
+          havior policy πθk . Record generated-token indices It , pre-action prefixes, tool observa-
+          tions, and parsed action spans.
+                                                                                                 OPD
+       2. Score every generated token under πT and πθk on the same prefix, and compute Dt,i
+          using Eq. 21.
+       3. For each rollout, evaluate Φt under H0 , H1 , . . . , HT −1 . Set gt = Φt − Φt−1 for t < T
+          and gT = 0.
+       4. Compute the batch gain scale σg and the normalized ITC budget qt with Eq. 4. Set the
+          per-token turn multiplier wt = N qt /nt .
+       5. Parse each search action to construct Mt and mt = |Mt |. Set αk = αmax              2 [1 −
+          cos(π min{k/K, 1})].
+                                                           OPD
+       6. Form the calibrated token score At,i = wt Dt,i         + 1[i ∈ Mt ]αk gt /mt , using a zero
+          IQC term whenever mt = 0.
+       7. Detach At,i , construct the token ratios against πθk , and update the student by minimizing
+          Eq. 25 over generated-token positions.
+       8. Replace the behavior policy with the updated student and repeat until the prescribed
+          training horizon is reached.
+
+
+
+
+                                                  17
+
+
+# PDF 第 18 页
+
+Preprint
+
+
+
+
+B     I MPLEMENTATION D ETAILS
+B.1    AGENT E NVIRONMENT AND T EACHER T RAINING
+
+       Table 4: Tool environment shared by teacher training, student training, and inference.
+
+ Family            Tool                       Backend and returned observation
+ Retrieval         text search                Serper organic search, Jina Reader page extraction, and
+                                              query-conditioned Qwen3-32B evidence summaries with ti-
+                                              tles and URLs.
+                   image search               Serper Lens reverse-image retrieval over the original image
+                                              or an intermediate image identifier.
+ Perception        layout parsing             PPStructureV3 with PP-OCRv5 and layout, table, formula,
+                                              and chart recognition; returns structured blocks, text, and
+                                              Markdown.
+                   crop                       PIL region extraction; returns a new image identifier and re-
+                                              gion metadata.
+ Enhancement       perspective correctOpenCV quadrilateral rectification and homography.
+                   sharpen            Local unsharp masking for small or blurred visual content.
+                   super resolution   EDSR 4× upsampling for low-resolution regions.
+
+
+Action–observation environment. We implement multimodal search as a multi-turn action–
+observation process. At turn t, the policy receives the original question and image together with
+the complete interaction history. It then emits a reasoning block followed by either one structured
+tool call or a final response. A tool call is represented as a JSON object enclosed by <tool call>
+tags, and the corresponding result is appended to the trajectory inside <observation> tags. This
+creates an explicit sequence of policy actions and environment observations that can be processed
+consistently during data collection, SFT, on-policy distillation, and inference.
+Each newly generated image is assigned a stable identifier (img 1, img 2, . . . ). Subsequent tools
+can therefore operate on a crop, rectified view, or enhanced version without serializing the image
+into the textual context. The policy may execute at most one tool per turn and up to 20 interaction
+turns per trajectory. Model-generated reasoning, tool-call, and final-response tokens receive opti-
+mization masks. System instructions, user content, images, and tool observations remain visible as
+conditioning context but are excluded from the actor loss.
+
+Search and retrieval stack. The textual retrieval tool first submits the query to the Serper Search
+API and obtains the top organic results, with five results used by default. For each result, the pipeline
+retains its title, URL, and search snippet and uses Jina Reader to extract page-level content. The
+recovered passages are then compressed by a query-conditioned Qwen3-32B summarizer exposed
+through an OpenAI-compatible endpoint. The resulting observation preserves the source URL and
+the evidence relevant to the current information need while removing unrelated webpage content.
+This retrieval pipeline allows the agent to refine its query over multiple turns without repeatedly
+inserting entire webpages into the context. The language parameter is passed to Serper, enabling
+multilingual queries and cross-lingual retrieval through the same interface. Search observations
+include the result title, source URL, and a focused evidence summary, which allows later turns to
+verify, refine, or combine information from multiple sources.
+The image-retrieval tool uses the Serper Lens endpoint. It accepts either the original image or an
+intermediate image identifier, performs a reverse visual lookup, and returns candidate entities and
+visually related pages. This is particularly useful when an object, artwork, landmark, product, or
+document must first be identified before a factual text query can be formed. The agent prompt in-
+structs the policy to follow visual identification with text search whenever the requested answer
+depends on an externally verifiable fact.
+
+Visual perception and enhancement stack. Document understanding is served locally through
+a FastAPI endpoint backed by PaddleOCR PPStructureV3. The service combines PP-OCRv5 text
+
+
+                                                   18
+
+
+# PDF 第 19 页
+
+Preprint
+
+
+
+
+detection and recognition with dedicated document-layout, table, formula, and chart modules. It
+returns recognized text, Markdown, reading-order information, and typed layout blocks. Conse-
+quently, labels, tables, equations, captions, and dense document regions can be incorporated into the
+trajectory as structured observations rather than inferred solely from image pixels.
+Lightweight visual transformations are executed locally. Cropping uses PIL to extract a spec-
+ified region. Perspective correction detects a quadrilateral and applies an OpenCV homogra-
+phy. Sharpening uses unsharp masking to improve the legibility of small or blurred text. Super-
+resolution uses an EDSR 4× model. These operations can be composed into tool chains such
+as perspective correct→crop →layout parsing, while each intermediate image re-
+mains addressable through its assigned identifier.
+
+Training the teacher with custom GRPO rewards. Before distillation, we adapt OpenSearch-
+VL-8B to the tool environment with GRPO. The reward jointly optimizes final-answer correctness,
+search quality, structured execution, and search efficiency. For every sampled trajectory τ , we define
+                                                            
+                                                              1,                              s ≤ 5,
+   RT (τ ) = rfmt e(s) (0.8racc + 0.2rquery ) ,     e(s) =
+                                                              max{0.7, 1 − 0.05(s − 5)}, s > 5,
+                                                                                                   (34)
+where racc scores final-answer correctness and rquery evaluates evidence relevance, query progres-
+sion, and the complementarity of visual and textual search. The variable s counts text and image
+searches.
+The format term rfmt is computed from the structural validity of the generated steps. Well-formed
+reasoning, tool-call, observation, and response blocks receive full credit. A valid direct-response
+fallback receives partial credit, whereas malformed tool calls and execution-error steps receive zero.
+The efficiency factor preserves the full task reward for concise trajectories and gradually discounts
+redundant retrieval after the fifth search without making search count the dominant objective.
+For each prompt x, GRPO samples a group of G = 8 trajectories and forms the group-relative
+advantage
+                                                      G
+                      bj = RT (τj ) − µx ,
+                      A                      µx =
+                                                  1 X
+                                                         RT (τj ),                    (35)
+                              σx + ε              G j=1
+where µx and σx are the mean and standard deviation within the rollout group. The teacher actor is
+optimized using
+                                                                                   
+                            G
+                         1 X    X                                               
+           JT (θ) = Ex               min ρj,i (θ)Abj , clip ρj,i (θ), 0.8, 1.28 A
+                                                                                 bj  ,      (36)
+                         G j=1
+                                  i∈I(τj )
+
+where
+                                             πθ (uj,i | zj,i )
+                                     ρj,i (θ) =                 ,                      (37)
+                                            πold (uj,i | zj,i )
+and I(τj ) contains only model-generated tokens. Masked token scores are summed within each
+sequence and averaged across sequences.
+Teacher training uses 64 prompts per update and eight responses per prompt, corresponding to 512
+sampled trajectories per update. We use a PPO minibatch size of 16, an actor learning rate of
+10−6 , BF16 precision, and one epoch on eight GPUs. Teacher rollouts use temperature 0.7 and top-
+p = 1. We use the resulting update-60 checkpoint as the distillation teacher and freeze all teacher
+parameters throughout subsequent OPD and IG-OPD training.
+
+B.2     OPD DATA C ONSTRUCTION
+
+Source mixture. The OPD corpus contains search-intensive multimodal questions rather than pre-
+computed teacher trajectories. Each record contains a unique training identifier, a question, one or
+more image references, a reference answer y ⋆ , and source metadata. The clean parent pool combines
+Search-VL-RL-8K, VDR-Bench-2K, and the FVQA training split.
+We sample 3,840 prompts without replacement using a fixed 70:15:15 source ratio, as summarized
+in Table 5. Search-VL-RL provides broad open-domain visual-search problems, while VDR-Bench
+
+
+                                                  19
+
+
+# PDF 第 20 页
+
+Preprint
+
+
+
+
+and FVQA increase the coverage of document-centric perception and fact-oriented retrieval. The
+FVQA component is drawn exclusively from its training split.
+
+   Table 5: OPD prompt mixture shared by OPD, IG-OPD, and the on-policy student baselines.
+
+                       Source                Parent pool    Selected   Share
+                       Search-VL-RL-8K             5,600       2,688     70%
+                       VDR-Bench-2K                1,200         576     15%
+                       FVQA training split         1,200         576     15%
+                       Total                       8,000       3,840    100%
+
+
+Schema validation and within-pool cleaning. We first convert the three sources into a com-
+mon schema. Question text is canonicalized by normalizing Unicode, letter case, punctuation, and
+whitespace. Records with an empty question or answer, invalid image references, duplicated training
+identifiers, or malformed fields are removed before source-stratified sampling.
+
+Deterministic subset construction. Within each cleaned source partition, examples are sampled
+without replacement using seed 42. The selected partitions are concatenated and globally shuffled
+using the same seed. The builder verifies that all 3,840 output identifiers are unique and that every
+selected item has a matching reference-answer entry. It then writes both JSONL and Parquet versions
+and records a SHA-256 digest of the ordered identifier list.
+
+Reference answers and reusable tool artifacts. Reference answers are stored in an identifier-
+keyed cache and serve two roles. First, they provide the answer target used by outcome-reward
+baselines. Second, IG-OPD inserts the same y ⋆ into the frozen teacher probes that produce Ht
+and Ht+ in Appendix A. Dataset construction validates cache coverage for every selected training
+identifier, eliminating online answer lookup from the training loop.
+Image paths point to canonical source assets rather than duplicated image payloads. We addition-
+ally cache the initial-image visual-search response by training identifier and image identity. Paired
+runs can therefore reuse the same initial visual lookup, stabilizing this external component while
+leaving query-dependent textual retrieval fully on-policy. All subsequent queries and tool-selection
+decisions are generated by the current student policy.
+
+B.3   T RAINING C ONFIGURATIONS
+
+SFT cold start. Both student scales start from Qwen3-VL-Instruct and undergo full-parameter
+SFT before on-policy training. The vision tower and multimodal projector remain trainable, al-
+lowing the model to learn visual inspection, multi-turn reasoning, and the structured tool protocol
+jointly with language generation. We use the qwen3 vl conversation template, a maximum se-
+quence length of 24,000 tokens, maximum image and video budgets of 262,144 and 16,384 pixels,
+and BF16 precision. SFT uses a global batch size of 128, a learning rate of 10−5 , cosine decay with
+a 0.1 warmup fraction, two epochs, gradient checkpointing, and ZeRO-3 over eight GPUs. The 2B
+and 4B distillation runs are initialized from their corresponding update-154 SFT checkpoints.
+
+Shared on-policy training backbone. OPD and IG-OPD share the same student initialization,
+frozen teacher, prompt ordering, rollout engine, optimizer, and distributed configuration. Each up-
+date samples 64 prompts and one student trajectory per prompt. The asynchronous SGLang engine
+executes up to 64 agent trajectories and 256 tool calls in parallel.
+Rollouts use temperature 0.7, top-p = 1, and disabled top-k truncation. We use tensor parallelism
+2, a maximum prompt length of 20,000 tokens, a maximum generated length of 70,000 tokens, and
+at most 20 agent turns. The long response budget accommodates interleaved reasoning, tool calls,
+retrieved observations, and the final response without truncating multi-hop search trajectories.
+The student actor is trained in BF16 with FSDP on eight GPUs. We use a learning rate of 5 × 10−6 ,
+cosine decay with a 0.1 warmup fraction, a PPO minibatch size of 64, one actor epoch per rollout
+batch, clipping radius 0.2, and dynamic token-based microbatching. Gradient checkpointing and
+
+
+                                                 20
+
+
+# PDF 第 21 页
+
+Preprint
+
+
+
+
+CPU parameter and optimizer offloading are used for long-context updates. The teacher remains
+frozen and can be offloaded outside its scoring windows.
+As derived in Appendix A.2, optimization is applied only to student-generated action tokens.
+Prompts and tool observations determine the policy context but are not prediction targets. No en-
+tropy bonus or additional KL reward is used in the student objective.
+
+Table 6: Training configurations for the 2B and 4B students. OPD and IG-OPD share the on-policy
+backbone; the final rows list the calibration terms enabled by IG-OPD.
+
+ Category          Parameter                                 SFT                  OPD / IG-OPD
+ Model             Student scale                             2B / 4B              2B / 4B
+                   Initialization                            Qwen3-VL-Instruct    SFT update 154
+                   Teacher                                   —                    OpenSearch-VL-
+                                                                                  8B, frozen
+                   Trainable parameters                      Full model           Full student
+                   Precision                                 BF16                 BF16
+ Data              Training instances                        9,843 trajectories   3,840 prompts
+                   Global batch size                         128 trajectories     64 prompts
+                   Image / video pixel budget                262,144 / 16,384     Input dependent
+ Sequence          Maximum sequence length                   24,000               —
+                   Maximum prompt / response length          —                    20,000 / 70,000
+                   Maximum agent turns                       —                    20
+ Optimization      Learning rate                             10−5                 5 × 10−6
+                   LR schedule / warmup fraction             Cosine / 0.1         Cosine / 0.1
+                   Training horizon                          2 epochs             1 epoch
+                   PPO minibatch / actor epochs              —                    64/1
+                   PPO clipping                              —                    0.2
+                   Entropy / extra KL coefficient            —                    0/0
+                   Gradient checkpointing                    Yes                  Yes
+ Rollout           Engine                                    —                    SGLang,        asyn-
+                                                                                  chronous
+                   Responses per prompt                      —                    1
+                   Temperature / top-p                       —                    0.7/1.0
+                   Tensor parallelism                        —                    2
+                   Parallel trajectories / tool calls        —                    64/256
+ IG-OPD            ITC strength λ                            —                    0.1
+                   IQC strength / ramp horizon               —                    10/60
+                   Gain / potential stabilizer               —                    10−6 /10−3
+                   IQC placement                             —                    Outside the       ITC
+                                                                                  weight
+ System            GPUs                                      8                    8
+                   Parallel strategy                         ZeRO-3               FSDP
+                   Checkpoint interval                       End of epoch         10 updates
+
+
+
+
+                                                        21
+
+
+# PDF 第 22 页
+
+Preprint
+
+
+
+
+C     P ROMPTS
+
+C.1    S YSTEM P ROMPT
+
+The same system instruction is used for teacher data collection, on-policy student rollouts, and
+inference. The prompt defines the action–observation protocol, visual-inspection strategy, retrieval
+policy, and output format. At runtime, the user message contains the tool schemas inside <tools>
+tags, followed by the question and any attached image. The following box preserves the operational
+instructions while retaining one representative tool-use example.
+
+    Agent System Prompt
+    You are an advanced Visual Investigation Agent. Answer user
+    questions with maximum precision by proactively using image-
+    processing and retrieval tools.
+
+    The attached image in this user message is named img_1. Tool
+    outputs that create new images are named img_2, img_3, and so on.
+    Always operate on the latest and clearest image version.
+
+    Core Philosophy: "Verify, Don’t Guess"
+
+    1. Tool-First Mindset
+    If text is small, crop it. If text is blurry, sharpen it.
+    If the image is tilted, use perspective_correct. Do not rely
+    only on the internal visual encoder when a tool can provide a
+    clearer observation.
+
+    2. Chain Your Tools
+    A non-trivial visual query may require several operations. For
+    example:
+
+    perspective_correct -> crop -> layout_parsing
+
+    Continue until the relevant visual information is sufficiently
+    clear.
+
+    3. External Validation
+    Whenever the answer depends on facts that are not purely visible
+    in the image, call text_search. After image_search identifies an
+    entity, use text_search to retrieve and verify the factual detail.
+
+    4. Thinking Protocol
+    Before each action, emit a <think> block that:
+    - analyzes the request;
+    - assesses image quality, legibility, geometry, and target size;
+    - identifies the remaining information gap;
+    - selects one next action.
+
+    5. Tool Calling Format
+    Tool signatures are supplied inside <tools>...</tools>. Emit
+    exactly one JSON tool call inside <tool_call>...</tool_call>:
+
+    <tool_call>
+    {"name": "<function>", "arguments": {<arguments>}}
+    </tool_call>
+
+    Wait for the corresponding <observation> before selecting the
+    next action.
+
+    6. Result Interpretation
+    - Treat successful layout_parsing output as extracted document
+      evidence.
+    - Treat image_search output as an initial entity-identification
+      result.
+    - Treat text_search output as query-focused external evidence.
+    - Use titles and URLs in the retrieved observations when
+      synthesizing the answer.
+
+    7. Output Rules
+    - Emit at most one tool call per turn.
+    - Never emit a tool call without a preceding <think> block.
+    - When sufficient evidence has been collected, place the final
+      answer inside <response>...</response>.
+
+
+
+
+                                                22
+
+
+# PDF 第 23 页
+
+Preprint
+
+
+
+
+  Example:
+
+  <think>
+  The document in img_1 is skewed, so I will correct its
+  perspective before extracting the text.
+  </think>
+  <tool_call>
+  {"name":"perspective_correct",
+   "arguments":{"image":"img_1"}}
+  </tool_call>
+
+
+For examples without an attached image, the image-reference paragraph is replaced by an instruc-
+tion stating that img 1 is unavailable. The remaining reasoning, retrieval, and output rules are
+unchanged.
+
+C.2   J UDGE P ROMPT
+
+We use gpt-4o-2024-08-06 as the answer judge. The judge receives the original question, the
+reference answer, and the complete final report. It determines whether the report contains an answer
+consistent with the reference and returns a binary decision together with a short explanation.
+
+  Answer Judge Prompt
+  System:
+  You are a precise but high-recall answer judge.
+
+  User:
+  You are evaluating whether a deep-research report contains the
+  correct answer to the given question.
+
+  [Question]
+  {question}
+
+  [Correct Answer]
+  {correct_answer}
+
+  [Deep Research Report]
+  {response}
+
+  Determine whether the deep-research report contains the correct
+  answer anywhere in its content.
+
+  1. Read the complete report.
+  2. Locate the answer expressed by the report.
+  3. Compare it with the provided correct answer.
+  4. Accept equivalent entities, aliases, units, numerical forms,
+     dates, and semantically equivalent wording.
+  5. The answer does not need to appear in a dedicated final-answer
+     sentence.
+  6. Return "yes" when the report contains an answer consistent with
+     the correct answer.
+  7. Return "no" when the answer is absent or contradicted by the
+     report.
+
+  Output exactly:
+  correct: [yes/no]
+  reasoning: [brief explanation]
+
+
+The returned field correct is parsed as the binary correctness label. Outputs that do not follow
+the required form are resubmitted with an explicit formatting reminder.
+
+C.3   T OOL S CHEME
+
+The tool registry is serialized into an OpenAI-style JSON array and inserted into the user message
+inside <tools> tags. Each entry specifies the function name, its role, the accepted argument
+schema, required fields, and default values. The scheme below follows the tool registry used by the
+on-policy rollout environment. The web search entry is a compatibility alias of text search;
+both execute the same Serper–Jina–Qwen retrieval pipeline. Here, we show part of our tool scheme.
+
+
+
+                                                23
+
+
+# PDF 第 24 页
+
+Preprint
+
+
+
+
+  Tool Scheme
+  <tools>
+  [
+    {
+      "type": "function",
+      "function": {
+        "name": "crop",
+        "description":
+          "Crop a specific region from an image.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+             "image": {
+                "type": "string",
+                "description": "Image reference, e.g. img_1"
+             },
+             "x": {
+                "type": "integer",
+                "description": "Starting X coordinate"
+             },
+             "y": {
+                "type": "integer",
+                "description": "Starting Y coordinate"
+             },
+             "width": {
+                "type": "integer",
+                "description": "Width of the crop region"
+             },
+             "height": {
+                "type": "integer",
+                "description": "Height of the crop region"
+             }
+          },
+          "required": ["image", "x", "y", "width", "height"]
+        }
+      }
+    },
+
+    {
+      "type": "function",
+      "function": {
+        "name": "layout_parsing",
+        "description":
+          "Perform document layout parsing on an image to extract
+           structured text.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+             "image": {
+                "type": "string",
+                "description": "Image reference, e.g. img_1"
+             },
+             "file_path": {
+                "type": "string",
+                "description": "Absolute image path, when available"
+             },
+             "use_chart_recognition": {
+                "type": "boolean",
+                "default": false
+             },
+             "use_doc_orientation_classify": {
+                "type": "boolean",
+                "default": false
+             }
+          },
+          "required": []
+        }
+      }
+    },
+
+    {
+        "type": "function",
+        "function": {
+          "name": "image_search",
+          "description":
+            "Analyze an image using visual search to identify objects.",
+          "parameters": {
+            "type": "object",
+
+
+
+
+                                               24
+
+
+# PDF 第 25 页
+
+Preprint
+
+
+
+
+               "properties": {
+                  "url": {
+                    "type": "string",
+                    "description":
+                      "Image reference, e.g. img_1, or a direct URL"
+                  }
+               },
+               "required": ["url"]
+           }
+      }
+    },
+
+    {
+        "type": "function",
+        "function": {
+          "name": "text_search",
+          "description":
+            "Search the web and return query-relevant passages from
+             the top-k results.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+               "q": {
+                  "type": "string",
+                  "description": "Search query"
+               },
+               "query": {
+                  "type": "string",
+                  "description": "Alternative field for q"
+               },
+               "hl": {
+                  "type": "string",
+                  "default": "en"
+               },
+               "lang": {
+                  "type": "string",
+                  "description": "Alias for hl",
+                  "default": "en"
+               },
+               "top_k": {
+                  "type": "integer",
+                  "default": 5
+               }
+            },
+            "required": []
+          }
+        }
+    }
+  ]
+  </tools>
+
+
+The rollout parser canonicalizes the aliases query→ q and lang→hl. Visual tools return a new
+image identifier when they produce an image, while retrieval tools return textual observations that
+remain in the trajectory context for subsequent reasoning.
+
+
+
+
+                                                   25
+
+
+# PDF 第 26 页
+
+Preprint
+
+
+
+
+D     C ASE S TUDY
+
+We present four successful trajectories produced by the 4B IG-OPD student. The cases cover visual
+identification, document understanding, image enhancement, and cross-entity multi-hop retrieval.
+Retrieved passages are abridged for readability, while all retained tool calls and their corresponding
+observations are shown. Figure 6 shows how the student identifies NASA’s VIPER rover from visual
+cues and progressively verifies the exact date on which its cancellation was announced. Figure 7
+demonstrates a longer tool chain involving region cropping, layout parsing, visual search, and textual
+verification. The student combines multilingual signage and retrieved location evidence to identify
+Myeongdong Night Market.
+
+
+
+                                                                  User Question:       In which day of 2024 was the lunar rover project in the picture announced to be
+                                                                  canceled?
+ T1                                                               <think>  I will use the visible cues to identify the project. The rover has a white tubular frame, gold
+                                                                      thermal blankets, large rugged wheels, and stands in a NASA clean room. </think>
+                                                                  <tool_call> {"name":"text_search","arguments":{"q":"NASA lunar rover white frame gold thermal
+                                                                  blanket cancelled in 2024","hl":"en","top_k":5}}    </tool_call>
+                                                                  <observation>     The results identify NASA's VIPER rover as a cancelled robotic lunar mission.     </observation>
+
+
+
+
+                            input image
+ T2   <think>   The results point to VIPER, but I should verify the exact cancellation date requested by the question. </think>
+      <tool_call> {"name":"text_search","arguments":{"q":"NASA VIPER lunar rover cancelled date 2024 announcement","hl":"en","top_k":5}}                                     </tool_call>
+      <observation>   The Planetary Society and SpaceNews report that NASA announced the cancellation on July 17, 2024. </observation>
+ T3   <think> I have the date; I should confirm that the rover pictured is VIPER rather than another NASA rover. </think>
+      <tool_call> {"name":"text_search","arguments":{"q":"VIPER lunar rover NASA white frame design","hl":"en","top_k":3}}                                </tool_call>
+      <observation>  NASA describes VIPER as a lunar rover with three instruments and a one-meter drill; related results show the VIPER chassis in NASA's
+         Johnson Space Center clean room. </observation>
+ T4   <think> The visual identity is consistent with VIPER. I will make one focused search to corroborate the announcement date. </think>
+      <tool_call> {"name":"text_search","arguments":{"q":"VIPER NASA canceled July 17 2024 announcement date","hl":"en","top_k":3}}                                  </tool_call>
+      <observation> NASA's announcement and independent mission coverage corroborate July 17, 2024. </observation>
+ T5   <think>The pictured rover is VIPER, and multiple sources agree on the announcement date. I now have sufficient evidence. </think>
+      <response> The lunar rover is NASA's VIPER. NASA announced its cancellation on July 17, 2024. </response>
+
+      Gold / judged answer:         July 17, 2024
+
+
+
+
+Figure 6: A successful MMSearch trajectory. The student identifies the pictured lunar rover as
+NASA’s VIPER and corroborates its cancellation date using multiple retrieval steps.
+
+
+
+
+                                                                  User Question:       What is the name of the market?
+ T1                                                               <think>    The image shows a Korean street-food stall. I will inspect the visible signs and pricing area
+                                                                      for a location cue. </think>
+                                                                  <tool_call> {"name":"crop","arguments":{"image":"img_1","x":650,"y":150,"width":1900,"height":500}}                       </tool_call>
+                                                                  <observation>     The upper stall region is returned as img_2.   </observation>
+
+
+
+
+                            input image
+ T2   <think>   The identifying sign is lower in the frame, so I will crop that region more tightly. </think>
+      <tool_call> {"name":"crop","arguments":{"image":"img_1","x":400,"y":500,"width":2500,"height":250}}                           </tool_call>
+      <observation>      The lower sign region is returned as img_3. </observation>
+ T3   <think>   I will inspect the remaining lower strip containing the multilingual steak advertisement. </think>
+      <tool_call> {"name":"crop","arguments":{"image":"img_1","x":350,"y":600,"width":2000,"height":200}}                           </tool_call>
+      <observation>     The final sign crop is returned as img_4. </observation>
+ T4   <think>   The lettering is still small; layout parsing can recover the multilingual text from the original image. </think>
+      <tool_call> {"name":"layout_parsing","arguments":{"image":"img_1"}}                 </tool_call>
+      <observation>    The parser recovers the phrase "If the steak is not good, I will not take any money" together with Korean, Chinese, and Japanese text. </observation>
+ T5   <think>   The stall style and multilingual signage suggest a major Seoul night market. I will use visual search for the location. </think>
+      <tool_call> {"name":"image_search","arguments":{"url":"img_1"}}                </tool_call>
+      <observation>      The returned visual matches explicitly mention Myeongdong, one of Seoul's best-known shopping and street-food districts. </observation>
+ T6   <think>   I will verify that this street-food setting corresponds to the named market. </think>
+      <tool_call> {"name":"text_search","arguments":{"q":"Myeongdong Seoul street food steak market","hl":"en","top_k":5}}                                </tool_call>
+      <observation> Travel and local sources describe Myeongdong Night Market as a dense street-food market in central Seoul. </observation>
+ T7   <think>The visual match, signage, and external sources identify the location consistently. </think>
+      <response> The market is Myeongdong Night Market in Seoul, South Korea. </response>
+
+      Gold / judged answer:         Myeongdong Night Market
+
+
+
+
+Figure 7: A successful MMSearch+ trajectory. The student progressively localizes the street-food
+scene through visual inspection, OCR evidence, reverse-image retrieval, and textual verification.
+
+
+                                                                                                    26
+
+
+# PDF 第 27 页
+
+Preprint
+
+
+
+
+Moreover, Figure 8 illustrates how the student uses a small textual cue on an athlete’s bib to for-
+mulate a targeted search. It then verifies both the athlete’s identity and the corresponding prize
+amount using independent sources. Figure 9 presents a cross-entity reasoning chain. The student
+enhances the portrait, identifies Jonathan Nolan, retrieves his relationship to Christopher Nolan, and
+then determines the highest-ranked film directed by the latter.
+
+
+                                                                   User Question:        How much in USD did the 200m champion earn at last Saturday's elite track event?
+ T1                                                                <think>   The runner's bib contains the most useful identity cue. I will crop it before forming a search
+                                                                       query. </think>
+                                                                   <tool_call> {"name":"crop","arguments":{"image":"img_1","x":350,"y":200,"width":2500,"height":200}}                      </tool_call>
+                                                                   <observation>    The bib region is returned as img_2 and appears to contain a form of the surname Hudson-Smith.      </observation>
+
+
+
+
+                            input image
+ T2   <think>   I will apply layout parsing to the enlarged bib region to recover its text. </think>
+      <tool_call> {"name":"layout_parsing","arguments":{"image":"img_2"}}                   </tool_call>
+      <observation>     The parser isolates the runner and bib region but does not return a reliable transcription. </observation>
+ T3   <think>   The visible surname pattern, Puma kit, and event context provide enough cues for a targeted retrieval query. </think>
+      <tool_call> {"name":"text_search","arguments":{"q":"Hunsworth Noson 200m champion track event prize money","hl":"en","top_k":5}}                                   </tool_call>
+      <observation>      The results identify Matthew Hudson-Smith as the Grand Slam Track 200m winner and report a first-place award of $100,000. </observation>
+ T4   <think>   I will verify the athlete, event, and prize using a query containing the recovered identity. </think>
+      <tool_call> {"name":"text_search","arguments":{"q":"Matthew Hudson-Smith Grand Slam Track Kingston 200m $100000 prize
+      money","hl":"en","top_k":5}} </tool_call>
+      <observation>    BBC and athletics coverage confirm that Hudson-Smith won the Kingston long-sprints competition and received $100,000. </observation>
+ T5   <think>   The athlete and prize are corroborated by multiple sources. </think>
+      <response>    The 200m champion, Matthew Hudson-Smith, earned $100,000. </response>
+      Gold / judged answer:         $100,000
+
+
+
+
+Figure 8: A successful FVQA trajectory. The student localizes the athlete’s bib, identifies Matthew
+Hudson-Smith, and verifies the $100,000 prize through focused retrieval.
+
+
+
+                                                                   User Question:        Which movie directed by the brother of this man has the highest ranking?
+ T1                                                                <think>   The face is the key clue, but the photograph is soft. I will sharpen it before attempting
+                                                                       identification. </think>
+                                                                   <tool_call> {"name":"sharpen","arguments":{"image":"img_1","amount":1.5}}                     </tool_call>
+                                                                   <observation>    The enhanced portrait is returned as img_2. </observation>
+
+
+
+
+                            input image
+ T2   <think>   I will use the sharpened portrait for visual identification. </think>
+      <tool_call> {"name":"image_search","arguments":{"url":"img_2"}}                   </tool_call>
+      <observation> Visual matches identify the speaker as Jonathan Nolan, including a Wikipedia portrait and references to The Dark Knight. </observation>
+ T3   <think> The question asks about his brother, so I will verify the family relationship. </think>
+      <tool_call> {"name":"text_search","arguments":{"q":"Jonathan Nolan brother","hl":"en","top_k":5}}                           </tool_call>
+      <observation>    The results identify film director Christopher Nolan as Jonathan Nolan's brother. </observation>
+ T4   <think>   I now need the highest-ranked film directed by Christopher Nolan. </think>
+      <tool_call> {"name":"text_search","arguments":{"q":"Christopher Nolan movies ranking highest IMDb","hl":"en","top_k":5}}                                 </tool_call>
+      <observation> IMDb ranking results place The Dark Knight first, ahead of Inception, Interstellar, and The Prestige. </observation>
+ T5   <think>Jonathan Nolan is identified in the image, Christopher Nolan is his brother, and the ranking is explicit. </think>
+      <response> The highest-ranked movie directed by his brother is The Dark Knight. </response>
+
+      Gold / judged answer:         The Dark Knight
+
+
+
+
+Figure 9: A successful BrowseComp-VL trajectory involving image enhancement, visual identifica-
+tion, relation retrieval, and ranking-based factual verification.
+
+
+
+
+                                                                                                       27
+
+
+# PDF 第 28 页
+
+Preprint
+
+
+
+
+E    E THICS S TATEMENT
+This work advances the study of multimodal agents that acquire external evidence through search
+and image-processing tools. Our experiments use established research benchmarks and involve no
+human-subject studies or collection of private personal data. By design, the experimental agent op-
+erates in a read-only environment: it retrieves publicly accessible information and processes bench-
+mark images, while remaining strictly confined to information retrieval and analysis without side
+effects on external systems. We preserve source URLs for traceability and use datasets and external
+services in accordance with their applicable licenses and terms. These design choices enable trans-
+parent, reproducible, and responsible evaluation of tool-augmented agents. We conduct and report
+this work in accordance with the ICLR Code of Ethics.
+
+
+
+
+                                                28
