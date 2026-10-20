@@ -1,0 +1,1350 @@
+# PDF 第 1 页
+
+                                         DuoLM: Fast and Effective Personalized Recommendation with Language
+                                                                        Models
+
+                                                   Jiang Wu1 * Yutong Song2 * Hongbo Wang3 Guanghe Cao3 Jeff Liang4
+                                                           1
+                                                             Independent Researcher 2 University of California, Irvine
+                                                                          3
+                                                                            Google DeepMind 4 Oracle
+
+
+
+                                                                     Abstract                           pends on both recommendation quality and serv-
+                                                                                                        ing efﬁciency.
+                                              Language models can make personalized rec-
+                                                                                                           Despite advances in language-model-based per-
+arXiv:2610.24481v1 [cs.IR] 17 Oct 2026
+
+
+
+
+                                              ommendations from rich item content, user
+                                              history, and feedback. However, evaluating                sonalized recommendation, efﬁcient online serv-
+                                              many candidates with full-text inputs incurs              ing remains challenging. We identify two primary
+                                              substantial online computation and limits serv-           challenges.
+                                              ing throughput. We introduce DuoLM, a                        First, it remains difﬁcult to substantially re-
+                                              framework for fast and effective personalized             duce online computation without compromising
+                                              recommendation that integrates a compact rec-             recommendation quality. Traditional ID-based
+                                              ommendation model with an efﬁcient serving
+                                                                                                        two-tower recommenders score items efﬁciently,
+                                              runtime. An encoder LLM learns compact
+                                              item representations for ofﬂine reuse, while a
+                                                                                                        but models trained solely on interactions do not di-
+                                              personalized ranker LLM combines them with                rectly incorporate textual semantics or pretrained
+                                              user history and feedback for recommenda-                 world knowledge. This reliance on interaction
+                                              tion. We train both models end to end with                data limits generalization to long-tail and cold-
+                                              recommendation supervision and teacher dis-               start items (Hou et al., 2022; Li et al., 2023; Kim
+                                              tillation. The runtime further accelerates in-            et al., 2024). Full-text cross-encoders use item de-
+                                              ference through virtual token IDs for embed-              scriptions together with user history and feedback,
+                                              ding access, shared history computation, and
+                                                                                                        but the resulting candidate representations depend
+                                              CUDA Graph replay. Benchmark results show
+                                              that our framework achieves recommendation                on the user context and cannot be directly reused
+                                              quality comparable to that of the expert teacher          across users. Compressing item text can reduce
+                                              model. On a single H100, it delivers approx-              online computation (Ge et al., 2024; Cheng et al.,
+                                              imately 26,400 candidate scores per second,               2024; Louis et al., 2025), yet may discard details
+                                              about 60× the throughput of the teacher served            that matter to particular users. The challenge is to
+                                              with vLLM and automatic preﬁx caching.                    obtain compact, reusable item representations that
+                                                                                                        still support high-quality personalized judgments.
+                                         1    Introduction
+                                                                                                           Second, a reduction in model computation does
+                                          “Nature is an endless combination and repetition of a         not automatically translate into faster end-to-end
+                                           very few laws. She hums the old well-known air through       request processing. Inference engines such as
+                                           innumerable variations.”
+                                          – Ralph Waldo Emerson, History                                vLLM (Kwon et al., 2023) improve latency and
+                                                                                                        throughput via batching and preﬁx caching, but re-
+                                            From personalized shopping to content discov-               dundant work can remain in how a recommenda-
+                                         ery, language models use item content, user his-               tion service prepares and submits its workload. A
+                                         tories, and feedback to assess which items best                single recommendation request typically evaluates
+                                         match individual preferences (Chen et al., 2024;               multiple candidates against the same user history.
+                                         Ning et al., 2024; Bao et al., 2023). Each rec-                If candidates are submitted separately, the service
+                                         ommendation request typically involves multiple                may repeatedly construct and transmit the same
+                                         candidates, while the system must sustain a con-               history inputs and incur separate scheduling over-
+                                         tinuous stream of requests within a given com-                 head for each candidate. Preﬁx caching can reuse
+                                         putational budget. The practical value of lan-                 history KV states (Juravsky et al., 2024), but does
+                                         guage models for recommendation therefore de-                  not per se eliminate these repeated operations. As
+                                             * Equal contribution.                                      model execution becomes faster, these overheads
+
+                                                                                                    1
+
+
+# PDF 第 2 页
+
+can limit end-to-end recommendation throughput.              Experiments on Amazon Books and Video
+   To address these challenges, we introduce              Games show: (i) Our model outperforms the ex-
+DuoLM, a framework that integrates representa-            pert teacher model on Books recommendation
+tion learning and efﬁcient inference for personal-        (NDCG@10: 0.5586 vs. 0.5440), with compa-
+ized recommendation (Figure 1). The core idea is          rable performance on Video Games (0.5298 vs.
+to learn reusable item representations and per-           0.5313) and Books rating prediction. (ii) On a sin-
+sonalization together, enabling ofﬂine item en-           gle H100, recommendation throughput reaches up
+coding. Runtime optimizations translate the re-           to 60.1× and 109.9× that of the teacher served
+sulting computational savings into faster serv-           by vLLM and SGLang, respectively. Our contri-
+ing.                                                      butions can be summarized as follows:
+   On the model side, an encoder LLM compresses           1. We introduce DuoLM, a framework that learns
+each item’s text into a single hidden-state vector,       compact, reusable, efﬁcient representations for
+which replaces its text tokens in a personalized          personalized recommendation.
+ranker LLM. The ranker receives a candidate vec-          2. We develop an efﬁcient serving runtime that
+tor with individual history-item vectors and their        reuses item representations across users and his-
+associated textual feedback. Each candidate at-           tory computation across candidates.
+tends to these history entries to produce personal-       3. We demonstrate substantial throughput gains
+ized score.                                               with recommendation quality comparable to that
+   We co-train the encoder and ranker end to              of the expert teacher model, and share practical
+end with recommendation labels and distillation           lessons from model and runtime ablations.
+from a frozen full-text teacher (Hinton et al.,
+2015). Cross-entropy encourages selection of the          2 Method
+observed target, while KL divergence encourages
+the compact model to match the teacher’s prefer-          Overview. For request q, we score Kq candidate
+ence distribution over the same candidates. After         items using an ordered history of nq interactions:
+training, we precompute item representations of-
+                                                                   Hq = ((i1 , r1 ), . . . , (inq , rnq )),
+ﬂine and run only the ranker online.
+   On the runtime side, we introduce a series of                    Cq = (c1 , . . . , cKq ).
+coordinated optimizations tailored to this model
+architecture. First, virtual token IDs (VIDs) ref-        Each history entry (it , rt ) records an item and the
+erence a GPU-resident table of precomputed item           user’s feedback on it. As shown in Figure 1, an en-
+embeddings shared by history and candidate items.         coder LLM A maps item text to user-independent
+The runtime resolves these IDs into continuous in-        representations. A continuous input interface con-
+put embeddings for the ranker. Requests therefore         verts each representation into one input embed-
+carry item IDs and user feedback instead of full          ding for a causal ranker LLM B, which scores
+item vectors. In our rating benchmark, VIDs re-           candidates using the ordered history of item em-
+duce average request payloads by over 90% com-            beddings and their associated feedback text (Sec-
+pared with full-vector transmission.                      tion 2.1). The encoder, interface, and ranker are
+   We build a novel multi-item scoring (MIS)              jointly trained with recommendation labels and
+path on SGLang (Zheng et al., 2024) to score              distillation of candidate distributions from a sep-
+multiple candidates in one request. The run-              arately trained, frozen full-text teacher T (Sec-
+time constructs and preﬁlls the user history once,        tion 2.2). After training, we precompute item
+then shares its preﬁx KV cache across candidate           embeddings and run only B online. Our run-
+branches. A tree-structured attention mask allows         time reuses these embeddings across requests and
+each candidate to attend only to the shared history       shares history KV states across candidates within
+and its own branch, preserving independent scor-          each request (Section 2.3).
+ing.
+   We further adapt the MIS scoring path to seg-          2.1 Model Architecture
+mented preﬁll CUDA Graphs. These graphs                   The item encoder A produces user-independent
+capture GPU operations and their dependencies.            content representations, while the personalized
+The runtime replays the captured graphs to reduce         ranker B scores candidates using these represen-
+CPU scheduling and kernel launch overhead.                tations together with user history and feedback. A
+
+                                                      2
+
+
+# PDF 第 3 页
+
+                                                     Full-text history,                                       p(τ)
+                                                                                                               T
+                                                 feedback and candidates
+                                                                                          Teacher T                       KL
+                                                                                                                              p(τ)
+                                                                                                                               S
+                                     Item
+       End-to-end                                   Continuous                                                          Group
+         training                  encoder                                        Personalized scorer B
+                                       A             interface                                                           CE
+                                                                                                              sq
+                     Item texts                 One vector per item
+                                                                                  Feedback text ⋯    zcj               Target yq
+                                                  Feedback text
+                                                                                   User history  Candidate
+
+         Offline                     Item           Continuous                   Item representation store         GPU-resident
+       preparation                 encoder           interface                                                     ID-indexed
+                                       A                                                     ⋯
+                      All item
+                       texts
+                                                                                  Multi-item scoring (MIS)
+                           User request                                                                        Segmented
+                                                                                  Personalized scorer B        CUDA Graph
+         Online         History and candidate    Virtual-ID lookup    History        Shared prefix KV          replay
+      personalized
+        ranking        IDs with user feedback     and text input                      at each layer                   Scores
+                                                                                Branch 1 Branch 2 Branch K               sq
+                                                                                    zc1       zc2       zcK
+                                                                                    Candidate vectors
+
+Figure 1: Overview of DuoLM. Encoder A and ranker B are trained end to end through a continuous interface,
+using recommendation labels and distillation from a frozen teacher T . After training, we precompute one reusable
+vector per item. Online, virtual IDs retrieve these vectors for B, which scores candidates using user history and
+feedback. History KV is shared within each request, while candidate branches remain independent.
+
+
+continuous input interface connects the two mod-                          Personalized Ranker LLM. The ranker B re-
+els, both initialized from pretrained language mod-                       ceives continuous item embeddings and textual
+els with hidden dimension d.                                              feedback. For each candidate, its input comprises
+                                                                          an ordered history preﬁx followed by the candi-
+Encoder LLM. Let xi denote item i’s templated                             date embedding.
+token sequence, terminated by EOS. We use the                                Let EB (v) denote B’s embedding sequence for
+ﬁnal-layer EOS  hidden state as the item represen-                      a separately tokenized text segment v, and let ⊕
+tation, ai = AθA (xi ) last ∈ Rd , where [·]last se-                      denote concatenation. We construct the t-th his-
+lects the last valid input position.                                      tory entry from its marker Gt , item embedding zit ,
+                                                                          and feedback text F (rt ):
+Continuous Input Interface. The interface
+maps ai to a single continuous embedding zi , re-                                Rq,t = EB (Gt ) ⊕ zit ⊕ EB (F (rt )).
+placing the item’s text span in B. History and                            An instruction I and candidate header J delimit
+candidate items share this interface. We RMS-                             the ordered history:
+normalize ai and calibrate its scale against B’s na-
+                                                                                  Pq = EB (I) ⊕ Rq,1 ⊕ · · · ⊕ Rq,nq
+tive token embeddings.             q                                                                                                 (3)
+                                          P                                               ⊕ EB (J).
+   For v ∈ Rd , deﬁne RMS(v) = d−1 dk=1 vk2 .
+                                                                          Each feedback segment immediately follows its
+The interface computes
+                                                                          corresponding item embedding. Appending zcj
+               ai                                                         yields the following mixed input, where boxes de-
+      ai = p
+      b                   ,               zi = ρeγ b
+                                                   ai .        (1)        note continuous embeddings:
+            RMS(ai )2 + ϵ
+                                                                          <instruction>
+                                                                          History 1: Item : zi1
+We estimate the reference scale ρ > 0 from B’s                            User rating     : <rating>
+                                (0)
+initial native embedding table EB :                                       ...
+                                                                          Candidate: Item : zcj
+                  1 X          2                                           Let Lq denote the preﬁx length, counting each
+                           (0)
+          ρ2 =        RMS EB [u] ,                             (2)
+                 |U|                                                      item embedding as one position. A shared linear
+                        u∈U
+                                                                          head w ∈ Rd scores the candidate’s ﬁnal-layer hid-
+where U is the multiset of token occurrences in                           den state, conditioned on Pq through causal atten-
+sampled training-item texts. We ﬁx ρ, initialize the                      tion:                            
+                                                                                      hq,j = BθB (Pq ⊕ zcj ) last ,
+learnable scalar log-gain γ to zero, and use ϵ > 0                                                                       (4)
+for numerical stability.                                                              sq,j = wT hq,j .
+
+                                                                      3
+
+
+# PDF 第 4 页
+
+                                  Shared prefix P (L positions)                                           Three candidate vectors
+
+
+      I   G1      z i1       User rating: 5        G2       z i2   User rating: 1        J         z c1             z c2            z c3
+
+                                                                           Packed input row         L              L+1              L+2
+          Text block: one or more tokens
+             Item vector: one position                                      Logical position        L                L               L
+
+
+
+Figure 2: Mixed inputs and candidate positions of MIS. The shared preﬁx P contains prompt text, history-item
+vectors, and ratings. The attention mask allows each candidate to attend to P and itself, while masking all other
+candidates. All three use logical position L, the ﬁrst position after P .
+
+
+While zcj represents user-independent item con-                             distributions using a shared temperature τ > 0:
+tent, hq,j incorporates the current user’s history
+and feedback. Each candidate is scored with the                                                 (τ )      exp(tq,j /τ )
+                                                                                               pT,q,j = PKq                  ,
+shared preﬁx, without cross-candidate attention.                                                         k=1 exp(t  q,k /τ )
+The scores sq = (sq,1 , . . . , sq,Kq ) directly rank                                                                                      (5)
+                                                                                                (τ )      exp(sq,j /τ )
+candidates without autoregressive decoding.                                                    pS,q,j = PKq                .
+                                                                                                         k=1 exp(sq,k /τ )
+2.2   Training
+                                                                            Both denominators sum over all Kq candidates in
+For each training request q, let Kq denote the num-                         the same request. These distributions deﬁne the
+ber of candidates and yq the index of the observed                          distillation loss, while the observed target provides
+target.                                                                     direct recommendation supervision:
+                                                                                                                         (1)
+Full-text Teacher. The teacher T receives the                                            ℓCE (q) = − log pS,q,yq ,
+same instruction, ordered history, and feedback as
+B, replacing item vectors with their original texts.                                                           X
+                                                                                                               Kq
+                                                                                                                    (τ )
+                                                                                                                              (τ )
+                                                                                                                             pT,q,j        (6)
+Its input ends with a scoring sufﬁx:                                                     ℓKD (q) = τ 2             pT,q,j log (τ ) .
+                                                                                                               j=1           pS,q,j
+<instruction>
+History 1: Item : <item text>
+User rating     : <rating>                                                  The recommendation loss uses temperature one.
+...                                                                         The distillation loss is the teacher-to-student KL
+Candidate: Item : <candidate text>                                          divergence with the standard τ 2 scaling (Hinton
+Next-book score :
+                                                                            et al., 2015). At update u, we combine the two
+   A linear head maps the ﬁnal-layer hidden state                           losses with distillation weight βu :
+at the last token of the scoring sufﬁx to a scalar
+score tq,j . We train T with cross-entropy to                                        ℓu (q) = (1 − βu )ℓCE (q) + βu ℓKD (q).               (7)
+identify the observed target within each candidate
+group. After training, we freeze T and cache its                            For a batch B of training
+                                                                                                   P requests, we minimize
+raw scores for the exact histories and ordered can-                         LS (Θ; u) = |B|−1 q∈B ℓu (q), giving each re-
+didate groups used in student training.                                     quest equal weight. Appendix E.2 gives the cor-
+                                                                            responding score gradients.
+End-to-end Training. We use these cached                                       The temperature τ controls the concentration of
+scores together with the observed targets to jointly                        the distillation distributions, while βu controls the
+train A, the continuous input interface, and B. The                         relative contributions of the two supervision terms.
+trainable parameters are Θ = (θA , γ, θB , w), in-                          We linearly increase the distillation weight βu to
+cluding both backbones’ native embeddings; the                              βﬁnal and then keep it ﬁxed (Appendix E.2).
+teacher and reference scale ρ remain ﬁxed. Item
+vectors are recomputed during each training for-                            2.3 Efﬁcient Inference
+ward pass, preserving the differentiable path from                          Ofﬂine Item Representations and Virtual To-
+the scoring model through the interface to the en-                          ken IDs. After freezing the student, we export
+coder.                                                                      its post-interface vectors to a GPU-resident table
+   To transfer the teacher’s relative preferences                           D. Let ι(i) ∈ {0, . . . , N − 1} identify item
+within each candidate group, we convert teacher                             i’s unique row and V be the native vocabulary
+scores tq,j and student scores sq,j into probability                        size. We store Dι(i) = FP16(zi ) and assign the
+
+                                                                       4
+
+
+# PDF 第 5 页
+
+                                                                              Vectors / KV cache            Text                Computation
+virtual input ID V + ι(i) to this row. The em-
+                                                                          I        G1     zi1           5   G2      zi2          1     J
+bedding lookup returns Λ(V + ι(i)) = Dι(i) for
+                                                                                    (a) History and text form prefix P
+virtual IDs and Λ(v) = EB [v] for native IDs
+                                                                          P                        c1              c2                 c3
+0 ≤ v < V , using the trained frozen table EB .                                                    L                L                  L
+The same item row serves history and candidate                                    (b) Each candidate reads P and itself
+
+occurrences across requests. Online inputs contain                            P             Ranker                      KV(P)
+
+IDs and feedback text, avoiding item encoding and                        (c) Prefill history once per request and cache KV
+
+full-vector transmission. Scores still use the scalar            zc1     zc2      zc3                                                s1 , s2 , s3
+                                                                                                Ranker             head
+head; virtual IDs do not expand the output vocab-
+                                                                       (d) Reuse KV to score each candidate independently
+ulary.                                                      Figure 3: Multi-item scoring with shared history.
+Multi-item Scoring with Shared Preﬁx KV.                    The same ranker reuses the preﬁx KV cache to score
+                                                            candidates independently with a shared scoring head.
+We pack candidates after a shared preﬁx to reuse
+history computation, forming Xq = Pq ⊕ zc1 ⊕
+· · · ⊕ zcKq . A standard causal mask permits               For the same full-attention ranker with identical in-
+cross-candidate attention, while consecutive po-            put embeddings and dropout disabled, these rules
+sition IDs assign candidates different logical po-          imply, in exact arithmetic,
+sitions. Our multi-item scoring (MIS) path on
+SGLang (Zheng et al., 2024) controls both visi-                         sMIS
+                                                                         q,j = sq,j ,                       j = 1, . . . , Kq ,                     (9)
+bility and position IDs to preserve per-candidate
+                                                            including when both layouts use identically
+scoring semantics (Appendix E.3).
+                                                            rounded item embeddings.
+    Let Vq (a) denote the key rows visible to query
+                                                              For the same compact model, standalone scor-
+row a, and πq (a) its logical position. Preﬁx rows
+                                                            ing without history reuse and MIS have the follow-
+retain πq (a) = a for 0 ≤ a < Lq . Candidate j
+                                                            ing numbers of allowed query–key pairs per layer:
+occupies packed row aj = Lq + j − 1 but uses
+πq (aj ) = Lq , matching standalone scoring. Visi-                        Lq (Lq + 1)
+bility is deﬁned by                                            Nsep,q = Kq            + Kq (Lq + 1),
+                                                                               2                     (10)
+                                                                       Lq (Lq + 1)
+     Vq (a) = {0, . . . , a},     0 ≤ a < Lq ,                NMIS,q =             + Kq (Lq + 1).
+                                                 (8)                        2
+    Vq (aj ) = {0, . . . , Lq − 1} ∪ {aj }.
+                                                            MIS removes (Kq − 1)Lq (Lq + 1)/2 repeated
+All other edges, including cross-request edges, are         preﬁx pairs while retaining all candidate–history
+masked. Position-dependent operations use πq .              pairs. These semantic counts exclude delimiters,
+These rules describe semantic rows; transport de-           padding, and kernel overheads.
+limiters and graph padding are handled separately.
+Figure 2 illustrates the layout; P, L abbreviate            Enable CUDA Graph. After preﬁx reuse, We
+Pq , Lq in this ﬁgure and Figure 3.                         further adapt segmented preﬁll capture to MIS us-
+   Since the preﬁx does not attend to candidates,           ing CUDA Graphs. The runtime replays the cap-
+B preﬁlls it once per request and reuses its lay-           tured GPU operations with current inputs and up-
+erwise KV cache across candidate branches (Fig-             dated candidate position IDs, reducing repeated
+ure 3). Item embeddings are reused across re-               per-kernel host dispatch. Request-speciﬁc han-
+quests, whereas preﬁx KV is shared within each              dling of preﬁx and candidate boundaries, remains
+request.                                                    outside capture.
+   Appendix E.3 gives the corresponding attention
+                                                            3 Experiment Settings
+formulation. These visibility and position rules
+apply at every layer, giving each candidate the             Data and evaluation. We evaluate rating predic-
+same attention context and logical positions as in          tion on Books and next-item recommendation on
+standalone scoring. Tokenwise normalization and             Books and Video Games from Amazon Reviews
+feed-forward layers preserve candidate isolation.           2023 (Hou et al., 2024). Rating prediction uses
+A shared linear head scores the ﬁnal candidate              10,000 training users and 1,000 development users,
+states and returns scores in input order.                   with history lengths K ∈ {1, 3, 5, 10}. We re-
+   Let sMIS
+         q,j denote the scalar readout at packed            port NLL, MAEmed , MAEexp , RMSE, and RPS.
+row aj , and sq,j the standalone score in Eq. (4).          MAEmed uses the predictive median, whereas
+
+                                                        5
+
+
+# PDF 第 6 页
+
+Table 1: Rating prediction on Books. All four history lengths use the same users and targets. Average metrics
+weight each K equally. Lower is better for all metrics (↓). Green and yellow mark the best and second-best results
+in each column, respectively. MAEmed uses the predictive median; MAEexp and RMSE use the expected rating.
+
+                              NLL by history length ↓                        Average across history lengths
+Method              K=1          K=3      K=5      K = 10         NLL ↓    MAEmed ↓     MAEexp ↓      RMSE ↓     RPS ↓
+Global prior         1.0401      1.0401   1.0401        1.0401    1.0401       0.6017       0.7824      0.8858   0.1125
+Item prior           1.0358      1.0358   1.0358        1.0358    1.0358       0.6020       0.7760      0.8813   0.1115
+History prior        1.0151      0.9706   0.9460        0.9147    0.9616       0.5564       0.6919      0.8041   0.0994
+Content kNN          1.0151      0.9707   0.9460        0.9147    0.9616       0.5566       0.6919      0.8040   0.0994
+Raw Qwen3            1.9020      1.3401   1.2407        1.1103    1.3983       0.6581       0.7144      0.8525   0.1257
+HLLM-rating          1.0080      0.9543   0.9373        0.9225    0.9555       0.5477       0.7110      0.8324   0.1009
+DuoLM-FIE (m=8)      0.9796      0.9318   0.9039        0.8790    0.9236       0.5311       0.6434      0.7736   0.0965
+DuoLM-FIR (m=8)      0.9831      0.9331   0.9053        0.8780    0.9249       0.5319       0.6472      0.7778   0.0966
+DuoLM-FIR (m=1)      0.9848      0.9337   0.9061        0.8806    0.9263       0.5362       0.6415      0.7725   0.0968
+Teacher model        0.9810      0.9325   0.9041        0.8758    0.9233       0.5308       0.6515      0.7795   0.0962
+
+
+
+MAEexp and RMSE use the expected rating.                         ContentSASRec, based on SASRec (Kang and
+For next-item recommendation, each dataset uses                  McAuley, 2018), models historical item vectors,
+50,000 training users, yielding 237,558 training                 ratings, and their order with a sequential Trans-
+queries for Books and 233,868 for Video Games.                   former to score candidates. iv) HLLM (Chen
+We report HR@1, HR@10, and NDCG@10 on                            et al., 2024) encodes item content and user history
+5,000 Books users and 3,000 Video Games users.                   separately, then ranks candidates by user–item rep-
+Data splits, candidate construction, and detailed                resentation similarity. Baseline implementations
+evaluation protocols appear in Appendix A.1.                     details in Appendix A.2.
+   Model conﬁguration. For fair comparisons,
+we use 0.6B Qwen3 backbones across methods,                      4 Results and Analysis
+with the trained full-text teacher as the quality                4.1 Recommendation Quality
+reference for both tasks. Feedback-in-Encoder
+                                                                 RQ1: Can our framework maintain high-
+(FIE) encodes feedback together with item con-
+                                                                 quality personalized rating prediction and rec-
+tent, whereas Feedback-in-Ranker (FIR) sup-
+                                                                 ommendation?
+plies feedback as text to the Ranker. Our default,
+DuoLM (m = 1), uses FIR with one vector per                      Rating prediction. Table 1 shows that DuoLM
+item and the short input-sufﬁx template. Model                   achieves rating prediction quality close to that of
+and training details appear in Appendices A.2                    the full-text teacher. Its average NLL across his-
+and C, respectively.                                             tory lengths is 0.9263, compared with the teacher’s
+                                                                 0.9233. DuoLM achieves lower expected-rating
+Rating baselines. i) Global prior uses the over-                 MAE and RMSE, while the teacher has lower
+all training-set rating distribution; ii) Item prior             median-based MAE and RPS. DuoLM also out-
+uses the target item’s rating distribution among                 performs the rating priors, Content kNN, and raw
+training users; iii) History prior uses the current              Qwen3-0.6B across all reported average metrics.
+user’s historical rating distribution; iv) Content
+kNN weights historical ratings by the content sim-               Next-item recommendation. DuoLM achieves
+ilarity between each history item and the target;                higher NDCG@10 than HLLM on Books (0.5586
+v) Raw Qwen3-0.6B reads the user history, feed-                  vs. 0.5508) and Video Games (0.5298 vs. 0.5025),
+back, and target text to predict a ﬁve-star rating;              although HLLM achieves higher HR@1 on Books
+vi) HLLM-rating adapts HLLM to ﬁve-star predic-                  (Table 2). Compared with the expert teacher
+tion.                                                            model, DuoLM achieves higher NDCG@10 on
+                                                                 Books (0.5586 vs. 0.5440) and comparable perfor-
+Recommendation baselines. i) Popularity                          mance on Video Games (0.5298 vs. 0.5313). To-
+ranks items by the number of distinct training                   gether with the rating prediction results, these ﬁnd-
+users who interacted with them; ii) History                      ings show that DuoLM maintains quality compara-
+similarity compares each candidate with the                      ble to that of the full-text teacher across the evalu-
+average content vector of the user’s history; iii)               ated tasks and datasets.
+
+                                                             6
+
+
+# PDF 第 7 页
+
+Table 2: Next-item recommendation on Amazon Books       Table 3: Single-vector readouts on Books. Quality
+and Amazon Video Games.                                 is evaluated on 5,000 users, covers 7,424 training up-
+Method            HR@1      HR@10      NDCG@10          dates.
+Amazon Books
+Popularity         0.1770    0.4382        0.2944       Metric              LastToken    MEM1      Perceiver1
+HLLM               0.4022    0.7168        0.5508
+                                                        HR@1 ↑                 0.4024    0.3900       0.3588
+FIE (m=1)          0.3870    0.7418        0.5538
+FIR (m=1)          0.3910    0.7464        0.5586       HR@10 ↑                0.7452    0.7374       0.7320
+Teacher model      0.3824    0.7270        0.5440       MRR@10 ↑               0.5049    0.4982       0.4714
+Amazon Video Games                                      NDCG@10 ↑              0.5621    0.5555       0.5335
+Popularity         0.1460    0.5000        0.3012
+History similarity 0.0737    0.3057        0.1722       Added parameters             0    1,024   12,599,296
+ContentSASRec      0.1853    0.5970        0.3714       Update time (h)           7.39     7.54         8.96
+HLLM               0.3057    0.7150        0.5025
+FIR (m=1)          0.3240    0.7650        0.5298
+Teacher model      0.3237    0.7697        0.5313
+                                                        4.3 Representation and Training Analysis
+                                                        This section analyze how item readout, feedback
+                                                        placement, distillation, and self-alignment affect
+RQ2: Does more user history improve person-
+                                                        quality. Readout and loss ablations here share a
+alized scoring quality? As K increases from 1
+                                                        separately trained default model.
+to 10, DuoLM’s NLL decreases from 0.9848 to
+0.8806, its median-based MAE from 0.5705 to             RQ4: How should content be read out from
+0.5056, and its RPS from 0.1044 to 0.0911. These        the Encoder for effective use by the Ranker?
+results show that DuoLM beneﬁts from additional         We compare direct EOS readout with two ded-
+history even with a single vector per item. Com-        icated learnable readout mechanisms on Books.
+plete results and supplementary within-user rank-       All three readouts produce one vector per item
+ing analysis appear in Appendix B.1.                    and use the same scale-calibrated interface and
+                                                        joint training objective. LastToken uses the En-
+                                                        coder’s ﬁnal-layer hidden state at EOS. MEM1 ap-
+4.2   End-to-End Serving Efﬁciency
+                                                        pends one learnable memory position after EOS
+RQ3: How fast can DuoLM serve personalized              and uses its ﬁnal-layer hidden state as the item
+recommendations? We compare DuoLM with                  vector, following PISCO (Louis et al., 2025) and
+the teacher served on vLLM (with automatic pre-         CLaRa (He et al., 2025). Perceiver1 aggregates
+ﬁx caching) and SGLang, using the same physical         the Encoder’s output states with one learnable
+H100 80GB GPU and request trace with 100 can-           query, following Perceiver (Jaegle et al., 2021) and
+didates per request.                                    Flamingo (Alayrac et al., 2022).
+                                                           LastToken achieves the highest scores across all
+  As concurrency increases from C = 1 to
+                                                        four ranking metrics (Table 3). It also introduces
+C = 64, DuoLM’s throughput rises from approxi-
+                                                        no additional readout parameters and records the
+mately 8,870 to 26,400 candidate scores per sec-
+                                                        shortest total update time: 7.39 hours for 7,424
+ond (Table 6). Across these settings, DuoLM
+                                                        training updates, compared with 7.54 for MEM1
+achieves 22.7–60.1× the throughput of the teacher
+                                                        and 8.96 for Perceiver1. We therefore adopt Last-
+on vLLM and 37.6–109.9× that on SGLang.
+                                                        Token as the default readout.
+   These throughput gains accompany lower full-
+request p99 latency at every tested concurrency         RQ5: Should user feedback enter the Encoder
+level. At C = 64, for example, DuoLM’s p99 la-          or remain with the Ranker? FIE achieves
+tency is 536.90 ms, compared with 17,093.82 ms          slightly lower rating NLL (0.9236 vs. 0.9249),
+for the teacher on vLLM. Together, these results        while FIR achieves higher Books recommendation
+show that DuoLM achieves substantially higher           NDCG@10 (0.5586 vs. 0.5538), as shown in Ta-
+throughput and lower latency under the evaluated        ble 4. Given their comparable quality, we adopt
+workloads.                                              FIR to reuse item representations independently of
+                                                        user feedback. Conﬁg detailed in Appendix A.
+  With the model ﬁxed, MIS improves throughput
+by 4.81–29.3×, with a further 1.06–3.54× from
+CUDA Graph (Section 4.4).
+
+                                                    7
+
+
+# PDF 第 8 页
+
+Table 4: Comparison of FIE and FIR using separately           Table 6: End-to-end Books recommendation serving on
+trained task recipes.                                         one H100 with 100 candidates per request. C denotes
+                                                              concurrency.
+                                Rating       Books
+Design    Reuse unit            NLL ↓      NDCG@10 ↑                              Teacher model
+                                                              C                                              DuoLM
+FIE       Item–rating pair      0.9236         0.5538                        vLLM             SGLang
+FIR       Item                  0.9249         0.5586         Throughput (candidate scores/s) ↑
+                                                              1             390.98              235.87       8 870.36
+                                                              8             438.98              241.55      20 740.56
+Table 5: Distillation study on Books (m = 1). Default         32            435.67              241.31      25 506.11
+CE+KD uses ﬁnal KD weight β = 0.5 and temperature             64            439.08              240.29      26 403.98
+τ = 1. Each variant changes only the indicated setting.
+metrics are reported on all 5,000 users.                      Full-request p99 latency (ms) ↓
+                                                              1              354.87              706.46        12.35
+                                                              8            2 099.20            4 138.95        43.89
+Training setting       HR@1      HR@10      NDCG@10           32           8 155.82           14 701.82       389.27
+                                                              64          17 093.82           28 189.04       536.90
+CE only                0.3748     0.7474       0.5502
+CE+KD (default)        0.4024     0.7452       0.5621
+                                                              Table 7: Self-alignment on Books (m = 1). Both rows
+KD weight β = 0.9      0.3774     0.7284       0.5428
+                                                              use default KD. Alignment jointly adds output KL and
+Temperature τ = 2      0.3904     0.7424       0.5568         hidden-state cosine losses.
+
+                                                              Self-alignment         HR@1         HR@10    NDCG@10
+RQ6: Does distillation from the full-text
+teacher help beyond recommendation labels                     Without (default)      0.4024       0.7452     0.5621
+alone? We compare label-only training (CE-                    With                   0.3900       0.7414     0.5554
+only) with the default CE+KD objective. On
+Books, adding distillation improves HR@1 from
+0.3748 to 0.4024 and NDCG@10 from 0.5502                      creases cost without improving recommendation
+to 0.5621, while HR@10 decreases slightly from                quality.
+0.7474 to 0.7452 (Table 5). These results indicate
+that teacher supervision complements recommen-                4.4 Runtime Attribution and Workload
+dation labels, supporting CE+KD as default train-                 Analysis
+ing objective.                                                RQ9: Which runtime designs contribute to the
+                                                              speedup, and how do the gains vary with work-
+RQ7: Does a higher distillation weight or                     load?
+temperature improve recommendation qual-
+ity? We separately increase the ﬁnal distillation             MIS and CUDA Graph. With the recommen-
+weight and temperature from their default val-                dation model and request trace ﬁxed, MIS im-
+ues. On Books, raising β from 0.5 to 0.9 reduces              proves throughput over independent scoring by
+NDCG@10 from 0.5621 to 0.5428, while raising                  4.81× at C = 1 and 29.3× at C = 64 (Figure 4
+τ from 1 to 2 yields 0.5568 (Table 5). Neither                and Table D1). CUDA Graph provides a further
+change improves upon the default, so we retain de-            3.54× speedup at C = 1, compared with 1.06×
+fault.                                                        at C = 64. MIS therefore yields larger relative
+                                                              gains at higher concurrency, while graph replay
+RQ8: Is additional full-text self-alignment                   contributes more at lower concurrency.
+worthwhile? We add self-alignment to the de-
+fault CE+KD objective, encouraging consistency                Virtual ID inputs. In the FIR rating diagnostic
+between the same Ranker’s outputs and hidden                  (m = 8), VID reduces request size by 99.0% and
+representations under full-text and compressed in-            increases throughput by 66.5% at C = 8, rela-
+puts. On Books, NDCG@10 decreases from                        tive to transferring FP32 vectors (Figure 5). FP16
+0.5621 to 0.5554 (Table 7), while cumulative train-           transfer reduces request size but does not consis-
+ing update time increases from 7.39 to 16.95 hours,           tently improve throughput, indicating that fewer
+or 2.29× (Appendix C). We therefore omit self-                transferred bytes alone do not guarantee faster
+alignment from the default conﬁguration, as it in-            serving.
+
+                                                          8
+
+
+# PDF 第 9 页
+
+                                                            Independent scoring                                  Personalization and compact representations.
+                                                            MIS
+                                                            MIS + CUDA Graph                                     Prior work personalizes language models through
+                      (k candidates/s)
+                                         30
+                                                                                                                 history representations (Ning et al., 2024; Liu
+                        Throughput
+
+                                         20                                                                      et al., 2025), and decoding adjustments (Song
+                                                                                                                 et al., 2026). Continuous context compression
+                                         10
+                                                                                                                 replaces long text with compact representations
+                                          0                                                                      consumed by downstream LLM (Ge et al., 2024;
+                                              1     8                32                             64
+                                                    Concurrent requests, C                                       Cheng et al., 2024; Louis et al., 2025; He et al.,
+                                                                                                                 2025).
+Figure 4: Execution ablation with 100 candidates per
+                                                                                                                 Efﬁcient language model inference. KV-cache
+request.
+                                                                                                                 management and shared-preﬁx execution reduce
+                                                                                                                 redundant storage and computation (Kwon et al.,
+                                                                                       FP32    VID               2023; Zheng et al., 2024; Juravsky et al., 2024).
+                                                                                       FP16    VID + cache
+                                                                                                                 Optimized attention kernels reduce memory traf-
+Request size (kB)
+
+
+
+
+                                                                (k candidates/s)
+
+
+
+
+                             1,227
+                    1200                                                           3                             ﬁc (Dao et al., 2022), and runtimes support CUDA
+                                                                  Throughput
+
+
+
+
+                                          619
+                                                                                   2                             Graph capture and replay (Ye et al., 2025).
+                     600
+                                                                                   1
+                                                  11.8   11.8                                                    6 Conclusion
+                       0                                                           0
+                             FP32 FP16            VID VID +                            C=1          C=8
+                                                      cache
+                                                                                                                 We presented DuoLM, a framework that jointly
+                                              (a)                                             (b)
+                                                                                                                 trains two LLMs for reusable item representations
+Figure 5: VID input-path diagnostics: request size and                                                           and personalized recommendation, paired with an
+throughput.                                                                                                      efﬁcient serving runtime. DuoLM achieves recom-
+                                                                                                                 mendation quality comparable to the teacher. For
+                                                                                                                 Books recommendation on a single H100, it de-
+CPU input preparation. At an arrival rate of                                                                     livers up to 60.1× the throughput of the teacher
+100 requests/s, increasing input-compilation pro-                                                                served by vLLM.
+cesses from one to two brings the single-vector rat-
+ing service close to the offered request rate, show-                                                             Limitations
+ing that CPU input preparation can also limit end-
+                                                                                                                 Our evaluation focuses on Amazon Books and
+to-end throughput. Detailed results appear in Ap-
+                                                                                                                 Video Games with 0.6B language-model back-
+pendix D.
+                                                                                                                 bones. Results on these datasets may not general-
+                                                                                                                 ize to other domains, larger models, or recommen-
+5                    Related Work                                                                                dation settings with rapidly changing user prefer-
+                                                                                                                 ences. Recommendation quality is evaluated on
+Language models for personalized recommen-                                                                       ﬁxed candidate sets containing randomly sampled
+dation. In traditional recommendation pipelines,                                                                 unobserved items, which may be easier to distin-
+two-tower models encode users and items sepa-                                                                    guish than candidates produced by a strong re-
+rately for efﬁcient retrieval (Yi et al., 2019). For                                                             trieval system.
+models that rely on ID embeddings, sparse or miss-                                                                  Compressing each item into a single vector
+ing interaction data limit representation learning                                                               may discard details relevant to particular users.
+for long-tail and cold-start items (Li et al., 2023).                                                            Ofﬂine representations also require regeneration
+Language-based approaches use pretrained mod-                                                                    when item content or encoder parameters change.
+els to encode item content and model user pref-                                                                  Our throughput measurements cover online serv-
+erences (Hou et al., 2022; Li et al., 2023), in-                                                                 ing and exclude training and ofﬂine encoding
+cluding hierarchical item and user modeling in                                                                   costs. Finally, the serving results are measured on
+HLLM (Chen et al., 2024). Whereas HLLM                                                                           an H100 under controlled request loads. Perfor-
+scores candidates by user–item representation sim-                                                               mance under different hardware, trafﬁc patterns,
+ilarity, DuoLM lets each candidate attend directly                                                               and latency constraints requires further evalua-
+to individual history items and their associated                                                                 tion.
+feedback.
+
+                                                                                                             9
+
+
+# PDF 第 10 页
+
+References                                                        Perceiver: General Perception with Iterative Atten-
+                                                                  tion. Preprint, arXiv:2103.03206.
+Jean-Baptiste Alayrac, Jeff Donahue, Pauline Luc,
+   Antoine Miech, Iain Barr, Yana Hasson, Karel                 Jordan Juravsky, Bradley Brown, Ryan Ehrlich,
+   Lenc, Arthur Mensch, Katie Millican, Malcolm                    Daniel Y. Fu, Christopher Ré, and Azalia Mirhoseini.
+   Reynolds, Roman Ring, Eliza Rutherford, Serkan                  2024. Hydragen: High-throughput llm inference
+   Cabi, Tengda Han, Zhitao Gong, Sina Saman-                      with shared preﬁxes. Preprint, arXiv:2402.05099.
+   gooei, Marianne Monteiro, Jacob Menick, Sebastian
+   Borgeaud, and 8 others. 2022. Flamingo: a Visual             Wang-Cheng Kang and Julian McAuley. 2018. Self-
+   Language Model for Few-Shot Learning. Preprint,               Attentive Sequential Recommendation. Preprint,
+   arXiv:2204.14198.                                              arXiv:1808.09781.
+
+Keqin Bao, Jizhi Zhang, Yang Zhang, Wenjie Wang,                Sein Kim, Hongseok Kang, Seungyoon Choi,
+  Fuli Feng, and Xiangnan He. 2023. TALLRec: An                   Donghyun Kim, Minchul Yang, and Chanyoung
+  effective and efﬁcient tuning framework to align                Park. 2024. Large language models meet collabo-
+  large language model with recommendation. In Pro-               rative ﬁltering: An efﬁcient all-round LLM-based
+  ceedings of the 17th ACM Conference on Recom-                   recommender system. In Proceedings of the 30th
+  mender Systems, RecSys ’23, pages 1007–1014. As-                ACM SIGKDD Conference on Knowledge Discov-
+  sociation for Computing Machinery.                              ery and Data Mining, KDD ’24, pages 1395–1406.
+                                                                  Association for Computing Machinery.
+Junyi Chen, Lu Chi, Bingyue Peng, and Zehuan Yuan.
+  2024. Hllm: Enhancing sequential recommenda-                  Woosuk Kwon, Zhuohan Li, Siyuan Zhuang, Ying
+  tions via hierarchical large language models for item          Sheng, Lianmin Zheng, Cody Hao Yu, Joseph E.
+  and user modeling. Preprint, arXiv:2409.12740.                 Gonzalez, Hao Zhang, and Ion Stoica. 2023. Efﬁ-
+                                                                 cient memory management for large language model
+Xin Cheng, Xun Wang, Xingxing Zhang, Tao Ge,                     serving with pagedattention. In Proceedings of the
+  Si-Qing Chen, Furu Wei, Huishuai Zhang, and                    ACM SIGOPS 29th Symposium on Operating Sys-
+  Dongyan Zhao. 2024. xrag: Extreme context com-                 tems Principles.
+  pression for retrieval-augmented generation with
+  one token. In Advances in Neural Information Pro-             Jiacheng Li, Ming Wang, Jin Li, Jinmiao Fu, Xin
+  cessing Systems, volume 37, pages 109487–109516.                 Shen, Jingbo Shang, and Julian McAuley. 2023.
+  Curran Associates, Inc.                                          Text is all you need: Learning language represen-
+                                                                   tations for sequential recommendation. Preprint,
+Tri Dao, Dan Fu, Stefano Ermon, Atri Rudra, and                    arXiv:2305.13731.
+   Christopher Ré. 2022. Flashattention: Fast and
+   memory-efﬁcient exact attention with io-awareness.           Jiongnan Liu, Yutao Zhu, Shuting Wang, Xiaochi Wei,
+   In Advances in Neural Information Processing Sys-               Erxue Min, Yu Lu, Shuaiqiang Wang, Dawei Yin,
+   tems, volume 35, pages 16344–16359. Curran Asso-                and Zhicheng Dou. 2025. LLMs + persona-plug =
+   ciates, Inc.                                                    personalized LLMs. In Proceedings of the 63rd An-
+                                                                   nual Meeting of the Association for Computational
+Tao Ge, Jing Hu, Lei Wang, Xun Wang, Si-Qing                       Linguistics (Volume 1: Long Papers), pages 9373–
+  Chen, and Furu Wei. 2024. In-context autoencoder                 9385, Vienna, Austria. Association for Computa-
+  for context compression in a large language model.               tional Linguistics.
+  Preprint, arXiv:2307.06945.
+                                                                Maxime Louis, Hervé Déjean, and Stéphane Clin-
+Jie He, Richard He Bai, Sinead Williamson, Jeff Z.               chant. 2025. PISCO: Pretty simple compression
+   Pan, Navdeep Jaitly, and Yizhe Zhang. 2025. Clara:            for retrieval-augmented generation. In Findings of
+   Bridging retrieval and generation with continuous la-         the Association for Computational Linguistics: ACL
+   tent reasoning. Preprint, arXiv:2511.18659.                   2025, pages 15506–15521, Vienna, Austria. Associ-
+                                                                 ation for Computational Linguistics.
+Geoffrey Hinton, Oriol Vinyals, and Jeff Dean. 2015.
+  Distilling the knowledge in a neural network.                 Lin Ning, Luyang Liu, Jiaxing Wu, Neo Wu, De-
+  Preprint, arXiv:1503.02531.                                     vora Berlowitz, Sushant Prakash, Bradley Green,
+                                                                  Shawn O’Banion, and Jun Xie. 2024. User-llm: Ef-
+Yupeng Hou, Jiacheng Li, Zhankui He, An Yan, Xiusi                ﬁcient llm contextualization with user embeddings.
+  Chen, and Julian McAuley. 2024. Bridging lan-                   Preprint, arXiv:2402.13598.
+  guage and items for retrieval and recommendation.
+  arXiv preprint arXiv:2403.03952.                              Yutong Song, Jiang Wu, Weijia Zhang, Chengze Shen,
+                                                                  Shaofan Yuan, Weitao Lu, Jian Wang, Yu Wang,
+Yupeng Hou, Shanlei Mu, Wayne Xin Zhao, Yaliang                   Nikil Dutt, and Amir M. Rahmani. 2026. Card:
+  Li, Bolin Ding, and Ji-Rong Wen. 2022. Towards                  Cluster-level adaptation with reward-guided decod-
+  universal sequence representation learning for rec-             ing for personalized text generation. Preprint,
+  ommender systems. Preprint, arXiv:2206.05941.                   arXiv:2601.06352.
+Andrew Jaegle, Felix Gimeno, Andrew Brock, Andrew               Zihao Ye, Lequn Chen, Ruihang Lai, Wuwei Lin, Yi-
+  Zisserman, Oriol Vinyals, and Joao Carreira. 2021.              neng Zhang, Stephanie Wang, Tianqi Chen, Baris
+
+
+                                                           10
+
+
+# PDF 第 11 页
+
+  Kasikci, Vinod Grover, Arvind Krishnamurthy, and
+  Luis Ceze. 2025. Flashinfer: Efﬁcient and customiz-
+  able attention engine for llm inference serving. In
+  Proceedings of Machine Learning and Systems, vol-
+  ume 7. MLSys.
+Xinyang Yi, Ji Yang, Lichan Hong, Derek Zhiyuan
+  Cheng, Lukasz Heldt, Aditee Kumthekar, Zhe Zhao,
+  Li Wei, and Ed Chi. 2019. Sampling-bias-corrected
+  neural modeling for large corpus item recommenda-
+  tions. In Proceedings of the 13th ACM Conference
+  on Recommender Systems, RecSys ’19, pages 269–
+  277. ACM.
+
+Lianmin Zheng, Liangsheng Yin, Zhiqiang Xie,
+  Chuyue Sun, Jeff Huang, Cody Hao Yu, Shiyi Cao,
+  Christos Kozyrakis, Ion Stoica, Joseph E. Gonzalez,
+  Clark Barrett, and Ying Sheng. 2024. Sglang: Ef-
+  ﬁcient execution of structured language model pro-
+  grams. In Advances in Neural Information Process-
+  ing Systems, volume 37, pages 62557–62583. Cur-
+  ran Associates, Inc.
+
+
+
+
+                                                        11
+
+
+# PDF 第 12 页
+
+Appendix                                                        During training, each target is paired with seven
+                                                             negatives: four sampled uniformly and three re-
+A     Experimental Protocol and                              trieved using the history content. Evaluation uses
+      Implementation                                         one target and 99 ﬁxed, randomly sampled items
+This section provides the experimental details for           with which the user has not interacted. Users who
+rating prediction and next-item recommendation.              cannot be scored remain in the macro-average de-
+It covers data construction and evaluation, model            nominator and contribute zero; there are seven
+and baseline implementations, and serving mea-               such users in Books and six in Video Games.
+surements.                                                   Model selection and reporting. We select rat-
+A.1    Data Splits and Evaluation                            ing models by NLL averaged equally across K on
+                                                             the full development set and report their results
+We use the 5-core interactions and item metadata
+                                                             on the same set. Recommendation students are
+from Amazon Reviews 2023, with splits deter-
+                                                             selected on a ﬁxed development subset of 2,000
+mined by a ﬁxed user hash. Item text includes ti-
+                                                             users. Books results use the full set of 5,000 users,
+tles, categories, features, and descriptions, and ex-
+                                                             which includes this subset; Video Games results
+cludes target reviews, target ratings, and aggregate
+                                                             use the remaining 3,000 users. The Books full-text
+ratings.
+                                                             teacher retains the checkpoint selected under the
+Rating prediction. We use 10,000 training                    retrieved-candidate protocol and is then evaluated
+users and 1,000 development users. Each user’s               on the ﬁxed 100-candidate protocol, comprising
+earliest ten valid items form a support pool, and            one target and 99 randomly sampled items with
+targets occur after this pool. We evaluate histories         which the user has not interacted.
+of length K ∈ {1, 3, 5, 10}. These histories are
+                                                             A.2 Model and Baseline Implementations
+nested subsets of the support pool, selected in a
+rating-independent hash order and then presented             Model conﬁguration. Encoder A is initial-
+chronologically. The development set contains                ized from Qwen3-Embedding-0.6B. The full-text
+8,757 targets, yielding 35,028 predictions across            teacher and ranker B use Qwen3-0.6B-Base for
+the four values of K.                                        recommendation and Qwen3-0.6B for rating pre-
+   Rating metrics are ﬁrst averaged within each              diction. B is initialized from the public base
+user, then macro-averaged across users, and ﬁnally           weights. Both A and B have 28 layers and a hid-
+averaged with equal weight across K. MAEmed                  den dimension of 1,024.
+uses the ﬁrst star rating at which the cumulative               Recommendation uses LastToken and a scalar
+probability reaches or exceeds 0.5. MAE                      scoring head; rating prediction uses Resam-
+                                       P exp and
+RMSE use the expected rating, ŷ = 5r=1 rp(r),               pler/RMS and a ﬁve-star output head. For the
+where p(r) is the predicted probability of rating r.         RMS reference in rating prediction, we use the
+RMSE takes the square root of the mean squared               mean of the per-token RMS values. The main con-
+error within each user before averaging across               ﬁguration uses FIR, m = 1, and the short input-
+users and then across K. For a true rating y, RPS            sufﬁx template. Appendix B.3 compares the long-
+is deﬁned as                                                 and short input-sufﬁx templates.
+                                                                Item content is capped at 512 tokens for recom-
+                1X
+                    4
+                                                             mendation and 256 tokens for rating prediction,
+        RPS =      [F (r) − 1(y ≤ r)]2 ,
+                4                                            measured with B’s tokenizer; A additionally re-
+                  r=1
+                                                             ceives the template preﬁx and EOS. The rating FIE
+where F (r) is the cumulative probability of the             and FIR conﬁgurations in Table 4 use matched to-
+predicted rating distribution.                               tal update budgets and ranker input budgets, while
+                                                             the allocation of history vectors varies by recipe.
+Next-item recommendation. Books and Video
+Games each use 50,000 training users, yielding               Statistical and content baselines. For rating
+237,558 and 233,868 training queries, respectively.          prediction, Global prior uses the training rating
+Their item catalogs contain 495,063 and 25,611               distribution; Item prior uses item rating counts;
+items, respectively. Each history contains at most           and History prior uses rating counts from the cur-
+ten items, and each user contributes at most ﬁve             rent user’s visible history. The latter two are
+training queries.                                            smoothed toward the global distribution. Content
+
+                                                        12
+
+
+# PDF 第 13 页
+
+kNN weights historical ratings by the similarity             quest p99 is the median of the p99 values from the
+of frozen content vectors and follows the same               three runs.
+smoothing approach. Smoothing and kNN param-
+                                                             Recommendation serving. All systems use the
+eters are selected by development NLL averaged
+                                                             same physical NVIDIA H100 80GB HBM3 and
+equally across K and then ﬁxed.
+                                                             the same trace of 1,000 ﬁxed, scorable users from
+   For recommendation, Popularity counts the dis-
+                                                             the quality evaluation, selected independently of
+tinct users who interacted with each item in the
+                                                             labels. The main FIR service has a KV budget of
+union of training histories and targets. History sim-
+                                                             262,144 tokens. The full-text teacher and Ours use
+ilarity compares each candidate with the equally
+                                                             FP16 rankers and FP32 output heads; HLLM uses
+weighted mean of the user’s history content vec-
+                                                             a BF16/FP32 conﬁguration. For the execution-
+tors.
+                                                             method comparison in Table D1, we ﬁx the model,
+ContentSASRec/publicA. This content-based                    item table, hardware, and request trace.
+SASRec uses frozen Qwen3-Embedding-0.6B                         At each concurrency level, we report median
+item vectors and trains a projection from 1,024 to           throughput across three closed-loop replays, each
+256 dimensions, rating and position embeddings,              lasting at least 30 seconds and completing the full
+and a two-layer, four-head sequential Transformer.           trace. Quality is measured using each user’s ﬁrst
+It scores candidates by the dot product of normal-           response in the ﬁrst run. On this trace, the full-text
+ized user and candidate representations.                     teacher on vLLM and Ours achieve NDCG@10 of
+                                                             0.5801 and 0.5833, respectively.
+HLLM and HLLM-rating. For recommenda-
+tion, HLLM uses two Qwen3 models of approx-                  Rating serving. HLLM-rating and Ours are
+imately 0.6B parameters to encode item content               compared on the same GPU, a different NVIDIA
+and user history, respectively. It ranks candidates          H100 80GB HBM3 from the recommendation ex-
+by the cosine similarity between user and candi-             periments. HLLM-rating uses FP32. Ours uses
+date representations, with the item sequence as the          an FP16 ranker and vector table, an FP32 ﬁve-star
+history input. Our adaptation for ﬁve-star predic-           head, and four CPU input compilation processes.
+tion, HLLM-rating, adds star-rating embeddings               Each run contains 100 requests, and we report the
+to history item representations and feeds interac-           median across three runs.
+tion features between the user and target represen-             For the full development-set quality evaluation
+tations into a classiﬁcation network. The HLLM               of Ours (m = 1) on rating prediction, the ranker
+and HLLM-rating baselines are initialized from               and output head use FP32; vectors stored ofﬂine in
+public weights and trained on their respective task          FP16 are converted to FP32 after loading.
+data. HLLM-rating uses cross-entropy loss on true
+                                                             VID comparison. Table D2 ﬁxes FIR (m =
+star ratings.
+                                                             8), an FP16 ranker, an FP32 output head, and
+Full-text language models. Raw Qwen3-0.6B                    one CPU compilation process. At each concur-
+directly reads the user history, feedback, and tar-          rency level, a single replay contains 70 requests
+get item text to predict a ﬁve-star rating. The full-        and 1,900 candidates, with a mixture of N ∈
+text teacher is trained as described in Section 2.2.         {5, 20, 50, 100} and a total KV budget of 131,072
+It uses Qwen3’s causal Transformer to jointly pro-           tokens. The item table occupies 2,171,764,736
+cess the history, feedback, and original candidate           bytes per instance. The maximum probability dif-
+text, then outputs candidate scores or probabilities         ference across the four input paths is 0.000547, be-
+over the ﬁve rating levels through an output head,           low the preset threshold of 0.001.
+without generating recommendation text.
+                                                             B Additional Results for Rating
+A.3   Serving Measurements                                     Prediction
+Timing scope. Throughput includes online in-                 This section examines how rating predictions rank
+put preparation, submission, transfer, queuing,              items within each user and how additional history
+model execution, and postprocessing. Ofﬂine en-              affects these predictions. We also test the effect
+coding, startup, warmup, candidate retrieval, and            of changing historical feedback and compare long
+wide-area network transfer are outside the timing            and short input sufﬁxes.
+scope. For the three-run serving comparisons, re-
+
+
+                                                        13
+
+
+# PDF 第 14 页
+
+B.1     Within-User Ranking and History                      Table B2: Results for DuoLM at different his-
+        Length                                               tory lengths.    MAEmed uses the predictive me-
+                                                             dian; MAEexp and RMSE use the expected rating.
+Within-user ranking protocol. We rank each                   NDCG@3 and agreement evaluate within-user ranking.
+user’s 5–10 target items by their predicted ex-              Bold/underlined: best/second-best.
+pected ratings to assess whether the rating model
+                                                             Metric              K=1      K=3        K=5       K = 10
+correctly orders items according to the user’s ob-
+served preferences. This diagnostic differs from             NLL ↓               0.9848   0.9337      0.9061      0.8806
+                                                             MAEmed ↓            0.5705   0.5394      0.5294      0.5056
+the next-item recommendation evaluation in Ta-               MAEexp ↓            0.6888   0.6473      0.6273      0.6027
+ble 2: all target items here have observed star rat-         RMSE ↓              0.8197   0.7798      0.7569      0.7334
+ings.                                                        RPS ↓               0.1044   0.0975      0.0943      0.0911
+   NDCG@3 uses gain 2y−1 −1, where y is the ob-              NDCG@3 ↑            0.7641   0.7633      0.7631      0.7629
+served rating, with prediction ties evaluated using          Agreement ↑         0.5529   0.5521      0.5530      0.5516
+the average gain of the tied group. Pairwise agree-
+ment considers target pairs with different observed          teacher, FIE (m = 8), and FIR (m = 8), and ei-
+ratings and assigns 0.5 to prediction ties. Top-1 re-        ther shufﬂing the correspondence between history
+gret is the difference between the highest observed          items and ratings or removing the ratings at infer-
+rating and the average observed rating of items              ence time. Shufﬂing preserves item order and the
+tied for ﬁrst in the predicted ranking. NDCG@3               multiset of ratings; removal preserves the history
+and pairwise agreement use 758 users with differ-            items. The proportions of inputs actually changed
+ing target ratings, while Top-1 regret uses all 1,000        by shufﬂing are 0%, 57.6%, 69.2%, and 79.0% for
+users.                                                       K = 1, 3, 5, 10, respectively.
+
+Overall ranking results. DuoLM improves                      Table B3: Feedback intervention. ∆NLL is the inter-
+                                                             vention result minus the normal-input result, averaged
+within-user ranking over History prior across all
+                                                             equally across the four values of K. Brackets give 95%
+three metrics (Table B1). The teacher model                  user-paired bootstrap intervals from 10,000 resamples.
+achieves the highest NDCG@3 and pairwise                     For normal-input NLL, bold and underlined values are
+agreement.                                                   best and second-best. Bold intervention differences
+                                                             have intervals that exclude zero.
+Table B1: Within-user ranking, averaged equally
+across history lengths K ∈ {1, 3, 5, 10}. Agreement          Intervention            ∆NLL                95% CI
+denotes pairwise agreement; regret denotes Top-1 re-
+                                                             Full-text teacher    NLL ↓: 0.9233
+gret. Bold/underlined: best/second-best.
+                                                             Shufﬂe               +0.0042          [+0.00219, +0.00632]
+                 NDCG@3        Agreement      Regret         Remove               +0.1051          [+0.09250, +0.11822]
+Model               ↑              ↑            ↓            FIE (m = 8) NLL ↓: 0.9236
+History prior       0.7207         0.5000     0.5657         Shufﬂe         +0.0016                [+0.00028, +0.00293]
+HLLM-rating         0.7682         0.5626     0.4263         Remove         +0.1593                [+0.14059, +0.17877]
+Teacher model       0.7719         0.5675     0.4425         FIR (m = 8) NLL ↓: 0.9249
+FIE (m = 8)         0.7682         0.5645     0.4588         Shufﬂe         +0.0028                [+0.00125, +0.00432]
+FIR (m = 8)         0.7634         0.5535     0.4900         Remove         +0.1073                [+0.09381, +0.12128]
+DuoLM               0.7634         0.5524     0.4640
+                                                                Shufﬂing or removing historical ratings in-
+Rating prediction across history lengths.                    creases NLL for the full-text teacher, FIE (m = 8),
+DuoLM’s NLL, both MAE measures, RMSE,                        and FIR (m = 8), with removal having a larger ef-
+and RPS decrease consistently as history length              fect (Table B3). These results show that all three
+increases (Table B2). From K = 1 to K = 10,                  models use historical feedback in their predictions.
+expected-rating MAE decreases from 0.6888 to                 B.3 Input Sufﬁx Templates
+0.6027, and RMSE decreases from 0.8197 to
+0.7334.                                                      We compare the original long input sufﬁx with the
+                                                             short sufﬁx for FIR (m = 1), keeping the same
+B.2     Feedback Intervention                                weights and changing only the input template (Ta-
+We test whether predictions depend on historical             ble B4).
+feedback by ﬁxing the weights of the full-text                 We use the short sufﬁx in the main text to reduce
+                                                             the number of input tokens.
+
+
+                                                        14
+
+
+# PDF 第 15 页
+
+Table B4: Long and short input-sufﬁx templates for            weight and τ is the distillation temperature; table
+FIR (m = 1). Bold/underlined: best/second-best.               entries for β denote its ﬁnal value.
+                     Original             Short sufﬁx
+Metric ↓            long sufﬁx            (main text)         Books distillation schedule. Following the
+                                                              schedule in Appendix E.2, the default Books FIR
+NLL                     0.9268                 0.9263
+MAEmed                  0.5355                 0.5362         (m = 1) recipe uses βﬁnal = 0.5, τ = 1, and
+MAEexp                  0.6430                 0.6415         rKD = 0.1. Here, U is the planned number of
+RMSE                    0.7749                 0.7725         optimizer updates, R is the ramp length, and rKD
+RPS                     0.0969                 0.0968         is the fraction of planned updates allocated to the
+                                                              ramp. One epoch over 237,558 training requests
+C     Training and Ablation Details
+                                                              with an effective batch size of 32 requests gives
+This section details the training settings for the                              
+Books ablations and reports additional metrics,                          237,558
+                                                                 U=                = 7,424,       R = 743. (11)
+paired comparisons, and training costs.                                    32
+
+C.1    Experimental Settings                                  The distillation weight increases linearly over the
+                                                              ﬁrst 743 optimizer updates: it starts at β1 ≈ 6.73×
+Shared settings. The readout and loss ablations
+                                                              10−4 , reaches 0.5 at update 743, and remains at 0.5
+share a separately trained default model. The
+                                                              thereafter.
+seven Books experiments use the same 237,558
+training queries, an effective batch size of 32, a mi-        Self-alignment. The self-alignment variant ex-
+crobatch size of 8, and 7,424 unique updates. Mod-            tends the default recommendation objective with
+ules shared across conﬁgurations are initialized              an output KL loss between two branches of the
+from the same weights. Checkpoints are selected               same B (full-text branch ∥ compressed branch, at
+on a ﬁxed development subset of 2,000 users, and              temperature 1) and a hidden-state cosine loss. Gra-
+results are reported on all 5,000 users.                      dients propagate through both branches. The out-
+                                                              put alignment weight decreases from 0.5 to 0.1,
+Readouts and continuous input interface. Ev-
+                                                              the hidden-state alignment weight decreases from
+ery readout produces one item vector. LastToken
+                                                              0.1 to 0.02, and the additional full-text CE weight
+uses the Encoder’s ﬁnal-layer hidden state at EOS.
+                                                              is zero.
+MEM1 appends one learnable 1,024-dimensional
+input vector, while Perceiver1 uses one learnable
+                                                              C.2 Ablation Results and Training Cost
+query and a single layer of eight-head attention
+to aggregate content. The continuous input inter-             We compare the selected and ﬁnal checkpoints
+face RMS-normalizes each readout vector and cal-              separately to examine whether the ablation differ-
+ibrates its scale:                                            ences persist at the end of training.
+                            a
+         z = ρeγ q     P                 ,                    Time accounting. Training time covers the up-
+                   d−1 dj=1 a2j + 10−6                        date phase. The τ = 2 run includes 678 updates
+                                                              replayed after recovery. Self-alignment uses gra-
+                     d = 1024.
+                                                              dient checkpointing for B, while CE-only retains
+Here, a is the readout vector, and γ is a learn-              the teacher-cache reading path.
+able scalar log-gain initialized to zero. For recom-
+mendation, we compute the reference RMS jointly
+over the ranker B’s native content embeddings for
+the ﬁrst 256 distinct training items and ﬁx ρ =
+0.0280669.
+Training objectives. The default recommenda-
+tion objective combines recommendation cross-
+entropy with teacher-to-student distillation:
+      L = (1 − β)LCE + βτ 2 DKL (pτT ∥pτS ).
+This objective uses the frozen full-text teacher’s
+distribution. Here, β is the scheduled distillation
+
+                                                         15
+
+
+# PDF 第 16 页
+
+Table C1: Additional ablation metrics and training up-         Table C2: NDCG@10 differences relative to the de-
+date time. Metrics are reported separately for the se-         fault LastToken+CE+KD recipe and 95% user-paired
+lected and ﬁnal checkpoints. Update time is reported           bootstrap intervals. Bold differences have intervals ex-
+once per recipe. Bold/underlined: best/second-best.            cluding zero.
+Selected checkpoint                                            Selected checkpoint
+                      HR@1 HR@10 MRR@10 Update                 Recipe                ∆NDCG@10      95% CI
+Recipe                  ↑    ↑     ↑    time (h)
+                                                               MEM1                    −0.0066     [−0.0108, −0.0024]
+LastToken/default     0.4024   0.7452   0.5049     7.39        Perceiver1              −0.0286     [−0.0343, −0.0229]
+MEM1                  0.3900   0.7374   0.4982     7.54
+                                                               CE-only                 −0.0119     [−0.0174, −0.0065]
+Perceiver1            0.3588   0.7320   0.4714     8.96
+                                                               β = 0.9                 −0.0193     [−0.0243, −0.0144]
+CE-only               0.3748   0.7474   0.4884     7.37        τ =2                    −0.0053     [−0.0099, −0.0007]
+β = 0.9               0.3774   0.7284   0.4846     7.40
+                                                               + Self-alignment        −0.0067     [−0.0106, −0.0028]
+τ =2                  0.3904   0.7424   0.4985     8.06
++ Self-alignment      0.3900   0.7414   0.4971    16.95        Final checkpoint
+                                                               Recipe                ∆NDCG@10      95% CI
+Final checkpoint                                               MEM1                    −0.0004     [−0.0046, +0.0038]
+                        HR@1       HR@10     MRR@10            Perceiver1              −0.0290     [−0.0346, −0.0233]
+Recipe                    ↑          ↑         ↑
+                                                               CE-only                 −0.0064     [−0.0115, −0.0012]
+LastToken/default       0.3922      0.7372       0.4984        β = 0.9                 −0.0168     [−0.0216, −0.0120]
+MEM1                    0.3904      0.7386       0.4974        τ =2                    −0.0035     [−0.0079, +0.0008]
+Perceiver1              0.3474      0.7302       0.4627        + Self-alignment         −0.0027    [−0.0068, +0.0013]
+CE-only                 0.3772      0.7438       0.4882
+β = 0.9                 0.3742      0.7258       0.4801        D.1 Execution and Input-Path Diagnostics
+τ =2                    0.3856      0.7366       0.4940
++ Self-alignment        0.3870      0.7392       0.4943
+                                                               Table D1 reports the exact throughput values un-
+                                                               derlying Figure 4, in candidates/s. The execution
+   At both checkpoints, the default LastTo-                    ablation ﬁxes the recommendation model and re-
+ken+CE+KD recipe has higher HR@1, MRR@10,                      quest trace, with 100 candidates per request and
+and NDCG@10 than CE-only, while CE-only has                    cross-request preﬁx reuse disabled.
+slightly higher HR@10 (Tables C1 and C2).
+                                                               Table D1: Numerical results for Figure 4. Execution
+Paired Ablation Comparisons. For each abla-                    ablation with a ﬁxed recommendation model. Each re-
+tion, Table C2 reports NDCG@10 differences                     quest has 100 candidates. Throughput is in candidates/s
+(variant minus default) and 95% conﬁdence inter-               (higher is better). C denotes concurrent recommenda-
+vals from 10,000 user-paired bootstrap resamples,              tion requests. Green/yellow mark the best/second-best
+                                                               execution methods at each concurrency.
+separately for the selected and ﬁnal checkpoints.
+   At the selected checkpoint, all six intervals lie                      Throughput (candidates/s) ↑
+below zero. At the ﬁnal checkpoint, the intervals                      Independent                MIS +
+remain below zero for CE-only, β = 0.9, and Per-                     C   scoring        MIS CUDA Graph
+ceiver1. The gaps for MEM1, τ = 2, and self-
+                                                                      1       520.53 2,503.55          8,870.36
+alignment narrow, and their ﬁnal-checkpoint inter-
+                                                                      8       921.45 9,480.19         20,740.56
+vals cross zero.
+                                                                     32       881.61 19,883.01        25,506.11
+Training cost. Relative to the default recipe,                       64       851.48 24,953.95        26,403.98
+self-alignment increases update time from 7.39
+to 16.95 hours without improving NDCG@10.                         Table D2 reports a separate rating input-path
+Perceiver1 takes 8.96 hours and also has lower                 diagnostic with FIR (m = 8) and mixed N ∈
+NDCG@10 than the default.                                      {5, 20, 50, 100}. This diagnostic uses 10 users
+                                                               and one replay per concurrency setting (Ap-
+D    Additional Serving Results                                pendix A.3). Request sizes are in bytes and
+This section provides detailed serving measure-                throughput is in candidates/s. FP32/FP16 denote
+ments, covering execution ablations, request la-               the precision of transferred vectors, and “cache”
+tency, the rating comparison with the teacher                  denotes cross-request preﬁx caching. Figure 5
+model, and CPU input preparation.                              plots these values in kB (1 kB = 1,000 bytes) and
+                                                               thousands of candidates/s, with rounded labels.
+
+                                                          16
+
+
+# PDF 第 17 页
+
+Table D2: VID input paths for FIR (m = 8), with                                                       Teacher / vLLM      HLLM                    Independent             MIS
+
+mixed N ∈ {5, 20, 50, 100}. Bytes denotes mean re-                                                    Teacher / SGLang    Ours                    MIS + CUDA Graph
+
+
+
+
+                                                                    Request p99 (ms) ↓
+quest size; throughput is in candidates/s. FP32/FP16                                     10,000
+
+denote transferred-vector precision. VID+cache adds                                       1,000
+
+cross-request preﬁx caching.      Green/yellow mark                                        100
+
+best/second-best values, including ties. Full values for                                    10
+                                                                                                  1           8          32      64           1          8           32         64
+Figure 5.                                                                                             Concurrency setting, C                       Concurrency setting, C
+
+                                                     VID+                                         (a) Complete serving systems                 (b) Fixed-model execution
+
+Metric            FP32        FP16        VID        cache         Figure 6: Request p99 latency for Books recommenda-
+Bytes ↓       1,227,361    618,812      11,842      11,842         tion. Left: complete serving systems. Right: execu-
+                                                                   tion methods for the same model. Each request scores
+C =1↑            711.60      731.94   1,058.68     1,021.97
+                                                                   100 candidates. vLLM and SGLang denote full-text
+C =8↑          1,744.17    1,659.23   2,903.34     2,784.68
+                                                                   teacher deployments; Ours denotes MIS with CUDA
+                                                                   Graph. Both latency axes use a logarithmic scale. Ex-
+   In this diagnostic, FP16 transfer reduces request               act values appear in Table D3a.
+size relative to FP32 but has lower throughput at
+C = 8. VID+cache also has lower measured                           Table D3b: Request p99 latency (ms ↓) for Books rat-
+throughput than VID at both reported concurrency                   ing prediction. Bold/underlined: best/second-best.
+levels.                                                            C                                              HLLM-rating                              Ours (m = 1)
+
+D.2 Request Latency                                                1                                                             25.14                                      84.44
+                                                                   8                                                             48.28                                     136.09
+MIS lowers the p99 latency of recommendation re-                   16                                                            53.68                                     207.20
+quests, and CUDA Graph further reduces latency                     32                                                            66.57                                     330.95
+at low concurrency (Figure 6 and Table D3a). At
+C = 1, p99 falls from 485.01 ms with indepen-                      quests and 19,000 candidates each. Both systems
+dent execution to 43.43 ms with MIS and 12.35                      run on the same H100 with shared input prepara-
+ms with MIS+CUDA Graph.                                            tion, MIS, FP16 rankers, and FP32 output heads,
+                                                                   with cross-request preﬁx caching disabled. FIR
+Table D3a: Request p99 latency (ms) for Books recom-               uses ofﬂine vectors and a persistent tokenization
+mendation, corresponding to Tables 6 and D1. Lower
+                                                                   directory; the full-text teacher uses a bounded to-
+is better. Bold/underlined: best/second-best.
+                                                                   kenization cache reset before each run. Both im-
+System           C=1        C=8       C = 32      C = 64           plementations pass numerical checks with a maxi-
+Full-text                                                          mum probability difference threshold of 0.001.
+teacher on
+vLLM              354.87   2,099.20    8,155.82   17,093.82           On this mixed-N workload, FIR achieves
+Full-text                                                          2.36× the full-text teacher’s throughput at C = 1
+teacher on                                                         and 4.52× at C = 8, measured in requests/s (Ta-
+SGLang            706.46   4,138.95   14,701.82   28,189.04
+                                                                   ble D4). For requests with N = 100, p50 latency
+HLLM               23.77      46.32      55.89       75.54
+                                                                   falls from 417.42 ms with the full-text teacher to
+Ours:
+independent                                                        92.03 ms with FIR at C = 1, and from 2,427.76
+execution         485.01   1,236.90    4,024.63    8,104.30        to 322.11 ms at C = 8.
+Ours: MIS          43.43    268.19      424.85      539.88         Table D4: Rating-serving throughput (requests/s ↑).
+Ours:                                                              Bold/underlined: best/second-best.
+MIS+CUDA
+Graph              12.35      43.89     389.27      536.90         Model                                                                 C=1                              C=8
+                                                                   Full-text teacher
+   The separate rating comparison uses Ours (m =                   on SGLang                                                              7.5954                          11.3411
+1) and HLLM-rating, with the serving setup de-                     FIR (m = 8)                                                           17.8960                          51.3040
+scribed in Appendix A.3.                                           FIR/full-text teacher
+                                                                   throughput ratio                                                       2.36×                            4.52×
+D.3 Rating Serving Comparison with the
+    Full-Text Teacher
+                                                                   D.4 CPU Input Preparation
+We compare FIR (m = 8) with the full-
+text teacher on SGLang using a mixed N ∈                           We compare 1, 2, and 4 compilation processes un-
+{5, 20, 50, 100} rating workload. At each concur-                  der open-loop arrivals of 100 and 200 requests/s,
+rency level, we perform three replays of 700 re-                   with the rating model ﬁxed at m = 1, K = 10,
+
+
+                                                              17
+
+
+# PDF 第 18 页
+
+                                                 100 requests/s                       200 requests/s
+ Throughput (k cand./s) ↑
+                            20
+                                                                                                                                       put to 16,969.58 candidates/s and complete with-
+                                                                                             1,491 failed
+                                                                                                                                       out failures, while backlog grows by 302.942
+
+
+
+
+                                                                  Request p99 (s) ↓
+                                                                                      15
+                            15
+
+                            10
+                                                                                      10                    684 failed                 requests. One and two processes record 1,491
+                                                                                       5
+                                                                                                                                       and 684 failures, respectively. Thus, the higher
+                             5
+                                                                                                                                       throughput at this arrival rate accompanies contin-
+                             0                                                         0
+                                 1         2          4                                        1                2         4
+                                 Compilation processes                                        Compilation processes
+                                                                                                                                       ued backlog growth.
+                                     (a) Throughput                                         (b) Successful-request p99
+                                                                                                                                       E Supplementary Method Details
+Figure 7: Effect of CPU compilation processes at two
+request rates. Bars show throughput and successful-                                                                                    This section provides further details on teacher
+request p99 latency. Table D5 reports backlog growth                                                                                   training, student optimization, and the MIS imple-
+and failures.
+                                                                                                                                       mentation.
+N = 100, and a concurrency limit of 32. Each                                                                                           E.1 Expert Teacher Training
+measurement uses a 20-second arrival window, fol-
+                                                                                                                                           eq,j denote the teacher’s input embedding se-
+                                                                                                                                       Let X
+lowed by a drain phase to complete the remaining
+requests. We cycle through 100 request samples                                                                                         quence for candidate j in request q, constructed
+and recompile the inputs each time.                                                                                                    using the text template in Section 2.2. With pa-
+   Throughput includes the drain phase, and p99                                                                                        rameters ϕ = (θT , wT ), the teacher produces
+covers successful requests only. Backlog growth                                                                                                                             
+                                                                                                                                                 tq,j (ϕ) = wTT TθT (Xeq,j )        , (12)
+is the mean outstanding request count in the last                                                                                                                              last
+
+quarter minus that in the second quarter of the ar-                                                                                    where last denotes the ﬁnal token of the scoring
+rival window.                                                                                                                          sufﬁx.
+Table D5: Open-loop input processing. Procs: com-                                                                                        For each request, yq indexes the observed target
+pilation processes. Bold/underlined: best/second-best                                                                                  among Kq candidates. We train the teacher with
+within each arrival rate. Backlog growth and failures                                                                                  cross-entropy:
+are not ranked.
+                                                                                                                                                       1 X      exp(tq,yq (ϕ))
+Rate: 100 requests/s                                                                                                                    LT (ϕ) = −         log PKq               ,
+                                                                                             Procs                                                   |BT |         exp(tq,j (ϕ))
+                                                                                                                                                           q∈BT         j=1
+Metric                                                                          1                           2                 4                                                      (13)
+Throughput ↑                                                                                                                           where BT is a batch of training requests. After
+(candidates/s)                                             7,358.81                         9,962.70                 9,971.89
+                                                                                                                                       training, we freeze ϕ and cache the raw scores for
+p99 ↓ (ms)                                                 7,193.63                            488.25                    474.90
+                                                                                                                                       the exact histories and ordered candidate groups
+Backlog growth
+(requests)                                                 246.994                                 0.868                  1.280
+                                                                                                                                       used in student training.
+Failures                                                                        0                           0                 0        E.2 Student Training
+Rate: 200 requests/s
+                                                                                                                                       Distillation Schedule. The weight βu in Eq. (7)
+                                                                                             Procs
+                                                                                                                                       controls the balance between label supervision and
+Metric                                                                          1                           2                 4
+                                                                                                                                       distillation from the cached teacher scores. Let u
+Throughput ↑
+(candidates/s)                                             7,402.85                        11,683.26                16,969.58
+                                                                                                                                       count optimizer updates after gradient accumula-
+p99 ↓ (ms)                                                14,274.90                         8,437.53                 3,691.89
+                                                                                                                                       tion, and let U be the planned number of such up-
+Backlog growth                                                                                                                         dates. We linearly increase the distillation weight
+(requests)                                                 123.034                          252.563                  302.942           to βﬁnal ∈ [0, 1] over the ﬁrst R updates and then
+Failures                                                     1,491                                  684                       0        keep it ﬁxed:
+                                                                                                                                                            u
+   At 100 requests/s, two processes reach approx-                                                                                         βu = βﬁnal min 1,        ,     u = 1, . . . , U.
+                                                                                                                                                               R
+imately 10,000 candidates/s, with little further                                                                                                                                         (14)
+throughput gain from four (Figure 7 and Table D5).                                                                                     The implementation computes the ramp length as
+All three conﬁgurations complete without failures;                                                                                                                         
+backlog growth is 246.994 requests with one pro-                                                                                                      R = max 1, ⌈U rKD ⌉ ,              (15)
+cess, compared with 0.868 and 1.280 with two and
+four.                                                                                                                                  where rKD ∈ [0, 1] is the fraction of planned up-
+   At 200 requests/s, four processes raise through-                                                                                    dates allocated to the ramp, giving 1 ≤ R ≤ U .
+
+
+                                                                                                                                  18
+
+
+# PDF 第 19 页
+
+When rKD = 0, we have R = 1 and apply βﬁnal                  and the candidate row itself, following the vis-
+from the ﬁrst update. For R > 1, the ﬁrst update             ibility rule in Eq. (8) and the logical positions
+uses β1 = βﬁnal /R. Resumed runs continue the                deﬁned in Section 2.3. For one request and at-
+schedule from the saved update index plus one.               tention head at a given layer, let KP , VP denote
+                                                             preﬁx key/value matrices and qj , kj , vj the candi-
+Student Score Gradients. For request q, differ-
+                                                             date’s query, key, and value rows. Queries and
+entiating the per-request objective ℓu (q) in Eq. (7)
+                                                             keys incorporate positional transformations at the
+with respect to candidate score sq,j gives a label
+                                                             assigned logical positions. With head width dh ,
+residual and a teacher residual:
+                                                             candidate attention is
+   ∂ℓu (q)                (1)                                                               
+           = (1 − βu ) pS,q,j − 1[j = yq ]                                     qj (KP ⊕ kj )T
+    ∂sq,j                                       (16)          oj = softmax          √           (VP ⊕vj ). (17)
+                                                                                      dh
+                       (τ )    (τ ) 
+              + βu τ pS,q,j − pT,q,j ,
+                                                             Here, ⊕ concatenates rows along the sequence di-
+where 1[·] is the indicator function. The factor             mension.
+τ in the teacher residual comes from the τ 2 loss
+scaling and the 1/τ factor from differentiating the
+temperature-scaled softmax. The label residual fa-
+vors the observed target, whereas the teacher resid-
+ual matches the teacher’s candidate-group distribu-
+tion. Both supervision signals propagate through
+the ranker and continuous input interface to the
+encoder; the teacher and reference scale ρ remain
+ﬁxed.
+
+E.3   Multi-Item Scoring
+We implement multi-item scoring (MIS) on top
+of SGLang (Zheng et al., 2024) to score multiple
+candidates in a single forward pass. Each request
+packs a shared history preﬁx followed by candi-
+date segments separated by transport delimiters.
+An item-aware causal attention mask allows each
+candidate to attend to the shared preﬁx and its own
+segment while blocking cross-candidate attention.
+The preﬁx KV states are computed once per re-
+quest and shared across candidates. To execute
+these packed requests, we pass the preﬁx length
+and candidate-boundary metadata to FlashInfer’s
+preﬁll kernels.
+   We assign token positions within each candidate
+as if it followed the shared preﬁx directly, indepen-
+dent of the other candidates. For our recommenda-
+tion model, the scalar head reads the ﬁnal candi-
+date hidden state immediately before each trailing
+delimiter. We exclude the endpoint of the shared
+history preﬁx and return one score per candidate
+in the original order.
+Candidate Attention. Within this packed imple-
+mentation, the recommendation model represents
+each candidate with one continuous vector (Sec-
+tion 2.1). The attention formula below computes
+this candidate row’s output using the preﬁx rows
+
+                                                        19
