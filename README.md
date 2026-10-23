@@ -11,6 +11,7 @@
 
 每日检查，有符合标准的新内容才出刊；零入选日只保存筛选记录。
 
+- [2026-10-23｜日报（2 篇）](digests/2026-10-23/README.md) · [来源覆盖与筛选记录](digests/2026-10-23/SCREENING.md)
 - [2026-10-22｜日报（1 篇）](digests/2026-10-22/README.md) · [来源覆盖与筛选记录](digests/2026-10-22/SCREENING.md)
 - [2026-10-21｜日报（3 篇）](digests/2026-10-21/README.md) · [来源覆盖与筛选记录](digests/2026-10-21/SCREENING.md)
 - [2026-10-20｜日报（3 篇）](digests/2026-10-20/README.md) · [来源覆盖与筛选记录](digests/2026-10-20/SCREENING.md)
