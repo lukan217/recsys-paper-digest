@@ -1,0 +1,198 @@
+import importlib.util
+import hashlib
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from PIL import Image
+
+
+SCRIPT = Path(__file__).parents[1] / "scripts" / "arxiv_digest.py"
+SPEC = importlib.util.spec_from_file_location("arxiv_digest", SCRIPT)
+digest = importlib.util.module_from_spec(SPEC)
+sys.modules[SPEC.name] = digest
+SPEC.loader.exec_module(digest)
+
+
+PAPER = {
+    "versioned_id": "2609.12345v1",
+    "title": "A Production Recommender",
+    "authors": ["Alice Zhang", "Bo Li"],
+    "abs_url": "https://arxiv.org/abs/2609.12345v1",
+}
+METADATA = {
+    "affiliations": ["Example Technology"],
+    "direction": "推荐召回｜多兴趣向量检索",
+    "keywords": ["多兴趣召回", "集合预测", "动态检索"],
+    "abstract_translation": "本文研究大规模推荐系统中的多兴趣召回，并报告离线实验与生产线上对照实验。",
+    "reading_guide": {"priority": 1, "problem": "召回覆盖不足", "increment": "集合预测与动态检索",
+                      "production_change": "替换多兴趣召回，点击率相对提升1.2%"},
+}
+
+
+def review(method_body: str = "方法以用户序列为输入，并输出用于检索的兴趣向量。") -> str:
+    bodies = {
+        "论文推荐理由": "论文来自工业推荐场景，问题和线上证据明确。",
+        "一句话总结": "作者用集合预测减少兴趣表示坍缩，并按置信度调度检索。",
+        "背景痛点": "固定数量的兴趣向量会浪费查询预算，也可能遗漏动态偏好。",
+        "核心洞察": "兴趣是否存在与兴趣表示本身应当联合学习。",
+        "关键方法": method_body,
+        "实验结论": "主结果、消融和效率实验分别支持准确率与查询成本主张。",
+        "落地收益": "落地场景：生产推荐流量。\n\n对比基线：现网多兴趣召回模型。\n\n线上实验收益：点击率提升 1.2%。",
+    }
+    return "\n\n".join(f"## {name}\n\n{bodies[name]}" for name in bodies)
+
+
+class PaperMetadataTests(unittest.TestCase):
+    def test_card_uses_source_identity_and_translated_abstract(self):
+        self.assertEqual([], digest.validate_paper_metadata(METADATA))
+        card = digest.render_paper_card(PAPER, METADATA)
+        self.assertIn(PAPER["title"], card)
+        self.assertIn(PAPER["abs_url"], card)
+        self.assertIn(METADATA["abstract_translation"], card)
+
+    def test_short_title_keeps_original_paper_identity(self):
+        metadata = {**METADATA, "short_title": "多兴趣召回：减少兴趣表示坍缩"}
+        self.assertEqual([], digest.validate_paper_metadata(metadata))
+        card = digest.render_paper_card(PAPER, metadata)
+        self.assertTrue(card.startswith("# 多兴趣召回：减少兴趣表示坍缩\n"))
+        self.assertIn(f"[{PAPER['title']}]({PAPER['abs_url']})", card)
+        self.assertIn(PAPER["title"], digest.render_overview_row(PAPER, metadata))
+        self.assertTrue(digest.render_paper_card(PAPER, METADATA).startswith(f"# {PAPER['title']}\n"))
+
+    def test_short_title_rejects_empty_multiline_or_oversized_values(self):
+        for title in ("", "  ", None, 123, "标题\n第二行", "标题\u2028第二行", "文" * 81):
+            with self.subTest(title=title):
+                errors = digest.validate_paper_metadata({**METADATA, "short_title": title})
+                self.assertTrue(any("short_title" in error for error in errors))
+
+    def test_issue_heading_shows_two_topics_without_dropping_other_reviews(self):
+        from edition import format_digest
+        reviews = [f"# 主题{i}\n\n正文{i}" for i in (1, 2, 3)]
+        text = format_digest({}, "20261023", [], reviews)
+        self.assertEqual("# 搜广推论文速递｜2026-10-23｜主题1 · 主题2 等", text.splitlines()[0])
+        self.assertIn("# 主题3\n\n正文3", text)
+        self.assertIn("大厂线上 A/B 论文：3", text)
+
+    def test_overview_row_contains_link_and_compact_metadata(self):
+        row = digest.render_overview_row(PAPER, METADATA)
+        self.assertIn(f"[{PAPER['title']}]({PAPER['abs_url']})", row)
+        self.assertIn(METADATA["reading_guide"]["problem"], row)
+        self.assertIn(METADATA["reading_guide"]["increment"], row)
+        self.assertIn(METADATA["reading_guide"]["production_change"], row)
+
+    def test_overview_row_escapes_markdown_table_delimiters(self):
+        paper = {**PAPER, "title": "Ranking | Retrieval"}
+        metadata = {**METADATA, "reading_guide": {**METADATA["reading_guide"], "problem": "召回 | 排序"}}
+        row = digest.render_overview_row(paper, metadata)
+        self.assertIn(r"Ranking \| Retrieval", row)
+        self.assertIn(r"召回 \| 排序", row)
+
+    def test_metadata_rejects_summary_side_channels(self):
+        value = {**METADATA, "summary": "解读者总结"}
+        self.assertIn(
+            "paper metadata has unsupported fields: summary",
+            digest.validate_paper_metadata(value),
+        )
+
+    def test_short_company_name_is_valid_selection_evidence(self):
+        prepared = {"candidates": [{**PAPER, "arxiv_id": "2609.12345"}]}
+        payload = {
+            "paper_ids": [PAPER["versioned_id"]],
+            "evidence": {
+                PAPER["versioned_id"]: {
+                    "large_tech_company": "yes",
+                    "company": "美团",
+                    "company_evidence": "PDF 首页标注美团",
+                    "online_ab": "yes",
+                    "online_ab_evidence": "正文报告生产流量对照实验",
+                }
+            },
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            selected_path = Path(directory) / "selected.json"
+            paper_dir = Path(directory) / "papers" / PAPER["versioned_id"]
+            paper_dir.mkdir(parents=True)
+            for field, filename, locator in (("company_source", "first-page.txt", "第1页作者机构"),
+                                             ("online_ab_source", "screening.txt", "第5节线上实验")):
+                source = paper_dir / filename
+                source.write_text(locator)
+                payload["evidence"][PAPER["versioned_id"]][field] = {
+                    "path": source.relative_to(Path(directory)).as_posix(), "locator": locator,
+                    "sha256": hashlib.sha256(source.read_bytes()).hexdigest()}
+            selected_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            selected = digest.read_selected(prepared, selected_path, require_evidence=True)
+        self.assertEqual([PAPER["versioned_id"]], [paper["versioned_id"] for paper in selected])
+
+
+class MarkdownMathTests(unittest.TestCase):
+    def test_supported_math_passes(self):
+        text = "变量 $x$ 表示兴趣。\n\n$$\nL = L_{main} + \\lambda L_{aux}\n$$\n\n其中 $L$ 是训练目标。"
+        self.assertEqual([], digest.lint_markdown_math(text))
+
+    def test_escaped_delimiters_and_unbalanced_math_fail(self):
+        errors = digest.lint_markdown_math(r"错误的 \(x\) 与 $y")
+        self.assertTrue(any("escaped LaTeX" in error for error in errors))
+        self.assertTrue(any("unbalanced" in error for error in errors))
+
+    def test_math_in_table_fails(self):
+        errors = digest.lint_markdown_math("| 指标 | $AUC$ |")
+        self.assertTrue(any("tables" in error for error in errors))
+
+    def test_github_rejected_operatorname_fails(self):
+        errors = digest.lint_markdown_math(
+            "$$\n\\operatorname{SNIPS}=1\n$$"
+        )
+        self.assertTrue(any("operatorname" in error for error in errors))
+        self.assertEqual(
+            [], digest.lint_markdown_math("$$\n\\mathrm{SNIPS}=1\n$$")
+        )
+
+
+class ReviewAssemblyTests(unittest.TestCase):
+    def test_nested_method_headings_are_allowed(self):
+        self.assertEqual([], digest.validate_review_structure(review("### 训练\n\n训练细节。\n\n### 服务\n\n服务细节。")))
+
+    def test_top_level_heading_is_rejected(self):
+        self.assertTrue(digest.validate_review_structure("# 手写标题\n\n" + review()))
+
+    def test_review_contract_and_local_figure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            figure = Path(directory) / "architecture.png"
+            Image.new("RGB", (8, 8), "white").save(figure)
+            body = review(
+                "先看整体数据流。\n\n"
+                f"![集合预测与动态检索架构]({figure.name})\n\n"
+                "编码器产生候选兴趣，匹配目标负责去重，存在概率控制在线查询数量。"
+            )
+            manifest = {"selected_figures": [{"path": str(figure)}]}
+            self.assertEqual([], digest.validate_review_structure(body))
+            self.assertEqual([], digest.validate_figures(body, manifest, Path(directory)))
+
+    def test_information_card_is_not_allowed_in_review_source(self):
+        body = "## 📄 论文信息\n\n手写信息卡。\n\n" + review()
+        errors = digest.validate_review_structure(body)
+        self.assertTrue(any("information card" in error for error in errors))
+
+    def test_merged_evidence_paragraph_is_allowed(self):
+        body = review().replace("\n\n对比基线", " 对比基线").replace("\n\n线上实验收益", " 线上实验收益")
+        self.assertEqual([], digest.validate_review_structure(body))
+
+    def test_unregistered_local_figure_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            registered = Path(directory) / "architecture.png"
+            unregistered = Path(directory) / "result.png"
+            registered.write_bytes(b"png")
+            unregistered.write_bytes(b"png")
+            body = review(
+                f"![架构图]({registered.name})\n\n![结果图]({unregistered.name})\n\n图示说明。"
+            )
+            errors = digest.validate_figures(
+                body, {"selected_figures": [{"path": str(registered)}]}, Path(directory)
+            )
+        self.assertTrue(any("not registered in manifest" in error for error in errors))
+
+
+if __name__ == "__main__":
+    unittest.main()

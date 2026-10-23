@@ -1,0 +1,83 @@
+# 运行与状态
+
+下文 `<脚本>` 指本 skill 的 `scripts/arxiv_digest.py`，`<发布脚本>` 指 `scripts/publication.py`，`<工作区>` 为恢复的仓库根目录。所有命令使用同一个 Python 解释器；运行目录为 `runtime/runs/YYYYMMDD/`，日报为 `digests/YYYY-MM-DD/README.md`。
+
+## 抓取与接续
+
+从任务指定的精确远端 commit 恢复 `runtime/state.json`、已有批次、补查结果、inbox 和未完成运行，不能用对话记忆或另一个临时目录代替。状态缺失或损坏时报告；仅明确建立新历史才用 `init-state --new-history`。只剩已发布索引时，`init-state --published-index` 可恢复已交付去重，不能恢复历史排除和覆盖。
+
+```text
+python "<脚本>" release --expect-version 3.3.1 --expect-fingerprint "<任务固定fingerprint>"
+python "<脚本>" --workspace "<工作区>" capture
+python "<发布脚本>" --workspace "<工作区>" checkpoint --batch "<batch.json>"
+python "<脚本>" --workspace "<工作区>" status
+```
+
+`capture` 只取得官方 cs.IR RSS，将原始响应及解析结果存入 `runtime/batches/<公告日期>/`，不读取日报状态、不调用历史 API，也不要求 PDF、图片或公式依赖。即使旧日报尚未完成，也先保存当前公告，避免源刷新后丢失。原生 Git 不可用时按发布说明使用 Connector 完成同一 checkpoint。
+
+`status.unfinished_runs` 包含只有 prepared 的早期中断。按日期接续已有输入；同日已经完成时直接对当日 prepared 重跑 `publish` 校验远端，以 `already_complete=true` 结束，不再 prepare 或重复通知。没有未完成运行且当天尚未准备时才准备新一轮：
+
+```text
+python "<脚本>" --workspace "<工作区>" prepare
+python "<发布脚本>" --workspace "<工作区>" checkpoint --prepared "<prepared.json>"
+```
+
+`prepare` 完全离线，合并已保存公告的 new/cross、成功历史补查、可自动重试的 pending 和显式 intake，按完整版本 ID 去重。忽略 replace；不能用首次提交时间截掉新 cross-list。同日已有 prepared 时直接恢复，不另抓一份候选。挂起项留在状态中，需要明确重审时用 `enqueue`。state schema 3 原样沿用；旧 release 的未完成运行使用其原 release 完成，历史已完成记录无需迁移。
+
+## 筛选与解读
+
+依赖见 `scripts/requirements.txt`。需要诊断时用 `check --stage capture|review|publish`，按当前阶段安装依赖。PDF 文本优先系统 `pdftotext`，否则 PyMuPDF；不引入布局服务。公式使用 Node 和锁定 KaTeX：按 `scripts/package-lock.json` 安装，设置 `DIGEST_NODE_MODULES` 或使用 `CODEX_PRIMARY_RUNTIME_NODE_MODULES`。
+
+```text
+python "<脚本>" screen --prepared "<prepared.json>" --shortlist "<shortlist.json>"
+python "<脚本>" screening-audit --prepared "<prepared.json>" --selected "<selected.json>"
+python "<发布脚本>" --workspace "<工作区>" checkpoint --prepared "<prepared.json>"
+python "<脚本>" materialize --prepared "<prepared.json>" --shortlist "<selected.json>"
+python "<脚本>" assemble --prepared "<prepared.json>" --selected "<selected.json>"
+```
+
+`shortlist.json` 为 `{"paper_ids":["完整版本ID"]}`。`screen` 下载精确版本 PDF，提取首页、按页全文和候选 A/B 片段。片段无匹配不等于没有 A/B，判断依据及 selected 格式见选题规则。`screening-audit` 列出全部摘要排除项，重新阅读并修正原决定。零入选时跳过 `materialize`，仍执行 `assemble` 保存运行目录的筛选记录；它不会生成日报。随后调用发布命令保存本轮结果。
+
+`materialize` 仅处理入选项，优先官方 HTML，失败记录在 `html_attempt` 并回退缓存 PDF；与筛选共用提取结果。PDF 身份取首页边缘自身完整版本标识；URL、参考文献中的 ID 或标题相似不能替代。版本冲突不能批准，材料不足保留 pending。
+
+```text
+python "<脚本>" render-pages --manifest "<manifest.json>" --pages "1,4,7"
+python "<脚本>" extract-figure --manifest "<manifest.json>" --page 4 --clip "90,80,522,452" --output "<日报目录>/assets/<论文ID>-architecture.png" --caption "实际图名"
+python "<脚本>" approve-visual-review --manifest "<manifest.json>" --checked-pages "1,4,7" --note "实际查看后的核对结论"
+```
+
+页码从 1 开始，clip 为 PDF 左、上、右、下坐标；上述页码仅是示例。查看首页及实际引用的公式、表格、裁图页，确认身份和提取质量后批准。HTML 与 PDF 路径均需视觉核对，缓存和审阅绑定当前来源哈希。已发布产物按发布清单恢复审阅证据，无需重新下载与裁图。
+
+## 来源覆盖与补查
+
+RSS 以 channel/item 的 `pubDate` 接续，统一 UTC；`lastBuildDate` 只表示生成时间。只有保存了请求日期之前全部应有公告日，才能认证 covered；跳过日以 feed 声明为准。首次覆盖窗口默认 72 小时，之后从 `last_discovery_at` 回退 6 小时。
+
+状态分别记录发现进度、连续完整覆盖进度、最近完整 RSS 公告批次和历史缺口。本轮完整覆盖可以成功，历史缺口保留，不能随新日报成功而消失。可自动重试的 pending 连同候选元数据进入下一轮，挂起项等待明确重审。
+
+历史 API 补查是独立维护任务，不在每日关键路径：
+
+```text
+python "<脚本>" --workspace "<工作区>" backfill --start "<ISO时间>" --end "<ISO时间>"
+python "<发布脚本>" --workspace "<工作区>" checkpoint --paths "<history.json>" "<api-000.xml>"
+python "<脚本>" --workspace "<工作区>" enqueue --paper "<完整候选元数据.json>" --reason "<回收或重审原因>"
+python "<发布脚本>" --workspace "<工作区>" checkpoint --inbox "<inbox条目.json>"
+```
+
+保存 backfill 返回目录内的 history 和全部原始 API 页。只有完整完成的补查进入 prepare；API 的首次提交时间不认证公告完整性。`enqueue` 将试跑发现或误排条目送入下一轮正式筛选，已交付版本不会重复；原历史判断不直接改写。
+
+`repair-coverage --gap-id <id> --snapshots <rss.xml...>` 只接受保存的完整官方 RSS 批次，逐日核对缺口并将新版本加入 pending。修复状态与 `runtime/coverage-repairs/` 一同持久保存。没有历史快照就保留缺口，API 或手工 ID 列表不能替代。
+
+## 回放与维护
+
+```text
+python "<脚本>" --workspace "<隔离工作区>" init-state --new-history
+python "<脚本>" --workspace "<隔离工作区>" replay --snapshot "<保存的prepared.json>" --run-date YYYYMMDD
+python "<脚本>" --workspace "<隔离工作区>" finish --prepared "<回放prepared.json>" --selected "<selected.json>" --digest "<日报路径>" --preview
+```
+
+`finish` 仅用于 preview，不推进正式状态；零入选时省略 `--digest`。回放使用保存的原始候选及同版本原文，不使用当前 feed 冒充历史。它验证快照内的筛选和解读，不能证明快照外召回。
+
+发布源码统一使用 LF 换行，Git 检出由仓库的 `.gitattributes` 保证。通过 Connector 恢复源码时按 blob 原始字节写入，保留文件末尾换行；不要用会去除空白的字符串处理重建文件。
+
+源码修改后，维护者生成新版本的 `release.json`，运行 `release` 和 `python -m unittest discover -s <Skill目录>/tests -v`，并从全新检出再次校验。日常任务只校验清单，不能重写以绕过版本不符。上线时同步更新定时任务固定的版本、fingerprint 和不可变 commit；升级不重置 `runtime/state.json`，旧版未完成运行仍按原版接续。
+

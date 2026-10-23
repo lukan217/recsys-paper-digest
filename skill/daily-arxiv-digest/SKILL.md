@@ -1,0 +1,15 @@
+---
+name: daily-arxiv-digest
+description: 从 arXiv cs.IR 公告中筛选大型科技平台作者且已核实生产线上 A/B 的搜索、广告、推荐论文，有合格新内容才生成中文日报；支持每日检查、断点接续和历史快照回放。
+---
+
+# 每日搜广推论文解读
+
+1. 按 [运行说明](references/running.md) 校验固定 release，从任务指定仓库恢复状态。先 `capture` 并 `checkpoint` 保存当天公告，再用 `status` 找出未完成运行，按日期接续。没有未完成运行才执行离线 `prepare` 并保存快照。
+2. 按 [选题规则](references/selection-policy.md) 用标题摘要宽召回，执行 `screen` 核验作者机构与生产 A/B，完成 `selected.json`。用 `screening-audit` 复核全部摘要排除项。读取失败保留 pending：临时失败可自动重试，需要额外材料或明确核验的项挂起。保存本阶段 checkpoint。
+3. 只对入选项 `materialize`，按 [解读指南](references/paper-review-guide.md) 写阅读概览、完整摘要翻译与方法解读，核对数字、公式和原图。多篇可分批并行，统一事实复核；不为出刊凑数量。
+4. 执行 `assemble` 保存筛选记录；有入选内容时同时生成日报，并检查方法增量与证据边界。正式运行统一使用 [发布命令](references/publishing.md)，一次保存本轮结果和状态；有日报时一并保存正文、图片和索引。零入选不生成日报、不加入首页。试跑和历史回放仅用 `finish --preview`。
+5. 远端回读确认后才通知：有新内容发送阅读概览和日报链接；正常零结果默认静默，任务必须回复时仅一句。来源失败、覆盖不足或需要处理的未决问题按实际情况说明，不冒充“今日无论文”。
+
+历史 API 补查使用独立 `backfill`；纠正误排或回收试跑发现使用 `enqueue`。它们向下一轮提供候选，不修改已发布结论，也不能证明公告缺口已补齐。
+

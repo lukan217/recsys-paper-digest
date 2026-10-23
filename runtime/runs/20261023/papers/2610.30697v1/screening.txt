@@ -1,0 +1,1138 @@
+# PDF 第 1 页
+
+                                                                   Lychee: Certified Screening of Inverted Lists
+                                                                         for High-Recall Vector Search
+                                                                                        Dongfang Zhao
+                                                            University of Washington, Tacoma School of Engineering and Technology
+                                                                                        dzhao@uw.edu
+
+
+                                                                                                           Abstract
+                                                   Nearest-neighbor search over embedding vectors now matches faces against watchlists, transactions against known fraud
+arXiv:2610.30697v1 [cs.IR] 22 Oct 2026
+
+
+
+
+                                              patterns, and medical images against confirmed cases, where a missed neighbor is a missed threat, fraud, or diagnosis. Because
+                                              an approximate index cannot report which queries lost a true neighbor, these applications require recall of 0.999 to 0.9999, which
+                                              cuts the misses of recall 0.99 by 10 to 100 times, at a cost far below that of exact search over billions of vectors. Conventionally,
+                                              inverted-file indexes reach high recall by probing more lists. However, they read and score every probed vector at full precision,
+                                              so that the throughput of a query falls in inverse proportion to the number of probed lists. On the other hand, graph indexes
+                                              are fast at moderate recall but saturate below the high-recall targets, whereas quantized lists must rerank their candidates with
+                                              the full vectors. Our insight is to decide for almost every probed vector that it cannot enter the top 𝑘 of the probed lists without
+                                              reading the vector, through the certified lower bound of exact search by certified exclusion. This paper turns the above insight
+                                              into Lychee, a GPU inverted-file search that screens the probed lists on tensor cores under a threshold from anchors of the same
+                                              lists, and that computes exact distances only for the few vectors that survive the screening, in increasing order of their certified
+                                              bounds. We prove that Lychee returns exactly the 𝑘 nearest vectors of the probed lists, which is the answer of an inverted-file
+                                              search at full precision, while it reads a few hundred full vectors per query regardless of the number of probed lists. We evaluate
+                                              Lychee on eleven datasets from one million to one billion vectors against ten GPU and CPU baselines on two GPU servers. At
+                                              equal recall with 200 probed lists, Lychee is 9.7 to 117 times faster than IVF-Flat of cuVS on the nine datasets of up to 100 million
+                                              vectors, and 65 times faster on Deep-100M at recall 0.9997 with 1,000 probed lists. Lychee also reaches recall levels that CAGRA
+                                              and HNSW do not reach, and it outruns exact search by certified exclusion by 5 to 18 times on the datasets of more than ten
+                                              million vectors. On four GPUs, Lychee searches one billion vectors at recall 0.9999 and is 44.5 times faster than IVF-Flat on
+                                              BIGANN-1B.
+
+
+                                         1    Introduction                                                         answers one million identification queries per day at recall
+                                                                                                                   0.99 therefore misses about ten thousand true matches per
+                                         Nearest-neighbor search over embeddings increasingly de-                  day. Since the misses scale with one minus the recall, recall
+                                         cides outcomes in which a missed neighbor has a direct im-                0.9999 reduces them to about one hundred. Ranking qual-
+                                         pact on real-world applications. In security, face recogni-               ity follows the same trend: on MS MARCO [40], the mean
+                                         tion [12, 50] searches a watchlist for the nearest face em-               reciprocal rank (MRR@10) of the retrieved passages rises
+                                         bedding, so that a missed neighbor allows a wanted per-                   from 0.3295 at recall 0.957 to 0.3373 at recall 0.997, against
+                                         son to pass the check. In health care, retrieval of medical               0.3378 for the exact neighbors (Section 4.2). Exact search
+                                         images [39] supports a diagnosis with the confirmed cases                 with CertEx [64] removes the misses, but its cost grows in
+                                         nearest to the image of a patient, so that a missed case                  proportion to the dataset, whereas the embedding datasets
+                                         withholds evidence from the physician. In finance, fraud                  of these applications, such as DINOv2 [45], CLIP [47], and
+                                         and anti-money-laundering screening matches transactions                  DataComp [17], hold millions to billions of vectors. These
+                                         against known fraud patterns and sanctioned parties, where                applications therefore need recall of 0.999 to 0.9999 at the
+                                         a missed match is both a loss and a compliance violation. Le-             cost of an approximate index, which lies at the expensive
+                                         gal discovery [24], the deduplication of training data [1, 35],           end of its recall and throughput trade-off.
+                                         and retrieval-augmented generation [36] over dense pas-                      The inverted-file (IVF) index [32, 53], as used in Faiss [14,
+                                         sage retrieval [28, 33, 34] similarly need every relevant doc-            31] and cuVS [42], is the standard partition index for this
+                                         ument, near-duplicate, or passage.                                        trade-off, which splits the dataset into lists by 𝑘-means. A
+                                            These applications need recall far above the 0.9 to 0.95 at            query then scans the vectors of its 𝑛𝑝 nearest lists, whose
+                                         which approximate indexes are usually compared, because                   recall grows with 𝑛𝑝 because the true neighbors of a query
+                                         the errors of an approximate index are silent. An index                   near a list boundary lie in neighboring lists. However, IVF-
+                                         at recall 0.99 loses about one true neighbor in a hundred                 Flat reads and scores every probed vector at full precision.
+                                         without reporting which queries lost one, so that no oper-                On ImageNet DINOv2 embeddings, the throughput of IVF-
+                                         ator can detect or repair the miss. A screening service that              Flat in cuVS falls from 562,367 to 3,450 queries per second
+
+
+                                                                                                               1
+
+
+# PDF 第 2 页
+
+                                          Lychee                         IVF-Flat                       are then verified together in increasing order of their certi-
+                                                                                                        fied bounds, until no remaining survivor can enter the top 𝑘.
+Queries per second
+
+                              (a) Throughput                             (b) Full-precision reads       We prove that this procedure returns exactly the 𝑘 nearest
+
+
+
+
+                                                   Full vectors read
+                      1M                                               106
+                                                                                                        vectors of the probed lists, namely the answer of IVF-Flat
+                     100k                                                                               on the same lists.
+                                                                       104                                 Lychee changes the cost of high recall in an IVF index
+                      10k
+                                                                                                        from the number of probed vectors to the number of sur-
+                                                                       102                              vivors of the certified screening. On DINOv2, Lychee serves
+                            100     101    102                               100     101   102
+                                                                                                        217,195 QPS at recall 0.999 (𝑛𝑝 = 200), 63 times the through-
+                                  Probed lists                                     Probed lists
+                                                                                                        put of IVF-Flat and 53 times that of IVF-PQ with refinement
+                                                                                                        at the same recall. The evaluation spans eleven datasets
+  Figure 1: Recall and throughput on DINOv2 embeddings.                                                 from one million to one billion vectors, ten baselines that
+                                                                                                        cover the inverted-file, graph, and exhaustive families on
+                                                                                                        GPUs and CPUs, and two GPU servers with five H100 GPUs
+(QPS) as 𝑛𝑝 grows from 1 to 200 of 1,024 lists (Figure 1a),                                             in total.
+while recall at 10 rises from 0.860 to 0.999. The other fami-                                              In summary, this paper makes the following contribu-
+lies of indexes respond to this cost in two ways. First, com-                                           tions:
+pressed lists (IVF-PQ [32], ScaNN [26], RaBitQ [18]) shrink
+                                                                                                            • We propose a list-local certified threshold for inverted-
+the scanned bytes but must rerank their candidates with the
+                                                                                                              file search, which bounds the 𝑘-th distance within the
+full vectors to reach high recall. Second, graph indexes such
+                                                                                                              probed lists from the exact distances and thereby ad-
+as HNSW [38] and CAGRA [44] visit few vectors per query
+                                                                                                              mits the certified screening of excluded vectors inside
+but saturate below the targets: CAGRA reaches recall 0.986
+                                                                                                              the lists.
+at its largest search width on DINOv2.
+   One observation is that the probed lists of a high-recall                                                • We prove that certified screening followed by tie-
+query hold far more vectors than its answer needs. For in-                                                    aware ordered verification returns exactly the 𝑘 near-
+stance, at 𝑛𝑝 = 200, a DINOv2 query probes about 280,000                                                      est vectors of the probed lists and derive a cost model
+vectors. Almost all of them lie far outside the radius of the                                                 in which the full-precision reads of a query follow its
+10th neighbor, so that the exact top 10 among them can be                                                     survivors rather than its probed vectors.
+certified from the full distances of fewer than 200 vectors                                                 • We implement Lychee on GPUs with a routed tensor-
+(Figure 1b). A full-precision scan nevertheless spends its                                                    core pass that screens all (query, list) pairs of a batch
+memory traffic and arithmetic on the far vectors. The cost                                                    at once and verifies the survivors of all probed lists of
+of high recall in an IVF index is therefore the cost of proving                                               a query together.
+that far vectors are far.
+   Our insight is to certify the exclusion of far vectors inside                                            • We evaluate Lychee on eleven datasets from one mil-
+the probed lists from low-dimensional projections, rather                                                     lion to one billion vectors against ten GPU and CPU
+than reading and scoring their full vectors. While exact                                                      baselines on two GPU servers and show that Lychee
+search by certified exclusion (CertEx) [64] proves that dis-                                                  is 9.7 to 117 times faster than IVF-Flat at equal recall
+tant vectors cannot belong to the global nearest neigh-                                                       with 200 probed lists and up to 44.5 times faster on one
+bors through hardware-certified lower bounds on short                                                         billion vectors on four GPUs.
+projection rows, an IVF search requires certifying non-
+membership within an irregular, query-dependent subset                                                  2     Related Work
+of lists. Proving exclusion inside the probed lists requires
+bounding the 𝑘-th distance local to these lists from their                                              Partition and quantization indexes. Inverted lists of a
+own anchors, which enables tensor cores to screen candi-                                                coarse quantizer [32, 53] are the basis of the IVF indexes
+date rows at a fraction of full-precision memory traffic. Full-                                         in Faiss [14, 31], cuVS [42], and vector databases such as
+precision reads and exact distances are then needed only for                                            Milvus [57], Manu [27], AnalyticDB-V [61], and VBase [63].
+the few survivors whose bounds can still enter the probed                                               The inverted multi-index [3], revisited inverted indices [6],
+top 𝑘, breaking the linear dependence of high-recall IVF                                                and SPANN [9] improve the partition and the probe order,
+search on the number of probed vectors.                                                                 while product quantization [32], optimized product quan-
+   This paper turns the above insight into Lychee, a GPU                                                tization [21], additive quantization [4], ScaNN [26], Ra-
+IVF search with certified screening of the probed lists.                                                BitQ [18], its extended variant [19], and IVF-RaBitQ on
+Lychee takes its threshold from exact distances to anchors                                              GPUs [51] compress the scanned vectors and rerank with
+of the probed lists, which bound the 𝑘-th distance within                                               full vectors [30]. These methods change which vectors are
+the lists from above. A routed tensor-core pass screens all                                             probed or how many bytes an approximate distance reads,
+(query, list) pairs of a batch at once, grouping the queries                                            whereas Lychee keeps the probed set of IVF-Flat and cer-
+that probe a list so that every list streams through the ten-                                           tifies the exclusion of probed vectors, so that its answer
+sor cores once per batch. The survivors of all lists of a query                                         equals the exact top 𝑘 of the probed lists.
+
+
+                                                                                                    2
+
+
+# PDF 第 3 页
+
+Graph indexes. Graph indexes such as NSG [16],                             Certified exclusion. Recently, certified exclusion
+HNSW [38], DiskANN [54], Starling [59], and their filtered                 (CertEx) [64] was proposed to replace most full-precision
+variants [22, 46] visit few vectors per query through greedy               reads with a certified test. Consider an orthonormal matrix
+search on a neighborhood graph built by methods such                       𝑉 ∈ R𝐷 ×𝑚 of the 𝑚 principal directions of the dataset and
+as NN-Descent [13]. On GPUs, SONG [65], GGNN [23],                         its mean 𝝁. CertEx lifts every vector to
+CAGRA [44], BANG [55], and PilotANN [25] parallelize the
+                                                                               ℓ (x) = 𝑉 ⊤ (x − 𝝁); ∥ (𝐼 − 𝑉𝑉 ⊤ ) (x − 𝝁) ∥ ∈ R𝑚+1, (1)
+                                                                                                                          
+search. Surveys [58] and benchmarks [2, 52] show that
+graph searches reach high throughput at moderate recall
+but saturate as the search width grows. Lychee instead                     The Cauchy-Schwarz inequality on the residual compo-
+reaches the recall of the inverted lists at every 𝑛𝑝 , up to               nents then gives ∥ℓ (q) − ℓ (x) ∥ ≤ ∥q − x∥ for every pair.
+0.9999 on DINOv2, with a cost that grows with the survivors                The lifted rows are stored in half precision together with
+of the screening.                                                          four certificate coordinates that bound their rounding er-
+                                                                           rors, so that one tensor-core product of a query row with
+Exact search and lower bounds. Lower-bounding fil-                         a vector row yields a lower bound 𝛽 (q, x) ≤ ∥q − x∥ 2 that
+ters for exact search date back to the GEMINI frame-                       holds under every rounding of the product. A vector x sur-
+work [15], the VA-file [60], metric trees such as AESA [56],               vives the screening of a query only if 𝛽 (q, x) ≤ 𝑈 (q), where
+vp-trees [62], M-trees [10], and cover trees [8], and iDis-                𝑈 (q) bounds the squared distance of the 𝑘-th nearest neigh-
+tance [29], which exclude candidates whose lower bound                     bor from above. CertEx sets 𝑈 (q) from the exact distances
+exceeds a current threshold. In high dimensions these                      of sampled anchors, since any 𝑘 distinct vectors bound the
+bounds lose their power [7, 60], so that GPU exact search                  𝑘-th distance, and verifies the survivors in increasing or-
+falls back to brute force [20, 31]. CertEx [64] restores the               der of 𝛽 until the next bound exceeds the 𝑘-th exact dis-
+power of the lower bound in high dimensions through a                      tance found. Every vector that the screening excludes costs
+principal-component lift with a rounding certificate for ten-              2(𝑚 + 5) bytes instead of 4𝐷, because only the survivors are
+sor cores. Lychee applies this bound inside the probed lists               read at full precision. CertEx applies this test to the whole
+of an IVF index under a list-local threshold, which yields the             dataset, so that its exact search still screens all 𝑁 rows per
+answer of IVF-Flat on the same lists.                                      query. In contrast, an inverted-file query needs only the 𝑘
+                                                                           nearest vectors of its probed lists, which requires a thresh-
+                                                                           old that bounds the 𝑘-th distance within these lists.
+3     Methodology
+                                                                           3.2    Lychee Overview
+3.1    Preliminaries and Background
+                                                                           Lychee performs approximate nearest-neighbor search by
+Inverted-file search. An inverted-file index [32, 53] par-                 returning the exact top-𝑘 candidates of the probed lists,
+titions a dataset X = {x1, . . . , x𝑁 } ⊂ R𝐷 into 𝑃 lists                  matching the full-precision candidate ranking of IVF-Flat.
+𝐿1, . . . , 𝐿𝑃 around centers c1, . . . , c𝑃 from 𝑘-means, assigning       Given a query q ∈ R𝐷 and probed set 𝑆 (q) = 𝐿 𝑗1 ∪ · · · ∪𝐿 𝑗𝑛𝑝 ,
+every vector to its nearest center. A query q ranks the cen-               the target answer 𝐴𝑘 (q) minimizes the sum of squared dis-
+ters by distance and probes the 𝑛𝑝 nearest ones. The probed                tances over any 𝑘-subset:
+lists form the candidate set 𝑆 (q), from which IVF-Flat re-
+turns the 𝑘 vectors that lie nearest to q under the squared                                                     ∥q − x∥ 2,
+                                                                                                           ∑︁
+                                                                                        𝐴𝑘 (q) = arg min                                (2)
+Euclidean distance. Recall therefore depends on the lists and                                     𝑇 ⊆𝑆 (q), |𝑇 |=𝑘 x∈𝑇
+on 𝑛𝑝 alone, because the scan of 𝑆 (q) is exact up to floating-
+point rounding. Multi-index structures [3], learned rout-                  with ties broken by index. Evaluating Eq. (2) exactly attains
+ing [6], and balanced partitions for disk-resident data [9]                the recall of the inverted lists at every 𝑛𝑝 , leaving query la-
+refine the choice of 𝑆 (q), although each of them still reads              tency and throughput as the only quantities to improve.
+the vectors of the chosen lists. The scan of the probed                       The cost of Eq. (2) is dominated by full-precision reads.
+lists dominates the cost of a high-recall query. A query                   Define 𝑟𝑘 (q) as the 𝑘-th smallest squared distance from q
+reads |𝑆 (q)| ≈ 𝑛𝑝 𝑁 /𝑃 vectors of 4𝐷 bytes each, so that                  to 𝑆 (q). Every vector of 𝑆 (q) farther than 𝑟𝑘 (q) is excluded
+its memory traffic grows linearly with 𝑛𝑝 . GPU implemen-                  from 𝐴𝑘 (q), although a full-precision scan learns this fact
+tations such as Faiss [31] and cuVS [42] therefore spend                   only after reading the vector. Lychee instead proves ex-
+the time of a high-recall query on this traffic. Compressed                clusion from the low-dimensional lifted row of the vector,
+lists reduce the bytes per vector through product quantiza-                under a threshold 𝑈 (q) ≥ 𝑟𝑘 (q) that the probed lists them-
+tion [21, 32], anisotropic quantization [26], or randomized                selves provide.
+binary codes [18, 51]. However, the compressed distances                      Figure 2 illustrates the resulting search pipeline of a query
+reorder the candidates, so that high recall requires a refine-             batch across its three algorithmic stages. In Stage 1, the
+ment step [30] that reads the full vectors of a multiple of 𝑘              search identifies 𝑛𝑝 probed lists and gathers exact distances
+candidates per query. The cost of a high-recall IVF query is               to their anchors (Definition 3.1) to establish a list-local
+therefore set by its full-precision reads, either of the whole             threshold 𝑈 (q) ≥ 𝑟𝑘 (q) (Figure 2, panel 1). In Stage 2, a
+probed set or of the refined candidates.                                   routed tensor-core pass groups queries probing the same
+
+                                                                       3
+
+
+# PDF 第 4 页
+
+(1) Probing & threshold (§3.3)                   (2) Routed tensor screening (§3.4)                (3) Ordered bound verification (§3.5)
+                                                    Query groups Gj × Candidate lists Lj                                         hk: k-th exact dist
+
+
+
+
+                                                                                                      Candidates sorted by β ⟶
+                                                              L1         L2         L3
+         L2                                                                                                                                    Pruned (β ≥ hk):
+                                                     G1                                                                                        Full vectors unread
+                         U(q)
+                                                                                                                                               Early exit stops loop
+               q          L1
+                                                     G2                                                                                        Verified (β < hk):
+                                                                                                                                                 Exact dist ‖q − x‖2
+                                                                                                                                               Top-k found (k = 3)
+         L3            ◆ Anchor a ∈ :
+                                                     G3   ∙ Survivor (q, x):
+                        Exact dist ‖q − a‖2                β(q, x) ≤ U(q)
+                                                                                                              0.0   0.2     0.4    0.6
+                                                                                                            Lower bound β / exact dist ⟶
+
+
+                   Figure 2: The search pipeline of Lychee for a batch of queries across its three execution stages.
+
+
+candidate list 𝐿 𝑗 into a query group 𝐺 𝑗 , screening their half-                   Proposition 3.2. Under Definition 3.1, if |A (q)| ≥ 𝑘, then
+precision lifted rows on tensor cores and filtering out can-                        𝑈 (q) ≥ 𝑟𝑘 (q).
+didates whose certified lower bound 𝛽 (q, x) exceeds 𝑈 (q)
+(Figure 2, panel 2). In Stage 3, the survivors of all probed                        Proof. By Definition 3.1, the anchors are |A (q)| ≥ 𝑘 distinct
+lists are aggregated per query and verified at full precision in                    vectors of 𝑆 (q). The 𝑘 nearest of them form a subset of 𝑆 (q)
+increasing order of their certified bounds, terminating veri-                       of size 𝑘 whose largest squared distance is 𝑑 (𝑘 ) . The 𝑘-th
+fication as soon as the lower bound reaches the current 𝑘-th                        smallest squared distance over the superset 𝑆 (q) cannot ex-
+exact distance ℎ𝑘 (Figure 2, panel 3).                                              ceed the largest distance of any of its subsets of size 𝑘, so
+                                                                                    that 𝑟𝑘 (q) ≤ 𝑑 (𝑘 ) ≤ 𝑈 (q).                                □
+3.3     List-Local Certified Threshold
+                                                                                       The threshold of Proposition 3.2 is local to the probed
+The screening threshold of Lychee is established from ex-                           lists. A threshold from anchors of the whole dataset bounds
+act distances to a small set of representative vectors chosen                       the 𝑘-th distance in the dataset, which is smaller than 𝑟𝑘 (q)
+from the probed lists, termed anchors (Figure 2, panel 1).                          when the probed lists miss some true neighbors. A screen-
+                                                                                    ing under such a threshold could therefore return fewer
+Definition 3.1 (List Anchors and Probed Anchor Set). Con-
+                                                                                    than 𝑘 vectors of 𝑆 (q). The list-local threshold instead keeps
+sider an inverted list 𝐿 𝑗 = (x 𝑗,1, . . . , x 𝑗,|𝐿 𝑗 | ) ⊂ R𝐷 . For a fixed
+                                                                                    every member of 𝐴𝑘 (q) under the screening at every 𝑛𝑝 .
+stride 𝑠 ∈ N+ , the anchors of 𝐿 𝑗 are the designated subset of
+                                                                                    Moreover, the anchors of the nearest lists come first, so that
+stored vectors at regular index intervals:
+                                                                                    the budget 𝑏 spends exact distances on the anchors that are
+           Ω(𝐿 𝑗 ) = x 𝑗,𝑖 ·𝑠 1 ≤ 𝑖 ≤ ⌊|𝐿 𝑗 |/𝑠⌋ ⊂ 𝐿 𝑗 ,
+                     
+                                                                          (3)       most likely to lie near q and keeps 𝑈 (q) close to 𝑟𝑘 (q).
+
+whose full-precision representations are preserved in device
+memory. For a query q probing lists 𝑆 (q) = 𝑗 ∈ 𝐽 (q) 𝐿 𝑗 ,
+                                                         Ð                          3.4    Routed Tensor Screening
+where 𝐽 (q) = ( 𝑗1, . . . , 𝑗𝑛𝑝 ) ranks cluster centers by dis-                     Given the list-local threshold 𝑈 (q) of each query from Stage
+tance ∥q − c 𝑗1 ∥ ≤ · · · ≤ ∥q − c 𝑗𝑛𝑝 ∥, the probed anchor set                     1, Stage 2 screens candidate vectors within probed lists on
+A (q) ⊆ 𝑆 (q) is the sequence of the first 𝑏 anchors gathered                       GPU tensor cores. A naive per-query scan cannot map onto
+from Ω(𝐿 𝑗1 ), Ω(𝐿 𝑗2 ), . . . in center order, where 𝑏 ≥ 𝑘 denotes                 tensor cores efficiently: each query probes a different subset
+the anchor budget.                                                                  of 𝑛𝑝 lists, while an individual inverted list of a few thou-
+                                                                                    sand vectors offers too little work for a single query to fill
+  Given A (q), Lychee computes the exact squared distance
+                                                                                    a tensor-core tile. Lychee therefore batches 𝐵 queries and
+∥q − x∥ 2 for each anchor x ∈ A (q). The list-local certified
+                                                                                    groups the queries that probe list 𝐿 𝑗 into a query group 𝐺 𝑗 .
+threshold is then
+                                                                                    The queries in 𝐺 𝑗 and the candidate vectors in 𝐿 𝑗 then form
+                                               
+                𝑈 (q) = (1 + 𝜏) 𝑑 (𝑘 ) q, A (q) ,          (4)                      dense matrix tiles of 128×128 rows on tensor cores (Figure 2,
+                                                                                    panel 2). Every list therefore streams through cache and
+where 𝑑 (𝑘 ) is the 𝑘-th smallest exact squared distance                            tensor cores once per batch, however many queries probe
+among the anchors A (q), and 𝜏 is a small relative slack                            it. All lists share the global basis 𝑉 of CertEx, so that one
+that covers the rounding of the screening threshold. If the                         lifted row of a query screens all its probed lists; Section 4.6
+probed lists hold fewer than 𝑘 anchors, 𝑈 (q) falls back to a                       shows that this basis excludes all but a few hundred probed
+bound that every stored vector satisfies, computed from the                         vectors.
+norm of the query and the largest norm of the stored vec-                              For each query row and candidate row in a tile, ten-
+tors. The query then scans its fewer than (𝑘 + 𝑛𝑝 ) 𝑠 probed                        sor cores compute their half-precision inner product, incor-
+vectors exactly.                                                                    porating the certificate coordinates of Eq. (1) to establish
+
+
+                                                                                4
+
+
+# PDF 第 5 页
+
+the certified lower bound 𝛽 (q, x) ≤ ∥q − x∥ 2 under finite-            Algorithm 1 Certified screening of the probed lists of a query.
+precision rounding [64]. An in-register predicate compares              Require: query q, number of probed lists 𝑛𝑝 , anchor budget 𝑏
+𝛽 (q, x) against the threshold 𝑈 (q) of that query, retaining           Ensure: 𝐴𝑘 (q), the 𝑘 nearest vectors of the probed lists
+vector x only if 𝛽 (q, x) ≤ 𝑈 (q). The vectors of list 𝐿 𝑗 satis-        1: 𝐽 ← the 𝑛𝑝 centers nearest to q; 𝑆 ← 𝑗 ∈ 𝐽 𝐿 𝑗
+                                                                                                                      Ð
+
+fying this predicate form the list survivors, depicted as coral          2: A ← the first 𝑏 anchors of 𝑆 in the order of 𝐽             ⊲ Def. 3.1
+dots in Figure 2 (panel 2). Aggregating these survivors over             3: 𝑈 ← (1 + 𝜏) 𝑑 (𝑘 ) (q, A)                                   ⊲ Eq. (4)
+all 𝑛𝑝 probed lists of query q produces the complete candi-              4: 𝐶 ← {x ∈ 𝑆 : 𝛽 (q, x) ≤ 𝑈 }                  ⊲ certified screening
+date survivor set:                                                       5: 𝐻 ← ∅                         ⊲ top 𝑘 so far; ℎ𝑘 : its 𝑘-th distance
+                                                                         6: for x ∈ 𝐶 in increasing order of 𝛽 (q, x) do
+                    
+              𝐶 ← x ∈ 𝑆 (q) 𝛽 (q, x) ≤ 𝑈 (q) ,                (5)        7:     if |𝐻 | = 𝑘 and max(𝛽 (q, x), 0) ≥ ℎ𝑘 then break
+                                                                         8:     end if
+which is forwarded to Stage 3.                                           9:     insert x into 𝐻 with distance ∥q−x∥ 2 , keeping the 𝑘 nearest
+                                                                        10: end for
+   The following proposition establishes that certified
+                                                                        11: return 𝐻
+screening prunes unpromising vectors with zero false dis-
+missals.
+
+Proposition 3.3 (Screening Soundness). Consider the ex-
+act top-𝑘 nearest neighbors 𝐴𝑘 (q) ⊆ 𝑆 (q) of query q in                𝛽 (q, x′ ) and a nonnegative distance, so that its distance is at
+its probed lists (Eq. (2)). If the list-local threshold satisfies       least the 𝑘-th distance in 𝐻 . The distances in 𝐻 are therefore
+𝑈 (q) ≥ 𝑟𝑘 (q), then every true neighbor survives the certified         the 𝑘 smallest distances over 𝐶. Since 𝐴𝑘 (q) ⊆ 𝐶 ⊆ 𝑆 (q),
+screening: 𝐴𝑘 (q) ⊆ 𝐶.                                                  the 𝑘 smallest distances over 𝐶 are those over 𝑆 (q), namely
+                                                                        the distances of 𝐴𝑘 (q).                                       □
+Proof. Consider any vector x∗ ∈ 𝐴𝑘 (q). By definition of the
+𝑘-th distance, ∥q − x∗ ∥ 2 ≤ 𝑟𝑘 (q). Because the certified lower
+bound is sound under finite-precision arithmetic, 𝛽 (q, x∗ ) ≤
+∥q − x∗ ∥ 2 . By transitivity and the validity of the threshold,
+𝛽 (q, x∗ ) ≤ 𝑟𝑘 (q) ≤ 𝑈 (q). Vector x∗ therefore satisfies the
+screening predicate, so x∗ ∈ 𝐶.                               □         3.6     Cost Analysis
+
+3.5    Ordered Bound Verification                                       Algorithm 1 runs in time 𝑂 (|𝑆 (q)|(𝑚 +5) +𝑏𝐷 + |𝐶 | log |𝐶 | +
+In Stage 3, Lychee verifies the survivors of the screening              𝑉 (q)𝐷) per query, where 𝑉 (q) counts the survivors veri-
+in increasing order of their certified lower bounds 𝛽 (q, x),           fied in Lines 6 to 10. The four terms account for the cer-
+computing exact squared distances ∥q−x∥ 2 at full precision.            tified screening on tensor cores, the exact distances of the
+Algorithm 1 summarizes the search of a query across the                 anchors, the sort of the survivors, and the verification at full
+three stages.                                                           precision, compared to 𝑂 (|𝑆 (q)|𝐷) for IVF-Flat. The extra
+   Lines 5 to 10 execute the ordered verification over the sur-         space per query is 𝑂 (𝑏 + |𝐶 |).
+vivor set 𝐶. Verification stops as soon as the next lower                  The memory traffic of Lychee depends on the probed
+bound, raised to 0 since a squared distance is never nega-              rows primarily through the short lifted rows (2(𝑚 + 5)
+tive, reaches the current 𝑘-th exact distance ℎ𝑘 (Figure 2,             bytes each). Full-precision 4𝐷-byte reads are restricted to
+panel 3). Every remaining survivor in 𝐶 then has an ex-                 the 𝑏 anchors and 𝑉 (q) verified survivors. Against the
+act distance at least as large, so that it can at best tie with         4𝐷 |𝑆 (q)| bytes read by IVF-Flat, the per-query traffic ra-
+the 𝑘-th neighbor already found. Stopping verification at               tio approaches 2𝐷/(𝑚 + 5) as 𝑛𝑝 grows (e.g., 3× for DINOv2
+equality is critical for datasets with duplicate vectors (such          at 𝑚 = 507). The routed pass of Section 3.4 divides this traf-
+as DataComp), in which thousands of candidates share the                fic further, because a probed list streams through the tensor
+𝑘-th distance of a query and would otherwise all be verified.           cores once for its whole query group 𝐺 𝑗 , whereas IVF-Flat
+On the GPU, the verification runs with one warp per query               reads the list once for every query that probes it. The reuse
+computing exact distances in float64.                                   across the batch therefore accounts for the speedup on 8-
+Proposition 3.4. Algorithm 1 returns min(𝑘, |𝑆 (q)|) vectors            bit descriptors, whose lifted rows are longer than the vec-
+of 𝑆 (q) whose squared distances to q equal those of 𝐴𝑘 (q).            tors (256 against 128 bytes for SIFT at 𝑚 = 123). Device
+                                                                        memory per vector is 2(𝑚 + 5) + 4𝐷 bytes when full vec-
+Proof. Consider any x ∈ 𝐴𝑘 (q). Its squared distance is at              tors reside on the GPU and 2(𝑚 + 5) + 4𝐷/𝑠 bytes when
+most 𝑟𝑘 (q), which is at most 𝑈 by Proposition 3.2. The cer-            they reside in pinned host memory, since only the anchors
+tified bound satisfies 𝛽 (q, x) ≤ ∥q − x∥ 2 ≤ 𝑈 , so that x             stay on the GPU at full precision. Finally, while CertEx [64]
+belongs to 𝐶. The loop over 𝐶 visits the survivors in in-               screens all 𝑁 lifted rows of the dataset, Lychee screens only
+creasing order of 𝛽 and stops at a survivor x′ only if |𝐻 | = 𝑘         the probed set |𝑆 (q)| ≈ 𝑛𝑝 𝑁 /𝑃, scaling down the screening
+and max(𝛽 (q, x′ ), 0) reaches the 𝑘-th distance in 𝐻 . Every           work by 𝑛𝑝 /𝑃 (e.g., 9.8% of the lists on SIFT1M and 3.1% on
+survivor that follows x′ in the order has a bound at least              BIGANN-100M at recall 0.999).
+
+
+                                                                    5
+
+
+# PDF 第 6 页
+
+          Table 1: The eleven datasets of the evaluation.                             Table 2: The baselines and their answers.
+
+Dataset              Vectors   Dim.   Type      Queries        Lists       Baseline                 Index and hardware          Answer
+ImageNet DINOv2       1.28M     768   float32    50,000        1,024       IVF-Flat (cuVS)          inverted lists, GPU         probed top 10
+GIST1M                   1M     960   float32     1,000        1,024       IVF-PQ + refine (cuVS)   quantized lists, GPU        approximate
+SIFT1M                   1M     128   float32    10,000        1,024       IVF-SQ + refine (cuVS)   quantized lists, GPU        approximate
+Deep-10M                10M      96   float32    10,000        4,096       IVF-RaBitQ (cuVS)        RaBitQ lists, GPU           approximate
+BIGANN-10M              10M     128   uint8      10,000        4,096       CAGRA (cuVS)             proximity graph, GPU        approximate
+MS MARCO               8.8M     768   float32     6,980        4,096       Brute force (cuVS)       exhaustive float32, GPU     exact (float32)
+DataComp              12.8M     768   float32    10,000        4,096       IVF-Flat (Faiss)         inverted lists, CPU         probed top 10
+Deep-100M             100M       96   float32    10,000       16,384       HNSW (hnswlib)           proximity graph, CPU        approximate
+BIGANN-100M           100M      128   uint8      10,000       16,384       ScaNN                    quantized partitions, CPU   approximate
+BIGANN-1B                 1B    128   uint8      10,000   4 × 16,384       CertEx                   certified exclusion, GPU    exact
+Deep1B                    1B     96   float32    10,000   4 × 16,384
+
+
+                                                                           cesses all queries of a dataset at once.
+4     Evaluation
+4.1       Experimental Setup                                               Metrics. Recall at 10 is the fraction of the true 10 nearest
+                                                                           neighbors in the returned list, averaged over the queries.
+Datasets. The evaluation covers eleven datasets of text                    On DataComp, whose duplicate images make the ids of tied
+and image embeddings and local descriptors, from one mil-                  neighbors interchangeable, a returned vector counts as a
+lion to one billion vectors and from 96 to 960 dimensions,                 true neighbor if its distance is at most the 10th true distance,
+which test the certified screening on wide and narrow vec-                 as in standard benchmarks with ties [52]. Throughput is
+tors at every scale (Table 1). ImageNet DINOv2 holds                       the number of queries divided by the wall-clock time of the
+the DINOv2 ViT-B/14 embeddings [45] of the training im-                    search, including the probe, the screening, and the verifi-
+ages of ImageNet [11, 49], queried by its validation images.               cation, as the best of two or three runs after one warm-up
+GIST1M holds the 960-dimensional GIST descriptors [43]                     run. The throughput of one configuration differs by up to
+of the ANN-Benchmarks suite [2]. DataComp holds the                        4% between the separately timed runs of different sections.
+CLIP ViT-L/14 embeddings [47] of 12.79 million web im-                     Exactness is checked separately: on every dataset, at 1 to
+ages of DataComp [17], which contain large groups of du-                   128 probed lists, every answer of Lychee equals the float64
+plicate images. SIFT1M and the BIGANN prefixes hold the                    top 10 of its probed lists, with the same ids or the same dis-
+SIFT descriptors [37] of the BIGANN dataset [30] as 8-bit                  tances under ties, for 1,000 queries per dataset of up to ten
+integers, the Deep1B prefixes hold the 96-dimensional im-                  million vectors and 500 per larger dataset.
+age descriptors of Deep1B [5], and MS MARCO holds the
+768-dimensional embeddings of its 8.8 million passages [40]
+                                                                           Baselines. The evaluation compares Lychee against ten
+by msmarco-distilbert-cos-v5 [48], normalized so that Eu-
+                                                                           baselines that cover the inverted-file, graph, and exhaustive
+clidean distance ranks as cosine similarity, with the 6,980 la-
+                                                                           families on GPUs and CPUs (Table 2). IVF-Flat of cuVS [42]
+beled development queries. Ground truth is the exact top 10,
+                                                                           scans the probed lists at full precision and computes the an-
+which an exhaustive float64 search provides for the Deep1B
+                                                                           swer of Eq. (2) in float32 on its own 𝑘-means lists. IVF-PQ
+prefixes and corrects for three queries of the official Deep1B
+                                                                           compresses the vectors to 𝐷/2 bytes of 8-bit codes, and IVF-
+list.
+                                                                           SQ quantizes every coordinate to 8 bits; both refine their top
+                                                                           4𝑘 candidates with the full vectors. IVF-RaBitQ [18, 19, 51]
+Platforms. The experiments run on two GPU servers                          stores 7-bit extended RaBitQ codes and runs with and with-
+with the same GPU model and software stack, namely                         out the same refinement; it failed to build on DataComp.
+CUDA 12.6 with driver 560.35, PyTorch 2.14, and cuVS                       CAGRA [44] builds a graph of degree 64 and sweeps its
+26.10. The first server has one NVIDIA H100 GPU [41]                       search width from 16 to 512, on every dataset except Dat-
+with 94 GB of memory, 48 cores of an Intel Xeon Plat-                      aComp, whose duplicate groups made the CAGRA build
+inum 8468 processor, and 240 GB of host memory. It runs                    fail. The exhaustive search of cuVS computes all float32
+Lychee, IVF-Flat, IVF-PQ, and CAGRA on ImageNet DI-                        distances. On the CPU, the IVF-Flat index of Faiss [14],
+NOv2, SIFT1M, BIGANN-10M, BIGANN-100M, and Data-                           the HNSW index of hnswlib [38] with 32 links per node
+Comp, together with the width and list studies on ImageNet                 and a construction width of 200, and ScaNN [26] with its
+DINOv2 and SIFT1M. The second server has four H100                         anisotropic 4-bit quantization and exact reordering run on
+GPUs of the same model, which NVLink connects pairwise,                    all 192 cores of the second server. Finally, CertEx [64] re-
+192 cores of the same processor, and 960 GB of host mem-                   turns the exact top 10 over the whole dataset by certified
+ory. It runs every method on GIST1M, Deep-10M, and Deep-                   exclusion on one GPU. The IVF indexes use the lists of Ta-
+100M, the remaining baselines on the other datasets, and the               ble 1 and sweep the number of probed lists from 1 to 500,
+billion-scale experiments on all four GPUs; every single-                  or to 1,000 on the datasets of 100 million vectors, whereas
+GPU experiment uses one of its GPUs. Every search pro-                     HNSW sweeps its search width from 16 to 1,024.
+
+
+                                                                       6
+
+
+# PDF 第 7 页
+
+                                                                                                                                             Lychee    IVF-Flat   CAGRA   IVF-PQ + ref.   IVF-SQ + ref.   IVF-RaBitQ + ref.   CertEx (exact)
+
+                 1. Probed lists                     2. Tensor cores                         3. Verification
+                                                                                                                                                           ImageNet DINOv2                                           GIST1M
+                1.09M vectors                 914 survive (99.9% out)                       32 full vectors
+
+
+
+
+                                                                                                                       Queries per second
+                                                                                                                                                                                             100k
+               Query : "what is kyc?"                                              [MS MARCO dev, np = 500]
+                                                                                                                                            100k
+
+               IVF-PQ + refine                                        Lychee                                                                                                                   10k
+               Rank #1: relevant passage                              Rank #1: relevant passage                                              10k
+               "What is KYC? KYC is an                                "What is KYC? KYC is an
+               initialism that stands for know your..."               initialism that stands for know your..."
+               → 1,025 queries per second                             → 115,163 queries per second                                                                                               1k
+                                                                                                                                                      .9    .99 .999.9999 exact                           .9   .99 .999.9999 exact
+                                                                                                                                                                  SIFT1M                                          Deep-10M
+         Figure 3: One MS MARCO dev query at 500 probed lists.
+
+
+
+
+                                                                                                                       Queries per second
+                                                                                                                                                                                                1M
+                                                                                                                                             1M
+                 Lychee      IVF-Flat    CAGRA       IVF-PQ + ref.         IVF-RaBitQ + ref.      CertEx (exact)
+
+                                                                                                                                                                                             100k
+                             (a) Recall at 10                                          (b) MRR@10
+               1.00                                                   0.34                                                                  100k
+
+                                                                                                                                                                                               10k
+Recall at 10
+
+
+
+
+               0.95
+                                                             MRR@10
+
+
+
+
+                                                                      0.32
+               0.90
+                                                                                                                                                      .9    .99 .999.9999 exact                           .9   .99 .999.9999 exact
+                                                                                                                                                              Recall at 10                                       Recall at 10
+               0.85                                                   0.30
+
+               0.80                                                                                                     Figure 5: Recall at 10 and throughput on 1M–10M datasets.
+                              1k        10k      100k                                 1k       10k       100k
+                            Queries per second                                      Queries per second
+
+
+    Figure 4: Passage recall and MRR@10 against throughput.                                                             compared to 704 for IVF-Flat (164× faster), and 201,220 vs
+                                                                                                                        1,713 QPS at 200 probed lists (117×). Quantized indexes with
+                                                                                                                        full-precision refinement (IVF-PQ and IVF-SQ) lag by 70×
+Implementation. Lychee is a CUDA extension on the                                                                       to 112× (serving 1,025 and 1,650 QPS), because every query
+GPU implementation of CertEx, whose kernels encode the                                                                  still scans the quantized codes of all its probed passages, al-
+query rows with their certificates, run the routed tensor-                                                              though the refinement reads only 4𝑘 full vectors.
+core pass, and verify the survivors. The evaluated instan-                                                                 The right panel of Figure 4 evaluates the ranking qual-
+tiation uses the lifted width 𝑚 = 507 on the 768- and 960-                                                              ity of the retrieved passages. The float32 brute-force search
+dimensional datasets, 𝑚 = 123 on the SIFT datasets, and                                                                 of cuVS yields an MRR@10 of 0.3377 against official la-
+𝑚 = 91 on the Deep1B prefixes, an anchor stride of 𝑠 = 16,                                                              bels, slightly below the exact 0.3378, because its float32 dis-
+an anchor budget of 𝑏 = 1,024, a threshold slack of 𝜏 = 10−4 ,                                                          tances order a few near-tied passages differently. Lychee
+and batches of 8,192 queries. The verification computes                                                                 preserves 0.3334 at 500 lists and 0.3357 at 1,000 lists. CAGRA
+the exact distances in float64 with one warp per query, in                                                              explores fewer vectors at lower recall (≤ 0.95), but satu-
+rounds of at least 32 survivors. Float64 arithmetic costs lit-                                                          rates at recall 0.990 with 29,364 QPS and an MRR@10 of
+tle in this step, because a query verifies only a few hundred                                                           0.3352. Lychee matches 0.990 recall at 65,178 QPS with
+vectors. On Deep-100M and DataComp, Lychee keeps the                                                                    higher MRR@10 (0.3357), delivering 2.2× the throughput of
+full vectors in pinned host memory.                                                                                     CAGRA and 185× that of IVF-Flat (352 QPS). Beyond recall
+                                                                                                                        0.99 where probed lists cover half the corpus, exact search
+                                                                                                                        becomes more efficient: Lychee serves 21,457 QPS at recall
+4.2                   Passage Retrieval and Ranking Quality
+                                                                                                                        0.997, whereas exact CertEx retrieves the complete ground-
+Figure 3 traces one MS MARCO dev query through Lychee                                                                   truth passages with full MRR@10 (0.3378) at 47,630 QPS.
+at 500 probed lists. The probed lists hold 1,086,390 pas-
+sages, of which the certified screening on tensor cores keeps
+                                                                                                                        4.3                        Recall and Throughput
+914. The ordered verification then reads the full vectors of
+only 32 survivors before it returns the relevant passage at                                                             Figure 5 evaluates recall at 10 against throughput on Im-
+Rank 1. IVF-PQ with refinement returns the same passage                                                                 ageNet DINOv2, GIST1M, SIFT1M, and Deep-10M, testing
+at Rank 1, whereas its throughput at this setting is 1,025                                                              whether certified screening preserves IVF recall while re-
+queries per second against 115,163 for Lychee. Over all                                                                 moving full-precision list scans. Lychee and IVF-Flat reach
+6,980 dev queries at 500 probed lists, the two indexes reach                                                            nearly the same recall at every 𝑛𝑝 , since both return the ex-
+an MRR@10 of 0.3334 and 0.3337 (Figure 4), so that Lychee                                                               act top 10 of their probed lists (Proposition 3.4) and differ
+matches the ranking quality of refined quantized lists at 112                                                           only in their 𝑘-means lists. On wide embeddings, IVF-Flat
+times the throughput of IVF-PQ.                                                                                         throughput collapses as 𝑛𝑝 grows, whereas Lychee sustains
+   Figure 4 plots recall at 10 and MRR@10 against through-                                                              high throughput: at 𝑛𝑝 = 200, Lychee serves 217,195 QPS
+put on MS MARCO. At 500 of 4,096 lists, recall at 10 reaches                                                            on DINOv2 and 131,302 on GIST1M at recall ≥ 0.998 (63×
+0.979. Lychee answers 115,163 QPS at this operating point                                                               and 47× faster than IVF-Flat). Quantized indexes (IVF-SQ
+
+
+                                                                                                                   7
+
+
+# PDF 第 8 页
+
+                                    Lychee   ScaNN (CPU)   HNSW (CPU)   IVF-Flat (Faiss)                                             Lychee    IVF-Flat   CAGRA   IVF-PQ + ref.   IVF-SQ + ref.    IVF-RaBitQ + ref.   CertEx (exact)
+
+
+                                 ImageNet DINOv2                                     GIST1M                                                          BIGANN-10M                                         BIGANN-100M
+Queries per second
+
+
+
+
+                                                                                                              Queries per second
+                                                             100k                                                                                                                       1M
+                                                                                                                                     1M
+                     100k
+                                                               10k
+                      10k                                                                                                                                                            100k
+                                                                                                                                    100k
+                                                                1k
+                       1k                                                                                                                                                              10k
+
+                                                               100                                                                   10k
+                     100
+                            .9      .99      .999    .9999              .9        .99      .999   .9999                                       .9    .99 .999.9999 exact                           .9    .99 .999.9999 exact
+                                     SIFT1M                                     BIGANN-10M                                                            Deep-100M                                            DataComp
+                      1M                                                                                                                                                             100k
+Queries per second
+
+
+
+
+                                                                                                              Queries per second
+                                                                                                                                     1M
+                                                             100k
+                     100k
+                                                                                                                                    100k
+                                                                                                                                                                                       10k
+                                                               10k
+                      10k                                                                                                            10k
+                                                                1k                                                                                                                       1k
+                       1k                                                                                                             1k
+                            .9      .99      .999    .9999              .9        .99      .999   .9999                                       .9    .99 .999.9999 exact                           .9    .99 .999.9999 exact
+                                   Recall at 10                                  Recall at 10                                                         Recall at 10                                        Recall at 10
+
+                     Figure 6: Throughput vs. CPU baselines on 192 cores.                                      Figure 7: Recall at 10 and throughput on 10M–100M
+                                                                                                               datasets.
+
+and IVF-RaBitQ with refinement) lag by 7.7× to 35×, be-                                                                                        Lychee      IVF-Flat   IVF-PQ + ref.      CertEx (exact)        Brute force
+
+cause every query still scans the codes of all its probed vec-                                                                                 BIGANN, recall 0.999                                Deep1B, recall 0.999
+tors. Graph-based CAGRA saturates at recall 0.986 on DI-
+                                                                                                               Queries per second
+
+
+
+
+NOv2 and 0.996 on GIST1M, where Lychee delivers 6.3×                                                                                100k
+                                                                                                                                                                                      100k
+and 6.8× higher throughput at higher recall. On SIFT1M and
+Deep-10M, Lychee is 19.7× and 30× faster than IVF-Flat at                                                                            10k                                                10k
+𝑛𝑝 = 200; although CAGRA is faster at lower recall (≤ 0.995)
+on SIFT1M, it saturates at recall 0.9992, where Lychee de-                                                                            1k                                                 1k
+livers 3.6× higher throughput at recall 0.9998.
+                                                                                                                                           106               107              108                 107                              108
+   Figure 6 compares Lychee with CPU indexes running on                                                                                                   Vectors                                              Vectors
+all 192 cores of the second server. ScaNN, the strongest
+CPU baseline, reaches recall 0.999 at 18,866 QPS on DINOv2                                                                 Figure 8: Throughput at recall 0.999 against dataset size.
+and 105,628 on SIFT1M (11.7× and 5.7× below Lychee),
+and saturates at recall 0.985 on GIST1M and 0.9987 on
+BIGANN-10M (45× and 23× below Lychee). HNSW reaches                                                            100M.
+at most recall 0.998 on DINOv2 and 0.992 on GIST1M, trail-
+ing Lychee by 14× to 15× at recall 0.999 on SIFT1M and
+                                                                                                               4.4                         Data Size Scalability
+BIGANN-10M. Faiss IVF-Flat serves 205 to 5,594 QPS at re-
+call 0.999, which is 108× to 894× below Lychee.                                                                Figure 8 plots the throughput at recall 0.999 against the
+   Figure 7 extends the evaluation to BIGANN-10M,                                                              number of vectors on the BIGANN and Deep1B prefixes,
+BIGANN-100M, Deep-100M, and DataComp, where probed                                                             which tests the cost analysis of Section 3.6. The exact
+lists contain up to one million vectors per query. Lychee                                                      methods screen or scan every vector, so that their through-
+is 9.7× to 10.4× faster than IVF-Flat at 𝑛𝑝 = 200, widen-                                                      put falls in proportion to the dataset: CertEx answers
+ing to 25× on BIGANN-100M (75,053 vs 2,959 QPS at recall                                                       449,676, 168,264, and 19,427 queries per second on SIFT1M,
+0.9998) and 65× on Deep-100M (67,548 vs 1,036 QPS at recall                                                    BIGANN-10M, and BIGANN-100M. Lychee instead screens
+0.9997) with full vectors in pinned host memory. Quantized                                                     only the probed lists, whose share of the dataset shrinks
+indexes lag by 14× to 42×, while CAGRA saturates at recall                                                     as the dataset grows, so that its throughput at recall 0.999
+0.998 on BIGANN-100M and 0.996 on Deep-100M. On Data-                                                          reaches 1.3×, 2.0×, and 5.7× that of CertEx on the same three
+Comp, Lychee serves 75,565 QPS at recall 0.997 (63× faster                                                     datasets.
+than IVF-Flat, reaching 107× at 𝑛𝑝 = 500). At recall 0.999 on                                                     The Deep1B prefixes show the same trend. Lychee is 1.9×
+DataComp, Lychee is also 18× faster than the exact search                                                      faster than CertEx on Deep-10M and 5.0× faster on Deep-
+of CertEx, which answers 3,126 queries per second. Exact                                                       100M, with the full vectors of Deep-100M in host memory.
+brute-force search is 36× to 246× slower than Lychee at re-                                                    IVF-Flat, in contrast, stays 10× to 69× below Lychee at re-
+call 0.999 and suffers from float32 distance inaccuracies that                                                 call 0.999 on all five prefixes, because it reads every vec-
+return incorrect top-10 neighbors on Deep-10M and Deep-                                                        tor of the probed lists at full precision. Lychee is there-
+
+
+                                                                                                          8
+
+
+# PDF 第 9 页
+
+                                   IVF-Flat, 4 GPUs      Lychee, 4 GPUs                                                              Probed (IVF-Flat)    Survivors                   Verified (Lychee)
+
+                                                                                                                       6          ImageNet DINOv2                                              BIGANN-10M
+                                 BIGANN-1B                         Deep1B                                         10
+                                                                                                                                                               106
+
+
+
+
+                                                                                              Vectors per query
+Queries per second
+
+
+                     100k
+
+
+                      10k                                                                                         104                                          104
+
+
+                       1k                                    IVF-Flat: shards exceed
+                                                              the memory of a GPU                                                                              102
+                                                                                                                  102
+                            .9   .99    .999      .9999 .9       .99      .999   .9999                                      100        101         102                               100        101       102
+                                 Recall at 10                    Recall at 10                                                         Probed lists                                             Probed lists
+
+                       Figure 9: Billion-scale search on four H100 GPUs.                     Figure 10: Probed, surviving, and verified vectors per query.
+
+                                                                                                                            Lychee    IVF-Flat   IVF-PQ   CAGRA                                DINOv2     BIG-10M
+
+fore the method of choice when a dataset is too large for                                                                             Index build                                          Full vectors on host
+exact screening of every row, while CertEx remains the ex-                                                    104
+
+
+
+
+                                                                                                                                                              Queries per second
+                                                                                                                                                                                   500k
+act choice for datasets of a few million vectors.
+
+
+
+
+                                                                                             Build time (s)
+                                                                                                                                                                                   200k
+                                                                                                              102
+                                                                                                                                                                                   100k
+4.5                     Billion-Scale Search on Multiple GPUs                                                                                                                       50k
+                                                                                                              100
+Figure 9 evaluates one billion vectors on the four GPUs of                                                                                                                          20k
+the second server, which tests whether the gain of Lychee                                                                                                                                  1      10     100 500
+                                                                                                                               v2 IST IFT 0M 0M 0M
+holds at the scale of the largest public benchmarks [52].                                                                  DI
+                                                                                                                             NO G     S   -1  -1 10
+                                                                                                                                        ep BIG IG-
+                                                                                                                                                                                                Probed lists
+                                                                                                                                     De        B
+Both methods split the dataset into four contiguous shards
+of 250 million vectors with 16,384 𝑘-means lists each, one
+                                                                                                   Figure 11: Index build time and host-resident throughput.
+shard per GPU. A query probes the 𝑛𝑝 nearest lists of every
+shard, every shard returns the exact top 10 of its probed lists,
+and the host merges the four answers by distance. Lychee                                     their vectors fail the certified test and never reach the verifi-
+keeps the full vectors of its shard in pinned host memory                                    cation. At 𝑛𝑝 = 200 on ImageNet DINOv2, Lychee therefore
+and only its lifted rows and anchors on its GPU, whereas                                     reads 151 full vectors per query against 282,650 for IVF-Flat,
+IVF-Flat keeps its shard on the GPU.                                                         1,870 times fewer.
+   On BIGANN-1B, Lychee answers 21,108 queries per sec-                                         Survivors grow faster than verified vectors because the
+ond at recall 0.998 (𝑛𝑝 = 200), 16,615 at recall 0.9998 (𝑛𝑝 =                                list-local threshold is looser than the final 𝑘-th distance.
+500), and 13,032 at recall 0.9999 (𝑛𝑝 = 1,000), against 1,455,                               However, ordered verification (Algorithm 1) sorts survivors
+583, and 293 for IVF-Flat, which is 14.5×, 28.5×, and 44.5×                                  by lower bound and halts once a bound reaches the running
+faster at equal recall. The build of Lychee takes 122 s against                              𝑘-th distance, reading 16.0× fewer vectors than verifying all
+398 s for IVF-Flat. On Deep1B, a float32 shard of 250 million                                survivors on ImageNet DINOv2 (𝑛𝑝 = 200, Table 3).
+vectors occupies 96 GB and exceeds the memory of an H100,
+so that IVF-Flat cannot build its index on the four GPUs. The
+                                                                                             4.7                            Build Time and Host-Resident Vectors
+lifted rows and anchors of Lychee occupy about 70 GB per
+GPU, and Lychee answers 59,466 queries per second at re-                                     Figure 11 reports the build time of every index and the
+call 0.998, 43,333 at recall 0.9996, and 32,082 at recall 0.9999                             throughput of the host-resident configuration, which test
+after a build of 270 s. Lychee therefore searches one billion                                the cost of the index and the memory that it needs. The build
+float32 vectors on a single server at recall 0.9999, a configu-                              time of Lychee covers the 𝑘-means training and assignment
+ration that the full-precision lists of IVF-Flat cannot hold.                                of its lists followed by one projection and encoding pass,
+                                                                                             building in 0.6 to 1.6 s on datasets up to 10M vectors and
+                                                                                             12.4 s on BIGANN-100M. In contrast, CAGRA requires 1.9
+4.6                     Workload per Query
+                                                                                             to 20.3 s on smaller datasets and 362.7 s on BIGANN-100M
+Figure 10 counts the probed vectors, the survivors of the                                    (29× slower), while HNSW needs 10.2 to 185.8 s on 192 CPU
+certified screening, and the verified vectors per query as                                   cores. Lychee’s index is therefore ready in seconds wher-
+𝑛𝑝 grows, which tests the cost model of Section 3.6. On                                      ever a graph index takes minutes.
+ImageNet DINOv2, the probed vectors grow from 1,361 to                                          The host-resident configuration keeps full vectors in
+653,749 per query in proportion to 𝑛𝑝 , while the survivors                                  pinned host memory and only lifted rows and anchors on
+grow from 602 to 2,905 and the verified vectors only from                                    the GPU, reading survivors over PCIe. On ImageNet DI-
+131 to 152. On BIGANN-10M, the probed vectors grow to                                        NOv2, this uses 2.0 GB GPU memory (vs 3.9 GB for float32
+1,206,157 per query, whereas the survivors stay below 330                                    vectors) while serving 74,627 QPS at recall 0.999 (𝑛𝑝 = 200,
+and the verification ends after its first round of 32 vectors.                               22× faster than device-resident IVF-Flat). On BIGANN-10M,
+The lists that a larger 𝑛𝑝 adds lie far from the query, so that                              it retains 95% of device throughput at 200 probed lists. De-
+
+
+                                                                                         9
+
+
+# PDF 第 10 页
+
+                       DINOv2         GIST1M       SIFT1M       Deep-10M        256 lists    1024 lists   4096 lists
+                                                                                                                            4.9    Ablation Study
+                            Width, 200 probed lists                                    Lists, DINOv2
+                                                                                                                            Table 3 isolates the two key components of Lychee, namely
+Queries per second
+
+
+
+                                                                       300k
+                                                                                                                            the list-local anchor threshold (Section 3.3) and the ordered
+                     100k
+                                                                       200k
+                                                                                                                            bound verification (Algorithm 1). The global variant spreads
+                                                                                                                            the same budget of 𝑏 = 1,024 anchors evenly over the whole
+                      10k                                                                                                   dataset, as CertEx does. Such a threshold does not guar-
+                                                                       100k
+                                                                                                                            antee 𝑈 (q) ≥ 𝑟𝑘 (q) (Section 3.3), although its anchors lie
+                                                                                                                            mostly far from the query and make it much looser in prac-
+                              2   5
+                                           2   7
+                                                        2   9                          .99       .999      .9999
+                                                                                        Recall at 10
+                                                                                                                            tice than the 𝑘-th distance within the probed lists. Recall
+                                      Lifted width m
+                                                                                                                            therefore stays at or above 0.999, whereas the survivors per
+            Figure 12: Parameter sensitivity to lifted width and lists.                                                     query grow by 75.6×, 47.3×, and 256.8× on ImageNet DI-
+                                                                                                                            NOv2, SIFT1M, and BIGANN-10M. The throughput drops
+                                                                                                                            accordingly by 18.8×, 2.0×, and 7.5×.
+                       Table 3: Ablation of key components (𝑛𝑝 = 200).                                                         Without the ordered verification, every survivor is ver-
+                                                                                                                            ified at full precision. The full-vector reads then grow by
+Dataset                                  Variant                           Survivors         Verified           QPS         16.0×, 6.5×, and 10.0× on the same datasets, so that the
+DINOv2                                   Lychee (default)                      2,410            151        223,688          throughput drops by 6.4× (from 223,688 to 34,812 QPS on
+                                         w/ global threshold                 182,207             151         11,913
+                                         w/o ordered verif.                    2,410           2,410         34,812         ImageNet DINOv2), 2.7×, and 3.4×. Both components are
+SIFT1M                                   Lychee (default)                       208               32       575,043          therefore necessary, since the threshold bounds the sur-
+                                         w/ global threshold                   9,841              32        289,306         vivors, whereas the ordered verification bounds their full-
+                                         w/o ordered verif.                      208             208        214,500
+                                                                                                                            precision reads.
+BIGANN-10M                               Lychee (default)                       319               32       371,279
+                                         w/ global threshold                  81,930              32         49,235
+                                         w/o ordered verif.                      319             319        108,300
+                                                                                                                            5     Conclusion
+                                                                                                                            High-recall search on inverted files spends its memory traf-
+vice memory thus scales with 𝑚 rather than 𝐷 for wide em-
+                                                                                                                            fic on full-precision scans of the probed lists, while graph in-
+beddings, admitting large datasets like Deep-100M and Dat-
+                                                                                                                            dexes saturate below the high-recall targets. Lychee bounds
+aComp onto a single GPU.
+                                                                                                                            the 𝑘-th distance within the probed lists from their own an-
+                                                                                                                            chors, screens the probed vectors on tensor cores with certi-
+                                                                                                                            fied lower bounds, and verifies the few survivors in increas-
+4.8                         Parameter Sensitivity                                                                           ing order of their bounds, which returns exactly the answer
+                                                                                                                            of IVF-Flat on the same lists. On eleven datasets of up to
+                                                                                                                            one billion vectors and against ten GPU and CPU baselines,
+Figure 12 evaluates the two parameters of Lychee, the lifted
+                                                                                                                            Lychee is up to 185× faster than IVF-Flat at equal recall.
+width 𝑚 and the number of lists, which test how tight the
+certified bound must be and how the partition trades list
+size against fineness. The left panel plots the throughput
+at 200 probed lists against 𝑚. On ImageNet DINOv2, the                                                                      References
+throughput grows from 2,542 queries per second at 𝑚 = 127
+                                                                                                                             [1] A. Abbas, K. Tirumala, D. Simig, S. Ganguli, and A. S.
+to 11,015 at 𝑚 = 255 and 219,325 at 𝑚 = 507, because the
+                                                                                                                                 Morcos. SemDeDup: Data-efficient learning at web-
+verified vectors per query fall from 90,008 to 18,438 and
+                                                                                                                                 scale through semantic deduplication. arXiv preprint
+151. Deep-10M and SIFT1M follow the same trend up to
+                                                                                                                                 arXiv:2303.09540, 2023. doi: 10.48550/arXiv.2303.09540.
+382,500 and 516,305 queries per second at their widest rows.
+                                                                                                                                 URL https://arxiv.org/abs/2303.09540.
+GIST1M peaks at 𝑚 = 507 (130,112 QPS), where 𝑚 = 763
+costs more than it saves. Wider rows pay off until the veri-                                                                 [2] M. Aumüller, E. Bernhardsson, and A. Faithfull. Ann-
+fied vectors approach the 32 of the first verification round.                                                                    benchmarks: A benchmarking tool for approximate
+   The right panel plots recall against throughput for 256,                                                                      nearest neighbor algorithms. Information Systems,
+1,024, and 4,096 lists on ImageNet DINOv2 at the same                                                                            87:101374, 2020. doi: 10.1016/j.is.2019.02.006. URL
+shares of probed lists. With 20% of the lists probed, Lychee                                                                     https://doi.org/10.1016/j.is.2019.02.006.
+serves 199,023, 215,598, and 96,728 queries per second at re-
+call 0.9982, 0.9990, and 0.9997. Fewer and larger lists fill                                                                 [3] A. Babenko and V. Lempitsky. The inverted multi-
+more of each tensor-core tile, because more queries of a                                                                         index. In Proceedings of the IEEE Conference on
+batch probe the same list, whereas more lists raise the re-                                                                      Computer Vision and Pattern Recognition (CVPR),
+call at a given share. The default of 1,024 lists for a million                                                                  pages 3069–3076, 2012. doi: 10.1109/CVPR.2012.
+vectors balances both effects, with throughput varying by                                                                        6248038. URL https://doi.org/10.1109/CVPR.
+< 2.3× across a 16-fold list range.                                                                                              2012.6248038.
+
+
+                                                                                                                       10
+
+
+# PDF 第 11 页
+
+ [4] A. Babenko and V. Lempitsky.       Additive quan-                     Computer Vision and Pattern Recognition (CVPR), pages
+     tization for extreme vector compression.       In                     4690–4699, 2019. doi: 10.1109/CVPR.2019.00482.
+     Proceedings of the IEEE Conference on Computer
+                                                                      [13] W. Dong, M. Charikar, and K. Li. Efficient 𝑘-nearest
+     Vision and Pattern Recognition (CVPR), pages 931–
+                                                                           neighbor graph construction for generic similarity
+     938, 2014.    doi: 10.1109/CVPR.2014.124.    URL
+                                                                           measures. In Proceedings of the 20th International Con-
+     https://openaccess.thecvf.com/content_
+                                                                           ference on World Wide Web (WWW), pages 577–586,
+     cvpr_2014/papers/Babenko_Additive_
+                                                                           2011. doi: 10.1145/1963405.1963487.
+     Quantization_for_2014_CVPR_paper.pdf.
+                                                                      [14] M. Douze, A. Guzhva, C. Deng, J. Johnson, G. Szil-
+ [5] A. Babenko and V. Lempitsky. Efficient indexing of
+                                                                           vasy, P.-E. Mazaré, M. Lomeli, L. Hosseini, and H. Jé-
+     billion-scale datasets of deep descriptors. In Proceed-
+                                                                           gou. The faiss library. IEEE Transactions on Big
+     ings of the IEEE Conference on Computer Vision and Pat-
+                                                                           Data, 12(2):346–361, 2025. doi: 10.1109/TBDATA.2025.
+     tern Recognition (CVPR), pages 2055–2063, 2016. doi:
+                                                                           3618474. URL https://doi.org/10.1109/TBDATA.
+     10.1109/CVPR.2016.226.
+                                                                           2025.3618474.
+ [6] D. Baranchuk, A. Babenko, and Y. Malkov. Revisiting
+                                                                      [15] C. Faloutsos, M. Ranganathan, and Y. Manolopoulos.
+     the inverted indices for billion-scale approximate
+                                                                           Fast subsequence matching in time-series databases.
+     nearest neighbors. In Proceedings of the European
+                                                                           In Proceedings of the 1994 ACM SIGMOD international
+     Conference on Computer Vision (ECCV), pages 209–224,
+                                                                           conference on Management of data, pages 419–429,
+     2018. doi: 10.1007/978-3-030-01258-8_13. URL https:
+                                                                           1994. doi: 10.1145/191839.191925. URL https://doi.
+     //openaccess.thecvf.com/content_ECCV_
+                                                                           org/10.1145/191839.191925.
+     2018/html/Dmitry_Baranchuk_Revisiting_
+     the_Inverted_ECCV_2018_paper.html.                               [16] C. Fu, C. Xiang, C. Wang, and D. Cai. Fast approx-
+                                                                           imate nearest neighbor search with the navigating
+ [7] K. Beyer, J. Goldstein, R. Ramakrishnan, and U. Shaft.
+                                                                           spreading-out graph. Proceedings of the VLDB En-
+     When is “nearest neighbor” meaningful? In Proceed-
+                                                                           dowment, 12(5):461–474, 2019. doi: 10.14778/3303753.
+     ings of the 7th International Conference on Database
+                                                                           3303754.
+     Theory (ICDT), pages 217–235, 1999.         doi: 10.
+     1007/3-540-49257-7_15. URL https://doi.org/10.                   [17] S. Y. Gadre, G. Ilharco, A. Fang, J. Hayase, G. Smyr-
+     1007/3-540-49257-7_15.                                                nis, T. Nguyen, R. Marten, M. Wortsman, D. Ghosh,
+                                                                           J. Zhang, E. Orgad, R. Entezari, G. Daras, S. Pratt,
+ [8] A. Beygelzimer, S. Kakade, and J. Langford. Cover trees
+                                                                           V. Ramanujan, Y. Bitton, K. Marathe, S. Mussmann,
+     for nearest neighbor. In Proceedings of the 23rd Inter-
+                                                                           R. Vencu, M. Cherti, R. Krishna, P. W. Koh, O. Saukh,
+     national Conference on Machine Learning (ICML), pages
+                                                                           A. Ratner, S. Song, H. Hajishirzi, A. Farhadi, R. Beau-
+     97–104, 2006. doi: 10.1145/1143844.1143857.
+                                                                           mont, S. Oh, A. Dimakis, J. Jitsev, Y. Carmon,
+ [9] Q. Chen, B. Zhao, H. Wang, M. Li, C. Liu, Z. Li, M. Yang,             V. Shankar, and L. Schmidt. Datacomp: In search of the
+     and J. Wang. SPANN: Highly-efficient Billion-scale                    next generation of multimodal datasets. In Advances in
+     approximate nearest neighbor search. In Advances                      Neural Information Processing Systems (NeurIPS), vol-
+     in Neural Information Processing Systems (NeurIPS),                   ume 36, pages 27092–27112, 2023. doi: 10.52202/
+     volume 34, pages 5199–5212, 2021. URL https:                          075280-1179.
+     //proceedings.neurips.cc/paper/2021/hash/
+                                                                      [18] J. Gao and C. Long.       Rabitq: Quantizing high-
+     299dc35e747eb77177d9cea10a802da2-Abstract.
+                                                                           dimensional vectors with a theoretical error bound for
+     html.
+                                                                           approximate nearest neighbor search. Proceedings of
+[10] P. Ciaccia, M. Patella, and P. Zezula. M-tree: An ef-                 the ACM on Management of Data, 2(3):1–27, 2024. doi:
+     ficient access method for similarity search in metric                 10.1145/3654970. URL https://doi.org/10.1145/
+     spaces. In Proceedings of the 23rd International Con-                 3654970.
+     ference on Very Large Data Bases (VLDB), pages 426–
+                                                                      [19] J. Gao, Y. Gou, Y. Xu, Y. Yang, C. Long, and R. C.-W.
+     435, 1997. URL http://www.vldb.org/conf/1997/
+                                                                           Wong. Practical and asymptotically optimal quanti-
+     P426.PDF.
+                                                                           zation of high-dimensional vectors in euclidean space
+[11] J. Deng, W. Dong, R. Socher, L.-J. Li, K. Li, and                     for approximate nearest neighbor search. Proceedings
+     L. Fei-Fei. ImageNet: A large-scale hierarchical image                of the ACM on Management of Data, 3(3):1–26, 2025.
+     database. In IEEE Conference on Computer Vision and                   doi: 10.1145/3725413.
+     Pattern Recognition (CVPR), pages 248–255, 2009. doi:
+                                                                      [20] V. Garcia, E. Debreuve, and M. Barlaud. Fast 𝑘-
+     10.1109/CVPR.2009.5206848.
+                                                                           Nearest Neighbor Search Using GPU. In 2008 IEEE
+[12] J. Deng, J. Guo, N. Xue, and S. Zafeiriou. ArcFace:                   Computer Society Conference on Computer Vision and
+     Additive angular margin loss for deep face recogni-                   Pattern Recognition Workshops, pages 1–6, 2008. doi:
+     tion. In Proceedings of the IEEE/CVF Conference on                    10.1109/cvprw.2008.4563100.
+
+
+                                                                 11
+
+
+# PDF 第 12 页
+
+[21] T. Ge, K. He, Q. Ke, and J. Sun. Optimized prod-                       for nearest neighbor search. ACM Transactions on
+     uct quantization. IEEE Transactions on Pattern Anal-                   Database Systems (TODS), 30(2):364–397, 2005. doi:
+     ysis and Machine Intelligence, 36(4):744–755, 2014. doi:               10.1145/1071610.1071612.
+     10.1109/TPAMI.2013.240.
+                                                                       [30] H. Jégou, R. Tavenard, M. Douze, and L. Amsa-
+[22] S. Gollapudi, N. Karia, V. Sivashankar, R. Krish-                      leg. Searching in one billion vectors: Re-rank with
+     naswamy, N. Begwani, S. Raz, Y. Lin, Y. Zhang, N. Ma-                  source coding. In 2011 IEEE International Conference
+     hapatro, P. Srinivasan, A. Singh, and H. V. Simhadri.                  on Acoustics, Speech and Signal Processing (ICASSP),
+     Filtered-DiskANN: Graph algorithms for approximate                     pages 861–864, 2011.     doi: 10.1109/ICASSP.2011.
+     nearest neighbor search with filters. In Proceedings of                5946540. URL https://doi.org/10.1109/ICASSP.
+     the ACM Web Conference 2023 (WWW), pages 3406–                         2011.5946540.
+     3416, 2023. doi: 10.1145/3543507.3583552. URL https:
+     //doi.org/10.1145/3543507.3583552.                                [31] J. Johnson, M. Douze, and H. Jégou. Billion-scale sim-
+                                                                            ilarity search with GPUs. IEEE Transactions on Big
+[23] F. Groh, L. Ruppert, P. Wieschollek, and H. P. A.                      Data, 7(3):535–547, 2019. doi: 10.1109/TBDATA.2019.
+     Lensch. Ggnn: Graph-based gpu nearest neighbor                         2921572.
+     search. IEEE Transactions on Big Data, 9(1):267–279,
+     2023. doi: 10.1109/tbdata.2022.3161156.                           [32] H. Jégou, M. Douze, and C. Schmid. Product quan-
+                                                                            tization for nearest neighbor search. IEEE Transac-
+[24] M. R. Grossman and G. V. Cormack. Technology-                          tions on Pattern Analysis and Machine Intelligence, 33
+     assisted review in e-discovery can be more effective                   (1):117–128, 2011. doi: 10.1109/TPAMI.2010.57. URL
+     and more efficient than exhaustive manual review.                      https://doi.org/10.1109/TPAMI.2010.57.
+     Richmond Journal of Law and Technology, 17(3):1–48,
+     2011. URL https://scholarship.richmond.edu/                       [33] V. Karpukhin, B. Oğuz, S. Min, P. Lewis, L. Wu,
+     jolt/vol17/iss3/5/.                                                    S. Edunov, D. Chen, and W. tau Yih. Dense passage
+                                                                            retrieval for open-domain question answering. In Pro-
+[25] Y. Gui, P. Yin, X. Yan, C. Zhang, W. Zhang, and
+                                                                            ceedings of the 2020 Conference on Empirical Methods
+     J. Cheng. PilotANN: Memory-bounded GPU accelera-
+                                                                            in Natural Language Processing (EMNLP), pages 6769–
+     tion for vector search. In Proceedings of the 32nd ACM
+                                                                            6781, 2020. doi: 10.18653/v1/2020.emnlp-main.550.
+     SIGKDD Conference on Knowledge Discovery and Data
+     Mining, KDD ’26, pages 348–358, New York, NY, USA,                [34] O. Khattab and M. Zaharia. ColBERT: Efficient and
+     2026. Association for Computing Machinery. ISBN                        effective passage search via contextualized late inter-
+     9798400722585. doi: 10.1145/3770854.3780192. URL                       action over BERT. In Proceedings of the 43rd Interna-
+     https://doi.org/10.1145/3770854.3780192.                               tional ACM SIGIR Conference on Research and Develop-
+[26] R. Guo, P. Sun, E. Lindgren, Q. Geng, D. Simcha,                       ment in Information Retrieval, pages 39–48, 2020. doi:
+     F. Chern, and S. Kumar. Accelerating large-scale infer-                10.1145/3397271.3401075.
+     ence with anisotropic vector quantization. In Interna-
+                                                                       [35] K. Lee, D. Ippolito, A. Nystrom, C. Zhang, D. Eck,
+     tional Conference on Machine Learning (ICML), volume
+                                                                            C. Callison-Burch, and N. Carlini. Deduplicating train-
+     119 of Proceedings of Machine Learning Research, pages
+                                                                            ing data makes language models better. In Proceedings
+     3887–3896, 2020. URL https://proceedings.mlr.
+                                                                            of the 60th Annual Meeting of the Association for Com-
+     press/v119/guo20h.html.
+                                                                            putational Linguistics (ACL), pages 8424–8445, 2022.
+[27] R. Guo, X. Luan, L. Xiang, X. Yan, X. Yi, J. Luo,                      doi: 10.18653/v1/2022.acl-long.577.
+     Q. Cheng, W. Xu, J. Luo, F. Liu, Z. Cao, Y. Qiao,
+                                                                       [36] P. Lewis, E. Perez, A. Piktus, F. Petroni, V. Karpukhin,
+     T. Wang, B. Tang, and C. Xie. Manu: A cloud na-
+                                                                            N. Goyal, H. Küttler, M. Lewis, W. tau Yih, T. Rock-
+     tive vector database management system. Proceedings
+                                                                            täschel, S. Riedel, and D. Kiela. Retrieval-augmented
+     of the VLDB Endowment, 15(12):3548–3561, 2022. doi:
+                                                                            generation for knowledge-intensive NLP tasks. In
+     10.14778/3554821.3554843.
+                                                                            Advances in Neural Information Processing Systems,
+[28] S. Hofstätter, S.-C. Lin, J.-H. Yang, J. Lin, and A. Han-              volume 33, pages 9459–9474, 2020. URL https:
+     bury. Efficiently teaching an effective dense retriever                //proceedings.neurips.cc/paper/2020/hash/
+     with balanced topic aware sampling. In Proceedings                     6b493230205f780e1bc26945df7481e5-Abstract.
+     of the 44th International ACM SIGIR Conference on Re-                  html.
+     search and Development in Information Retrieval, pages
+     113–122, 2021. doi: 10.1145/3404835.3462891. URL                  [37] D. G. Lowe. Distinctive image features from scale-
+     https://doi.org/10.1145/3404835.3462891.                               invariant keypoints. International Journal of Com-
+                                                                            puter Vision, 60(2):91–110, 2004. doi: 10.1023/B:VISI.
+[29] H. V. Jagadish, B. C. Ooi, K.-L. Tan, C. Yu, and R. Zhang.             0000029664.99615.94. URL https://doi.org/10.
+     iDistance: An adaptive b+-tree based indexing method                   1023/B:VISI.0000029664.99615.94.
+
+
+                                                                  12
+
+
+# PDF 第 13 页
+
+[38] Y. A. Malkov and D. A. Yashunin. Efficient and                 [47] A. Radford, J. W. Kim, C. Hallacy, A. Ramesh,
+     robust approximate nearest neighbor search using                    G. Goh, S. Agarwal, G. Sastry, A. Askell, P. Mishkin,
+     hierarchical navigable small world graphs.     IEEE                 J. Clark, G. Krueger, and I. Sutskever.       Learn-
+     Transactions on Pattern Analysis and Machine Intelli-               ing transferable visual models from natural lan-
+     gence, 42(4):824–836, 2020. doi: 10.1109/TPAMI.2018.                guage supervision. In International Conference on
+     2889473. URL https://doi.org/10.1109/TPAMI.                         Machine Learning (ICML), volume 139 of Proceed-
+     2018.2889473.                                                       ings of Machine Learning Research, pages 8748–8763,
+                                                                         2021.    URL https://proceedings.mlr.press/
+[39] H. Müller, N. Michoux, D. Bandon, and A. Geissbuhler.
+                                                                         v139/radford21a.html.
+     A review of content-based image retrieval systems in
+     medical applications: Clinical benefits and future di-         [48] N. Reimers and I. Gurevych. Sentence-bert: Sen-
+     rections. International Journal of Medical Informatics,             tence embeddings using siamese bert-networks. In
+     73(1):1–23, 2004. doi: 10.1016/j.ijmedinf.2003.11.024.              Proceedings of the 2019 Conference on Empirical Meth-
+                                                                         ods in Natural Language Processing and the 9th Inter-
+[40] T. Nguyen, M. Rosenberg, X. Song, J. Gao, S. Tiwary,
+                                                                         national Joint Conference on Natural Language Process-
+     R. Majumder, and L. Deng. Ms marco: A human gener-
+                                                                         ing (EMNLP-IJCNLP), pages 3982–3992, 2019. doi: 10.
+     ated machine reading comprehension dataset. In Pro-
+                                                                         18653/v1/D19-1410. URL https://aclanthology.
+     ceedings of the Workshop on Cognitive Computation: In-
+                                                                         org/D19-1410/.
+     tegrating Neural and Symbolic Approaches, co-located
+     with NeurIPS 2016, volume 1773 of CEUR Workshop Pro-           [49] O. Russakovsky, J. Deng, H. Su, J. Krause, S. Satheesh,
+     ceedings, page Paper 9, 2016. URL https://ceur-ws.                  S. Ma, Z. Huang, A. Karpathy, A. Khosla, M. Bern-
+     org/Vol-1773/CoCoNIPS_2016_paper9.pdf.                              stein, A. C. Berg, and L. Fei-Fei. Imagenet large scale
+[41] NVIDIA. NVIDIA H100 tensor core GPU architecture.                   visual recognition challenge. International Journal of
+     Whitepaper, 2022. URL https://www.nvidia.com/                       Computer Vision, 115(3):211–252, 2015. doi: 10.1007/
+     en-us/data-center/h100/.                                            s11263-015-0816-y.
+
+[42] NVIDIA. cuVS: Vector search and clustering on the              [50] F. Schroff, D. Kalenichenko, and J. Philbin. FaceNet:
+     GPU. https://github.com/NVIDIA/cuvs, 2026.                          A unified embedding for face recognition and cluster-
+     Version 26.10.                                                      ing. In Proceedings of the IEEE Conference on Computer
+                                                                         Vision and Pattern Recognition (CVPR), pages 815–823,
+[43] A. Oliva and A. Torralba. Modeling the shape of the                 2015. doi: 10.1109/CVPR.2015.7298682.
+     scene: A holistic representation of the spatial enve-
+     lope. International Journal of Computer Vision, 42(3):         [51] J. Shi, J. Gao, J. Xia, T. B. Fehér, and C. Long. GPU-
+     145–175, 2001. doi: 10.1023/A:1011139631724. URL                    native approximate nearest neighbor search with IVF-
+     https://doi.org/10.1023/A:1011139631724.                            RaBitQ: Fast index build and search. Proceedings of
+                                                                         the VLDB Endowment, 19(11):3454–3467, 2026. doi:
+[44] H. Ootomo, A. Naruse, C. Nolet, R. Wang, T. Feher, and              10.14778/3836663.3836701. URL https://doi.org/
+     Y. Wang. Cagra: Highly parallel graph construction                  10.14778/3836663.3836701.
+     and approximate nearest neighbor search for gpus.
+     In IEEE 40th International Conference on Data Engi-            [52] H. V. Simhadri, G. Williams, M. Aumüller, M. Douze,
+     neering (ICDE), pages 4236–4247, 2024. doi: 10.1109/                A. Babenko, D. Baranchuk, Q. Chen, L. Hosseini,
+     ICDE60146.2024.00323. URL https://arxiv.org/                        R. Krishnaswamy, G. Srinivasa, S. J. Subramanya,
+     abs/2308.15136.                                                     and J. Wang.       Results of the neurips’21 chal-
+                                                                         lenge on billion-scale approximate nearest neighbor
+[45] M. Oquab, T. Darcet, T. Moutakanni, H. Vo,                          search. In Proceedings of the NeurIPS 2021 Competi-
+     M. Szafraniec, V. Khalidov, P. Fernandez, D. Haz-                   tions and Demonstrations Track, volume 176 of Pro-
+     iza, F. Massa, A. El-Nouby, M. Assran, N. Ballas,                   ceedings of Machine Learning Research, pages 177–
+     W. Galuba, R. Howes, P.-Y. Huang, S.-W. Li, I. Misra,               189, 2022. URL https://proceedings.mlr.press/
+     M. Rabbat, V. Sharma, G. Synnaeve, H. Xu, H. Jegou,                 v176/simhadri22a.html.
+     J. Mairal, P. Labatut, A. Joulin, and P. Bojanowski.
+     Dinov2: Learning robust visual features without su-            [53] J. Sivic and A. Zisserman. Video Google: A text re-
+     pervision. Transactions on Machine Learning Research,               trieval approach to object matching in videos. In Pro-
+     2024. URL https://arxiv.org/abs/2304.07193.                         ceedings of the IEEE International Conference on Com-
+                                                                         puter Vision (ICCV), pages 1470–1477, 2003. doi: 10.
+[46] L. Patel, P. Kraft, C. Guestrin, and M. Zaharia. ACORN:             1109/ICCV.2003.1238663.
+     Performant and predicate-agnostic search over vector
+     embeddings and structured data. Proceedings of the             [54] S. J. Subramanya, Devvrit, R. Kadekodi, R. Kr-
+     ACM on Management of Data, 2(3):1–27, 2024. doi:                    ishnaswamy, and H. V. Simhadri. Diskann: Fast
+     10.1145/3654923. URL https://doi.org/10.1145/                       accurate billion-point nearest neighbor search on
+     3654923.                                                            a single node. In Advances in Neural Information
+
+                                                               13
+
+
+# PDF 第 14 页
+
+     Processing Systems (NeurIPS), volume 32, pages                 [63] Q. Zhang, X. Shi, H. Chen, and H. Jin. VBase: Uni-
+     13748–13758, 2019.       URL https://papers.                        fying high-dimensional vector and relational data
+     nips.cc/paper_files/paper/2019/hash/                                management. In Proceedings of the 17th USENIX
+     09853c7fb1d3f8ee67a61b6bf4a7f8e6-Abstract.                          Symposium on Operating Systems Design and Im-
+     html.                                                               plementation (OSDI), pages 421–438, 2023.     URL
+                                                                         https://www.usenix.org/conference/osdi23/
+[55] K. Venkatasubba, S. Khan, S. Singh, H. V. Simhadri, and             presentation/zhang-qianxi.
+     J. Vedurada. BANG: Billion-scale approximate nearest
+     neighbour search using a single GPU. IEEE Transac-             [64] D. Zhao. Certex: Exact visual retrieval at scale by
+     tions on Big Data, 11(6):3142–3157, 2025. doi: 10.1109/             certified exclusion. arXiv preprint arXiv:2610.21325,
+     TBDATA.2025.3581085. URL https://ieeexplore.                        2026. doi: 10.48550/arXiv.2610.21325. URL https:
+     ieee.org/document/11045134/.                                        //arxiv.org/abs/2610.21325.
+                                                                    [65] W. Zhao, S. Tan, and P. Li. Song: Approximate near-
+[56] E. Vidal Ruiz. An algorithm for finding nearest neigh-
+                                                                         est neighbor search on gpu. In 2020 IEEE 36th Inter-
+     bours in (approximately) constant average time. Pat-
+                                                                         national Conference on Data Engineering (ICDE), pages
+     tern Recognition Letters, 4(3):145–157, 1986. doi: 10.
+                                                                         1033–1044, 2020. doi: 10.1109/icde48307.2020.00094.
+     1016/0167-8655(86)90013-9.
+
+[57] J. Wang, X. Yi, R. Guo, H. Jin, P. Xu, S. Li, X. Wang,
+     X. Guo, C. Li, X. Xu, et al. Milvus: A purpose-built
+     vector data management system. In Proceedings of the
+     2021 ACM SIGMOD International Conference on Man-
+     agement of Data, pages 2614–2627, 2021. doi: 10.1145/
+     3448016.3457550.
+
+[58] M. Wang, X. Xu, Q. Yue, and Y. Wang. A comprehen-
+     sive survey and experimental comparison of graph-
+     based approximate nearest neighbor search. Proceed-
+     ings of the VLDB Endowment, 14(11):1964–1978, 2021.
+     doi: 10.14778/3476249.3476255.
+
+[59] M. Wang, W. Xu, X. Yi, S. Wu, Z. Peng, X. Ke,
+     Y. Gao, X. Xu, R. Guo, and C. Xie. Starling: An
+     I/O-efficient disk-resident graph index framework for
+     high-dimensional vector similarity search on data seg-
+     ment. Proceedings of the ACM on Management of Data,
+     2(1):1–27, 2024. doi: 10.1145/3639269. URL https:
+     //doi.org/10.1145/3639269.
+
+[60] R. Weber, H.-J. Schek, and S. Blott. A quantitative
+     analysis and performance study for similarity-search
+     methods in high-dimensional spaces. In Proceedings
+     of the 24th International Conference on Very Large Data
+     Bases (VLDB), pages 194–205, 1998. URL http://www.
+     vldb.org/conf/1998/p194.pdf.
+
+[61] C. Wei, B. Wu, S. Wang, R. Lou, C. Zhan, F. Li, and
+     Y. Cai. AnalyticDB-V: A hybrid analytical engine to-
+     wards query fusion for structured and unstructured
+     data. Proceedings of the VLDB Endowment, 13(12):3152–
+     3165, 2020. doi: 10.14778/3415478.3415541.
+
+[62] P. N. Yianilos. Data Structures and Algorithms for
+     Nearest Neighbor Search in General Metric Spaces. In
+     Proceedings of the Fourth Annual ACM-SIAM Sympo-
+     sium on Discrete Algorithms (SODA), pages 311–321,
+     1993. URL https://dl.acm.org/doi/10.5555/
+     313559.313789.
+
+
+                                                               14

@@ -1,0 +1,1121 @@
+# PDF 第 1 页
+
+                                                                     FLINT: Fixed-budget Late Interaction
+
+                                                             Himank Handa1 Negar Arabzadeh2 Matei Zaharia2
+                                                                    1
+                                                                      University of Illinois Urbana-Champaign
+                                                                        2
+                                                                          University of California, Berkeley
+                                                            himankh2@illinois.edu, {negara, matei}@berkeley.edu
+
+
+
+
+                                                               Abstract                          ken. Consequently, their index size grows with doc-
+                                                                                                 ument length, substantially increasing storage re-
+                                             Multi-vector retrieval models such as ColBERT
+                                                                                                 quirements and retrieval-time computation, which
+arXiv:2610.27273v1 [cs.IR] 19 Oct 2026
+
+
+
+
+                                             often outperform single-vector models of com-
+                                             parable scale by matching queries and doc-          leads to higher latency and limits scalability.
+                                             uments at the token level. However, retain-            ColBERTv2 (Santhanam et al., 2022b) substan-
+                                             ing a vector for every token substantially in-      tially reduces ColBERT’s storage footprint through
+                                             creases storage requirements and slows re-          residual compression and improves retrieval ef-
+                                             trieval compared to single-vector bi-encoders,      fectiveness while retaining token-level representa-
+                                             limiting their scalability. We introduce FLINT
+                                                                                                 tions. The PLAID index (Santhanam et al., 2022a;
+                                             (Fixed-budget Late INTeraction), an architec-
+                                             ture that uses attention-based pooling to rep-
+                                                                                                 MacAvaney and Tonellotto, 2024) further improves
+                                             resent each query and document with a fixed         retrieval efficiency through centroid-based candi-
+                                             number of embedding vectors. Unlike architec-       date filtering and pruning. XTR (Lee et al., 2023)
+                                             tures that pool only document representations       scores documents using retrieved tokens and esti-
+                                             while retaining token-level queries, FLINT ap-      mates missing token similarities. WARP (Scheerer
+                                             plies pooling symmetrically to both sides, limit-   et al., 2025) accelerates XTR-style retrieval by
+                                             ing document storage and the number of vector       computing scores directly from compressed token
+                                             comparisons needed during retrieval. FLINT
+                                                                                                 embeddings. MUVERA (Dhulipala et al., 2024)
+                                             achieves comparable ranking effectiveness to
+                                             the closest baselines on BEIR and outperforms       uses fixed-dimensional encodings for single-vector
+                                             them on several benchmarks with longer and          MIPS search, followed by multi-vector reranking.
+                                             more complex queries, including BrowseC-            Despite these advances, storage requirements re-
+                                             omp+, CRUMB, and TREC Tip-of-the-Tongue             main large and tied to document length through
+                                             2025. We demonstrate that FLINT’s effective-        token-level representations retained for ranking.
+                                             ness–efficiency benefits extend across encoder         MacAvaney et al. (2025) address these efficiency
+                                             architectures, testing it on two separate back-
+                                                                                                 limitations by proposing ConstBERT, in which they
+                                             bones (BERT and ModernBERT). On long-
+                                             query corpora, FLINT delivers 1.5–2.8× faster
+                                                                                                 pool each document into a fixed set of 32 embed-
+                                             end-to-end retrieval than ConstBERT, the clos-      ding vectors. This fixed representation substan-
+                                             est baseline. FLINT also reduces index size by      tially reduces index sizes relative to ColBERTv2
+                                             5.3–9.3× relative to token-level late-interaction   while preserving effectiveness on MS MARCO
+                                             models such as ColBERTv2.                           and BEIR. However, ConstBERT retains one em-
+                                                                                                 bedding vector per query token, so the number of
+                                         1   Introduction
+                                                                                                 query vectors and the associated search cost still
+                                         Multi-vector retrieval models such as ColBERT           grow with longer and more complex queries, where
+                                         often outperform bi-encoders (Reimers and               latency also increases. This motivates the ques-
+                                         Gurevych, 2019) of comparable scale because they        tion: Can we design a fixed-budget late-interaction
+                                         preserve token-level representations and enable         architecture that preserves effectiveness on long,
+                                         fine-grained matching between query and docu-           complex, out-of-distribution queries while reducing
+                                         ment tokens (Khattab and Zaharia, 2020). How-           both document storage and query-side search cost?
+                                         ever, this effectiveness comes at a substantial cost    We give a more detailed comparison with related
+                                         in latency and storage. While a standard bi-encoder     work in Appendix A.
+                                         stores a single vector for each document, ColBERT-         To retain the storage efficiency of fixed-budget
+                                         style models store one vector for every document to-    representations without sacrificing effectiveness,
+
+
+# PDF 第 2 页
+
+and to further reduce retrieval latency, we intro-    including dimensionality reduction and PLAID
+duce FLINT (Fixed-budget Late INTeraction). The       indexing (Santhanam et al., 2022a), which can
+key idea is to retain multiple representations for    provide complementary improvements in storage
+matching without tying each representation to         and retrieval speed. We evaluate FLINT with
+a single input token. As illustrated in Figure 1,     ModernBERT-large (Warner et al., 2025) as an al-
+learned latent vectors attend over the full token     ternative backbone and show that its effectiveness–
+sequence, each aggregating information from mul-      efficiency benefits remain robust.
+tiple tokens into an output embedding. Thus, longer      Our main contributions are:
+inputs can change the information captured by         • We introduce FLINT1 , a fixed-budget late-
+these embeddings without increasing their number.       interaction architecture that applies symmetric
+The pooling module converts each variable-length        attention-based pooling to both document and
+token sequence into a fixed number of embedding         query representations, decoupling storage and
+vectors for multi-vector retrieval and replaces the     retrieval cost from input length.
+single-vector mean-pooling operation commonly         • We show that FLINT outperforms a single-vector
+used in bi-encoders. Figure 2 compares FLINT’s          baseline, remains competitive with existing late-
+architecture with prior models. Unlike ConstBERT,       interaction models on standard benchmarks and
+FLINT applies attention-based pooling symmetri-         better preserves effectiveness on longer, out-of-
+cally to both documents and queries. As a result,       distribution queries, while achieving lower re-
+FLINT’s storage cost per document is indepen-           trieval latency than ConstBERT.
+dent of document length, and its fixed query-
+                                                      • We demonstrate that FLINT generalizes across
+vector budget keeps late-interaction search la-
+                                                        backbones and exposes the vector budget V as a
+tency nearly constant as query length increases.
+                                                        tunable effectiveness–efficiency trade-off.
+   We evaluate FLINT on standard general-domain
+retrieval benchmarks, as well as out-of-domain        2     FLINT: Fixed-Budget Late Interaction
+benchmarks featuring substantially longer and
+more complex queries. On BEIR (Thakur et al.,         2.1    Fixed-Budget Representations
+2021), FLINT outperforms the single-vector base-      Given a query q and a document d, a shared trans-
+line and remains competitive with existing late-      former backbone (Vaswani et al., 2017) indepen-
+interaction models, while requiring substantially     dently encodes each input into a sequence of con-
+less storage than token-level retrieval. On more      textualized, h-dimensional representations. Let
+complex benchmarks, including CRUMB (Killing-         Xq ∈ R|q|×h and Xd ∈ R|d|×h denote the resulting
+back and Zamani, 2025), TREC Tip-of-the-Tongue        query and document representations, respectively,
+2025 (Arguello et al., 2026), and BrowseComp+         where |q| and |d| are the numbers of query and doc-
+(Chen et al., 2026), FLINT generally provides         ument tokens, and h is the hidden dimensionality
+stronger retrieval effectiveness than ConstBERT.      of the transformer.
+These results show that FLINT fixed-budget repre-        In standard late-interaction models such as Col-
+sentations on both the query and document sides       BERT, all token representations are retained for
+can retain strong retrieval effectiveness even for    scoring. Consequently, the number of stored doc-
+long, out-of-distribution queries.                    ument vectors grows with document length, while
+   FLINT combines these effectiveness results with    the cost of query–document matching grows with
+substantial savings in storage and retrieval time.    the number of query and document vectors. To
+FLINT reduces index size by 5.3–9.3× relative         address this limitation, FLINT inserts an attention-
+to token-level late-interaction models. Beyond        based pooling module between the transformer and
+reducing storage, FLINT substantially improves        the late-interaction scoring layer. The module maps
+retrieval-time efficiency. Because it produces a      the variable-length query and document representa-
+fixed number of vectors for both documents and        tions, Xq and Xd , to fixed-budget pooled represen-
+queries, its search cost remains nearly constant      tations Zq , Zd ∈ RV ×h , where V denotes the fixed
+as query length increases. On the evaluated long-     number of vectors allocated to each query and doc-
+query corpora, FLINT achieves 1.5–2.8× faster         ument. Thus, FLINT stores exactly V vectors per
+end-to-end retrieval and 2.5–4.8× faster search          1
+                                                           Our code is available at https://github.com/
+time than ConstBERT. We note that FLINT is or-        hmk55555/FLINT, and model checkpoints at https:
+thogonal to other existing efficiency techniques,     //huggingface.co/collections/himankhanda/flint.
+
+
+# PDF 第 3 页
+
+                                                                                                                Learned latents         Backbone tokens
+                                                                                                                  L ∈ RV ×h                X ∈ Rn×h
+document or query, regardless of document length
+
+
+
+
+                                                                                   Cross-Attention
+                                                                                                                  LayerNorm                 LayerNorm
+|d| or query length |q|.                                                                                                   Q
+                                                                                                                  Multi-Head         K, V
+                                                                                                                Cross-Attention
+2.2    Symmetric Attention-Based Pooling                                                                               +
+
+
+FLINT builds on the cross-attention pooling mech-                                                                 LayerNorm
+
+
+anism used in the Perceiver Resampler architecture                                                               Linear h → rh
+
+
+
+
+                                                                                                Feed-Forward
+(Alayrac et al., 2022; Jaegle et al., 2021), which we                                                                GELU
+adapt to fixed-budget late-interaction retrieval. For
+                                                                                                                 Linear rh → h
+each input side s ∈ {q, d}, a fixed set of V learned
+latent vectors Ls ∈ RV ×h attends over the corre-                                                                    Dropout
+
+sponding backbone representations Xs . The latent                                                                      +
+
+vectors act as attention queries, while the token rep-                                                Pooled latents Z ∈ RV ×h
+
+resentations act as keys and values. This operation                         Figure 1: FLINT pooling module.
+summarizes the full variable-length token sequence
+into exactly V output vectors.
+   For an input representation X ∈ Rn×h , where                                                                V
+                                                                                                               X
+                                                                             S(q, d) =                                  max         (ziq )⊤ zjd .         (2)
+n ∈ {|q|, |d|} and learned latents L ∈ RV ×h , the                                                             i=1
+                                                                                                                     j∈{1,...,V }
+pooling operation is
+                              (LWQ )(XWK )⊤
+                                               
+ Pool(L, X) = softmax             √                 XWV , (1)
+                                                                     This is the same MaxSim scoring function used
+                                     ha                           by ColBERTv2 and ConstBERT, but it is computed
+                                                                  over exactly V query and V document vectors
+ where WQ , WK , and WV are learned projection                    rather than over a variable number of token-level
+matrices, and ha = h/H is the per-head dimen-                     representations. Figure 2 shows FLINT architec-
+sionality for H attention heads. The module uses                  ture relative to baselines:
+multi-head attention followed by an output projec-
+tion. Its output contains exactly V vectors in RV ×h ,            • (a) ColBERT (Khattab and Zaharia, 2020) re-
+regardless of the input length n.                                   tains one vector for every query and document
+                                                                    token. The resulting token-level representations
+   Each cross-attention output is then refined by a
+                                                                    are projected and compared using MaxSim. Con-
+position-wise feed-forward network applied iden-
+                                                                    sequently, the document index grows with doc-
+tically and independently to each of the V latent
+                                                                    ument length, and matching cost increases with
+vectors. The feed-forward network consists of an
+                                                                    the numbers of query and document tokens.
+up-projection from h to rh dimensions, a GELU
+nonlinearity, and a down-projection from rh back                  • (b) ColBERTv2 (Santhanam et al., 2022b) uses
+to h. Figure 1 illustrates our pooling module 2 . The               the same token-level late-interaction architecture
+number of heads, the ratio r, and the projection                    but applies dimensionality reduction to reduce
+dimension are given in Appendix B.                                  the storage cost of its index. However, it still re-
+   Document and query encoders share the same                       tains one representation per token, so index size
+transformer backbone, pooling module, and lin-                      and matching cost remain dependent on docu-
+ear projection parameters. Only the learned latent                  ment and query length.
+sets, Lq and Ld , are specific to the query and docu-             • (c) ConstBERT reduces the document-side cost
+ment sides, respectively. After pooling, the result-                by pooling each document into a fixed set of V
+ing representations Zq , Zd are projected into the                  vectors (V = 32), but it retains one representa-
+retrieval embedding space and scored using Col-                     tion per query token, so retrieval cost can still
+BERT’s standard late-interaction operator. Let ziq                  increase for longer queries.
+and zjd denote the i-th and j-th rows of the pro-                 • (d) FLINT applies the shared cross-attention and
+jected Zq and Zd , i.e. the i-th projected query vec-               FFN pooling module to both queries and docu-
+tor and the j-th projected document vector, respec-                 ments. The pooling parameters are shared, while
+tively. FLINT computes                                              the query and document latent vectors are learned
+                                                                    separately. FLINT therefore produces exactly V
+   2
+     We experimented with modules containing various depth          vectors on both sides, keeping the index size fixed
+self-attention stacks, but found those to lead to complete doc-
+ument vectors and score collapse, documented in the Ap-             per document and limiting the number of query
+pendix D.                                                           vectors used during late-interaction scoring.
+
+
+# PDF 第 4 页
+
+      (a) ColBERT                   (b) ColBERTv2                    (c) ConstBERT                           (d) FLINT Symmetric
+Document          Query          Document         Query           Document         Query                     Document         Query
+
+
+      BERT Encoder                    BERT Encoder                     BERT Encoder                               BERT Encoder
+                                                                       [|d|, h]                                   [|d|, h]         [|q|, h]
+                                                                    Linear
+                                                                     Pool                           Doc                                       Query
+                                                                                                                 Cross-Attention
+                                                                   |d| → V                         Latents                                    Latents
+      [|d|, h]        [|q|, h]        [|d|, h]        [|q|, h]                         [|q|, h]     [V, h]        [V, h]           [V, h]      [V, h]
+                                                                                                                        FFN
+
+                                                                       [V, h]                                     [V, h]           [V, h]
+                                 Linear Projection (h → h′)       Linear Projection (h → h′)                 Linear Projection (h → h′)
+
+                                      [|d|, h′]       [|q|, h′]        [V, h′]         [|q|, h′]                  [V, h′]          [V, h′]
+ |d| Vecs         |q| Vecs       |d| Vecs         |q| Vecs         V Vecs          |q| Vecs                   V Vecs          V Vecs
+
+
+            Max                             Max                              Max                                        Max
+            Sim                             Sim                              Sim                                        Sim
+
+Figure 2: Architecture comparison across ColBERT, ColBERTv2, ConstBERT, and Symmetric FLINT. Tensor
+shapes [seq, h] track the sequence dimension through each pipeline.
+
+3     Experiments                                                            chitecture, rather than compare independently opti-
+                                                                             mized retrieval systems. We therefore focus on con-
+3.1    Datasets                                                              trolled comparisons with single-vector, token-level
+We evaluate FLINT across four complementary re-                              late-interaction, and document-only fixed-budget
+trieval suites spanning diverse tasks, queries, and                          architectures, using matched backbones and train-
+corpus sizes. BEIR (Thakur et al., 2021) represents                          ing settings where possible. Methods such as XTR
+conventional zero-shot retrieval across heteroge-                            (Lee et al., 2023; Scheerer et al., 2025), token prun-
+neous domains, including question answering, fact                            ing (Acquavia et al., 2023), and other indexing or
+verification, and biomedical search, with predom-                            compression techniques address related efficiency
+inantly short and keyword-like queries. CRUMB                                challenges but modify different components of the
+(Killingback and Zamani, 2025), in contrast, cov-                            retrieval pipeline. We discuss these approaches
+ers multi-aspect and reasoning-intensive retrieval                           in Appendix A. Here, we compare the results of
+tasks whose queries express multiple constraints,                            our FLINT BERT model against ColBERTv2 (San-
+use domain-specific terminology, and often have                              thanam et al., 2022b) and ConstBERT (MacA-
+limited lexical overlap with relevant documents.                             vaney et al., 2025). On ModernBERT, we com-
+   We additionally evaluate two retrieval settings                           pare against ColBERTv2, ConstBERT, and single-
+that differ substantially from standard passage re-                          vector-based architectures.
+trieval. TREC Tip-of-the-Tongue 2025 (Arguello
+et al., 2026) evaluates known-item re-finding from                           3.3    Training Setup & Implementation
+long, conversational descriptions that may include                           Training. We train FLINT on the same MS
+vague details, comparisons, and incorrect recollec-                          MARCO (Bajaj et al., 2016) training set used in
+tions. BrowseComp+ (Chen et al., 2026) evaluates                             ColBERTv2 (Santhanam et al., 2022b) and Con-
+deep-research retrieval, where systems must iden-                            stBERT (MacAvaney et al., 2025) so that any ef-
+tify human-verified supporting evidence among                                fectiveness gap between the three models reflects
+challenging distractor documents. Together, these                            the pooling architecture rather than a difference in
+suites cover both short, conventional information                            training data. We evaluate the trained models for
+needs and longer, out-of-distribution queries. This                          ColBERT and ConstBERT on our exact setup to
+long and complex query regime is particularly im-                            ensure fair comparison. In testing an alternate back-
+portant for evaluating FLINT because the retrieval                           bone, we replace BERT with ModernBERT while
+cost of token-level late-interaction models grows                            keeping FLINT’s symmetric attention-based pool-
+with the number of query representations. Details                            ing architecture unchanged. Since the exact multi-
+of dataset statistics are reported in Appendix C.                            vector ModernBERT checkpoint used in prior work
+                                                                             is not publicly available, we train the ColBERTv2
+3.2    Baselines                                                             architecture on ModernBERT using the same train-
+Our primary goal is to isolate the effectiveness and                         ing regimen as in Warner et al. (2025). We train
+efficiency trade-offs introduced by the retrieval ar-                        FLINT under the same setup, enabling a controlled
+
+
+# PDF 第 5 页
+
+                                                                                                            (a) BEIR
+                                C-FEVER              SciFact       HotpotQA           T-COVID             FiQA       SciDocs      Quora     FEVER         NQ       Touché       DBPedia   NFCorpus       Avg
+                Architecture      q̄: 27              q̄: 23             q̄: 22              q̄: 18        q̄: 16       q̄: 15     q̄: 14    q̄: 13       q̄: 12    q̄: 10        q̄: 9     q̄: 7        q̄: 16
+
+                FLINT (V =32)    0.140               0.647               0.581           0.686            0.291        0.148      0.848     0.656         0.496    0.232         0.393     0.308         0.452
+ BERT
+
+                ConstBERT        0.140               0.618               0.620           0.738            0.318        0.159      0.817     0.683         0.535    0.253         0.425     0.319         0.469
+                ColBERTv2        0.179               0.688               0.678           0.733            0.355        0.158      0.855     0.779         0.561    0.244         0.454     0.334         0.502
+                Single-Vector    0.208               0.604               0.502           0.794            0.335        0.156      0.859     0.621         0.507    0.224         0.294     0.285         0.449
+ ModernBERT
+
+
+
+
+                FLINT (V =16)    0.215               0.704               0.612           0.803            0.380        0.164      0.872     0.765         0.555    0.320         0.396     0.337         0.510
+                FLINT (V =32)    0.231               0.716               0.655           0.840            0.403        0.166      0.877     0.782         0.576    0.358         0.409     0.346         0.530
+                FLINT (V =64)    0.223               0.716               0.682           0.813            0.410        0.171      0.871     0.797         0.584    0.339         0.420     0.346         0.531
+                ConstBERT        0.224               0.702               0.659           0.816            0.400        0.171      0.875     0.781         0.551    0.322         0.378     0.340         0.518
+                ColBERTv2        0.203               0.722               0.720           0.808            0.397        0.164      0.869     0.829         0.592    0.342         0.419     0.343         0.534
+
+                                                                                    (b) Complex Query Benchmarks
+                                                                                                CRUMB                                                          TREC ToT 2025              BrowseComp+
+                                       Code               StackEx                 Clinical            Paper         ToT          Theorem         Avg                   Avg                      Avg
+                 Architecture              q̄: 229             q̄: 226             q̄: 183            q̄: 180       q̄: 168       q̄: 97        q̄: 180               q̄: 204                  q̄: 117
+
+                 FLINT (V =32)         0.045                   0.139               0.264              0.310         0.078         0.035        0.145                 0.065                    0.063
+   BERT
+
+
+
+
+                 ConstBERT             0.049                   0.140               0.225              0.296         0.075         0.027        0.136                 0.047                    0.055
+                 ColBERTv2             0.025                   0.146               0.213              0.386         0.059         0.029        0.143                 0.046                    0.057
+                 Single-Vector         0.055                   0.208               0.297              0.313         0.043         0.030        0.158                 0.042                    0.022
+   ModernBERT
+
+
+
+
+                 FLINT (V =16)         0.087                   0.243               0.279              0.372         0.103         0.055        0.190                 0.092                    0.083
+                 FLINT (V =32)         0.108                   0.235               0.285              0.393         0.138         0.073        0.205                 0.147                    0.105
+                 FLINT (V =64)         0.112                   0.214               0.327              0.404         0.184         0.058        0.217                 0.164                    0.108
+                 ConstBERT             0.088                   0.207               0.293              0.330         0.102         0.061        0.180                 0.070                    0.067
+                 ColBERTv2             0.062                   0.213               0.229              0.363         0.197         0.039        0.184                 0.155                    0.135
+Table 1: Retrieval effectiveness measured using NDCG@10. Bold indicates the best result in each column and
+underline the second best.
+
+comparison between token-level and fixed-budget                                                                         advantage that full token-level representations can
+late interaction. We additionally train ConstBERT                                                                       retain in the short-query domain.
+on ModernBERT under the same regimen, and                                                                                  FLINT’s advantage becomes clearer on the
+train FLINT with budgets V ∈ {16, 32, 64}; unless                                                                       complex-query benchmarks. Among the BERT-
+noted, FLINT results use V =32. As a single-vector                                                                      based models, FLINT achieves the highest average
+baseline, we use an existing ModernBERT-large                                                                           NDCG@10 on CRUMB, TREC-ToT 2025, and
+bi-encoder. Additional training, sequence lengths,                                                                      BrowseComp+. For example, on TREC-ToT 2025,
+query padding, and indexing details are described                                                                       FLINT improves NDCG@10 from 0.047 with Con-
+in Appendix B.                                                                                                          stBERT to 0.065 and also exceeds ColBERTv2 at
+                                                                                                                        0.046. Although the absolute scores on these bench-
+4               Retrieval Effectiveness                                                                                 marks are lower than on BEIR, this reflects the
+We first evaluate whether FLINT’s fixed-budget                                                                          substantially greater difficulty of the tasks, which
+representations preserve retrieval effectiveness rela-                                                                  involve long, out-of-distribution queries, limited
+tive to fixed-budget and token-level late-interaction                                                                   lexical overlap, uncertain recollections, and chal-
+baselines. Storage and retrieval-time efficiency are                                                                    lenging distractor documents.
+explored separately in Section 5.                                                                                          Overall, FLINT preserves competitive effective-
+                                                                                                                        ness on conventional retrieval tasks while provid-
+4.1               Overall Retrieval Effectiveness                                                                       ing stronger ranking effectiveness on longer and
+Table 1 reports NDCG@10 on BEIR and the                                                                                 more complex information needs. Although token-
+three complex-query benchmarks; additional Re-                                                                          level ColBERTv2 remains more effective on some
+call@1000 results are reported separately in Ap-                                                                        datasets, FLINT’s ability to retain competitive ef-
+pendix Table 6. FLINT remains competitive with                                                                          fectiveness with compact representations is valu-
+ConstBERT on BEIR, showing that symmetric                                                                               able in light of the substantial storage and latency
+attention-based pooling preserves effectiveness on                                                                      reductions examined in Section 5.
+conventional, predominantly short-query retrieval
+tasks. For example, on Quora, FLINT achieves an                                                                         4.2       Impact of the Backbone Encoder
+NDCG@10 of 0.848, outperforming ConstBERT                                                                               We next examine how the backbone encoder affects
+at 0.817 and closely approaching ColBERTv2 at                                                                           FLINT’s retrieval effectiveness.
+0.855. ColBERTv2 nevertheless performs better on                                                                          As shown in Table 1, replacing BERT with Mod-
+many BEIR collections and has the highest BERT-                                                                         ernBERT consistently improves FLINT across all
+based average, which illustrates the effectiveness                                                                      benchmark suites. Average NDCG@10 increases
+
+
+# PDF 第 6 页
+
+                                                                                   Query encoding                 PLAID search
+                                                   NFCorpus                      CRUMB Clinical                    CRUMB Paper                       TREC-ToT 2025
+                                                  3,633 docs                      914,628 docs                     363,133 docs                      6,407,814 docs
+Mean Response Time (ms)
+
+                          80                                                                                                                                     74
+                          60
+                                                                                              38                                    42
+                          40
+                                                                                                                 26                                  26
+                          20                 13                13               16
+                           0                FLINT       ConstBERT             FLINT       ConstBERT             FLINT          ConstBERT         FLINT          ConstBERT
+  Figure 3: Mean Response Time decomposed into query-encode and PLAID-search time (BERT backbone), FLINT
+  vs. ConstBERT, per corpus. Bars stack encoding (purple) and search (orange) time.
+                                                                    NFCorpus              CRUMB Paper                 CRUMB Clinical            TREC-ToT 2025
+                                                                    3.6K docs, q̄: 7       363K docs, q̄: 180           915K docs, q̄: 183       6.4M docs, q̄: 204
+
+                                            Architecture       Enc. Srch. MRT ↓ Enc. Srch. MRT ↓ Enc. Srch. MRT ↓ Enc. Srch. MRT ↓
+                                            FLINT (V =32) 8.5          4.1       12.6   13.8 12.1       25.9      9.2       6.9        16.1   12.6     13.5      26.1
+                           BERT
+
+
+
+
+                                            ConstBERT     8.3          4.3       12.6   12.1 30.3       42.4      8.7       29.5       38.2   11.9     62.4      74.3
+                                            ColBERTv2     8.4          6.8       15.2   11.8 259.0      270.8     8.4      574.3      582.7   11.8    763.1     774.9
+                                            Single-Vector 16.9         1.0       17.9   22.0 1.1        23.1      17.2  1.0    18.2           22.7  1.4     24.1
+                               ModernBERT
+
+
+
+
+                                            FLINT (V =16) 19.1        4.4        23.5   26.0 7.7        33.7      20.5   6.7   27.2           27.6 12.1     39.7
+                                            FLINT (V =32) 19.1        4.6        23.7   26.6 11.3       37.9      20.4  9.3    29.7           27.7 23.6     51.3
+                                            FLINT (V =64) 18.9        5.5        24.4   26.7 31.4       58.1      20.6 45.2    65.8           27.3 75.1    102.4
+                                            ConstBERT     18.5        4.3        22.8   27.1 28.3       55.4      20.1 34.7    54.8           26.8 114.1 140.9
+                                            ColBERTv2     16.0        10.4       26.4   21.7 842.0      863.7     16.4 2118.1 2134.5          22.1 8685.8 8707.9
+  Table 2: Mean response time (ms). Query encoding (Enc.) plus search (Srch.) gives the mean response time (MRT).
+  For each backbone and corpus, bold marks the lowest MRT and underline the second lowest. q̄ is the mean query
+  length in tokens, and V is the number of vectors per query and document.
+
+  from 0.452 to 0.530 on BEIR and from 0.145                                                            4.3      Impact of the Budget V
+  to 0.205 on CRUMB. The gains are particularly                                                         We examine how the number of vectors per query
+  pronounced on the complex-query benchmarks.                                                           and document, V , affects FLINT’s effectiveness
+  FLINT improves from 0.065 to 0.147 on TREC-                                                           with the ModernBERT backbone. Reducing the
+  ToT 2025 and from 0.063 to 0.105 on BrowseC-                                                          budget from V =32 to V =16 lowers effectiveness
+  omp+. These results show that FLINT benefits sub-                                                     across all benchmark suites. Nevertheless, FLINT
+  stantially from a stronger backbone, especially on                                                    with V =16 still outperforms the single-vector base-
+  longer and out-of-distribution information needs.                                                     line on every suite and ModernBERT ConstBERT
+                                                                                                        on all three complex-query suites, while requiring
+    With the backbone and training held fixed,                                                          approximately half of ConstBERT’s index size.
+  FLINT outperforms ConstBERT on every suite
+                                                                                                           Increasing the budget from V =32 to V =64
+  on ModernBERT. The gap is largest on TREC-
+                                                                                                        leaves average BEIR effectiveness nearly un-
+  ToT 2025, whose queries are the longest and most
+                                                                                                        changed (0.531 vs. 0.530) but improves perfor-
+  conversational, where ConstBERT reaches less
+                                                                                                        mance on complex queries. These results sug-
+  than half of FLINT’s score. Compared with Mod-
+                                                                                                        gest that longer, multi-constraint queries benefit
+  ernBERT ColBERTv2, FLINT is nearly tied on
+                                                                                                        from a larger vector budget, whereas the predom-
+  BEIR (0.530 vs. 0.534) and outperforms it on
+                                                                                                        inantly short queries in BEIR gain little beyond
+  CRUMB (0.205 vs. 0.184). ModernBERT Col-
+                                                                                                        V =32. The budget thus provides a direct way
+  BERTv2 remains ahead on TREC-ToT 2025 and
+                                                                                                        to trade additional storage and computation for
+  BrowseComp+. FLINT is stronger than the single-
+                                                                                                        improved effectiveness on complex queries.
+  vector baseline, particularly on long queries, where
+  NDCG@10 rises from 0.042 to 0.147 on TREC-                                                            5       Efficiency Analysis
+  ToT 2025 and from 0.022 to 0.105 on BrowseC-
+  omp+. This indicates that retaining multiple pooled                                                   We next evaluate FLINT’s storage and retrieval-
+  vectors, rather than pooling to a single vector, is                                                   time efficiency relative to baselines on NFCorpus,
+  central to its effectiveness.                                                                         CRUMB Paper, CRUMB Clinical, and TREC-ToT
+
+
+# PDF 第 7 页
+
+                                  Encode time                                                   Search time                                               Total MRT (enc.+srch.)
+                                                                                                                                         200
+                       FLINT (+0.005 ms/tok)                               175       FLINT (+0.004 ms/tok)                                         FLINT (+0.008 ms/tok)
+            14.0       ConstBERT (+0.005 ms/tok)                                     ConstBERT (+0.31 ms/tok)                            175       ConstBERT (+0.31 ms/tok)
+                                                                           150
+            13.5                                                                                                                         150
+                                                                           125
+            13.0                                                                                                                         125
+Time (ms)
+
+
+
+
+                                                               Time (ms)
+
+
+
+
+                                                                                                                             Time (ms)
+                                                                           100
+            12.5                                                                                                                         100
+                                                                            75                                                            75
+            12.0
+                                                                            50                                                            50
+            11.5
+                                                                            25                                                            25
+            11.0
+                   0    100     200       300      400   500                 00 10    100     200       300
+                                                                                                       200       400
+                                                                                                                 300   500400 500          00 13    100
+                              Query length (tokens)                                         Query length (tokens)
+                                                                                                     Query length (tokens)
+Figure 4: Response-time decomposition on TREC-ToT 2025 (BERT backbone). Query-encode (left), PLAID-search (middle),
+and total MRT (right) against query length for FLINT and ConstBERT, with linear fits (slopes in the legend); dashed drops mark
+where the fits cross.
+
+2025. We select these corpora to examine how                                                          this comparison to the single-vector baseline and
+efficiency varies with both corpus size and query                                                     FLINT with V ∈ {16, 32, 64}. Single-Vector is the
+length. They span 3.6K to 6.4M documents and                                                          fastest ModernBERT system, since its search takes
+mean query lengths of 7 to 204 tokens. The index-                                                     about 1 ms, but it is far less effective (Section 4.2).
+ing and timing setup is described in Appendix B.                                                         Section 4.3 showed how the budget V affects
+                                                                                                      effectiveness; here, we report its latency cost. Com-
+5.1                Retrieval Latency                                                                  pared with the single-vector baseline, FLINT with
+Table 2 reports retrieval mean response time                                                          V =16 adds 6–16 ms of MRT while improving ef-
+(MRT), decomposed into query-encoding and                                                             fectiveness across all benchmarks. Increasing V
+search time, for both BERT and ModernBERT                                                             further raises search cost. For example, V =16
+backbones. Here, unless otherwise stated, FLINT                                                       searches in at most 12.1 ms and V =32 in at most
+uses V =32. On the three long-query corpora,                                                          23.6 ms, whereas V =64 takes 31.4–75.1 ms on the
+FLINT achieves 1.6–2.8× faster retrieval than Con-                                                    long-query corpora, 2.8–4.9× the search time of
+stBERT with BERT and 1.5–2.7× with Modern-                                                            V =32. FLINT’s budget provides a controllable
+BERT. The largest gains occur on TREC-ToT 2025,                                                       trade-off between effectiveness and latency, with
+where MRT falls from 74.3 to 26.1 ms with BERT                                                        the additional effectiveness gains from larger
+and from 140.9 to 51.3 ms with ModernBERT.                                                            budgets coming at higher search cost.
+Relative to ColBERTv2, FLINT is 10.5–36.2×
+faster with BERT and 23–170× faster with Mod-                                                         5.2       Latency Scaling with Query Length
+ernBERT on these corpora. On NFCorpus, whose                                                          FLINT’s latency advantage increases with query
+queries average only seven tokens, FLINT and Con-                                                     length because it always produces a constant num-
+stBERT have very similar MRT. FLINT’s latency                                                         ber of V (here V =32) query vectors and thus its
+advantage over the late-interaction baselines is                                                      search cost remains nearly constant, whereas Con-
+strongest on long queries.                                                                            stBERT retains one representation per query token
+   Figure 3 illustrates where these latency gains                                                     and therefore becomes increasingly expensive on
+arise, whether from query encoding or search. As                                                      longer queries. As shown in Figure 4, on TREC-
+shown in the figure, FLINT and ConstBERT differ                                                       ToT 2025 with BERT, the encoding time for longer
+in how their MRT is distributed between encod-                                                        queries increases at the same rate for both FLINT
+ing and search. With the same backbone, FLINT                                                         and ConstBERT models (left). However, their
+and ConstBERT have similar query-encoding costs.                                                      search times diverge sharply (middle). FLINT’s
+Their search times, however, diverge sharply as                                                       search time remains nearly constant relative to num-
+search time accounts for most of ConstBERT’s                                                          ber of vectors in the query, with a fitted slope of
+MRT on the long-query corpora. For exam-                                                              0.004 ms per token, compared with 0.31 ms for
+ple, FLINT searches 2.5–4.6× faster with BERT                                                         ConstBERT. Consequently, FLINT’s total MRT
+and 2.5–4.8× faster with ModernBERT. FLINT’s                                                          grows only slightly with query length, while Const-
+lower MRT comes primarily from faster search,                                                         BERT’s increases much more steeply (right). The
+while its query-encoding time remains similar                                                         same pattern holds with ModernBERT. Truncat-
+to that of the baselines.                                                                             ing ConstBERT’s queries to 32 tokens would also
+   The ModernBERT rows of Table 2 extend                                                              cap its query-vector count, but reduces average
+
+
+# PDF 第 8 页
+
+                              FLINT          ConstBERT
+                          Activated cells          Candidate documents
+                              120                      33K
+                 Paper                 466               127K
+                                                                                                                            CRUMB CRUMB TREC-ToT
+                                                                                                               NFCorpus
+                                                                                               Architecture                  Paper Clinical 2025
+ BERT
+
+
+                              138                      42K                                                      3.6K docs
+               Clinical                      570             194K
+                                                                                                                            363K docs   915K docs   6.4M docs
+
+                              113                       100K                                   FLINT (V =32)        5.3M       440M         1.1G         7.3G
+
+
+
+
+                                                                                  BERT
+              TREC-ToT                 440                          386K                       ConstBERT            5.3M       444M         1.1G         7.4G
+                                                                                               ColBERTv2             29M        2.5G        6.4G          39G
+                               167                     48K                                     Single-Vector        5.5M        38M        84M          477M
+                 Paper
+
+
+
+
+                                                                                  ModernBERT
+ ModernBERT
+
+
+
+
+                                      392               112K                                   FLINT (V =16)        2.7M       228M       563M           3.8G
+                               174                     61K                                     FLINT (V =32)        5.4M       444M        1.1G          7.5G
+               Clinical                 503               178K                                 FLINT (V =64)        9.6M       885M        2.2G           15G
+                               155                           195K                              ConstBERT            5.3M       440M        1.1G          7.5G
+              TREC-ToT                  480                                605K                ColBERTv2             41M        3.0G      10.0G           70G
+                          0     300         600    0         300K     600K        Table 3: On-disk index size per corpus (↓ lower is better).
+                                                                                  Bold marks the smallest index per corpus and underline
+Figure 5: Mean activated PLAID cells and candidate
+                                                                                  the second smallest.
+documents per query for FLINT and ConstBERT on
+long-query corpora.                                                               document, their BERT indices are nearly identical,
+NDCG@10 on every complex-query suite with                                         so FLINT’s latency reductions do not come at
+both backbones (Appendix F).                                                      the cost of a larger index. The same holds on Mod-
+                                                                                  ernBERT. Compared with token-level ColBERTv2,
+5.3            PLAID Cell Activation                                              FLINT’s indices are 5.3–5.8× smaller with BERT
+                                                                                  and 6.8–9.3× smaller with ModernBERT.
+PLAID does not score every document in the cor-
+                                                                                     The fixed document-vector budget makes stor-
+pus. Each query vector probes its nearest centroids,
+                                                                                  age per document independent of document length,
+activating the corresponding cells and contributing
+                                                                                  with index size scaling with V instead. This
+documents to the candidate pool. The union of the
+                                                                                  provides direct control over storage requirements.
+corresponding cells determines the candidate doc-
+                                                                                  Single-vector retrieval yields even smaller indices
+uments that are then scored with MaxSim. There-
+                                                                                  on the three larger corpora, but at a substantial cost
+fore, activating more cells broadens the search and
+                                                                                  in effectiveness (Section 4). These results show that
+generally increases the number of candidates; ac-
+                                                                                  FLINT’s fixed document-vector budget prevents
+tivating fewer cells reduces search work. How-
+                                                                                  the index from growing with document length.
+ever, fewer activated cells are useful only insofar as
+                                                                                  Combined with the response-time results above,
+the resulting candidate pool is still effective. Fig-
+                                                                                  FLINT provides the storage efficiency of Const-
+ure 5 shows that FLINT consistently activates fewer
+                                                                                  BERT while achieving markedly lower latency than
+cells than ConstBERT on the three long-query cor-
+                                                                                  both ConstBERT and token-level retrieval on the
+pora. This translates into fewer candidate docu-
+                                                                                  larger, long-query corpora.
+ments, as ConstBERT scores 2.3–4.6× more can-
+didates across the two backbones. It also compares
+                                                                                  6              Conclusion
+each candidate against 5–7× more query vectors.
+FLINT therefore reduces search work by scor-                                      We introduced FLINT, a fixed-budget late-
+ing fewer candidates and performing fewer vec-                                    interaction architecture that addresses two central
+tor comparisons per candidate.                                                    scaling challenges: document storage and query-
+   The reduction in activated cells is larger on                                  side search cost. Shared attention-based pooling
+BERT, where FLINT’s pooled vectors are also                                       maps both queries and documents to a fixed num-
+more concentrated in direction and probe fewer dis-                               ber of vectors, preserving multi-vector matching
+tinct cells (Appendix D). These savings accompany                                 without retaining one vector per token.
+competitive effectiveness relative to ConstBERT                                      FLINT achieves 5.3–9.3× smaller indices than
+on conventional retrieval and stronger results on                                 token-level models and, on the long-query corpora,
+the complex-query suites, showing that FLINT can                                  1.5–2.8× faster end-to-end retrieval than Const-
+search a smaller candidate pool without sacrificing                               BERT. Its search latency remains nearly constant
+overall retrieval effectiveness.                                                  as queries grow longer. With the vector budget
+                                                                                  V controlling the effectiveness–efficiency trade-
+5.4            Index Size                                                         off, FLINT makes storage and search computation
+Table 3 reports on-disk index sizes. Because                                      explicit architectural choices, supporting efficient
+FLINT and ConstBERT both store 32 vectors per                                     retrieval for long and complex queries.
+
+
+# PDF 第 9 页
+
+Limitations                                              References
+Training distribution. Our BERT FLINT model              Antonio Acquavia, Craig Macdonald, and Nicola Tonel-
+                                                           lotto. 2023. Static pruning for multi-representation
+is supervised on the same MS MARCO pas-
+                                                           dense retrieval. In Proceedings of the ACM Sympo-
+sage triples as ColBERTv2 and ConstBERT. We                sium on Document Engineering 2023, pages 1–10.
+adopt this deliberately, so that differences between
+FLINT, ConstBERT, and ColBERTv2 reflect the              Jean-Baptiste Alayrac, Jeff Donahue, Pauline Luc,
+                                                           Antoine Miech, Iain Barr, Yana Hasson, Karel
+pooling architecture rather than the training data,         Lenc, Arthur Mensch, Katherine Millican, Mal-
+but it means the only query distribution the pool-          colm Reynolds, Roman Ring, Eliza Rutherford,
+ing module ever observes during training is MS              Serkan Cabi, Tengda Han, Zhitao Gong, Sina Saman-
+MARCO’s short, keyword-like queries. Our cen-               gooei, Marianne Monteiro, Jacob Menick, Sebastian
+tral claims concern long, complex queries, so those         Borgeaud, and 8 others. 2022. Flamingo: a visual lan-
+                                                            guage model for few-shot learning. In Advances in
+results are entirely zero-shot generalization. To our      Neural Information Processing Systems 35 (NeurIPS
+knowledge, there is no comparable MS MARCO-                2022).
+scale dataset of high-quality long queries. More-
+                                                         Jaime Arguello, Fernando Diaz, Maik Fröbe, To Eun
+over, multi-vector retrievers are known to be sen-
+                                                            Kim, and Bhaskar Mitra. 2026. Overview of the
+sitive to both the scale and quality of training data.      TREC 2025 tip-of-the-tongue track. arXiv preprint
+We therefore leave long-query-specific training to          arXiv:2601.20671.
+future work.
+                                                         Payal Bajaj, Daniel Campos, Nick Craswell, Li Deng,
+Limited budget sweep. On BERT we fix the bud-              Jianfeng Gao, Xiaodong Liu, Rangan Majumder, An-
+get at V =32, matching ConstBERT’s setting so the          drew McNamara, Bhaskar Mitra, Tri Nguyen, Mir
+                                                           Rosenberg, Xia Song, Alina Stoica, Saurabh Tiwary,
+two fixed-budget systems are directly comparable.          and Tong Wang. 2016. MS MARCO: A human gener-
+We vary V ∈ {16, 32, 64} only on ModernBERT,               ated machine reading comprehension dataset. arXiv
+so it remains open whether symmetric pooling de-           preprint arXiv:1611.09268.
+grades more or less gracefully than document-only
+                                                         Zijian Chen, Xueguang Ma, Shengyao Zhuang, Ping
+pooling at smaller budgets, and whether a larger            Nie, Kai Zou, Sahel Sharifymoghaddam, Andrew
+budget would close FLINT’s remaining gap to Col-            Liu, Joshua Green, Kshama Patel, Ruoxi Meng,
+BERTv2 on BEIR. We also tie the query and docu-             Mingyi Su, Yanxi Li, Haoran Hong, Xinyu Shi, Xuye
+ment budgets to the same value. Decoupling them,            Liu, Hosna Oyarhoseini, Nandan Thakur, Crystina
+                                                            Zhang, Luyu Gao, and 2 others. 2026. BrowseComp-
+for instance a smaller query budget paired with a           Plus: A fair and disentangled evaluation benchmark
+larger document budget, is unexplored.                      for deep search agents. In Proceedings of the 64th
+                                                           Annual Meeting of the Association for Computational
+Scope of the evaluation. On BERT, absolute ef-              Linguistics (Volume 1: Long Papers), pages 22349–
+fectiveness on the complex-query suites is low for          22370. Association for Computational Linguistics.
+every system we evaluate, with the best NDCG@10
+                                                         Benjamin Clavié, Antoine Chaffin, and Griffin Adams.
+on TREC Tip-of-the-Tongue 2025 reaching only               2024. Reducing the footprint of multi-vector retrieval
+0.065. FLINT’s improvements in this regime are             with minimal performance impact via token pooling.
+consistent across suites, but they are improvements        arXiv preprint arXiv:2409.14683.
+within a band where all late-interaction models we
+                                                         Laxman Dhulipala, Majid Hadian, Rajesh Jayaram, Ja-
+test perform poorly, and the small absolute margins        son Lee, and Vahab Mirrokni. 2024. MUVERA:
+should be read with that in mind. Our evaluation           Multi-vector retrieval via fixed dimensional encod-
+also covers two encoder-only backbones of modest           ings. In Advances in Neural Information Processing
+scale, so behavior under substantially larger back-        Systems, volume 37, pages 101042–101073.
+bones remains untested.                                  Peiran Gao, Eric Trautmann, Byron Yu, Gopal San-
+                                                           thanam, Stephen Ryu, Krishna Shenoy, and Surya
+GenAI Usage Disclosure                                     Ganguli. 2017. A theory of multineuronal dimen-
+                                                           sionality, dynamics and measurement. BioRxiv, page
+We used large language models to edit the grammar          214262.
+and wording of this paper, to assist with coding, and
+to help clean up the code repository for release. The    Samuel Humeau, Kurt Shuster, Marie-Anne Lachaux,
+                                                           and Jason Weston. 2020. Poly-encoders: Architec-
+research design, analysis, interpretation of results,      tures and pre-training strategies for fast and accurate
+and conclusions are entirely our own.                      multi-sentence scoring. In International Conference
+                                                           on Learning Representations.
+
+
+# PDF 第 10 页
+
+Andrew Jaegle, Felix Gimeno, Andy Brock, Oriol              Nils Reimers and Iryna Gurevych. 2019. Sentence-
+  Vinyals, Andrew Zisserman, and João Carreira. 2021.         BERT: Sentence embeddings using Siamese BERT-
+  Perceiver: General perception with iterative attention.     networks. In Proceedings of the 2019 Conference on
+  In Proceedings of the 38th International Conference         Empirical Methods in Natural Language Processing
+  on Machine Learning, volume 139 of Proceedings              and the 9th International Joint Conference on Natu-
+  of Machine Learning Research, pages 4651–4664.              ral Language Processing (EMNLP-IJCNLP), pages
+  PMLR.                                                       3982–3992, Hong Kong, China. Association for Com-
+                                                              putational Linguistics.
+Hervé Jégou, Matthijs Douze, and Cordelia Schmid.
+  2011. Product quantization for nearest neighbor           Keshav Santhanam, Omar Khattab, Christopher Potts,
+  search. IEEE Transactions on Pattern Analysis and           and Matei Zaharia. 2022a. PLAID: An efficient en-
+  Machine Intelligence, 33(1):117–128.                        gine for late interaction retrieval. In Proceedings of
+                                                              the 31st ACM International Conference on Informa-
+Hyukkyu Kang, Injung Kim, and Wook-Shin Han. 2025.            tion & Knowledge Management, pages 1747–1756.
+  TRIAL: Token relations and importance aware late-
+  interaction for accurate text retrieval. In Proceedings   Keshav Santhanam, Omar Khattab, Jon Saad-Falcon,
+  of the 2025 Conference on Empirical Methods in              Christopher Potts, and Matei Zaharia. 2022b. Col-
+  Natural Language Processing, pages 16864–16877,             BERTv2: Effective and efficient retrieval via
+  Suzhou, China. Association for Computational Lin-           lightweight late interaction. In Proceedings of the
+  guistics.                                                   2022 Conference of the North American Chapter of
+                                                              the Association for Computational Linguistics: Hu-
+Omar Khattab and Matei Zaharia. 2020. ColBERT: Effi-          man Language Technologies, pages 3715–3734, Seat-
+  cient and effective passage search via contextualized       tle, United States. Association for Computational
+  late interaction over BERT. In Proceedings of the           Linguistics.
+ 43rd International ACM SIGIR Conference on Re-
+  search and Development in Information Retrieval,          Jan Luca Scheerer, Matei Zaharia, Christopher Potts,
+  pages 39–48.                                                Gustavo Alonso, and Omar Khattab. 2025. Warp: An
+                                                              efficient engine for multi-vector retrieval. In Proceed-
+Julian Killingback and Hamed Zamani. 2025. Bench-             ings of the 48th international ACM SIGIR conference
+   marking information retrieval models on complex            on research and development in information retrieval,
+   retrieval tasks. arXiv preprint arXiv:2509.07253.          pages 2504–2512.
+
+Jinhyuk Lee, Zhuyun Dai, Sai Meher Karthik Duddu,           Nandan Thakur, Nils Reimers, Andreas Rücklé, Ab-
+   Tao Lei, Iftekhar Naim, Ming-Wei Chang, and Vin-           hishek Srivastava, and Iryna Gurevych. 2021. BEIR:
+   cent Zhao. 2023. Rethinking the role of token re-          A heterogeneous benchmark for zero-shot evaluation
+   trieval in multi-vector retrieval. In Advances in          of information retrieval models. In Proceedings of
+   Neural Information Processing Systems, volume 36,          the Neural Information Processing Systems Track on
+   pages 15384–15405.                                         Datasets and Benchmarks.
+
+Xueguang Ma, Liang Wang, Nan Yang, Furu Wei, and            Nicola Tonellotto and Craig Macdonald. 2021. Query
+  Jimmy Lin. 2024. Fine-tuning LLaMA for multi-               embedding pruning for dense retrieval. In Proceed-
+  stage text retrieval. In Proceedings of the 47th Inter-     ings of the 30th ACM International Conference on In-
+  national ACM SIGIR Conference on Research and               formation and Knowledge Management, pages 3453–
+  Development in Information Retrieval, pages 2421–           3457.
+  2425.
+                                                            Ashish Vaswani, Noam Shazeer, Niki Parmar, Jakob
+Sean MacAvaney, Antonio Mallia, and Nicola Tonel-             Uszkoreit, Llion Jones, Aidan N Gomez, Łukasz
+  lotto. 2025. Efficient constant-space multi-vector          Kaiser, and Illia Polosukhin. 2017. Attention is all
+  retrieval. In Advances in Information Retrieval:            you need. In Advances in Neural Information Pro-
+  47th European Conference on Information Retrieval,          cessing Systems 30 (NeurIPS 2017).
+  ECIR 2025, pages 237–245. Springer.
+                                                            Benjamin Warner, Antoine Chaffin, Benjamin Clavié,
+Sean MacAvaney and Nicola Tonellotto. 2024. A re-             Orion Weller, Oskar Hallström, Said Taghadouini,
+  producibility study of PLAID. In Proceedings of             Alexis Gallagher, Raja Biswas, Faisal Ladhak, Tom
+  the 47th International ACM SIGIR Conference on              Aarsen, Griffin Thomas Adams, Jeremy Howard, and
+  Research and Development in Information Retrieval,          Iacopo Poli. 2025. Smarter, better, faster, longer:
+  pages 1411–1419.                                            A modern bidirectional encoder for fast, memory
+                                                              efficient, and long context finetuning and inference.
+Cheoneum Park, Seohyeong Jeong, Minsang Kim,                  In Proceedings of the 63rd Annual Meeting of the
+  KyungTae Lim, and Yong-Hun Lee. 2025. SCV:                  Association for Computational Linguistics (Volume
+  Light and effective multi-vector retrieval with se-         1: Long Papers), pages 2526–2547, Vienna, Austria.
+  quence compressive vectors. In Proceedings of the           Association for Computational Linguistics.
+  31st International Conference on Computational Lin-
+  guistics: Industry Track, pages 760–770, Abu Dhabi,       Zilin Xiao, Qi Ma, Mengting Gu, Chun-cheng Chen,
+  UAE. Association for Computational Linguistics.              Xintao Chen, Vicente Ordonez, and Vijai Mohan.
+
+
+# PDF 第 11 页
+
+    2026. MetaEmbed: Scaling multimodal retrieval at        V vectors and also fixes the document side vector
+    test-time with flexible late interaction. In Interna-   count.
+    tional Conference on Learning Representations.
+                                                            Efficient multi-vector search. XTR (Lee et al.,
+Yuxuan Zong and Benjamin Piwowarski. 2025. To-
+  wards lossless token pruning in late-interaction re-      2023) trains the model so that its first-stage token
+  trieval models. In Proceedings of the 48th Inter-         retrieval finds the relevant document tokens, then
+  national ACM SIGIR Conference on Research and             scores documents using only those retrieved to-
+  Development in Information Retrieval, pages 2407–         kens. This skips loading every candidate’s full set
+  2417.
+                                                            of vectors, but it keeps one vector per token for
+A     Related Work                                          queries and documents, so its index is as large as
+                                                            ColBERT’s. WARP (Scheerer et al., 2025) is a
+Fixed-size      multi-vector      representations.          faster search engine for XTR-style retrieval, but its
+MetaEmbed (Xiao et al., 2026) appends learnable             index still stores one vector per token. MUVERA
+tokens to the input of a vision-language model              (Dhulipala et al., 2024) is a latency-focused pre-
+and uses their final hidden states as multi-vector          filter: it compresses each multi-vector set into one
+embeddings for multimodal retrieval, trained                fixed-dimensional encoding (FDE) for fast single-
+with Matryoshka-style nested groups so the                  vector candidate search, then reranks candidates
+number of vectors can be chosen at test time.               with the full token-level vectors. Because the FDE
+FLINT instead targets long-query text retrieval             index sits on top of the full multi-vector index, its
+and pools the encoder outputs with a separate               storage exceeds that of the multi-vector index alone,
+cross-attention module rather than adding tokens            whereas FLINT reduces storage.
+to the input. It uses a fixed budget V per model
+instead of nested groups, and projects each vector          Single-vector retrieval. With V =32 vectors of
+to a low dimension, whereas MetaEmbed keeps                 dimension 128, FLINT represents each input with
+the full hidden dimension, creating much larger             4096 values. Single-vector models that produce
+indices. They also focus primarily on multi-modal           vector embeddings with the same amount of floats,
+benchmarks rather than on long and complex                  such as RepLLaMA (Ma et al., 2024), rely on much
+textual datasets.                                           larger backbones: it fine-tunes LLaMA-7B as a
+   Poly-encoders (Humeau et al., 2020) use learned          bi-encoder producing one 4096-dimensional vec-
+codes that attend over the query tokens to produce          tor scored by dot product. To our knowledge, no
+several query vectors, while each document re-              single-vector model with a similarly sized and per-
+mains a single vector compared through attention.           forming backbone produces embeddings of this
+FLINT pools both queries and documents into mul-            size. A size-matched comparison would thus alter
+tiple vectors and scores them with MaxSim.                  the backbone’s strength, and we therefore leave it
+   ConstBERT (MacAvaney et al., 2025) pools each            out of scope. We instead compare against a single-
+document into a fixed number of vectors with a              vector model with the same backbone and training
+learned linear layer and keeps queries token-level          data (Section 4.2).
+without compression. FLINT pools both sides with            Other approaches. TRIAL (Kang et al., 2025)
+cross-attention, so query cost does not grow with           improves the scoring function rather than compress-
+query length.                                               ing representations; SCV (Park et al., 2025) com-
+Reducing token vectors. Token pooling (Clavié               presses only documents via span pooling with a
+et al., 2024) clusters document token vectors post-         single-vector prefilter, so query-side cost still scales
+hoc, and static pruning (Acquavia et al., 2023) re-         with query length; Zong & Piwowarski (Zong and
+moves low-impact document vectors. As presented             Piwowarski, 2025) dynamically prune document
+in both papers, however, the number of vectors still        tokens, with pruning ratio varying per document
+grows with document length and queries are un-              and query tokens left uncompressed. FLINT com-
+changed, whereas FLINT learns a fixed number of             presses queries and documents to a fixed, input-
+vectors for both sides.                                     length-independent budget.
+   Query embedding pruning (Tonellotto and Mac-
+                                                            B    Experimental Settings
+donald, 2021) keeps the query token vectors of
+the rarest terms for candidate generation. FLINT            Training. On BERT, FLINT is trained on MS
+instead learns to summarize all query tokens into           MARCO passage-ranking triples with 64 candi-
+
+
+# PDF 第 12 页
+
+dates per query, in fp16 with a global batch size of    multi-vector model uses PLAID with ncells= 8
+48, a learning rate of 10−5 , and a linear schedule     and k = 1000 retrieved candidates, and the single-
+over 267K steps. On ModernBERT-large, we train          vector model uses a FAISS OPQ-IVFPQ index (Jé-
+the FLINT (V ∈ {16, 32, 64}), ConstBERT (32             gou et al., 2011).
+document vectors), and ColBERTv2 architectures             Latency measurement. All latency experiments
+ourselves (ModernBERT FLINT, ModernBERT                 run on a single NVIDIA A100 80GB GPU. All sys-
+ConstBERT, and ModernBERT ColBERTv2) un-                tems for a corpus are timed on the same machine.
+der the multi-vector training regimen of Warner         After a global warm-up, we take the median of
+et al. (2025), on MS MARCO with 32 candidates           three timed runs per query. Query-encoding time
+per query, for one epoch in bf16 with a global batch    covers the model forward pass, and search time
+size of 16, a learning rate of 3 × 10−5 , and 5%        covers candidate retrieval and scoring.
+warmup. The FLINT pooling module uses a learn-
+ing rate of 10−4 . Training queries are truncated to    C    Dataset Details
+84 tokens. The single-vector baseline is a publicly     Table 8 provides detailed statistics for the four eval-
+available ModernBERT-large bi-encoder,3 trained         uation suites, including corpus and query counts,
+identically to the single-vector retriever introduced   mean document and query lengths, task focus, and
+in (Warner et al., 2025).                               query characteristics. Lengths are measured using
+   Pooling module. The pooling module uses              the ColBERT tokenizer. For suites containing mul-
+H=8 attention heads and a feed-forward expan-           tiple corpora or tasks, we report the range across
+sion ratio of r=4 on BERT (h=768) and r=2 on            the evaluated collections. We exclude CRUMB Le-
+ModernBERT (h=1024), with dropout 0.1. Pooled           gal and SetOps from our tables since queries are
+vectors are projected to h′ =128 dimensions. On         short (148 and 47 characters, respectively vs. 415
+BERT, the query and document sides use separate         for Theorem, the next shortest). They did not fit in
+projections; on ModernBERT, they share one.             our curation of long query benchmarks. We report
+   Sequence lengths. At evaluation, queries are         their results, along with MS MARCO, in Table 4.
+truncated to M =512 tokens for every model. The
+evaluation document length N differs between            D    Query Geometry and Effective Rank
+backbones because of ConstBERT: its learned pool-       Section 5.3 shows that FLINT activates fewer
+ing maps a fixed number of token positions to its 32    PLAID cells than ConstBERT. Beyond the num-
+document vectors, so N is fixed when ConstBERT          ber of query vectors, the cells a query activates
+is trained. The released BERT ConstBERT check-          also depend on how spread out its vectors are: vec-
+point uses N =250, so we truncate documents to          tors pointing in similar directions tend to probe the
+N =250 for all BERT models. On ModernBERT,              same centroids. We quantify this spread using ef-
+we train ConstBERT with N =512 and truncate             fective rank, or the participation ratio (Gao et al.,
+documents to N =512 for all ModernBERT mod-             2017):
+els. Within each backbone, every model therefore
+                                                                          ( i λ i )2
+                                                                           P
+sees the same document context.
+                                                           erank(Q) = P 2 ,               λi = σi2 (Q), (3)
+   Query padding. BERT ConstBERT and Col-                                     i λi
+BERTv2 pad queries shorter than 32 tokens up to
+32, matching ColBERTv2’s default and the setting        where lower effective rank indicates that the query
+they were trained with. All ModernBERT models           vectors are concentrated along fewer directions.
+are trained without query padding and are evalu-           Spread of the query vectors. Figure 6 di-
+ated the same way. BERT FLINT queries are not           vides ConstBERT’s participation ratio by FLINT’s
+padded during training or evaluation, and FLINT         at each query length. On BERT, the two are
+always produces V query vectors.                        nearly equal on the shortest queries (0.96–1.01 at
+                                                        8 tokens), and ConstBERT’s ratio grows faster as
+   Indexing and retrieval. Multi-vector models
+                                                        queries get longer, reaching 1.78× FLINT’s on
+are indexed with PLAID (Santhanam et al., 2022a;
+                                                        CRUMB Clinical, 1.45× on CRUMB Paper, and
+MacAvaney and Tonellotto, 2024) using 2-bit resid-
+                                                        1.26× on TREC-ToT 2025. FLINT’s pooled vec-
+ual compression. For the efficiency results, every
+                                                        tors therefore stay more concentrated than Const-
+   3
+    https://huggingface.co/joe32140/                    BERT’s token vectors. On ModernBERT, the ratio
+ModernBERT-large-msmarco                                stays between 0.87 and 1.19 at every length, so the
+
+
+# PDF 第 13 页
+
+two models’ query vectors are about equally spread     (0.351 vs. 0.306) and TREC-ToT (0.323 vs. 0.277),
+out.                                                   while ConstBERT recalls more on Paper (0.443 vs.
+   Spread and cell activation on BERT. Figure 7        0.400) and Theorem (0.382 vs. 0.246); the two
+connects this spread to PLAID search on BERT.          models are close on CRUMB overall (0.372 vs.
+Across 3,248 queries, the participation ratio is       0.395) and on BrowseComp+ (0.391 vs. 0.401).
+strongly associated with the number of activated       With ModernBERT, FLINT (V =32) recalls more
+cells (ρ = 0.87), and cell activation closely tracks   than ConstBERT on every collection, with the
+the number of candidate documents scored (within-      largest gaps on TREC-ToT (0.458 vs. 0.272) and
+corpus r = 0.99). The participation ratio also         BrowseComp+ (0.555 vs. 0.466). It also recalls
+correlates with PLAID-search latency on CRUMB          more than ModernBERT ColBERTv2 on every col-
+Paper (ρ = 0.84, n = 1,008), although this pooled      lection except CRUMB ToT (0.526 vs. 0.578), in-
+correlation also reflects ConstBERT’s query length.    cluding CRUMB overall (0.508 vs. 0.441), TREC-
+   Cells at the same number of query vectors.          ToT (0.458 vs. 0.402), and BrowseComp+ (0.555
+Both the number of query vectors and their spread      vs. 0.526). Raising the budget to V =64 further
+affect how many cells a query activates. To sepa-      improves recall (CRUMB 0.525, BrowseComp+
+rate the two, we give ConstBERT the same number        0.576), while the single-vector model trails every
+of vectors as FLINT by randomly sampling 32 of         FLINT variant on CRUMB and BrowseComp+.
+its token vectors per query (Figure 8). On BERT,
+FLINT’s 32 vectors still activate fewer cells than     F          Query Truncation for ConstBERT
+ConstBERT’s 32 (120 vs. 174 on CRUMB Paper,            Table 7 reports ConstBERT’s effectiveness when its
+138 vs. 190 on CRUMB Clinical), which matches          queries are truncated to 32 tokens, which gives it
+their lower spread. On ModernBERT, the two acti-       at most as many query vectors as FLINT. Trun-
+vate the same number of cells (167 vs. 163 and 174     cation lowers average NDCG@10 on CRUMB
+vs. 177), which matches their equal spread. With       from 0.136 to 0.095, on TREC-ToT 2025 from
+all of its token vectors, ConstBERT activates 2.3–     0.047 to 0.018, and on BrowseComp+ from 0.055
+4.1× more cells than FLINT on both backbones.          to 0.037. StackExchange is the only collection
+Most of FLINT’s reduction in activated cells there-    where it helps (0.170 vs. 0.140). ModernBERT
+fore comes from using fewer query vectors, and on      ConstBERT shows the same pattern: truncation
+BERT the lower spread of its pooled vectors adds       lowers average NDCG@10 from 0.180 to 0.127 on
+to it.                                                 CRUMB, from 0.070 to 0.032 on TREC-ToT 2025,
+   Pooling variants.       Table 5 reports mean        and from 0.067 to 0.036 on BrowseComp+, and
+query and document effective ranks for Col-            StackExchange is essentially unchanged (0.209 vs.
+BERTv2, ConstBERT, and FLINT-symmetric, and            0.207). Truncating the query is therefore very lossy
+for BERT-FLINT architecture variants. Primary          on both backbones, and it does not substitute for
+FLINT-symmetric shares the perceiver across both       learned compression of the query into a fixed bud-
+sides; unless marked query-side, the variant block     get.
+changes only the document-side pooler. Deep                                             MS MARCO     CRUMB
+and iterative-shallow doc-side variants sit near
+                                                                        Architecture     MRR@10    Legal SetOps
+erank ≈ 1, indicating near-total directional col-
+                                                                        FLINT (V =32)     0.380    0.138   0.184
+                                                           BERT
+
+
+
+
+lapse of the latent set, whereas no-SA and the                          ConstBERT         0.387    0.136   0.232
+query-side perceiver retain higher ranks closer to                      ColBERTv2         0.395    0.158   0.290
+ConstBERT and ColBERTv2. FLINT-symmetric                                Single-Vector     0.363    0.138   0.044
+                                                           ModernBERT
+
+
+
+
+sits below ConstBERT on query rank, consistent                          FLINT (V =16)     0.395    0.154   0.177
+with the BERT results above.                                            FLINT (V =32)     0.405    0.175   0.208
+                                                                        FLINT (V =64)     0.405    0.159   0.227
+                                                                        ConstBERT         0.386    0.182   0.187
+E   Recall Statistics for Complex Query                                 ColBERTv2         0.366    0.123   0.252
+    Benchmarks                                         Table 4: Results on MS MARCO (dev, MRR@10)
+                                                       and the CRUMB Legal and SetOps tasks (NDCG@10),
+Table 6 reports Recall@1000 on the three complex-      which are not included in Table 1. Bold indicates the
+query suites, complementing the NDCG@10 re-            best result in each column and underline the second
+sults of Table 1. With the BERT backbone,              best.
+FLINT recalls more than ConstBERT on Clinical
+
+
+# PDF 第 14 页
+
+                                                                                                         BERT                                                                        ModernBERT
+                                                               1.8
+                                                                               CRUMB Clinical
+                                   ConstBERT ÷ FLINT                           CRUMB Paper
+                                    Participation ratio
+                                                               1.6             TREC-ToT
+
+                                                               1.4
+
+                                                               1.2
+
+                                                               1.0
+
+                                                                     8         16      32     64    128 256                                           512      8         16     32     64    128 256                                     512
+                                                                                     Query length (tokens)                                                                    Query length (tokens)
+Figure 6: Ratio of ConstBERT’s to FLINT’s query-vector participation ratio vs. query length, one line per corpus.
+Above the dotted line, ConstBERT’s query vectors are more spread out than FLINT’s.
+
+
+
+
+                                                                      (a)                                                                               (b)                                                                            (c)
+                        800        FLINT                                                                                                    FLINT                                                             40         FLINT
+                                   ConstBERT                                                                                                ConstBERT                                                                    ConstBERT
+
+
+
+
+                                                                                                                                                                                     PLAID search time (ms)
+                        400
+                                                                                                         Candidate docs scored
+PLAID cells activated
+
+
+
+
+                                                                                                                                 105
+                        200                                                                                                                                                                                   20
+
+                        100
+
+                         50                                                                                                      104                        corpus (Pearson r)                                10
+                                                                                                                                                              Paper (r = 0.99)
+                                                                                                                                                              Clinical (r = 0.99)
+                         25                                                               = 0.87                                                              TREC-ToT (r = 0.99)                                                                = 0.84
+                               2                           4         6         8         10         12                                 25     50      100 200 400 800                                                2             4         6      8
+                              Participation ratio of query vectors                                                                            PLAID cells activated                                                Participation ratio of query vectors
+Figure 7: Query spread and PLAID search on BERT. (a) Participation ratio vs. PLAID cells activated. (b) Cells
+activated vs. candidate documents scored. (c) Participation ratio vs. PLAID search time (CRUMB Paper). One point
+per query (n=3,248 in (a)–(b), 1,008 in (c)); all axes are log except participation ratio. ρ is pooled Spearman, r is
+within-corpus Pearson.
+
+
+
+
+                                                                   FLINT (32 vectors)                              ConstBERT (32 sampled token vectors)                                 ConstBERT (all token vectors)
+
+                                                                                                     BERT                                                                            ModernBERT
+                                                           600                                                                                  570
+                                                                                                                                                                                                                                       503
+                                   PLAID cells activated
+
+
+
+
+                                                           500                                466
+
+                                                                                                                                                                                    392
+                                                           400
+
+                                                           300
+                                                                                                                                        190                                                                                  177
+                                                           200                     174                                                                             167    163                                       174
+                                                                                                                                 138
+                                                                         120
+                                                           100
+
+                                                               0
+                                                                         CRUMB Paper                                             CRUMB Clinical                    CRUMB Paper                                      CRUMB Clinical
+
+Figure 8: PLAID cells activated at an equal number of query vectors. FLINT’s 32 pooled vectors compared with 32
+of ConstBERT’s token vectors sampled at random per query, and with all of ConstBERT’s token vectors.
+
+
+# PDF 第 15 页
+
+                                                                                                             CRUMB Paper             TREC-ToT
+                 Architecture                                                        Pooling                 Qeff        Deff        Qeff         Deff
+                 Reference systems
+                 ColBERTv2                                                           token-level             4.28        4.17        3.92         4.02
+                 ConstBERT                                                           doc-side only           4.24        3.52        3.54         2.75
+                 FLINT-symmetric (primary)                                           both sides              3.54        3.83        3.23         3.72
+                 BERT-FLINT variants
+                 FLINT, no SA                                                        doc-side                3.91        3.69        3.53         3.35
+                 FLINT (1 SA)                                                        doc-side                2.71        1.79        2.50         1.93
+                 FLINT, query-side perceiver                                         query-side              5.28        3.58        4.66         4.06
+                 Deep FLINT (1CA+6SA)                                                doc-side                1.55        1.07        1.44         1.08
+                 Iterative shallow FLINT (1CA+2SA)×3                                 doc-side                1.53        1.08        1.47         1.09
+Table 5: Mean query and document effective rank. Participation-ratio effective ranks averaged over a fixed sample of 5,000
+documents and all available queries (CRUMB Paper: 72; TREC-ToT train: 143). Lower values indicate more redundant
+multi-vector sets. FLINT-symmetric applies the shared perceiver to both sides (primary configuration). Variant rows below are
+document-side pooling changes unless marked query-side; CA = cross-attention and SA = self-attention in the pooling module;
+(1CA+2SA)×3 denotes three stacked (1 CA+2 SA) stages.
+
+
+                                                                                  CRUMB                                           TREC ToT 2025          BrowseComp+
+                                       Code           StackEx          Clinical    Paper       ToT         Theorem      Avg             Avg                   Avg
+ Backbone        Architecture          q̄: 229         q̄: 226          q̄: 183     q̄: 180    q̄: 168       q̄: 97     q̄: 180         q̄: 204              q̄: 117
+
+                                                                                                         Recall@1000
+ BERT            FLINT                 0.093           0.756            0.351      0.400      0.385         0.246    0.372             0.323                 0.391
+ BERT            ConstBERT             0.096           0.797            0.306      0.443      0.348         0.382    0.395             0.277                 0.401
+ BERT            ColBERTv2             0.070           0.791            0.277      0.520      0.437         0.409    0.417             0.348                 0.407
+ ModernBERT      Single-Vector         0.085           0.820            0.358      0.409      0.326         0.340    0.389             0.327                 0.339
+ ModernBERT      FLINT (V =16)         0.161           0.908            0.451      0.479      0.467         0.370    0.472             0.312                 0.502
+ ModernBERT      FLINT (V =32)         0.193           0.915            0.428      0.533      0.526         0.451    0.508             0.458                 0.555
+ ModernBERT      FLINT (V =64)         0.199           0.930            0.440      0.532      0.556         0.494    0.525             0.529                 0.576
+ ModernBERT      ConstBERT             0.155           0.909            0.386      0.382      0.422         0.443    0.449             0.272                 0.466
+ ModernBERT      ColBERTv2             0.137           0.889            0.228      0.416      0.578         0.397    0.441             0.402                 0.526
+Table 6: Retrieval coverage on the complex-query benchmarks, measured using Recall@1000. Shaded rows use ModernBERT,
+while unshaded rows use BERT. V is the number of fixed vectors per query/document emitted by the FLINT perceiver. Bold
+indicates the best result.
+
+
+                                                                                  CRUMB                                           TREC ToT 2025          BrowseComp+
+ Backbone        Query length         Code        StackEx             Clinical     Paper      ToT         Theorem       Avg             Avg                   Avg
+ BERT            M =32                0.027           0.170            0.167       0.166      0.025         0.015      0.095           0.018                 0.037
+ BERT            M =512               0.049           0.140            0.225       0.296      0.075         0.027      0.136           0.047                 0.055
+ ModernBERT      M =32                0.059           0.209            0.191       0.220      0.055         0.025      0.127           0.032                 0.036
+ ModernBERT      M =512               0.088           0.207            0.293       0.330      0.102         0.061      0.180           0.070                 0.067
+Table 7: ConstBERT NDCG@10 with queries truncated to M tokens. Queries longer than M tokens are truncated, and on
+BERT queries shorter than M are padded up to 32. M =512 is the setting used throughout the paper (Table 1). Shaded rows use
+ModernBERT. Bold marks the better query length per backbone.
+
+
+Suite                D           Q               d¯              q̄   Task focus                                      Query characteristics
+
+BEIR              3.6K–   49–10K        14–384            7–27 Zero-shot heterogeneous retrieval across               Mostly short, keyword-like queries that evaluate
+12 corpora set    5.4M                                         tasks including QA, fact-checking, and                 transfer across heterogeneous in-domain and
+                                                               biomedical search.                                     out-of-domain collections.
+BrowseComp+       100K          830        3810            117 Deep-research web-agent evaluation with                Elaborate, multi-step information needs with hard
+                                                               human-verified supporting evidence.                    distractors; much of the difficulty arises from
+                                                                                                                      identifying relevant evidence within long documents.
+CRUMB             24K–    69–3.7K           180– 97–229 Unified multi-task suite for multi-aspect                     Complex natural-language queries containing
+6 long task       1.1M                       575        and reasoning-intensive retrieval.                            multiple explicit and implicit constraints,
+subset                                                                                                                domain-specific terminology, and limited lexical
+                                                                                                                      overlap with relevant documents.
+TREC-ToT          6.4M       1.6K             654          204 Known-item entity re-finding from vague                Very long, conversational, and unconstrained queries
+2025                                                           natural-language descriptions.                         that may contain false memories, relative
+                                                                                                                      comparisons, and minimal direct lexical overlap with
+                                                                                                                      the target entity.
+
+Table 8: Evaluation benchmarks details. D and Q denote the numbers of documents and queries, while d¯ and q̄ denote their mean
+lengths in ColBERT tokens. Ranges indicate the minimum and maximum values across each dataset.

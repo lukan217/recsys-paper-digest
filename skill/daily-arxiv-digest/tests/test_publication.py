@@ -1,0 +1,320 @@
+"""Offline transport tests against a real bare Git remote; papers are synthetic."""
+import importlib.util
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+from test_durable_runs import fixture_run
+from test_reliability import d
+
+SPEC = importlib.util.spec_from_file_location("publication", Path(d.__file__).with_name("publication.py"))
+p = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(p)
+
+
+def git(root, *args):
+    return subprocess.run(["git", "-C", str(root), *args], check=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout.decode().strip()
+
+
+class IndexTests(unittest.TestCase):
+    def test_index_preserves_prose_and_weekly_entries(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            run = root / "runtime/runs/20261011"
+            d.atomic_write_json(run / "selected.json", {"paper_ids": ["2610.00001v1"]})
+            d.atomic_write_text(root / "digests/2026-10-11/README.md", "Synthetic digest")
+            text = ("# Archive\n\n## 日报与周报\n\n"
+                    "每日检查，有符合标准的新内容才出刊；零入选日只保存筛选记录。\n\n"
+                    "- [2026-10-09｜日报（0 篇）](digests/2026-10-09/README.md)\n"
+                    "- [2026-08-31—2026-09-06｜周报](digests/2026-09-06/README.md)\n\n"
+                    "Earlier editions use their original rules.\n\n## Skill\n\nKeep.\n")
+            index = p.update_index(root, run / "prepared.json", run / "selected.json", text).read_text(encoding="utf-8")
+            self.assertIn("每日检查，有符合标准的新内容才出刊；零入选日只保存筛选记录。", index)
+            self.assertIn("Earlier editions use their original rules.", index)
+            self.assertIn("2026-08-31—2026-09-06｜周报", index)
+            self.assertIn("2026-10-11｜日报（1 篇）", index)
+            self.assertNotIn("日报（0 篇）", index)
+            self.assertTrue(index.endswith("## Skill\n\nKeep.\n"))
+
+
+class PublicationTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.base = Path(self.temp.name)
+        self.remote = self.base / "remote.git"
+        self.root = self.base / "work"
+        self.root.mkdir()
+        git(self.base, "init", "--bare", str(self.remote))
+        git(self.remote, "config", "core.autocrlf", "false")
+        git(self.root, "init", "-b", "main")
+        git(self.root, "config", "user.email", "fixture@example.invalid")
+        git(self.root, "config", "user.name", "Offline Fixture")
+        git(self.root, "config", "core.autocrlf", "false")
+        git(self.root, "remote", "add", "origin", str(self.remote))
+        d.atomic_write_json(self.root / "runtime/state.json", d.new_state())
+        d.atomic_write_text(self.root / "README.md", "# Fixture\n\n## 日报与周报\n\n## Skill\n\nKeep this section.\n")
+        git(self.root, "add", "runtime/state.json", "README.md")
+        git(self.root, "commit", "-m", "initial state")
+        git(self.root, "push", "origin", "main")
+        self.repo = p.GitRepository(self.root, "origin", "main")
+
+    def fixture(self):
+        run, report, _, _ = fixture_run(self.root)
+        # Exercise normal generation, including the derived root index.
+        (run / "publication-manifest.json").unlink(missing_ok=True)
+        (run / "receipt.json").unlink(missing_ok=True)
+        return run, report
+
+    def clone(self, name="recovered"):
+        root = self.base / name
+        git(self.base, "clone", "-c", "core.autocrlf=false", "--branch", "main", str(self.remote), str(root))
+        git(root, "config", "user.email", "fixture@example.invalid")
+        git(root, "config", "user.name", "Offline Fixture")
+        git(root, "config", "core.autocrlf", "false")
+        return root, p.GitRepository(root, "origin", "main")
+
+    def test_capture_checkpoint_requires_no_state_and_commits_only_explicit_files(self):
+        batch = self.root / "runtime/batches/2026-10-02/batch.json"
+        d.atomic_write_json(batch, {"announcement_at": "2026-10-02", "papers": []})
+        d.atomic_write_text(batch.with_name("rss.xml"), "<rss/>")
+        (self.root / "unrelated.txt").write_text("not part of this task")
+        git(self.root, "add", "unrelated.txt")
+        before = self.repo.state(self.repo.fetch())
+        (self.root / "runtime/state.json").unlink()
+        result = p.transact(self.repo, "checkpoint", batch=batch)
+        tree = p.entries(self.repo.tree(result["commit"]), result["commit"])
+        self.assertIn("runtime/batches/2026-10-02/rss.xml", tree)
+        self.assertNotIn("unrelated.txt", tree)
+        self.assertEqual(before, self.repo.state(result["commit"]))
+        self.assertEqual("unrelated.txt", git(self.root, "diff", "--cached", "--name-only"))
+
+    def test_publish_one_atomic_commit_and_repeat_without_duplicate_commit(self):
+        run, report = self.fixture()
+        metadata_path = run / "reviews/2609.00001v1.json"
+        metadata = d.load_json(metadata_path, {})
+        metadata["short_title"] = "示例 [召回]：多兴趣检索"
+        d.atomic_write_json(metadata_path, metadata)
+        d.assemble(run / "prepared.json", report, run / "selected.json")
+        initial = self.repo.fetch()
+        result = p.publish(self.repo, run / "prepared.json")
+        self.assertTrue(result["state_saved"])
+        self.assertTrue(result["new_delivery"])
+        final = self.repo.fetch()
+        self.assertEqual("1", git(self.root, "rev-list", "--count", f"{initial}..{final}"))
+        remote_state = json.loads(self.repo.state(final))
+        self.assertIn(run.name, remote_state["completed_runs"])
+        self.assertIn("Keep this section", (self.root / "README.md").read_text())
+        self.assertIn(r"示例 \[召回\]：多兴趣检索（1 篇）", (self.root / "README.md").read_text(encoding="utf-8"))
+        published_report = self.repo.git("show", f"{final}:digests/2026-09-29/README.md").decode()
+        self.assertTrue(published_report.startswith("# 搜广推论文速递｜2026-09-29｜示例 [召回]：多兴趣检索\n"))
+        self.assertIn("[Synthetic fixture 1](https://arxiv.org/abs/2609.00001v1)", published_report)
+        repeated = p.publish(self.repo, run / "prepared.json")
+        self.assertEqual(final, repeated["commit"])
+        self.assertTrue(repeated["already_complete"])
+        self.assertFalse(repeated["new_delivery"])
+        tree = p.entries(self.repo.tree(final), final)
+        self.assertIn(f"runtime/runs/{run.name}/run.json", tree)
+        self.assertNotIn(f"runtime/runs/{run.name}/receipt.json", tree)
+
+    def test_fresh_clone_recovers_after_final_commit_without_pdf_or_new_commit(self):
+        run, _ = self.fixture()
+        base = self.repo.fetch()
+        plan = p.make_plan(self.root, "complete", base, self.repo.tree(base),
+                           remote_state=self.repo.state(base),
+                           remote_readme=self.repo.git("show", f"{base}:README.md"),
+                           prepared=run / "prepared.json")
+        final_commit = self.repo.send(plan)
+        # Simulate losing the successful push response before local readback.
+        self.assertNotIn(run.name, d.read_state(self.root / "runtime/state.json")["completed_runs"])
+        recovered, repo = self.clone()
+        prepared = recovered / "runtime/runs" / run.name / "prepared.json"
+        self.assertFalse((prepared.parent / "papers/2609.00001v1/source.pdf").exists())
+        result = p.publish(repo, prepared)
+        self.assertTrue(result["state_saved"])
+        self.assertEqual(final_commit, result["commit"])
+        self.assertIn(run.name, json.loads(repo.state(result["commit"]))["completed_runs"])
+
+    def test_plan_does_not_advance_local_state_before_verified_readback(self):
+        run, _ = self.fixture()
+        before = (self.root / "runtime/state.json").read_bytes()
+        base = self.repo.fetch()
+        plan = p.make_plan(self.root, "complete", base, self.repo.tree(base),
+            remote_state=self.repo.state(base), remote_readme=self.repo.git("show", f"{base}:README.md"),
+            prepared=run / "prepared.json")
+        self.assertEqual(before, (self.root / "runtime/state.json").read_bytes())
+        final = self.repo.send(plan)
+        self.assertEqual(before, (self.root / "runtime/state.json").read_bytes())
+        result = p.verify_plan(self.root, plan, self.repo.confirm(final), final)
+        self.assertTrue(result["state_saved"])
+        self.assertIn(run.name, d.read_state(self.root / "runtime/state.json")["completed_runs"])
+
+    def test_remote_state_conflict_does_not_overwrite_new_state(self):
+        run, _ = self.fixture()
+        other, other_repo = self.clone("other")
+        state = d.read_state(other / "runtime/state.json")
+        state["updated_at"] = "concurrent change"
+        d.atomic_write_json(other / "runtime/state.json", state)
+        git(other, "add", "runtime/state.json")
+        git(other, "commit", "-m", "another state writer")
+        git(other, "push", "origin", "main")
+        remote = other_repo.fetch()
+        with self.assertRaisesRegex(ValueError, "state changed"):
+            p.publish(self.repo, run / "prepared.json")
+        self.assertEqual(remote, self.repo.fetch())
+
+    def test_stale_connector_plan_is_rejected_by_fast_forward_push(self):
+        batch = self.root / "runtime/batches/2026-10-02/batch.json"
+        d.atomic_write_json(batch, {"papers": []})
+        d.atomic_write_text(batch.with_name("rss.xml"), "<rss/>")
+        base = self.repo.fetch()
+        plan = p.make_plan(self.root, "checkpoint", base, self.repo.tree(base), batch=batch)
+        other, _ = self.clone("other")
+        (other / "unrelated.txt").write_text("another writer")
+        git(other, "add", "unrelated.txt")
+        git(other, "commit", "-m", "concurrent unrelated commit")
+        git(other, "push", "origin", "main")
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.repo.send(plan)
+        self.assertEqual("another writer", self.repo.git("show", f"{self.repo.fetch()}:unrelated.txt").decode())
+
+    def test_connector_plan_verification_advances_only_after_exact_readback(self):
+        run, _ = self.fixture()
+        base = self.repo.fetch()
+        plan = p.make_plan(self.root, "complete", base, self.repo.tree(base),
+                           remote_state=self.repo.state(base),
+                           remote_readme=self.repo.git("show", f"{base}:README.md"),
+                           prepared=run / "prepared.json")
+        published = self.repo.send(plan)
+        tree = self.repo.confirm(published)
+        wrong = {**tree, "commit_sha": "a" * 40}
+        with self.assertRaisesRegex(ValueError, "exact (?:base )?commit"):
+            p.verify_plan(self.root, plan, wrong, published)
+        self.assertNotIn(run.name, d.read_state(self.root / "runtime/state.json")["completed_runs"])
+        broken = {**tree, "tree": [x for x in tree["tree"] if x["path"] != "runtime/state.json"]}
+        with self.assertRaisesRegex(ValueError, "Remote bytes"):
+            p.verify_plan(self.root, plan, broken, published)
+        self.assertNotIn(run.name, d.read_state(self.root / "runtime/state.json")["completed_runs"])
+        result = p.verify_plan(self.root, plan, tree, published)
+        self.assertTrue(result["state_saved"])
+        self.assertNotIn("next_phase", result)
+        self.assertIn(run.name, d.read_state(self.root / "runtime/state.json")["completed_runs"])
+
+    def test_prepared_checkpoint_contains_source_paths_without_publishing_state(self):
+        run, _ = self.fixture()
+        batch = self.root / "runtime/batches/2026-10-02/batch.json"
+        d.atomic_write_json(batch, {"papers": []})
+        prepared = d.load_json(run / "prepared.json", {})
+        prepared["source_paths"] = [batch.relative_to(self.root).as_posix()]
+        d.atomic_write_json(run / "prepared.json", prepared)
+        result = p.transact(self.repo, "checkpoint", prepared=run / "prepared.json")
+        tree = p.entries(self.repo.tree(result["commit"]), result["commit"])
+        self.assertIn(batch.relative_to(self.root).as_posix(), tree)
+        self.assertIn(f"runtime/runs/{run.name}/selected.json", tree)
+        self.assertIn(f"runtime/runs/{run.name}/reviews/2609.00001v1.md", tree)
+        self.assertIn(f"runtime/runs/{run.name}/papers/2609.00001v1/first-page.txt", tree)
+        self.assertNotIn(f"runtime/runs/{run.name}/papers/2609.00001v1/source.pdf", tree)
+        self.assertEqual({}, json.loads(self.repo.state(result["commit"]))["completed_runs"])
+
+    def test_index_uses_exact_remote_readme_when_local_readme_is_missing(self):
+        history = ("# Existing digest archive\n\nScope must remain.\n\n## 日报与周报\n\n"
+                   "每日检查，有符合标准的新内容才出刊；零入选日只保存筛选记录。\n\n"
+                   "- [2026-09-25｜日报（4 篇）](digests/2026-09-25/README.md)\n"
+                   "- [2026-08-31—2026-09-06｜周报](digests/2026-09-06/README.md)\n\n"
+                   "Older editions keep their original selection rules.\n"
+                   "## Skill\n\nKeep this section.\n\n## 入选标准\n\nKeep this too.\n")
+        (self.root / "README.md").write_text(history, encoding="utf-8", newline="\n")
+        git(self.root, "add", "README.md")
+        git(self.root, "commit", "-m", "existing archive")
+        git(self.root, "push", "origin", "main")
+        run, _ = self.fixture()
+        (self.root / "README.md").unlink()
+        result = p.publish(self.repo, run / "prepared.json")
+        published = self.repo.git("show", f"{result['commit']}:README.md").decode()
+        self.assertIn("2026-09-25｜日报（4 篇）", published)
+        self.assertIn("2026-08-31—2026-09-06｜周报", published)
+        self.assertIn("2026-09-29｜Synthetic fixture 1（1 篇）", published)
+        self.assertIn("每日检查，有符合标准的新内容才出刊；零入选日只保存筛选记录。", published)
+        self.assertIn("Older editions keep their original selection rules.", published)
+        self.assertTrue(published.startswith("# Existing digest archive\n\nScope must remain."))
+        self.assertTrue(published.endswith("## 入选标准\n\nKeep this too.\n"))
+
+    def test_complete_plan_retry_uses_base_readme_and_rejects_wrong_readback(self):
+        run, _ = self.fixture()
+        base = self.repo.fetch()
+        args = (self.root, "complete", base, self.repo.tree(base))
+        kwargs = {"remote_state": self.repo.state(base), "prepared": run / "prepared.json"}
+        before = self.repo.git("show", f"{base}:README.md")
+        local_before = (self.root / "README.md").read_bytes()
+        with self.assertRaisesRegex(ValueError, "requires README bytes"):
+            p.make_plan(*args, **kwargs)
+        with self.assertRaisesRegex(ValueError, "Remote README"):
+            p.make_plan(*args, remote_readme=b"another revision", **kwargs)
+        self.assertEqual(local_before, (self.root / "README.md").read_bytes())
+        first = p.make_plan(*args, remote_readme=before, **kwargs)
+        # An unsuccessful upload leaves generated files locally. The retry is
+        # derived from the same remote base rather than those working files.
+        (self.root / "README.md").write_text("unrelated local replacement")
+        second = p.make_plan(*args, remote_readme=before, **kwargs)
+        self.assertEqual(first, second)
+        self.assertIn("Keep this section.", (self.root / "README.md").read_text())
+
+    def test_zero_selection_commits_screening_and_state_without_digest_or_index(self):
+        run, report = self.fixture()
+        selection = d.load_json(run / "selected.json", {})
+        selection["paper_ids"] = []
+        selection["evidence"] = {}
+        selection["decisions"]["2609.00001v1"] = {
+            "status": "excluded", "stage": "abstract", "gate": "off_topic", "reason": "Unrelated synthetic task"}
+        d.atomic_write_json(run / "selected.json", selection)
+        report.unlink()
+        self.assertIsNone(d.assemble(run / "prepared.json", None, run / "selected.json"))
+        base = self.repo.fetch()
+        before_readme = self.repo.git("show", f"{base}:README.md")
+        plan = p.make_plan(self.root, "complete", base, self.repo.tree(base),
+            remote_state=self.repo.state(base), prepared=run / "prepared.json")
+        planned_paths = {x["path"] for x in plan["files"]}
+        self.assertFalse(any(path.startswith("digests/") for path in planned_paths))
+        self.assertNotIn("README.md", planned_paths)
+        final = self.repo.send(plan)
+        result = p.verify_plan(self.root, plan, self.repo.confirm(final), final)
+        self.assertEqual("not_needed", result["delivery_status"])
+        self.assertIsNone(result["digest_path"])
+        self.assertTrue(result["state_saved"])
+        self.assertEqual(before_readme, self.repo.git("show", f"{final}:README.md"))
+        remote_state = json.loads(self.repo.state(final))
+        self.assertIn("2609.00001v1", remote_state["screened_versions"])
+        self.assertEqual({}, remote_state["digested_versions"])
+        self.assertEqual(final, p.publish(self.repo, run / "prepared.json")["commit"])
+
+    def test_completed_run_does_not_overwrite_a_later_index(self):
+        run, _ = self.fixture()
+        p.publish(self.repo, run / "prepared.json")
+        other, _ = self.clone("later-index")
+        with (other / "README.md").open("a", encoding="utf-8") as handle:
+            handle.write("\nLater editorial note.\n")
+        git(other, "add", "README.md")
+        git(other, "commit", "-m", "later index")
+        git(other, "push", "origin", "main")
+        latest = self.repo.fetch()
+        result = p.publish(self.repo, run / "prepared.json")
+        self.assertEqual(latest, result["commit"])
+        self.assertIn("Later editorial note.", self.repo.git("show", f"{latest}:README.md").decode())
+
+    def test_preview_cannot_be_published(self):
+        run, _ = self.fixture()
+        prepared = d.load_json(run / "prepared.json", {})
+        prepared["replay"] = True
+        d.atomic_write_json(run / "prepared.json", prepared)
+        before = self.repo.fetch()
+        with self.assertRaisesRegex(ValueError, "preview-only"):
+            p.publish(self.repo, run / "prepared.json")
+        self.assertEqual(before, self.repo.fetch())
+
+
+if __name__ == "__main__":
+    unittest.main()
+
