@@ -117,7 +117,11 @@ def update_index(root: Path, prepared: Path, selected: Path, text: str) -> Path:
     if not count:
         records.pop(date, None)
     elif (directory / "README.md").is_file():
-        line = f"- [{date}｜日报（{count} 篇）](digests/{date}/README.md)"
+        heading = (directory / "README.md").read_text(encoding="utf-8").partition("\n")[0]
+        heading_prefix = f"# 搜广推论文速递｜{date}｜"
+        topic = heading[len(heading_prefix):].strip() if heading.startswith(heading_prefix) else "日报"
+        label = topic.replace("\\", "\\\\").replace("[", r"\[").replace("]", r"\]")
+        line = f"- [{date}｜{label}（{count} 篇）](digests/{date}/README.md)"
         if (directory / "SCREENING.md").is_file():
             line += f" · [来源覆盖与筛选记录](digests/{date}/SCREENING.md)"
         records[date] = line

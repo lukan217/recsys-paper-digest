@@ -52,6 +52,29 @@ class PaperMetadataTests(unittest.TestCase):
         self.assertIn(PAPER["abs_url"], card)
         self.assertIn(METADATA["abstract_translation"], card)
 
+    def test_short_title_keeps_original_paper_identity(self):
+        metadata = {**METADATA, "short_title": "多兴趣召回：减少兴趣表示坍缩"}
+        self.assertEqual([], digest.validate_paper_metadata(metadata))
+        card = digest.render_paper_card(PAPER, metadata)
+        self.assertTrue(card.startswith("# 多兴趣召回：减少兴趣表示坍缩\n"))
+        self.assertIn(f"[{PAPER['title']}]({PAPER['abs_url']})", card)
+        self.assertIn(PAPER["title"], digest.render_overview_row(PAPER, metadata))
+        self.assertTrue(digest.render_paper_card(PAPER, METADATA).startswith(f"# {PAPER['title']}\n"))
+
+    def test_short_title_rejects_empty_multiline_or_oversized_values(self):
+        for title in ("", "  ", None, 123, "标题\n第二行", "标题\u2028第二行", "文" * 81):
+            with self.subTest(title=title):
+                errors = digest.validate_paper_metadata({**METADATA, "short_title": title})
+                self.assertTrue(any("short_title" in error for error in errors))
+
+    def test_issue_heading_shows_two_topics_without_dropping_other_reviews(self):
+        from edition import format_digest
+        reviews = [f"# 主题{i}\n\n正文{i}" for i in (1, 2, 3)]
+        text = format_digest({}, "20261023", [], reviews)
+        self.assertEqual("# 搜广推论文速递｜2026-10-23｜主题1 · 主题2 等", text.splitlines()[0])
+        self.assertIn("# 主题3\n\n正文3", text)
+        self.assertIn("大厂线上 A/B 论文：3", text)
+
     def test_overview_row_contains_link_and_compact_metadata(self):
         row = digest.render_overview_row(PAPER, METADATA)
         self.assertIn(f"[{PAPER['title']}]({PAPER['abs_url']})", row)

@@ -16,7 +16,7 @@ def render_paper_card(paper: dict[str, Any], metadata: dict[str, Any]) -> str:
     affiliations = "、".join(metadata["affiliations"])
     keywords = "、".join(metadata["keywords"])
     return "\n".join([
-        f"# {paper['title']}",
+        f"# {metadata.get('short_title', paper['title']).strip()}",
         "",
         "## 📄 论文信息",
         "",
@@ -112,7 +112,9 @@ def format_digest(prepared: dict[str, Any], date: str, overview_rows: list[str],
                   rendered_reviews: list[str], decisions: dict[str, Any] | None = None) -> str:
     if not rendered_reviews:
         raise ValueError("No completed reviews: save screening results without generating a digest")
-    lines = [f"# 搜广推论文速递｜{date[:4]}-{date[4:6]}-{date[6:8]}", "", "## 今日概览", "",
+    titles = [review.splitlines()[0].removeprefix("# ") for review in rendered_reviews]
+    topic = " · ".join(titles[:2]) + (" 等" if len(titles) > 2 else "")
+    lines = [f"# 搜广推论文速递｜{date[:4]}-{date[4:6]}-{date[6:8]}｜{topic}", "", "## 今日概览", "",
              f"- 抓取窗口：{prepared.get('window', {}).get('start', '')} 至 {prepared.get('window', {}).get('end', '')}",
              f"- cs.IR 候选：{len(prepared.get('candidates', []))}",
              f"- 大厂线上 A/B 论文：{len(rendered_reviews)}"]

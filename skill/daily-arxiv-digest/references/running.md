@@ -7,7 +7,7 @@
 从任务指定的精确远端 commit 恢复 `runtime/state.json`、已有批次、补查结果、inbox 和未完成运行，不能用对话记忆或另一个临时目录代替。状态缺失或损坏时报告；仅明确建立新历史才用 `init-state --new-history`。只剩已发布索引时，`init-state --published-index` 可恢复已交付去重，不能恢复历史排除和覆盖。
 
 ```text
-python "<脚本>" release --expect-version 3.3.0 --expect-fingerprint "<任务固定fingerprint>"
+python "<脚本>" release --expect-version 3.3.1 --expect-fingerprint "<任务固定fingerprint>"
 python "<脚本>" --workspace "<工作区>" capture
 python "<发布脚本>" --workspace "<工作区>" checkpoint --batch "<batch.json>"
 python "<脚本>" --workspace "<工作区>" status
@@ -77,5 +77,7 @@ python "<脚本>" --workspace "<隔离工作区>" finish --prepared "<回放prep
 
 `finish` 仅用于 preview，不推进正式状态；零入选时省略 `--digest`。回放使用保存的原始候选及同版本原文，不使用当前 feed 冒充历史。它验证快照内的筛选和解读，不能证明快照外召回。
 
-源码修改后运行 `python -m unittest discover -s <Skill目录>/tests -v`，用离线 fixture 验证接续、发布中断和来源错误。维护者验证完修改后执行 `release --write`；日常任务只校验清单，不能重写以绕过版本不符。
+发布源码统一使用 LF 换行，Git 检出由仓库的 `.gitattributes` 保证。通过 Connector 恢复源码时按 blob 原始字节写入，保留文件末尾换行；不要用会去除空白的字符串处理重建文件。
+
+源码修改后，维护者生成新版本的 `release.json`，运行 `release` 和 `python -m unittest discover -s <Skill目录>/tests -v`，并从全新检出再次校验。日常任务只校验清单，不能重写以绕过版本不符。上线时同步更新定时任务固定的版本、fingerprint 和不可变 commit；升级不重置 `runtime/state.json`，旧版未完成运行仍按原版接续。
 

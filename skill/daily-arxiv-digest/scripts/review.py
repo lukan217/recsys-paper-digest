@@ -531,11 +531,16 @@ def validate_paper_metadata(metadata: Any) -> list[str]:
     errors = []
     expected = {"affiliations", "direction", "keywords", "abstract_translation", "reading_guide"}
     missing = expected - set(metadata)
-    extra = set(metadata) - expected
+    extra = set(metadata) - expected - {"short_title"}
     if missing:
         errors.append(f"paper metadata is missing fields: {', '.join(sorted(missing))}")
     if extra:
         errors.append(f"paper metadata has unsupported fields: {', '.join(sorted(extra))}")
+
+    if "short_title" in metadata:
+        title = metadata["short_title"]
+        if not isinstance(title, str) or not title.strip() or len(title) > 80 or len(title.splitlines()) != 1:
+            errors.append("short_title must be a non-empty single line of at most 80 characters")
 
     affiliations = metadata.get("affiliations")
     if not isinstance(affiliations, list) or not affiliations or not all(
