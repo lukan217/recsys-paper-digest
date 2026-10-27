@@ -1,0 +1,737 @@
+# PDF 第 1 页
+
+                                           How Much Fresh Data Should CTR Recalibration
+                                              Use? A Temporal Evaluation of Post-hoc
+                                                           Calibration
+                                                                                                        Rui Liu
+                                                                                                Independent Researcher
+                                                                                                RL2987@columbia.edu
+
+
+                                            Abstract—Offline evaluation of click-through rate (CTR) mod-       intervening days bring. That random splits flatter ranking
+                                         els still defaults to random splits, although deployed models         metrics is partly documented; calibration has received far less
+arXiv:2610.33168v1 [cs.LG] 23 Oct 2026
+
+
+
+
+                                         score future traffic and downstream systems consume calibrated        attention—yet if a random split reports acceptable calibration
+                                         probabilities. On Avazu (40.4M impressions) we train logistic re-
+                                         gression (LR), DeepFM, and DCN-v2 under two rolling temporal          while the same model, evaluated temporally, is miscalibrated,
+                                         origins and a random split, three seeds per arm, and recalibrate      the standard protocol certifies the very property it fails to
+                                         each test day with Platt scaling and isotonic regression fitted       measure.
+                                         on the preceding hours. At origin 1’s nearest test day, random           A second default deserves the same scrutiny. Post-hoc
+                                         splits report LR’s expected calibration error (ECE) at 55–62%         recalibration—fitting a monotone correction (Platt scaling,
+                                         of the temporal value in every seed (the deep models’ ratio is
+                                         seed-unstable), and no model’s ECE is monotone in temporal            isotonic regression) on the freshest labeled data and applying
+                                         distance. With a 6-hour fitting slice, recalibration removes up       it to future predictions—is a widely used recipe. Run uncon-
+                                         to 61% of ECE in badly miscalibrated cells but increases it           ditionally—on every refresh cycle, for every model, whatever
+                                         in about a third of applications (14–17 of 48 across seeds).          the model’s current calibration state—it treats recalibration as
+                                         On fixed evaluation sets, a 12-hour slice cuts harm from 13–          harmless. It is not: Pan et al. [11] already found Platt scaling
+                                         17 to 3–5 of 36 applications, and 24 hours raises it again. The
+                                         12-hour slice subsampled to the 1-hour slice’s size (5% of the        and isotonic regression worsening calibration on a date-split
+                                         impressions; 20–25× faster to fit) recovers 88% of the full slice’s   Avazu. A correction fitted on a finite slice carries its own error,
+                                         gain, so impression count alone does not explain it. A slice-ECE      added to the model’s predictions when there is little systematic
+                                         gate shows no benefit out-of-origin, and in a simulated auction       miscalibration to remove—or when the slice’s miscalibration
+                                         recalibration moves profit by only about −0.21% to +0.26%.            points the other way. Whether unconditional recalibration
+                                         Offline protocols should measure calibration temporally, over
+                                         multiple origins and seeds; in this data, recalibration fitted on     earns its risk is a quality question (its compute, measured in
+                                         a wide time span beat the freshest few hours, which other logs        Section IV-C, is 1–2 s per cycle at a 12-hour slice), answerable
+                                         must confirm.                                                         only under a protocol that measures calibration as production
+                                            Index Terms—click-through rate prediction, model calibration,      experiences it: on future days, one day at a time.
+                                         temporal evaluation, post-hoc recalibration, evaluation protocols        We frame these questions as a measurement study of a
+                                                                                                               recalibration policy’s efficiency–quality–cost trade-off, in the
+                                                                                                               sense of benchmarks and protocols for such trade-offs. A
+                                                                I. I NTRODUCTION
+                                                                                                               recalibration step consumes three resources: fresh labeled
+                                            A CTR model in an advertising system outputs not a ranking         data (the fitting slice), compute (one fit–check–apply cycle),
+                                         but a number that other components treat as a probability.            and quality risk (the chance the correction makes served
+                                         Expected-value bidding multiplies it by a value per click;            probabilities worse); we measure all three in one pipeline on
+                                         pacing controllers compare predicted against realized click           the same data. The slice-length sweep and a size-matched
+                                         rates to throttle or release budget. In each use the absolute         control trace the data axis in two dimensions—how many
+                                         value carries the meaning: a model that ranks well but sys-           hours the slice spans and how many labeled impressions it
+                                         tematically over- or under-predicts misprices traffic despite a       holds—and show that volume alone does not buy quality: a
+                                         healthy AUC. Calibration—the agreement between predicted              sparse sample spread over 12 hours does nearly as well as the
+                                         probabilities and empirical frequencies—is therefore not a            full 1.9M-impression slice, and which hours the slice covers
+                                         secondary diagnostic for CTR models; it is the property the           may matter as well. The cycle timings price the compute axis,
+                                         serving stack consumes.                                               and the harm counts the risk axis.
+                                            The offline evaluation practice of the CTR literature is,             Three claims are therefore on the table: that miscalibration
+                                         however, built almost entirely around random train/test splits,       grows as the test period moves away from training, as drift
+                                         with AUC and log loss as headline metrics. Random splits              accumulates; that recalibration on a recent slice is a safe
+                                         score impressions from the training days, past and future             default remedy; and that, if it is not, a simple gate on a pre-
+                                         interleaved; a deployed model is trained on the past and              serving measurement can make it safe. This paper measures
+                                         applied to the future, under whatever distribution change the         all three on Avazu with LR, DeepFM, and DCN-v2, under
+
+
+# PDF 第 2 页
+
+two rolling temporal origins (five-day training windows offset        a one-parameter relative of the same idea [9]. CTR-specific
+by one day, each evaluated on the next four days, gaps 0 to           method work proposes richer calibration maps: field-aware
++3) and a random-split arm under the same training cap. For           calibration [11] already evaluates on Avazu split by date (six
+every temporal test bucket we fit Platt scaling and isotonic          training, two development, two test days), with calibrators
+regression, leak-free, on the six hours immediately preceding         fitted on the development days, and reports Platt scaling
+it, and carry raw and recalibrated probabilities into a simulated     and isotonic regression worsening field-level calibration there,
+second-price auction. Our research questions:                         attributed to shift between development and test days. That
+    • RQ1. How much do random splits inflate discrimination           recalibration can hurt under temporal shift is therefore not
+       and calibration metrics relative to a temporal split?          new; we add how often it does so day by day, across two
+    • RQ2. As the test day moves farther from the training            origins and three seeds, how it depends on the amount of
+       window, how does calibration error actually behave?            fresh data used, and whether a pre-serving gate can prevent it;
+    • RQ3. Does recalibration on the immediately preceding            doubly-adaptive field-level calibration (AdaCalib) learns per-
+       slice recover calibration at each distance—when does it        field-value isotonic maps [13]. Production accounts describe
+       harm instead, how much fresh labeled data should it use,       calibration corrections atop ranking models (a correction layer
+       and can a pre-serving gate prevent the harm?                   in [3]; recalibration after negative downsampling in [4]),
+    • RQ4. Do the calibration differences observed in RQ2–            evaluated time-ordered; ours is not a new calibrator but a
+       RQ3 change realized profit in a simulated auction?             temporal measurement of when the two standard calibrators
+    In brief: random splits flatter calibration by a day- and seed-   help, harm, and can be gated.
+dependent amount (RQ1); no model’s ECE is monotone in                     Calibration under distribution shift. Ovadia et al. [10]
+distance (RQ2); recalibration on a 6-hour slice harms about a         evaluate predictive uncertainty under dataset shift and find
+third of the time, a 12-hour span largely removes the harm, a         calibration degrades as shift increases, and that post-hoc
+sparse sample over that span does nearly as well, and slice-          recalibration fitted on in-distribution validation data does not
+ECE gating does not help (RQ3); profit effects range from             preserve it under shift. That literature typically constructs shift
+about −0.21% to +0.26% (RQ4). The practical consequence               synthetically and fits the correction on source-distribution data;
+is a change in measurement practice rather than a new method:         our shift is ordinary day-to-day variation in real ad traffic, and
+measure calibration temporally, over more than one origin and         our calibrator is fitted on the freshest pre-serving data.
+seed, and do not recalibrate on short slices by default.                               III. E XPERIMENTAL S ETUP
+                      II. R ELATED W ORK                              A. Data
+   Offline evaluation and temporal leakage. The CTR liter-               We use the Avazu CTR dataset [14]: 40,428,967 logged
+ature has largely standardized on random splits of benchmark          impressions spanning ten consecutive days (October 21–30,
+logs, reporting AUC and log loss on held-out impressions              2014), with an overall click-through rate of 16.98%. Each
+from the training period [1]; recommender-systems work has            record carries a click label, an hour-resolution timestamp, and
+documented that such splits leak future information and over-         categorical fields for site, application, device, and placement;
+state deployed performance [2]. Within advertising, McMa-             every non-time field is treated as categorical, and an hour-
+han et al. [3] describe progressive validation—prequential,           of-day feature is derived from the timestamp. Features are
+time-ordered evaluation—for tuning production click predic-           encoded through per-field, frequency-capped vocabularies (at
+tion, and He et al. [4] document model-freshness effects on           most 20,000 values per field, minimum count 10) fitted on each
+CTR performance. Temporal-splitting studies for CTR exist             arm’s training rows only—no frequency information from any
+(e.g. [5], on Criteo) but report discrimination metrics (AUC,         test period enters the encoding—with unseen values mapped
+log loss) only. No prior work we know jointly measures,               to an unknown token. The same encoded representation feeds
+on identical runs, (i) how a random split distorts calibration        all three models in every arm.
+relative to a temporal split, (ii) how calibration error behaves
+day by day at more than one training origin, and (iii) whether        B. Evaluation arms
+per-period recalibration, refit leak-free on the preceding hours,        Temporal arms (two origins). At origin 1, models are
+repairs or harms it—the gap this paper occupies.                      trained on days 0–4 (Tuesday, October 21 through Saturday,
+   Post-hoc calibration and calibration methods for CTR.              October 25, 2014), with training rows capped at 4,000,000
+We evaluate two classical corrections: Platt scaling, a logistic      by deterministic stride sampling: every k-th row is kept, with
+regression on the model’s scores [6], and isotonic regres-            integer k = ⌈nwindow /4,000,000⌉, which is 2 for both training
+sion, a piecewise-constant monotone map fitted under squared          windows (6.68M and 7.90M rows), so the cap is undershot
+loss [7]; smoothed isotonic regression interpolates that fit for      (3,338,217 rows at origin 1). At origin 2 the window rolls
+advertising calibration [12]. Niculescu-Mizil and Caruana [8]         forward one day: training on days 1–5 (Wednesday, October
+find isotonic matching or beating Platt once the calibration          22 through Sunday, October 26; 3,948,439 rows after the same
+set exceeds roughly a thousand points in their experiments,           cap), testing on days 6–9. At each origin the test buckets are
+though the crossover is model-dependent; our fitting slices,          the four days following the training window, indexed by their
+at ∼106 impressions, are far above it. Temperature scaling is         distance from it: gap 0 through gap +3. Buckets at gap ≥ 1
+
+
+# PDF 第 3 页
+
+are evaluated on the full day; the gap-0 bucket is evaluated on       calibration measure—a binned estimator whose bias is doc-
+hours 6–23 of its day, its first six hours serving as that bucket’s   umented in [18], [19]; we also report the signed bias (mean
+recalibration slice (Section III-D), giving gap-0 evaluation sets     prediction minus observed rate), which ECE—an unsigned
+of 3,148,694 (origin 1) and 2,575,774 (origin 2) impressions.         quantity—cannot express. Recalibration is a monotone remap
+Test buckets are otherwise evaluated at full size (no sampling).      of scores, so its effect concentrates in ECE: across all 48
+The tenth day (October 30) is origin 2’s gap-+3 bucket; origin        temporal cells of both origins, Platt and isotonic variants
+1’s end at day 8 (October 29). Table I lists all eight buckets        differ from the raw model by at most 0.0002 in AUC, and
+with their sizes, observed click rates, and signed calibration        their signed log-loss deltas span −0.0009 to +0.0006 (per-
+bias.                                                                 cell values in Table IV). AUC and log loss below are therefore
+   Random arm. The same pipeline is trained and evaluated             raw-model only, and variants are compared primarily on ECE.
+on a random split of the same logs: a reservoir pool split            ECE with equal-width bins is not a proper scoring rule, and
+70/10/20 into train, validation, and test shares, with the training   the two measures can disagree: in 9 of the 48 applications
+share set to the temporal arms’ 4,000,000-row cap (4,000,000          recalibration moves ECE and log loss in opposite directions.
+training rows; the cap’s stride sampling leaves the temporal          Deltas quoted in the text are computed from unrounded values
+arms 3,338,217 rows at origin 1 and 3,948,439 at origin 2, so         and may differ in the last digit from differences of tabulated
+training size is matched closely only at origin 2); the validation    values.
+share is never used for model selection or early stopping in
+this study. The test set contains 1,142,858 impressions, shared       D. Recalibration protocol
+across models, interleaving all ten days. This run serves as the
+                                                                         For each temporal test bucket we fit two recalibrators, Platt
+RQ1 reference for both origins, against each origin’s nearest
+                                                                      scaling and isotonic regression, under a strict leak-free rule:
+bucket, gap 0.
+                                                                      the fitting data is the 6-hour slice immediately preceding the
+   Seeds and reproducibility. The headline runs use seed
+                                                                      period being evaluated. For buckets at gap ≥ 1, this is the final
+42. Every arm—origin 1, origin 2, and the random arm—is
+                                                                      six hours of the preceding day. For gap 0, it is the first six hours
+additionally replicated end-to-end with seeds 43 and 44, giving
+                                                                      of the bucket day, and the bucket is then evaluated on the re-
+three training seeds for every cell; we use these to annotate
+                                                                      mainder of that day, so no impression is scored by a calibrator
+which effects exceed seed noise (Sections IV-A and IV-C).
+                                                                      that has seen it or anything after it. The slices contain between
+Every run logs slice statistics; per-impression predictions (for
+                                                                      620,216 and 1,007,461 impressions (Table I)—on the order of
+the bootstrap and RQ4) come from seed-42 runs; the sweep
+                                                                      106 . The recalibrator is refit per bucket, as a production job
+(Section IV-D) and the size-matched control (Section IV-C)
+                                                                      refreshing on the freshest completed hours would be, facing
+are replicated at all three seeds, an aged-window control (Sec-
+                                                                      the same day-to-day shift as the base model. Section IV-D
+tion IV-D) uses seed 42, and the origin-1 instrumented rerun
+                                                                      varies the slice length from 1 to 24 hours; RQ1–RQ4 use the
+reproduced all 36 original metric rows exactly; recomputed
+                                                                      6-hour operating point.
+profits from the saved predictions reproduce each run’s bidding
+table exactly. Table V and Fig. 1 report all three seeds; the
+                                                                      E. Bidding simulation
+other tables report seed 42. Code, configurations, and every
+per-cell result cited here—unrounded metrics for all seeds,              To test downstream impact (RQ4), each bucket’s impres-
+slice statistics, gate inputs and decisions, the sweep, the size-     sions are replayed through a simulated second-price auction.
+matched control, timings, and bootstrap outputs—are released          Every strategy bids its predicted click probability multiplied by
+at https://github.com/RuiLiu0129/ctr-recalibration-temporal.          a fixed value per click of 1.0. The competing (market) price for
+                                                                      each impression is drawn once from a lognormal distribution
+C. Models and metrics                                                 (µ = −2.2, σ = 0.9) and shared across all strategies, making
+   We evaluate three models. LR is logistic regression trained        comparisons paired impression-by-impression. A strategy wins
+with stochastic gradient descent on the log loss over one-hot         an impression if its bid exceeds the market price, pays the
+features (regularization strength set through C = 1.0, con-           market price, and earns the value per click if the impression’s
+verted to the SGD penalty α = 1/(C · ntrain ); 3 epochs, batch        logged label is a click; profit is total value earned minus
+size 16,384, adaptive learning-rate schedule with η0 = 0.01,          total cost. We compare four strategies per bucket: raw model
+averaged weights). DeepFM [15] combines a factorization ma-           probabilities, Platt-recalibrated, isotonic-recalibrated, and an
+chine with a deep component; DCN-v2 [16] is a cross-network           oracle that bids using the ground-truth labels. The oracle is
+architecture (3 cross layers). Both deep models use embedding         model-independent and unattainable: it bounds the total profit
+dimension 16, an MLP of [128, 64], dropout 0.2, 3 epochs,             available from any prediction improvement in this simulation.
+batch size 2,048, Adam with learning rate 10−3 and weight             Section IV-E additionally defines two test-day oracles, both
+decay 10−5 . No early stopping on any test period is used, so         computed from the bucket’s own labels and hence undeploy-
+stopping decisions cannot confound the arm comparison.                able: a binned calibration oracle, which remaps raw scores
+   We report AUC and log loss as discrimination and overall-          through the bucket’s own 15-bin empirical click rates, and
+accuracy measures, and expected calibration error (ECE) [17]          an isotonic test-day oracle, which fits isotonic regression on
+with 15 equal-width bins over predicted probability as the            the bucket’s own impressions—the monotone map minimizing
+
+
+# PDF 第 4 页
+
+                                                                 TABLE I
+T EMPORAL - ARM TEST BUCKETS AT BOTH ORIGINS . G AP -0 BUCKETS ARE EVALUATED ON HOURS 6–23 OF THEIR DAY ( THEIR FIRST SIX HOURS ARE THE
+RECALIBRATION SLICE ). S IGNED BIAS IS THE RAW MODEL’ S MEAN PREDICTION MINUS THE OBSERVED CLICK RATE ( NEGATIVE = UNDER - PREDICTION ),
+                                       FOR THE TARGET BUCKET AND ITS 6- HOUR FITTING SLICE . S EED 42.
+
+                                                                                                       Signed bias, target / slice
+           Origin   Bucket   Date (weekday)   Eval. rows   Slice rows   Obs. CTR                 LR                    DeepFM                  DCN-v2
+           1         gap 0    Oct 26 (Sun)    3,148,694      687,198      0.1807   −0.0044 / −0.0033    −0.0033 / −0.0050            −0.0029 / −0.0033
+           1        gap +1    Oct 27 (Mon)    3,225,010      620,216      0.1816   −0.0080 / −0.0074    −0.0049 / −0.0043            −0.0040 / −0.0038
+           1        gap +2    Oct 28 (Tue)    5,287,222      743,264      0.1522   −0.0031 / −0.0036    +0.0027 / +0.0001            +0.0016 / +0.0011
+           1        gap +3    Oct 29 (Wed)    3,832,608    1,007,461      0.1566   +0.0031 / −0.0071    +0.0048 / −0.0018            +0.0054 / −0.0028
+           2         gap 0    Oct 27 (Mon)    2,575,774      649,236      0.1804   −0.0091 / −0.0071    +0.0027 / +0.0044            −0.0017 / −0.0008
+           2        gap +1    Oct 28 (Tue)    5,287,222      743,264      0.1522   −0.0058 / −0.0033    +0.0046 / +0.0071            +0.0040 / +0.0021
+           2        gap +2    Oct 29 (Wed)    3,832,608    1,007,461      0.1566   +0.0007 / −0.0101    +0.0114 / +0.0034            +0.0099 / +0.0022
+           2        gap +3    Oct 30 (Thu)    4,218,938      659,152      0.1693   −0.0058 / −0.0134    +0.0088 / +0.0032            +0.0051 / +0.0005
+
+
+squared error on the test day’s labels, fitted and evaluated in-                                                 TABLE II
+sample.                                                                            R ANDOM SPLIT VS . TEMPORAL SPLIT AT GAP 0, ORIGIN 1 ( RAW MODEL ).
+                                                                                   O RIGIN 2’ S GAP -0 TEMPORAL VALUES ARE LR 0.7457/0.4122/0.0097,
+                                                                                      D EEP FM 0.7562/0.4059/0.0040, DCN- V 2 0.7558/0.4064/0.0044
+                             IV. F INDINGS                                                             (AUC/ LOG LOSS /ECE). S EED 42.
+A. RQ1 — Random splits flatter twice, by a day-dependent
+amount                                                                                  Model      Arm                          AUC       Log loss       ECE
+
+   Table II compares the random arm against origin 1’s                                  LR         Random                     0.7455        0.3988   0.0051
+                                                                                        LR         Temporal (gap 0)           0.7320        0.4193   0.0092
+temporal arm at gap 0, the nearest temporal bucket. The                                 DeepFM     Random                     0.7570        0.3927   0.0038
+discrimination gap replicates the standard result: random-split                         DeepFM     Temporal (gap 0)           0.7431        0.4135   0.0069
+AUC exceeds temporal AUC by +0.0135 (LR), +0.0139                                       DCN-v2     Random                     0.7549        0.3938   0.0051
+                                                                                        DCN-v2     Temporal (gap 0)           0.7408        0.4148   0.0070
+(DeepFM), and +0.0141 (DCN-v2), and log loss moves in the
+same direction (0.3927–0.3988 random against 0.4135–0.4193
+                                                                                   at the nearly size-matched origin 2 the gap-0 AUC contrast
+temporal).
+                                                                                   vanishes, while LR’s ECE is still understated by half and gaps
+   The calibration gap is proportionally larger, but model-
+                                                                                   +2/+3 keep AUC advantages of +0.0087 to +0.0189 (seed
+dependent, so we report it per model. At origin 1’s gap 0 the
+                                                                                   42). Away from gap 0 the picture is more uniform than the
+temporal arm’s ECE is 0.0092 (LR), 0.0069 (DeepFM), and
+                                                                                   nearest-day comparison suggests: across all 24 temporal cells
+0.0070 (DCN-v2); the random arm reports 0.0051, 0.0038,
+                                                                                   of both origins, the random split reports lower ECE in 22
+and 0.0051—55%, 55%, and 74% of the temporal values,
+                                                                                   in seed 42 (the exceptions are DCN-v2 at origin 1, gap +2,
+respectively. In seed 42, a random-split protocol would certify
+                                                                                   and origin 2, gap 0) and in 20 and 23 in seeds 43 and 44
+two of the three models as roughly twice as well calibrated
+                                                                                   (same-seed arms compared), and at origin 2’s gaps +2/+3 its
+as the nearest future-day evaluation shows; across seeds this
+                                                                                   AUC advantage is +0.0087 to +0.0189, larger than at origin
+holds robustly only for LR (see below).
+                                                                                   1’s gap 0. Across the random arm’s three seeds, the origin-
+   Three qualifications scope this result. First, it is measured
+                                                                                   1 gap-0 AUC inflation is stable (+0.0135 to +0.0163 across
+at one bucket of one origin and is not stable across buckets:
+                                                                                   models and seeds). The gap-0 ECE ratio is seed-stable only
+across origin 1’s four test days, the random arm’s AUC
+                                                                                   for LR (0.55/0.59/0.62 across seeds); for the deep models it
+advantage ranges from −0.0042 to +0.0157, and its log-
+                                                                                   swings (DeepFM 0.55/0.61/0.89; DCN-v2 0.74/1.04/0.58—at
+loss advantage reverses at gaps +2 and +3 (the temporal
+                                                                                   seed 43 the random arm’s DCN-v2 ECE exceeds the temporal
+arm’s raw log loss is lower there). Much of that reversal
+                                                                                   arm’s); we rest no claim on the deep models’ ratio. How
+is base-rate composition: normalizing log loss by each test
+                                                                                   much the random split flatters depends on which days, and
+set’s base-rate entropy removes most of it, though the gap-
+                                                                                   which training window, are involved, not on a constant of the
+0 contrast survives (0.8875, 0.8752, 0.8779 temporal against
+                                                                                   protocol.
+0.8744, 0.8611, 0.8635 random). Second, gap 0 is the nearest
+bucket, not necessarily the most favorable one: at origin 1
+                                                                                   B. RQ2 — Calibration error is not distance-driven, nor fixed
+no model’s best temporal day is gap 0, and at origin 2 it is
+                                                                                   by the day
+the deep models’ best day in seed 42 only (Section IV-B).
+Third—and most consequential—origin 2 shrinks the nearest-                            We expected ECE to grow with the gap between training
+day contrast. At origin 2’s gap 0 the AUC differences (random                      and test periods, as drift accumulates. Figure 1 (three-seed
+minus temporal) are −0.0002, +0.0008, and −0.0009, and the                         means with min–max bands) and the raw column of Table IV
+random split reports 52%, 96%, and 117% of the temporal                            show that this hypothesis was not supported for any model at
+ECE (Table II caption), so for LR the ECE flattery is as large                     either origin. LR, whose raw-ECE seed standard deviation is
+as at origin 1. Training volume is a partial confound: the                         at most 0.0003, gives the clearest picture: at origin 1 it peaks
+random arm trains on 20% more rows than origin 1 (4.00M                            at gap +1 and then falls (seed means 0.0091, 0.0116, 0.0082,
+against 3.34M) but only 1% more than origin 2 (3.95M), so                          0.0057); at origin 2 it dips at gap +2 and peaks at gap +3
+part of origin 1’s gap-0 AUC contrast may reflect training size;                   (0.0095, 0.0099, 0.0073, 0.0107). The deep models’ curves do
+
+
+# PDF 第 5 页
+
+not reproduce across seeds. Their seed-42 peaks (gap +1 at                                                         LR        DeepFM               DCN-v2
+
+origin 1, gap +2 at origin 2, with origin 2’s minimum at gap 0)                                        Origin 1 (train Oct 21–25)            Origin 2 (train Oct 22–26)
+                                                                                              15
+do not recur: in seed 43 both peak at gap +3 at origin 1, and in
+
+
+
+
+                                                                            Raw ECE (×10−3)
+seeds 43 and 44 origin 2’s gap 0 is among their worst buckets.                                10
+On seed means the deep models are nearly flat at origin 2
+(DeepFM 0.0075–0.0084, DCN-v2 0.0088–0.0093), with seed                                       5
+
+standard deviations up to 0.0031 at origin 1 and 0.0051 at
+                                                                                              0
+origin 2. Averaged across models and seeds, raw ECE peaks                                          0          +1        +2          +3   0          +1       +2       +3
+at gap +1 at origin 1 (0.0083, 0.0096, 0.0071, 0.0073) and is                                            Temporal gap (days)                    Temporal gap (days)
+flat at origin 2 (0.0089, 0.0090, 0.0080, 0.0092).
+   With a single origin, distance and day identity are perfectly     Fig. 1. Raw ECE by temporal gap at two training origins: mean of seeds
+                                                                     42/43/44 (lines) and min–max range (bands). LR is seed-stable and non-
+confounded; a second origin one day later gives a second,            monotone at both origins; the deep models’ bands overlap across gaps and
+heavily overlapping view rather than a separation. Three             their seed-42 peaks do not reproduce.
+calendar days are evaluated at both origins. October 28 and 29
+are full days at both origins, and LR calibrates each differently    applications in total, 24 per origin.
+by origin (seed-mean raw ECE, origin 1 → origin 2): 0.0082              Where the raw model is miscalibrated, recent-slice recal-
+→ 0.0099 and 0.0057 → 0.0073, ratios of 1.20 and 1.27, an            ibration usually works. At origin 1, isotonic produces large
+order of magnitude above LR’s seed variation. (October 27            reductions in five cells, all with raw ECE ≥ 0.0069: DCN-v2
+also differs, 0.0116 → 0.0095, but origin 2 evaluates only           at gap +1 (−61%, 0.0098 → 0.0038), LR at gap 0 (−60%,
+its hours 6–23.) For LR, moving the training window by               0.0092 → 0.0037), DCN-v2 at gap 0 (−51%), DeepFM at gap
+one day changes a fixed day’s calibration about as much as           +1 (−39%), and DeepFM at gap 0 (−36%). At origin 2 the
+moving between days does. Two heavily overlapping origins            same pattern holds at the deep models’ worst buckets (gap
+cannot separate distance, date, weekday, and training-window         +2, raw ECE 0.0116 and 0.0101), where both calibrators cut
+membership; they show only that neither distance nor date            error to 0.0078–0.0084 (seed 42; these cells are within seed
+alone describes the measured trajectories. The deep models’          noise). But outcomes at high raw ECE still span the full range
+seed-42 differences are larger (up to 1.9×, on October 29),          (Fig. 2): at origin 1, isotonic gains only −13% for LR at gap
+but on seed means they shrink to 1.0–1.4× and cannot be              +1 and −6% for DeepFM at gap +2, and it harms LR at gap
+separated from seed variation.                                       +2 (0.0084 → 0.0112). Large gains are a property of some
+   The signed bias (Table I) tells the same story in directional     cells, not of the method.
+form. At origin 1, all three models under-predict on the gap-           Where slice and target disagree, the same recipe adds error.
+0 (Sunday) and gap-+1 (Monday) buckets, are near zero or             In seed 42, eight of the 24 applications increase ECE at each
+mixed at gap +2, and over-predict at gap +3: the bias flips          origin—16 of 48 in total; seeds 43 and 44 give 14 and 17
+sign across days. At origin 2 (seed 42) there is no shared           of 48, so the pooled rate of about a third is seed-stable, but
+flip: the deep models over-predict on nearly every bucket (up        its split between origins is not (3 and 4 harms at origin 1,
+to DeepFM +0.0114 at gap +2), while LR under-predicts on             11 and 13 at origin 2). In seed 42 the harm concentrates at
+three of four. Neither origin’s pattern is a steadily growing one-   origin 1’s gap +3, where all six applications harm; in seeds
+directional drift, and a fixed day’s bias moves with the origin:     43 and 44 only LR’s two do. The worst cell in either grid
+on October 29 LR’s over-prediction shrinks from +0.0031 to           is LR at gap +3 under Platt, where ECE more than doubles,
++0.0007.                                                             0.0054 → 0.0112 (+107%), with isotonic in the same cell at
+   One competing explanation can be checked, though not              0.0100 (+85%); Fig. 3 contrasts its per-bin calibration gaps
+cleanly. At both origins the gap-0 and gap-+1 weekdays are           with those of the grid’s best isotonic cell. At origin 2 (seed 42),
+absent from the training window, which could explain origin          gap +3 harms only LR (both calibrators, 0.0108 → 0.0132);
+1’s gap-+1 peak; yet at origin 2 the seed-stable LR peaks            the remaining harms are LR at gap +1 (isotonic) and gap
+on Thursday and is lowest on Wednesday, both weekdays                +2 (both calibrators)—five of LR’s eight origin-2 applications
+its window contains. With ten days of data weekday-absence           harm in all—and the deep models at gap 0, whose raw ECE
+coincides exactly with “gap ∈ {0, +1}” (as a harm predictor          is already the origin’s lowest (0.0040–0.0044), pushed up in
+it scores 0.333 pooled), so this checks one binary predictor         three of four applications. Outside gap +3, Platt helps in all
+and cannot separate weekday composition from distance or             nine of its origin-1 cells, including a 34% cut at LR gap +1
+date. The two origins thus argue against planning on monotone        (0.0118 → 0.0078) where isotonic manages 0.0103.
+drift, without refuting the decay-with-delay pattern reported in        Seed stability: which of these cells are real? LR is seed-
+production [4].                                                      stable at both origins (per-cell ECE standard deviation at most
+                                                                     0.0003; every LR recalibration sign is consistent across seeds,
+C. RQ3 — Recalibration helps conditionally, sometimes                and origin-2 LR harms at gaps +1 to +3 in every seed). The
+harms, and resists gating                                            deep models are not: raw-ECE seed standard deviations run
+  Table IV gives the full grid at both origins—raw, Platt,           0.0014–0.0031 at origin 1, and by the criterion “seed-42 sign
+and isotonic ECE for every model and bucket: 48 calibrator           flips across seeds, or |∆ECE| below two standard deviations,”
+
+
+# PDF 第 6 页
+
+11 of 24 origin-1 cells and 14 of 24 origin-2 cells lie within      were drawn down to exactly the 1-hour slice’s impression
+seed noise, all of them deep-model cells. The headline cells        count (median 93K, 5% of the 12-hour volume), holding size
+are all seed-stable: LR gap +3 harm (Platt +0.0058, isotonic        at the 1-hour level while keeping the 12-hour span; run at all
++0.0045), LR gap +2 isotonic harm (+0.0028), and the                three seeds, at seed 42 mean ∆ECE is −0.0024 for the full 12-
+gap-+1 isotonic gains for DCN-v2 (−0.0060) and DeepFM               hour slice, −0.0001 for the true 1-hour slice, and −0.0021 for
+(−0.0037). We rest RQ3’s conclusions on the LR grid, the            the size-matched subsamples, which recover 87% of the full
+large origin-1 deep-model gains, and the pooled harm rate           slice’s gain over the 1-hour slice, (∆sub −∆1h )/(∆12h −∆1h )
+(14–17 of 48 across seeds), not on small deep-model cells or        (0.80–0.99 across origin×calibrator), and match its harm count
+on the split between origins.                                       (4 of 36, against 15 for the true 1-hour slice); adding the gap-
+    Uncertainty on ∆ECE itself. Applying the RQ4 paired block       0 cells, whose 1-hour slice is the first hour of the test day
+bootstrap (200 blocks, 10,000 resamples) at both origins, 43        itself, gives 88%. Across seeds, recovery is 88% pooled (87–
+of the 48 ∆ECE intervals exclude zero, including every seed-        88% per seed; 0.72–1.00 across seed×origin×calibrator), and
+stable headline cell (e.g. LR gap +3 under Platt, +0.0058,          subsample harms (4, 7, 4 of 36 by seed) track the full slice’s
+95% CI [+0.0043, +0.0066]). The five intervals that include         (4, 5, 3), against 15–18 for the true 1-hour slice. In this control,
+zero are all among the 25 cells the seed analysis flags as noise,   impression count alone does not explain the improvement;
+but the bootstrap calls the other 20 significant: these intervals   time span does more. Span changes several things at once—
+hold the trained model and fitted calibrator fixed, so with 2.6–    diurnal coverage, the number of distinct hours sampled, and
+5.3 million impressions per bucket nearly every difference          the data’s average age; one reading is that hour-to-hour shifts
+is significant. Seed replication, not test-set sampling, is the     make the number of distinct hours, not of impressions, the
+binding uncertainty here.                                           effective sample size for the day’s bias. We have not separated
+    Why harm happens: the arithmetic points away from sample        these.
+size. The 6-hour slices hold 0.62–1.01 million impressions:            Predicting harm: simple rules degrade out-of-origin. Three
+Platt’s two parameters are then estimated almost exactly, yet       one-variable harm rules fitted on origin 1 and applied frozen
+Platt doubled LR’s gap-+3 ECE, and the slices are three             to origin 2 all lose accuracy: “harm iff raw ECE ≤ 0.0065”
+orders of magnitude above the size at which isotonic matches        (the target day’s ECE, known only after serving) falls from
+Platt in [8]. Starvation is thus an unlikely sole cause, though     0.917 to 0.667, exactly the “never harm” baseline; “harm iff
+estimation error in sparse score regions is not ruled out. A        gap = +3” falls from 0.917 to 0.583, below it; and “harm iff
+systematic account fits better: the correction is fitted on one     the bucket’s weekday is absent from training” (equivalent here
+slice (for gap ≥ 1, the previous day’s final six hours—an           to gap ∈ {0, +1}) scores 0.333 pooled.
+evening slice) and applied to a different target (a full new day,      The deployable gate shows no benefit out-of-origin. A
+with different hour composition, traffic mix, and click rate)—      production gate must threshold a quantity available before
+a mechanism testable directly because the instrumented runs         serving; the natural candidate is the raw model’s ECE on
+logged each slice’s signed bias (Table I). At origin 1’s gap +3,    the fitting slice. Fitted on origin 1 (τslice = 0.0061), the gate
+the slices’ biases are negative for all three models (−0.0071,      essentially matches always applying isotonic there (mean ECE
+−0.0018, −0.0028 for LR, DeepFM, DCN-v2) while the target           0.0063 against 0.0064; never recalibrating, 0.0076). Frozen
+day’s are positive (+0.0031, +0.0048, +0.0054): the slice-          and applied to origin 2, it gives mean ECE 0.0082 against
+fitted map shifts predictions upward on a day that already          0.0081 for always-isotonic and 0.0083 for never—no de-
+over-predicts. Two parameter-free rules make this precise over      tectable benefit—while always-Platt reaches 0.0075, although
+the 48 seed-42 applications. “Harm iff the slice’s and target’s     Platt was the weaker calibrator at origin 1 (0.0074 against
+biases differ in sign” scores 0.833 (0.917 at origin 1, 0.750 at    0.0064): which calibrator to apply flips between origins. As
+origin 2). “Harm iff removing the slice’s bias from the target      a harm classifier on isotonic applications the gate falls from
+day would leave a larger absolute bias” scores 0.875 (0.917         0.750 to 0.500, below the 0.583 of “never harm.” This test
+and 0.833), against 0.667 for “never harm”; all 10 applications     is out-of-origin, not out-of-time: origin 2’s slices for gaps +1
+it flags are harmed. Its six misses are small-bias isotonic cells   to +3 are origin 1’s for gaps +2 and +3. The failure has a
+and origin 2’s low-ECE deep-model gap-0 cells. Both rules           measurable cause: slice ECE correlates with target-day ECE
+need the target day’s bias, so neither is deployable; they show     at only r ≈ 0.39 pooled (0.342 and 0.379 per origin; up to
+what a pre-serving signal must anticipate. The second rule is       0.517 across the other seeds; with 12 model–buckets, 95%
+only partly seed-stable: with each seed’s own slice statistics      CI roughly −0.29 to 0.77). Gates on the slice’s signed bias
+it classifies 46 of 48 applications in seed 43 (against 34 for      (its magnitude, either direction alone, and slice ECE minus
+“never harm”) but only 33 in seed 44 (against 31), and at           |bias|), fitted and frozen the same way, choose between raw
+origin 1 in seed 44 it falls below the trivial rule (16 against     and isotonic, so their baseline is always-isotonic: two of the
+20 of 24). Isotonic’s greater flexibility can express more of       four beat it at both origins (positive-bias gate 0.0061 and
+the mismatch—consistent with the LR–isotonic exceptions at          0.0079, firing on 9–10 of 12 buckets; ECE-minus-|bias| gate
+gaps +1 and +2, where the parametric calibrator is safer.           0.0060 and 0.0078), by 0.0002–0.0004, within seed noise, and
+    Span, not size: a size-matched control. For each fixed bucket   none beats always-Platt. Reliability-curve shape and cross-
+(gaps +1 to +3), five uniform subsamples of its 12-hour slice       slice agreement remain untested as gates. In policy terms, the
+
+
+# PDF 第 7 页
+
+                                  TABLE III                                      improve sharply and harm falls to 3–5 of 36, the fewest in
+ M EASURED COMPUTE ON THE 2- V CPU VM. T RAINING : WALL - CLOCK                  all six seed×origin combinations (by mean ∆ECE, 24 hours
+       PER MODEL ( SEED -42 RUN LOGS ; THE FULL ARM INCLUDING
+ EVALUATION TOTALS 1,291 S AT ORIGIN 1 AND 1,457 S AT ORIGIN 2).                 is marginally better in one of the six), and at 24 hours it
+  R EFIT: MEDIAN FIT TIME PER BUCKET WITH MEDIAN SLICE VOLUME ;                  rebounds to 9–11. LR, the seed-stable model, shows the same
+1/3/12/24 H FROM THE SEEDS -43/44 SWEEP INSTRUMENTATION (48 FITS                 step in every seed: 8 harmful applications of 12 at 6 hours
+   PER CELL , 36 AT 24 H ). † F ROM AN EARLIER TIMING PROBE ON TWO
+  ORIGIN -1 SLICES ( MEDIAN OF SEVEN ), NOT DIRECTLY COMPARABLE .                in each seed, 1–2 at 12 hours (Table V). Read as a frontier,
+‡ S IZE - MATCHED CONTROL (S ECTION IV-C), SEED 42, GAPS +1 TO +3.               the sweep does not price impressions: harm is common at 6
+                                                                                 hours (median 0.74M impressions) and rare at 12 (1.86M),
+   Item                          Detail                              Time (s)
+                                                                                 but the size-matched control of Section IV-C shows that 93K
+   Training, origin 1            LR / DeepFM / DCN-v2    10.5 / 205.7 / 599.8
+   Training, origin 2            LR / DeepFM / DCN-v2    13.1 / 257.6 / 703.0    impressions spread over the same 12 hours do nearly as well,
+   Refit, 1 h (87K impr.)        Platt / iso.                   0.085 / 0.032    with a fit 20× (Platt) to 25× (isotonic) cheaper in the same
+   Refit, 3 h (275K)             Platt / iso.                      0.26 / 0.11   runs (Table III). At 12 hours, isotonic recalibration lowers
+   Refit, 6 h (0.69–1.01M)†      Platt / iso.           0.93–1.12 / 0.27–0.63
+   Refit, 12 h (1.86M)           Platt / iso.                      1.41 / 0.87   mean ECE on these cells from 0.0076 to 0.0043 at origin 1 and
+   Refit, 24 h (3.83M)           Platt / iso.                      2.80 / 2.11
+   12 h, control runs (1.86M)‡   Platt / iso.                      1.14 / 0.58
+                                                                                 from 0.0090 to 0.0058 at origin 2 (seed 42). The two origins
+   12-h span, 1-h size (93K)‡    Platt / iso.                   0.057 / 0.023    share slices and most test days, so the three-seed replication
+                                                                                 is a consistency check across training runs, not independent
+slice-ECE gate is dominated: it spends a measurement and a                       validation across time. The gap-0 cells, fitted on the night
+threshold decision every cycle yet does no better than the fixed                 hours of the same day, harm far more at short lengths (seed
+always-isotonic policy and worse than always-Platt. Adaptivity                   42: 10, 9, 3, 3 of 12 at 1/3/6/12 hours); pooling them with the
+is itself an efficiency claim, and here it does not pay for its                  rest (harm 25, 25, 16, 7 of 48) makes the 1-to-6-hour range
+decision.                                                                        look like a dose–response the fixed cells do not show.
+   What this costs: the compute axis. Table III prices both                         The step is not uniform. In seed 42, five applications harm
+stages of the pipeline on our hardware—a 2-vCPU virtual                          at every length tested: origin 1’s DCN-v2 at gap +2 (iso-
+machine on an AMD EPYC 9D25 host (Python 3.12.3, scikit-                         tonic) and LR at gap +3 (Platt; +0.0072, +0.0060, +0.0058,
+learn 1.9.1, PyTorch 2.14.1+cpu, NumPy 2.5.4, SciPy 1.18.1).                     +0.0001, +0.0022 at 1/3/6/12/24 h), origin 2’s LR at gap
+Training an arm end to end costs 1,291–1,457 s; a recalibration                  +2 (Platt; +0.0057, +0.0067, +0.0057, +0.0015, +0.0028),
+cycle (fit plus application) costs 1.1–1.9 s at a 12-hour slice                  and origin 2’s deep models at gap 0 (isotonic, 1–12 h); origin
+and 2.3–3.3 s at 24 hours. The same fit’s timing varies by 23–                   2’s LR gap-+2 Platt cell is positive at every length in all
+52% between runs, so speed-up ratios are computed within                         three seeds. The gap-+1 isotonic gains at origin 1 hold from
+runs. Refit cost grows roughly linearly in slice volume: a 12-                   3 hours up (DCN-v2 −0.0058 to −0.0064; DeepFM −0.0037
+hour fit costs a median 1.41 s (Platt) or 0.87 s (isotonic),                     to −0.0063) but are smaller at 1 hour (−0.0027, −0.0025); at
+against 0.09/0.03 s at 1 hour, and applying a fitted calibrator                  origin 2 they are likewise smaller, and DeepFM’s turns into
+adds 0.2–0.5 s per bucket at any slice length. At a hypothetical                 harm at 1 hour (+0.0017).
+hourly cadence for three models (2,160 cycles per month;                            The size-matched control shows the short-slice end is not
+our protocol refits daily), even the 24-hour operating point,                    a size effect: at the 1-hour impression count, spreading the
+one calibrator per cycle, totals only about two CPU-hours                        impressions over 12 hours recovers most of the 12-hour gain.
+per month. Both the harm and the failed remedy are signal                        At the 24-hour end the slice covers the full diurnal cycle,
+problems, not compute problems.                                                  yet harm rebounds in every seed. An aged-window control
+                                                                                 (seed 42, fixed buckets, both origins) tests staleness: 6-hour
+D. The data-efficiency frontier: harm drops sharply at a 12-                     windows aged 0, 6, 12, and 18 hours give mean ∆ECE of
+hour slice                                                                       −0.0003, −0.0018, +0.0004, +0.0004 (harms 13, 8, 19, 15 of
+   The 6-hour slice of the main protocol is a choice, not a                      36), not monotone in age, and the full 24-hour slice (−0.0019;
+constant of the problem. We refit both calibrators on slices of                  9 of 36) matches the best aged window, so staleness alone
+1, 3, 6, 12, and 24 hours immediately preceding each bucket                      does not account for the rebound. Read by hour of day, the
+(all three seeds, both origins; 6 hours reproduces RQ3). The                     same windows are suggestive but confounded: at a fixed 6-
+gap-0 bucket must be treated separately: its slice is the first                  hour span the afternoon window (hours 12–17) recovers about
+hours of the bucket day, so a longer slice shrinks its evaluation                three-quarters of the gain of the full 12-hour slice (whose mean
+set (to hours 12–23 at 12 hours; none at 24) and changes                         ∆ECE is −0.0024), the evening window (18–23) almost none,
+its raw ECE (origin-2 LR 0.0097 at 6 hours, 0.0076 at 12).                       and the hours a 24-hour slice adds (00–11) are exactly the two
+Table V therefore reports gaps +1 to +3 (fixed evaluation                        windows net-harmful on their own. In this design, however,
+sets), with the median number of fresh labeled impressions                       a window’s age and its hours of day are the same variable,
+each refit consumes.                                                             and the afternoon window is also the largest (median 1.22M
+   On these cells there is no gradual dose–response, in any                      impressions against 0.74M for the evening window), so age,
+seed. From 1 to 6 hours mean ∆ECE barely moves and harm                          hour composition, and size cannot be separated here. With Pan
+stays at 13–20 of 36 applications (per-seed ranges: 15–18 at                     et al.’s finding that calibrators fitted on two development days
+1 hour, 16–20 at 3, 13–17 at 6); at 12 hours both calibrators                    can also hurt [11], the results are consistent with which hours
+
+
+# PDF 第 8 页
+
+                                   0.008                                       LR gap+3 (O1): 0.0054              0.0100                                          sign of the ECE change in 40 of 48 cells. The 48 deltas are
+                                   0.006                                                                                            recalibration harms
+                                                                                                                                            ( ECE > 0)            not independent—each cell contributes two—and the relation
+                                   0.004
+              ECE (variant raw)
+
+                                   0.002                                                                                                                          is not one-to-one: at origin 2, LR gap +3, Platt and isotonic
+                                   0.000                                                                                                                          produce nearly the same ECE change (+0.0024 and +0.0025)
+                                   0.002        LR isotonic (origin 1)
+                                                LR Platt (origin 1)
+                                                                                     LR isotonic (origin 2)
+                                                                                     LR Platt (origin 2)
+                                                                                                                                                                  yet significant profit changes of opposite sign (−0.15% and
+                                   0.004        DeepFM isotonic (origin 1)           DeepFM isotonic (origin 2)
+                                   0.006        DeepFM Platt (origin 1)
+                                                DCN-v2 isotonic (origin 1)
+                                                                                     DeepFM Platt (origin 2)
+                                                                                     DCN-v2 isotonic (origin 2)
+                                                                                                                                      recalibration helps         +0.15%). Every signed profit delta lies between −0.207% and
+                                                                                                                                             ( ECE < 0)
+                                                DCN-v2 Platt (origin 1)              DCN-v2 Platt (origin 2)
+                                   0.008                                                                                                                          +0.263% of raw profit—the theoretically expected scale, since
+                                                  0.004                      0.006                    0.008                 0.010                0.012
+                                                                                     Raw ECE (before recalibration)                                               in a second-price auction profit loss is second order in bid
+                                                                                                                                                                  error, so calibration changes of this size should not produce
+Fig. 2. Recalibration outcome vs. initial miscalibration, both origins (filled                                                                                    first-order profit changes.
+markers: origin 1; open markers: origin 2). Harm occurs at low, moderate, and
+high raw ECE (up to 0.0108) and follows no single threshold across origins.
+                                                                                                                                                                     Second, test-day recalibration splits by construction. The
+Seed 42, 6-hour slice.                                                                                                                                            binned calibration oracle, which remaps each bucket’s raw
+                                                                                                                                                                  scores through its own 15-bin empirical click rates, earns less
+                                              DCN-v2, gap +1 (origin 1)                                             LR, gap +3 (origin 1)
+                                                                                                                                                                  than the raw model in all 24 cells (23 significantly; median
+                                                                                                                                                                  −0.37 currency units per 1,000 impressions): collapsing each
+   Observed − predicted (pp)
+
+
+
+
+                                   0                                                                                                                              bin to one bid discards within-bin gradation. The isotonic test-
+                                                                                                                                                                  day oracle—the monotone map minimizing squared error on
+                                  −5
+                                                                                                                                                                  each bucket’s own labels, fitted and evaluated in-sample, so
+                                  −10                                                                                                                             an optimistic bound—beats the raw model in all 24 cells,
+                                                  Raw (ECE 0.0098)                                                   Raw (ECE 0.0054)
+                                                  Isotonic (ECE 0.0038)                                              Isotonic (ECE 0.0100)
+                                                                                                                                                                  all significantly, but by a median of only +0.147 per 1,000
+                                  −15
+                                                  Platt (ECE 0.0086)                                                 Platt (ECE 0.0112)                           impressions (range +0.049 to +0.409): real but tiny head-
+                                                                                                                                                                  room, unreachable without the test day’s labels. The simulator
+                                        0.0        0.2            0.4           0.6              0.8 0.0              0.2       0.4          0.6            0.8
+                                                                                                                                                                  does register probability quality (the label oracle earns 1.75×–
+                                              Mean predicted probability                                      Mean predicted probability
+                                                                                                                                                                  1.97× raw profit), but that headroom is ranking information
+Fig. 3. Calibration gap (observed minus predicted click rate, percentage                                                                                          no recalibration can create.
+points) per 15-bin before and after recalibration, in the grid’s best isotonic
+cell (left) and LR’s worst cell (right); origin 1, seed 42, bins with ≥1,000                                                                                              V. D ISCUSSION AND T HREATS TO VALIDITY
+impressions. Recalibration pulls gaps toward zero in the first case, away in
+the second.                                                                                                                                                          Implications for evaluation practice. The RQ1–RQ2 re-
+                                                                                                                                                                  sults argue for a concrete change in offline certification:
+the fitting data covers, not only how many impressions it holds,                                                                                                  temporal splits over several consecutive future days, at more
+affecting whether recalibration helps; the 12 hours before the                                                                                                    than one training origin, with ECE reported next to AUC. A
+target were best in this data. That span is not expensive to                                                                                                      random split did not merely add noise: at origin 1’s nearest
+occupy either: a 12-hour refit costs a median 1.41 s (Platt) or                                                                                                   test day it understated LR’s ECE by 38–45% in every seed
+0.87 s (isotonic); at 1-hour size the 12-hour span costs 0.06                                                                                                     (the deep models’ by −4% to 45%, depending on the seed),
+or 0.02 s (Table III).                                                                                                                                            and a single temporal holdout does not suffice either—the two
+                                                                                                                                                                  origins disagree about which future day is hard, even for the
+E. RQ4 — Profit effects are small, sign-inconsistent, and tiny                                                                                                    seed-stable LR. A random-split calibration gate (“ship if ECE
+even for a test-day oracle                                                                                                                                        < x”) thus evaluates a different quantity than the serving stack
+   Table VI reports, for every model and bucket at both                                                                                                           will experience.
+origins, each recalibrated strategy’s simulated profit as a                                                                                                          Implications for recalibration pipelines. A scheduled
+percentage difference from raw, alongside the label oracle’s                                                                                                      recalibration step—refit hourly, daily, or on every model
+as a multiple of raw profit. Every strategy sees the same                                                                                                         refresh—applied unconditionally has a silent failure mode
+impressions and drawn market prices, so the comparisons                                                                                                           (RQ3): it can make the served probabilities worse—in a third
+are paired; we quantify them with a paired block bootstrap                                                                                                        of the 48 applications measured, by up to +107% in the
+over saved per-impression predictions (200 contiguous blocks,                                                                                                     worst cell—often when the fitting slice’s mean bias misstates
+10,000 resamples), marking in the table the deltas whose 95%                                                                                                      the incoming day’s (Section IV-C; clearly so in two of three
+confidence interval excludes zero. The honest summary has                                                                                                         seeds)—knowable only after the day is served. On fixed
+two parts.                                                                                                                                                        evaluation sets (gaps +1 to +3), harm falls from 13–17 to 3–5
+   First, the effects are real but sign-inconsistent, and small. Of                                                                                               of 36 applications at 12 hours in every seed and rises again at
+the 48 recalibration profit deltas, 24 have bootstrap intervals                                                                                                   24 hours, though five applications harm at every length in seed
+excluding zero—but they split in both directions, tracking each                                                                                                   42; no tested gate removes the risk. We therefore recommend
+cell’s calibration change rather than any global benefit: pooled                                                                                                  (i) treating the span and amount of fresh data a recalibration
+across both origins, profit delta correlates with ECE change at                                                                                                   step uses as parameters to measure, not defaults—here a 12-
+r = −0.69 (−0.770 at origin 1, −0.783 at origin 2, from un-                                                                                                       hour span sampled sparsely came close to the full 12-hour slice
+rounded deltas; −0.777 and −0.790 from the rounded values                                                                                                         at about a twentieth of its fitting cost; (ii) evaluating any gate
+in Tables IV and VI), and the sign of the profit delta tracks the                                                                                                 prospectively across origins, since in-sample gate evaluations,
+
+
+# PDF 第 9 页
+
+                                                                  TABLE IV
+T EMPORAL ARMS , FULL GRID ( TOP : ORIGIN 1; BOTTOM : ORIGIN 2). AUC AND LOG LOSS ARE FOR THE RAW MODEL ; ∆LL IS EACH VARIANT ’ S SIGNED
+    LOG - LOSS CHANGE FROM RAW; ECE FOR RAW, P LATT, AND ISOTONIC VARIANTS , FITTED PER BUCKET ON THE PRECEDING 6 HOURS . S EED 42.
+
+
+                         Model       Bucket        AUC    Log loss        ∆LL (Platt)   ∆LL (Iso.)   ECE (raw)   ECE (Platt)   ECE (isotonic)
+                         LR          0          0.7320        0.4193        −0.0001      −0.0002        0.0092       0.0082           0.0037
+                         LR          +1         0.7384        0.4175        −0.0003      +0.0001        0.0118       0.0078           0.0103
+                         LR          +2         0.7497        0.3734        −0.0001      +0.0002        0.0084       0.0071           0.0112
+                         LR          +3         0.7352        0.3866        +0.0005      +0.0005        0.0054       0.0112           0.0100
+                         DeepFM      0          0.7431        0.4135        −0.0000      −0.0000        0.0069       0.0057           0.0044
+                         DeepFM      +1         0.7521        0.4103        −0.0001      −0.0002        0.0092       0.0072           0.0056
+                         DeepFM      +2         0.7569        0.3698        −0.0000      +0.0001        0.0078       0.0077           0.0073
+                         DeepFM      +3         0.7418        0.3834        +0.0001      −0.0006        0.0061       0.0070           0.0064
+                         DCN-v2      0          0.7408        0.4148        −0.0000      −0.0001        0.0070       0.0061           0.0034
+                         DCN-v2      +1         0.7476        0.4125        −0.0001      −0.0004        0.0098       0.0086           0.0038
+                         DCN-v2      +2         0.7522        0.3717        −0.0000      −0.0000        0.0037       0.0036           0.0042
+                         DCN-v2      +3         0.7392        0.3842        +0.0002      −0.0004        0.0058       0.0089           0.0064
+                         LR          0          0.7457        0.4122        −0.0003      +0.0005        0.0097       0.0064           0.0069
+                         LR          +1         0.7517        0.3726        −0.0001      +0.0005        0.0101       0.0091           0.0127
+                         LR          +2         0.7368        0.3858        +0.0006      +0.0002        0.0072       0.0129           0.0102
+                         LR          +3         0.7277        0.4085        −0.0000      −0.0009        0.0108       0.0132           0.0132
+                         DeepFM      0          0.7562        0.4059        +0.0000      +0.0002        0.0040       0.0051           0.0063
+                         DeepFM      +1         0.7578        0.3690        −0.0002      −0.0001        0.0067       0.0053           0.0051
+                         DeepFM      +2         0.7443        0.3825        −0.0002      −0.0007        0.0116       0.0082           0.0083
+                         DeepFM      +3         0.7381        0.4024        −0.0003      −0.0003        0.0103       0.0075           0.0073
+                         DCN-v2      0          0.7558        0.4064        −0.0001      +0.0002        0.0044       0.0027           0.0067
+                         DCN-v2      +1         0.7573        0.3692        −0.0002      −0.0001        0.0064       0.0041           0.0046
+                         DCN-v2      +2         0.7440        0.3824        −0.0001      −0.0006        0.0101       0.0084           0.0078
+                         DCN-v2      +3         0.7382        0.4018        −0.0001      +0.0001        0.0081       0.0070           0.0077
+
+
+                                 TABLE V                                                Recalibration window. The main protocol fits calibrators on
+ S LICE - LENGTH SWEEP ON FIXED EVALUATION SETS ( GAPS +1 TO +3),                       one slice length (6 hours), and the sweep of Section IV-D
+ SEEDS 42/43/44: MEAN ∆ECE (×10−4 ; NEGATIVE = RECALIBRATION
+ HELPS ) AND , IN PARENTHESES , HARMFUL APPLICATIONS OUT OF 27 (9                       shows the choice matters: harm drops sharply at 12 hours,
+CELLS × 3 SEEDS ). L OWER ROWS : HARMS PER SEED ( OF 36), LR HARMS                      with five persistent exceptions in seed 42; the gap-0 evaluation
+      ( OF 12), SEED -42 GAP -0 HARMS ( OF 12), MEDIAN SLICE SIZE .                     set changes with slice length; and an aged-window control
+                                                                                        (seed 42) finds window age alone does not explain the 24-hour
+ Origin Calibrator                 1h         3h         6h       12 h         24 h
+                                                                                        rebound (age is confounded by hour of day). The gate analysis,
+ 1       Isotonic              −5 (10) −13 (11) −11 (9)        −38 (1) −31 (6)
+ 1       Platt                  −4 (8)  −2 (9) −7 (6)          −17 (4) −11 (11)         however, is conducted only at 6 hours, and a longer slice would
+ 2       Isotonic             +18 (18) +7 (18) +2 (16)         −30 (1) −30 (3)
+ 2       Platt                  0 (12) +6 (14) +3 (13)         −14 (6) −9 (11)          change the gate’s input signal. (6) ECE operationalization.
+ Harms/seed (of 36)           15/15/18    16/16/20 13/14/17       4/5/3      9/11/11    ECE uses 15 equal-width bins throughout; absolute levels are
+ LR harms/seed (of 12)           7/6/7       8/8/8    8/8/8       2/1/1        5/6/6    not comparable across binnings. (7) Simulated auctions. RQ4
+ Gap-0 harms, s. 42 (of 12)         10           9        3           3           —
+ Median slice (M impr.)           0.09        0.28     0.74        1.86         3.83    fixes lognormal prices (σ = 0.9) and value per click 1.0,
+                                                                                        unswept; it concerns auctions with dispersed prices and raw
+including our own, are not evidence; and (iii) research on                              ECE up to 0.0118, not live marketplaces. Whether calibration
+stronger pre-serving signals and on choosing which calibrator                           repair pays on surfaces that consume probabilities directly
+to apply, since the best fixed choice flipped between origins.                          (pacing, budget forecasting, reserve prices) is unanswered by
+   Threats to validity. (1) Single dataset. All measurements                            this design. (8) Bucket structure and uncertainty. The random
+come from Avazu, ten days of 2014 mobile-ad traffic; which                              and temporal test sets differ in dates, hours, base rate, and
+days are hard will differ on other logs. Our claims are only that                       size; a same-target-day comparison would isolate the protocol
+per-model monotone drift is not a law and that the slice-ECE                            effect. Gap 0 differs structurally from gaps ≥ 1: evaluated on
+gate shows no benefit here. (2) Two overlapping origins. The                            hours 6–23 only and recalibrated on a same-day night slice
+origins share most of their days, so they are two views of one                          rather than the preceding evening, confounding its RQ2/RQ3
+ten-day span, not independent replications. Non-overlapping                             comparisons. With ten days, weekday-absence coincides with
+origins are impossible under this protocol on a ten-day log,                            gap ∈ {0, +1}, so the two cannot be separated. Paired block-
+since each origin needs nine days; a longer log or a second                             bootstrap intervals on ∆ECE (Section IV-C) hold the trained
+dataset is the necessary extension. (3) Seed variance. The deep                         model and calibrator fixed, so they understate uncertainty
+models carry raw-ECE seed standard deviations up to 0.0031                              relative to seed variation: 43 of 48 exclude zero.
+at origin 1 and 0.0051 at origin 2, comparable to many cell-
+level effects; all arms are replicated over three seeds, and                                                  VI. C ONCLUSION
+we rest conclusions on seed-stable cells and pooled rates.                                 On Avazu, with three standard CTR models, two rolling
+The deep models’ day-to-day ECE pattern (RQ2), their gap-                               origins and three seeds per arm, the random split dominating
+0 random/temporal ECE ratio (RQ1), and the split of harms                               offline evaluation understates calibration error in 20–23 of 24
+between origins (RQ3) do not reproduce across seeds. The                                temporal cells, by an amount that depends on the comparison
+bootstrap and RQ4 use seed 42 only. (4) Training cap. At most                           day and, for the deep models, on the seed. No model’s
+4,000,000 rows per arm; stride sampling leaves 3.34M training                           calibration error grows monotonically with distance, and the
+rows at origin 1, 3.95M at origin 2, and 4.00M in the random                            same calendar day is calibrated differently by models trained
+arm, so the arms share the cap but not exactly the training                             one day apart: for the seed-stable LR, distance alone does not
+size (Section IV-A); absolute levels would shift uncapped. (5)                          describe the measured trajectories. With a 6-hour fitting slice,
+
+
+# PDF 第 10 页
+
+                                                                TABLE VI
+    S IMULATED BIDDING PROFIT: RECALIBRATED STRATEGIES AS % DIFFERENCE FROM RAW; LABEL ORACLE AS A MULTIPLE OF RAW PROFIT. ∗ =
+   PAIRED - BOOTSTRAP 95% CI EXCLUDES 0 (24 OF 48 DELTAS ). D ELTAS UNDER 0.005% IN MAGNITUDE SHOW THREE DECIMALS . L EFT: ORIGIN 1;
+                                                             RIGHT: ORIGIN 2.
+
+
+            Model      Bucket    Iso. ∆%    Platt ∆%    Oracle                               Model      Bucket    Iso. ∆%     Platt ∆%    Oracle
+            LR         0          +0.02       +0.03     1.81×                                LR         0          +0.08      +0.07∗      1.78×
+            LR         +1        −0.06∗      +0.11∗     1.79×                                LR         +1        −0.19∗      +0.05∗      1.94×
+            LR         +2        −0.10∗       +0.03     1.95×                                LR         +2         −0.07      −0.21∗      1.96×
+            LR         +3        −0.08∗      −0.10∗     1.97×                                LR         +3        +0.15∗      −0.15∗      1.90×
+            DeepFM     0          +0.01      +0.06∗     1.78×                                DeepFM     0          +0.01      +0.002      1.75×
+            DeepFM     +1        +0.06∗       +0.01     1.75×                                DeepFM     +1         +0.04       +0.06      1.92×
+            DeepFM     +2         −0.04       +0.01     1.93×                                DeepFM     +2        +0.23∗      +0.26∗      1.94×
+            DeepFM     +3         +0.06       +0.02     1.95×                                DeepFM     +3        +0.21∗      +0.14∗      1.88×
+            DCN-v2     0          +0.02       +0.03     1.79×                                DCN-v2     0         −0.11∗      +0.004      1.75×
+            DCN-v2     +1        +0.12∗       +0.03     1.77×                                DCN-v2     +1         +0.03      +0.09∗      1.92×
+            DCN-v2     +2         +0.02      +0.001     1.95×                                DCN-v2     +2        +0.23∗      +0.19∗      1.94×
+            DCN-v2     +3         −0.04      −0.08∗     1.96×                                DCN-v2     +3         +0.08      +0.06∗      1.88×
+
+
+recalibration removes up to 61% of ECE where miscalibration                     [8] A. Niculescu-Mizil and R. Caruana, “Predicting Good Probabilities
+is large and adds error in about a third of applications; on fixed                  with Supervised Learning,” in Proc. 22nd Int. Conf. Machine Learning
+                                                                                    (ICML), 2005.
+evaluation sets that harm falls by about two-thirds at a 12-                    [9] C. Guo, G. Pleiss, Y. Sun, and K. Q. Weinberger, “On Calibration of
+hour slice and rises again at 24 hours, a pattern consistent                        Modern Neural Networks,” in Proc. 34th Int. Conf. Machine Learning
+across two overlapping origins and all three seeds, and a                           (ICML), 2017, pp. 1321–1330.
+                                                                               [10] Y. Ovadia, E. Fertig, J. Ren, Z. Nado, D. Sculley, S. Nowozin, J. V. Dil-
+sample of the 12-hour slice cut to 1-hour size does nearly                          lon, B. Lakshminarayanan, and J. Snoek, “Can You Trust Your Model’s
+as well, so impression count alone is not what the fitting                          Uncertainty? Evaluating Predictive Uncertainty under Dataset Shift,” in
+data must provide; which hours it covers may also matter—                           Advances in Neural Information Processing Systems (NeurIPS), vol. 32,
+                                                                                    2019, pp. 13969–13980.
+an afternoon 6-hour window recovered most of the 12-hour                       [11] F. Pan, X. Ao, P. Tang, M. Lu, D. Liu, L. Xiao, and Q. He, “Field-
+gain (seed 42), though window age, hour of day, and size are                        aware Calibration: A Simple and Empirically Strong Method for Reliable
+confounded there. A gate on the slice’s own ECE shows no                            Probabilistic Predictions,” in Proc. The Web Conference (WWW), 2020,
+                                                                                    pp. 729–739, doi: 10.1145/3366423.3380154.
+benefit on the second origin; bias-aware gates do marginally                   [12] C. Deng, H. Wang, Q. Tan, J. Xu, and K. Gai, “Calibrating User
+better, within noise. In the auction, calibration repair at these                   Response Predictions in Online Advertising,” in Proc. European Conf.
+magnitudes moves profit by −0.21% to +0.26%, and even                               Machine Learning and Principles and Practice of Knowledge Discovery
+                                                                                    in Databases (ECML PKDD), Part IV, 2020, pp. 208–223.
+an isotonic oracle fitted on the test day gains only a median                  [13] P. Wei, W. Zhang, R. Hou, J. Liu, S. Liu, L. Wang, and B. Zheng,
++0.15 per 1,000 impressions. Measure calibration temporally,                        “Posterior Probability Matters: Doubly-Adaptive Calibration for Neural
+over multiple origins and seeds; choose the span and amount of                      Predictions in Online Advertising,” in Proc. 45th Int. ACM SIGIR Conf.
+                                                                                    Research and Development in Information Retrieval (SIGIR), 2022,
+fresh data a recalibration step uses by measuring them, not by                      pp. 2639–2644, doi: 10.1145/3477495.3531911.
+default; and treat finding a pre-serving signal that anticipates               [14] Avazu, “Click-Through Rate Prediction,” Kaggle competition
+tomorrow’s bias as open.                                                            dataset, 2014. [Online]. Available: https://www.kaggle.com/c/
+                                                                                    avazu-ctr-prediction
+                                                                               [15] H. Guo, R. Tang, Y. Ye, Z. Li, and X. He, “DeepFM: A Factorization-
+                             R EFERENCES                                            Machine based Neural Network for CTR Prediction,” in Proc. 26th Int.
+                                                                                    Joint Conf. Artificial Intelligence (IJCAI), 2017, pp. 1725–1731.
+                                                                               [16] R. Wang, R. Shivanna, D. Z. Cheng, S. Jain, D. Lin, L. Hong, and
+ [1] J. Zhu, J. Liu, S. Yang, Q. Zhang, and X. He, “Open Benchmarking               E. H. Chi, “DCN V2: Improved Deep & Cross Network and Practical
+     for Click-Through Rate Prediction,” in Proc. 30th ACM Int. Conf.               Lessons for Web-scale Learning to Rank Systems,” in Proc. The Web
+     Information and Knowledge Management (CIKM), 2021.                             Conference (WWW), 2021.
+ [2] P. G. Campos, F. Dı́ez, and I. Cantador, “Time-aware recommender          [17] M. Pakdaman Naeini, G. F. Cooper, and M. Hauskrecht, “Obtaining Well
+     systems: A comprehensive survey and analysis of existing evaluation            Calibrated Probabilities Using Bayesian Binning,” in Proc. 29th AAAI
+     protocols,” User Modeling and User-Adapted Interaction, vol. 24, no. 1–        Conf. Artificial Intelligence (AAAI), 2015.
+     2, pp. 67–119, 2014.                                                      [18] A. Kumar, P. Liang, and T. Ma, “Verified Uncertainty Calibration,” in
+ [3] H. B. McMahan, G. Holt, D. Sculley, M. Young, D. Ebner, J. Grady,              Advances in Neural Information Processing Systems (NeurIPS), vol. 32,
+     L. Nie, T. Phillips, E. Davydov, D. Golovin, S. Chikkerur, D. Liu,             2019, pp. 3787–3798.
+     M. Wattenberg, A. M. Hrafnkelsson, T. Boulos, and J. Kubica, “Ad Click    [19] R. Roelofs, N. Cain, J. Shlens, and M. C. Mozer, “Mitigating Bias
+     Prediction: a View from the Trenches,” in Proc. 19th ACM SIGKDD Int.           in Calibration Error Estimation,” in Proc. 25th Int. Conf. Artificial
+     Conf. Knowledge Discovery and Data Mining (KDD), 2013, pp. 1222–               Intelligence and Statistics (AISTATS), PMLR vol. 151, 2022, pp. 4036–
+     1230.                                                                          4054.
+ [4] X. He, J. Pan, O. Jin, T. Xu, B. Liu, T. Xu, Y. Shi, A. Atallah,
+     R. Herbrich, S. Bowers, and J. Quiñonero Candela, “Practical Lessons
+     from Predicting Clicks on Ads at Facebook,” in Proc. 8th Int. Workshop
+     on Data Mining for Online Advertising (ADKDD), 2014, pp. 1–9.
+ [5] R. T. Turksoy and B. Turkmen, “The Effects of Data Split Strategies on
+     the Offline Experiments for CTR Prediction,” arXiv:2406.18320, 2024.
+ [6] J. Platt, “Probabilistic Outputs for Support Vector Machines and Com-
+     parisons to Regularized Likelihood Methods,” in Advances in Large
+     Margin Classifiers. MIT Press, 1999, pp. 61–74.
+ [7] B. Zadrozny and C. Elkan, “Transforming Classifier Scores into Accu-
+     rate Multiclass Probability Estimates,” in Proc. 8th ACM SIGKDD Int.
+     Conf. Knowledge Discovery and Data Mining (KDD), 2002, pp. 694–
+     699.

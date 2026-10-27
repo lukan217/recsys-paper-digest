@@ -1,0 +1,1123 @@
+# PDF 第 1 页
+
+                                             Hallucination-Aware Multi-Agent RAG via Internal Attention Rewards
+
+                                                                    Runsong Jia1 Qian Chang2 Mengjia Wu1
+                                                               Ciprian Doru Giurcăneanu2 Jie Lu1 Yi Zhang1 *
+                                                                1
+                                                                  University of Technology Sydney, Sydney, Australia
+                                                                  2
+                                                                    University of Auckland, Auckland, New Zealand
+                                                          {runsong.jia, mengjia.wu, jie.lu, yi.zhang}@uts.edu.au,
+                                                          qcha783@aucklanduni.ac.nz, c.giurcaneanu@auckland.ac.nz
+
+
+                                                                 Abstract                            These failures do not arise from a single stage of the
+                                                                                                     pipeline. Ambiguous questions, noisy or partially
+                                              Retrieval-augmented generation (RAG)                   relevant passages, and the generator itself can each
+arXiv:2610.35056v1 [cs.IR] 26 Oct 2026
+
+
+
+
+                                              grounds language models in retrieved evidence,
+                                                                                                     lead to claims that go beyond the evidence (Niu
+                                              but its outputs often contain claims unsup-
+                                              ported by that evidence. Recent multi-agent            et al., 2024), and a single end-to-end objective does
+                                              RAG systems decompose the pipeline into                not indicate which stage is responsible.
+                                              cooperative decisions, yet they typically                 Multi-agent RAG responds to this multi-stage
+                                              optimize all agents under a shared task reward         nature by decomposing the pipeline into coopera-
+                                              such as EM or F1, which measures answer                tive, learnable stages (Chen et al., 2026). A query
+                                              overlap rather than faithfulness to evidence.          planner makes the information need explicit, an
+                                              We propose a hallucination-aware multi-agent
+                                                                                                     evidence selector decides what to condition on, and
+                                              RAG framework that combines the task reward
+                                              with an internal hallucination-risk signal
+                                                                                                     an answer generator produces the final response.
+                                              computed from the generator’s attention-head           With this decomposition, the key design choice is
+                                              norms. Three role-specific LoRA adapters, a            no longer the architecture but the reward. When
+                                              query planner, an evidence selector, and an            the three agents are optimized under a shared task
+                                              answer generator, share a frozen backbone.             reward such as EM or F1, hitting the reference span
+                                              A lightweight critic is trained once on Truth-         is enough to obtain most of the reward, while addi-
+                                              fulQA truthful/false pairs and then kept frozen,       tional claims that go beyond the evidence are barely
+                                              providing a complementary risk score that is
+                                                                                                     penalized. The reward signal therefore shapes the
+                                              added to the shared reward during cooperative
+                                              PPO training.       Across three backbones             agents toward answer overlap, not toward ground-
+                                              (Qwen3-8B, Llama3-8B, Llama2-13B) and                  ing each claim in the evidence.
+                                              three benchmarks (RAGTruth, HotpotQA,                     This mismatch is illustrated in Figure 1: an an-
+                                              2WikiMultiHopQA), our method improves                  swer can score well on task metrics while adding
+                                              task performance and reduces hallucination             details that the evidence does not mention. Existing
+                                              rates over the strongest multi-agent baseline.         supervision signals for faithfulness mostly operate
+                                              Ablations and critic diagnostics show that the
+                                                                                                     on the final surface form. Reference-based met-
+                                              TruthfulQA-calibrated signal provides useful
+                                              reward shaping that transfers across RAG
+                                                                                                     rics compare the answer to a gold reference, and
+                                              tasks.                                                 LLM-as-a-judge approaches evaluate the generated
+                                                                                                     answer post-hoc. Both evaluate the final answer
+                                         1    Introduction                                           rather than the generation process, and both are
+                                                                                                     difficult to use as a dense reward during reinforce-
+                                         Retrieval-augmented generation (RAG) grounds                ment learning: reference-based metrics only score
+                                         language models in external evidence rather than            how much the answer matches a gold span, while
+                                         parametric memory (Lewis et al., 2020; Gao et al.,          LLM-as-a-judge requires an external call for every
+                                         2024), with the goal of producing answers that              rollout. A signal computed from the generator’s
+                                         are easier to verify. In practice, however, RAG             own behavior during decoding would be cheaper
+                                         systems still produce claims that the evidence does         to query and would capture the generation process
+                                         not support: an answer may name the correct entity          itself, rather than only evaluating the final answer
+                                         while adding relations, dates, or numbers that the          after it has been produced.
+                                         retrieved passages never mention (Ji et al., 2023).            Recent interpretability work, however, suggests
+                                             * Corresponding author.                                 that the model already carries information about
+
+                                                                                                 1
+
+
+# PDF 第 2 页
+
+                                                              shared, frozen backbone. A lightweight critic over
+                                                              attention-head norm features is trained once on
+                                                              TruthfulQA (Lin et al., 2022) truthful/false pairs
+                                                              and then kept frozen, providing a cheap internal
+                                                              faithfulness signal that can be queried at every roll-
+                                                              out. During cooperative PPO training, the critic’s
+                                                              risk score is combined with the task reward to form
+                                                              a shared training signal, so that all three agents
+                                                              are trained against both answer correctness and an
+                                                              internal risk estimate, and the faithfulness signal
+                                                              reaches the query planner and evidence selector as
+                                                              well as the generator.
+                                                                 Our main contributions are as follows:
+                                                                  • A hallucination-aware multi-agent RAG
+                                                                    framework that jointly optimizes query plan-
+                                                                    ning, evidence selection, and answer gener-
+                                                                    ation under a shared reward combining task
+                                                                    correctness with an internal faithfulness sig-
+                                                                    nal.
+
+Figure 1: A task-reward-only model can answer the                 • A frozen risk critic over attention-head norm
+main question correctly while still adding details not              statistics, calibrated once on TruthfulQA and
+supported by the evidence (wavy underline). This gap                transferred across RAG benchmarks without
+motivates a reward signal that targets faithfulness di-             retraining.
+rectly.
+                                                                  • Empirical evidence across three backbones
+                                                                    and three QA benchmarks showing consistent
+truthfulness in its internal representations (Burns                 improvements on task metrics and reductions
+et al., 2023; Li et al., 2023; Ho et al., 2025). In                 in hallucination rate over the strongest multi-
+particular, simple statistics over attention-head out-              agent baseline.
+puts can separate truthful from false continuations,
+which makes them a practical source of signal dur-            2     Learning Setup
+ing decoding. Existing methods use this kind of
+internal signal in two ways: to detect hallucinations         We present a hallucination-aware multi-agent RAG
+after the answer has been produced (Su et al., 2024;          framework that uses internal attention behavior as
+Chen et al., 2024), or to steer activations during            a reward signal during reinforcement learning. The
+inference (Li et al., 2023). Both leave the policy            method is built around three design choices. First,
+unchanged and act only on the generator. In a multi-          we decompose RAG into query planning, evidence
+agent RAG pipeline, however, unsupported claims               selection, and answer generation, so that each stage
+can also come from how the query is planned and               can be optimized as an explicit decision. Second,
+which evidence is selected, so a faithfulness signal          we keep the backbone language model frozen and
+that only acts on the generator is not enough. This           learn role-specific LoRA adapters, which enables
+motivates our central question:                               specialization while preserving the internal fea-
+                                                              tures used by the critic. Third, we train an offline
+ Can internal attention signals be turned into a              attention-based critic and use its risk estimate as
+reward that guides multi-agent RAG toward more                a reward-shaping term that complements the task
+              faithful generation?                            reward.
+  We answer this question with a hallucination-                  Due to space constraints, the related work is
+aware multi-agent RAG framework. The system                   discussed in Appendix A.1.
+decomposes RAG into three cooperative agents,
+a Query Planner, an Evidence Selector, and an                 2.1    Problem Formulation
+Answer Generator, each implemented as a role-                 We study knowledge-intensive question answer-
+specific LoRA adapter (Hu et al., 2022) over a                ing in a retrieval-augmented setting. Each exam-
+
+                                                          2
+
+
+# PDF 第 3 页
+
+ple contains a question q and an evidence pool               where α and λ control the relative strength of task
+D = {d1 , . . . , dK }, where D may be returned by           performance and hallucination-risk penalization.
+a retriever or provided by the benchmark. The
+system outputs a natural-language answer a condi-            2.3   Multi-Agent RAG Policies
+tioned on the available evidence.                            The three agents share the same language-model in-
+   The learning objective has two parts: the answer          terface but receive different prompts, observations,
+should be correct with respect to a reference, and it        and LoRA adapters. This preserves a unified text-
+should be faithful to the provided evidence. These           generation interface while assigning each policy a
+goals are related but not identical—an answer can            distinct functional role.
+overlap with the reference while still containing un-
+                                                             Agent Q: Query Planner. Agent Q converts
+supported claims (Niu et al., 2024; Ji et al., 2023)—
+                                                             the original question into a clarified query or
+and a terminal task reward alone does not explicitly
+                                                             lightweight plan, q̃ ∼ πQ (· | q). The planned
+distinguish them.
+                                                             query makes salient entities, constraints, or sub-
+   Let πΘ denote the frozen backbone language
+                                                             questions explicit. In our fixed-evidence setting,
+model, parameterized by Θ. Each agent u ∈
+                                                             Agent Q does not trigger a new retrieval call, but
+{Q, E, G} is instantiated with a fixed role prompt
+                                                             provides a clearer conditioning signal for evidence
+pu and a role-specific LoRA adapter ∆Θu , which
+                                                             selection and answer generation.
+together define the agent policy
+                                                             Agent E: Evidence Selector. Agent E chooses
+         πu (· | x) = πΘ+∆Θu (· | pu ⊕ x),        (1)        which evidence should condition the generator.
+                                                             This stage matters because irrelevant or redundant
+where ⊕ denotes text concatenation. The prompts              passages distract the generator, while missing key
+pQ , pE , and pG specify the instructions for query          evidence forces it to rely on parametric memory.
+planning, evidence selection, and answer genera-                Given q, q̃, and D, Agent E emits a textual selec-
+tion, respectively.                                          tion of document identifiers, which is parsed into
+                                                             an evidence subset:
+2.2   Framework Overview
+Figure 2 illustrates the overall framework. We for-           D̃ ∼ πE (· | q, q̃, D),   D̃ = {di1 , . . . , diM }. (3)
+mulate RAG as a turn-based cooperative decision
+                                                             We use a canonical textual schema for the selection
+process with three agents executed in a fixed order:
+                                                             action; invalid or duplicate identifiers are handled
+Agent Q rewrites or plans the query, Agent E se-
+                                                             by the parser. This keeps evidence selection within
+lects evidence from the candidate pool, and Agent
+                                                             the same language-model action interface as the
+G generates the final answer. The episode receives
+                                                             other two agents.
+a single terminal reward shared by all agents.
+   The joint trajectory of one episode is τ =                Agent G: Answer Generator. Agent G is the
+(q, q̃, D, D̃, a), where q̃ is the planned query, D̃ ⊆       only module that produces the free-form answer,
+D is the selected evidence subset, and a is the final        so we define its policy over the question and se-
+answer.                                                      lected evidence, and compute the hallucination-
+   Following the notation in Section 2.1, all agents         risk signal from its answer-side internal features:
+are instantiated from the same frozen backbone πΘ            a ∼ πG (· | q, D̃). Although Agent Q and Agent E
+and differ only through their role-specific prompts          do not generate the answer directly, they are trained
+and LoRA adapters. This design keeps the frame-              under the same shared reward, so their intermedi-
+work parameter-efficient while allowing each agent           ate decisions are shaped toward inputs that let the
+to specialize for its own role. Keeping the back-            generator produce correct and faithful answers.
+bone and critic frozen during RL also preserves the
+feature space on which the critic was calibrated.            2.4   Attention-Based Hallucination Critic
+   At the end of an episode, the frozen critic out-          The hallucination critic maps internal attention-
+puts a hallucination risk score H ∈ [0, 1] from the          head features to a scalar risk score. It is trained
+generator-side answer representation. The shared             offline on a truthfulness calibration set and held
+terminal reward is                                           frozen during policy optimization, providing a sta-
+                                                             ble signal that guides the policy toward answer
+                R = αRtask − λH,                  (2)        patterns associated with truthful continuations.
+
+                                                         3
+
+
+# PDF 第 4 页
+
+                                              Hallucination-Aware Multi-Agent RAG Backbone
+
+
+      Query Planner                                          Evidence Selector                                                  Answer Generator
+                                  𝑄                                                               𝐸                             with Faithfulness Check              𝐺
+                                       Role-specific                                                   Role-specific
+           User Question 𝑞            LoRA Adaptor              Evidence Pool 𝐷 = {𝑑1 ⋯ 𝑑𝐾 }          LoRA Adaptor                                      Hallucination Risk
+                                                                                                          ∆Θ𝐷                     Role-specific            Estimation
+                                           ∆Θ𝑄
+                                                                                                                                 LoRA Adaptor
+                                                                                                                                                                  Attention Head
+                                                       𝑞           Ranking & Sufficiency                                             ∆Θ𝐺                         Feature Extraction
+        Intent & Entity Parsing
+                                                                     Driven Selection
+                                                                                                                𝑞
+                                                                                                                                                  𝑎           Statistical Aggregation
+                                                                                          Training and                             Answer
+         Optional Sub-question                                        Enough Evidence?                                                                               𝜙(𝑎)
+            Decomposition                                                                 Optimization                            Generation
+                                                                                                                                                                Hallucination Critic
+                                                  𝑞                                                             𝐷                                                        𝑓𝜉
+                                                                Compact Evidence 𝐷
+           Planned Query 𝑞                                                               Top-M                                                            Output a risk score H∈[0,1]
+
+
+
+
+                                                                                     Reward Function
+   Training and         Supervised Warm Start
+                                                           Task Score 𝑅task
+                                                                                     Shared Terminal Reward      trajectory 𝜏                                             Update trainable
+                                                                                                                                   Multi-Agent RL Optimization
+   Optimization                  SFT                                                    𝑅 = 𝛼𝑅𝑡𝑎𝑠𝑘 − 𝜆𝐻
+                                                                                                                𝑞𝑞𝐷𝐷𝑎
+                                                                                                                                                                             modules
+                                                              Risk 𝐻
+
+
+
+
+Figure 2: Overview of our hallucination-aware multi-agent RAG framework. The pipeline decomposes RAG into a
+query planner (Q), evidence selector (E), and answer generator (G), implemented as role-specific LoRA adapters on
+a frozen backbone. A frozen attention-based critic estimates a hallucination risk score from generator-side answer
+features; this score is combined with the task reward to form a shared terminal reward for cooperative PPO training.
+
+
+Attention Heads as Truth Indicators. Prior                                                       The fixed-dimensional critic input is then
+work has shown that transformer internals carry in-                                                                    h         i
+formation correlated with truthfulness (Burns et al.,                                                            ϕ(a) = x̄l,h (a)                                    ,                       (6)
+2023; Li et al., 2023; Ho et al., 2025). In particu-                                                                                                  (l,h)∈Hsel
+
+lar, NoVo (Ho et al., 2025) demonstrates that the
+                                                                                                 where Hsel is the selected head set. Thus, ϕ(a)
+norms of certain attention-head outputs can distin-
+                                                                                                 contains one pooled norm feature for each selected
+guish truthful from false answers on TruthfulQA.
+                                                                                                 head. Additional implementation details are pro-
+Building on this observation, we use attention head
+                                                                                                 vided in Appendix A.2.2.
+norms as compact internal features. Let cl,h
+                                          t denote
+the output vector of head h in layer l at answer-                                                Truth-Correlated Head Selection. Not all heads
+token position t. We define the token-level head-                                                carry useful truthfulness-related signal, so we se-
+norm feature as                                                                                  lect heads using a TruthfulQA-derived calibration
+                                                                                                 set (Lin et al., 2022). Each calibration example con-
+                         xl,h   l,h
+                          t = ∥ct ∥2 .                                            (4)            tains a truthful answer and a false answer for the
+                                                                                                 same question. For each head, we measure whether
+This statistic is simple, model-internal, and avail-                                             its pooled norm feature separates the two answers
+able without an external hallucination annotator at                                              in a consistent direction.
+                                                                                                                                           −
+RL time.                                                                                            For each truthful/false pair (s+  i , si ), we com-
+                                                                                                 pute
+Head Feature Extraction. For each generated                                                                 ∆x̄l,h       l,h +      l,h −
+                                                                                                                 i = x̄ (si ) − x̄ (si ).            (7)
+answer, we run a generator-side scoring pass and
+collect attention-head outputs over the answer to-                                               We then define the pair-level vote as
+kens. Let a = (a1 , . . . , aT ) denote the generated                                                                    (
+answer token sequence. For each selected head, we                                                                         1,           signl,h · ∆x̄l,h
+                                                                                                                                                    i > 0,
+aggregate token-level head norms over the answer                                                              vil,h =                                                                        (8)
+                                                                                                                          0,           otherwise,
+by mean pooling:
+
+                                        T
+                                                                                                 where signl,h ∈ {+1, −1} indicates the direction
+                                       1X                                                        in which the head is correlated with truthful an-
+                   x̄l,h (a) =                    xl,h
+                                                   t .                            (5)
+                                       T                                                         swers. The discrimination accuracy of each head is
+                                           t=1
+
+
+                                                                                         4
+
+
+# PDF 第 5 页
+
+computed as                                                   PPO-Style Cooperative Multi-Agent Optimiza-
+                                                              tion. We optimize the three agents with a co-
+                              N                               operative PPO objective. All agents receive the
+                          1 X l,h
+               Accl,h =      vi .                  (9)        same terminal reward defined in Eq. 2. We com-
+                          N
+                              i=1
+                                                              pute a shared advantage A = R − b, where b
+                                                              is an exponential-moving-average baseline of re-
+Heads exceeding an accuracy threshold are retained
+                                                              cent episode rewards. The advantage is batch-
+in Hsel , yielding a compact set of truth-correlated
+                                                              normalized when its variance is sufficiently large.
+heads as the critic’s input features.
+                                                                 Each agent i ∈ {Q, E, G} emits a textual ac-
+Critic Architecture and Training. The critic is               tion zi = (yi,1 , . . . , yi,Ti ) under its role-specific
+a lightweight MLP that maps the aggregated head               observation oi . Let θi = Θ + ∆Θi denote the
+features to a hallucination-risk probability:                 frozen backbone combined with the LoRA adapter
+                                                              of agent i. During the PPO update, we recompute
+              H = fξ (ϕ(a)) ∈ [0, 1].             (10)        the length-normalized log-likelihood of the sam-
+                                                              pled action:
+We train fξ with binary cross-entropy on the cali-                                    T i
+bration pairs, assigning higher risk to false answers                              1 X
+                                                                 ℓ̄θi (zi | oi ) =        log πθi (yi,t | oi , yi,<t ) .
+and lower risk to truthful answers. Once trained,                                 Ti
+                                                                                      t=1
+the critic is fixed and used to provide the scalar risk                                                               (12)
+term H during RL. Freezing both the critic and                Here, yi,t is the t-th token of agent i’s textual action,
+the backbone avoids a moving reward function dur-             and πθi denotes the token-level distribution induced
+ing policy optimization and keeps the head-feature            by that agent’s policy.
+distribution stable across training.                            The sequence-level likelihood ratio is
+                                                                                                             
+2.5   Hallucination-Aware Multi-Agent RL                         ri = exp ℓ̄θi (zi | oi ) − ℓ̄θold (zi | oi ) , (13)
+                                                                                                   i
+We integrate the critic into RL through a shared ter-
+minal reward. This keeps credit assignment simple:            where θiold denotes the rollout policy used to gener-
+every agent receives the same scalar feedback, but            ate zi . The clipped PPO loss for each agent is
+each updates only its own role-specific adapter.                (i)
+                                                              LPPO = −E[min(ri A, clip(ri , 1 − ϵ, 1 + ϵ)A)] .
+Supervised warm start. Before RL, we warm-                                                                   (14)
+start the three adapters with supervised instruction-         We also add a small sequence-level regularizer to
+following data, teaching the model to produce valid           discourage abrupt deviation from the rollout policy:
+query plans, evidence selections, and answers un-                                                         2
+der the corresponding prompts. RL then refines                    L(i)
+                                                                   reg =   ℓ̄   (z
+                                                                              θi i | oi ) − ℓ̄    (z
+                                                                                              θold i | oi )   .     (15)
+                                                                                               i
+these role policies under the hallucination-aware
+reward. This separation keeps the exploration prob-           The total objective sums over the three agents:
+lem tractable and avoids relying on RL to discover                             X  (i)                
+the basic action formats from scratch.                                L=              LPPO + ρL(i) reg .     (16)
+                                                                              i∈{Q,E,G}
+Reward. After Agent G produces answer a, we
+compute the task reward as                                    We update only the role-specific LoRA adapters
+                                                              {∆ΘQ , ∆ΘE , ∆ΘG } with separate optimizers,
+                 Rtask = F1(a, a∗ ),              (11)        while keeping both the backbone Θ and the critic
+                                                              fξ frozen.
+where a∗ is the reference answer. The frozen critic              This cooperative objective allows all agents to
+then estimates the hallucination risk H = fξ (ϕ(a))           learn from the same final outcome: the query plan-
+from the answer’s head-norm features. The final               ner is rewarded when its plan improves downstream
+shared terminal reward follows Eq. 2, where the               evidence use, the evidence selector when its se-
+task reward is combined with the critic-based hal-            lected evidence supports grounded answering, and
+lucination penalty. The coefficients α and λ are              the generator when its final answer is both correct
+tuned on a development split.                                 and low-risk under the frozen critic.
+
+                                                          5
+
+
+# PDF 第 6 页
+
+3     Experiments                                          sion that surface-form task rewards do not capture,
+                                                           and the average gains in EM and F1, which are
+3.1    Experimental Setup
+                                                           more sensitive to deviations from the reference are
+We evaluate our framework on three knowledge-              consistent with this interpretation.
+intensive QA benchmarks: RAGTruth (Niu et al.,
+2024), HotpotQA (Yang et al., 2018), and 2Wiki-            3.3   Faithfulness Analysis
+MultiHopQA (Ho et al., 2020). All methods are              Table 2 reports Answer Hallucination Rate (AHR)
+tested under a fixed-evidence setting, where the           on RAGTruth, which directly measures the fraction
+same evidence pool is provided to each system,             of responses containing unsupported claims. Our
+so that the comparison focuses on policy learn-            method achieves the lowest AHR across all three
+ing rather than retriever variability. We instanti-        backbones, showing a consistent reduction in un-
+ate our method with three backbones: Qwen3-8B,             supported generation compared with the baselines.
+Llama3-8B, and Llama2-13B. The baselines in-               The improvement is most pronounced on Qwen3-
+clude vanilla RAG variants, SelfRAG (Asai et al.,          8B, where the absolute reduction over MMOA-
+2024), and recent multi-agent RAG methods, in-             RAG reaches 10.74 points. The same pattern also
+cluding MAIN-RAG (Chang et al., 2025), RAG-                holds on Llama3-8B and Llama2-13B, with abso-
+DDR (Li et al., 2025), MA-RAG (Nguyen et al.,              lute reductions of 5.62 and 3.34 points, respectively.
+2025), and MMOA-RAG (Chen et al., 2026). We                These results indicate that the proposed framework
+report Recall/EM/F1 on RAGTruth and Acc/EM/F1              improves not only task-level evaluation scores, but
+on HotpotQA and 2WikiMultiHopQA, using R/A                 also the practical faithfulness of generated answers.
+to denote Recall for RAGTruth and Accuracy                    Overall, the AHR results indicate that the
+for the two multi-hop QA datasets in averaged              hallucination-aware critic provides a useful reward-
+columns. We additionally report Answer Hallu-              shaping signal for improving faithfulness. The in-
+cination Rate (AHR) on RAGTruth to measure the             ternal risk estimate encourages the model to move
+fraction of generated answers containing claims un-        away from unsupported generations, while the im-
+supported by the provided evidence. Further details        provements in Table 1 show that this does not come
+on datasets, implementation settings, baselines, and       at the expense of task performance. Instead, faith-
+evaluation protocols are provided in Appendix A.2.         fulness and task-level effectiveness improve in par-
+                                                           allel, suggesting that the proposed reward design
+3.2    Main Results                                        aligns well with the overall objective of grounded
+Table 1 reports the main comparison. Our method            answer generation.
+achieves the strongest average performance for all
+three backbones, with the largest gains on the first       3.4   Ablation Studies
+metric (RAGTruth Recall or QA Accuracy) and                Table 3 and Figure 3 analyze the contributions of
+EM. On Qwen3-8B, it improves over the strongest            the hallucination critic and the role-specific agent
+multi-agent baseline, MMOA-RAG, by +2.35 R/A,              updates on Qwen3-8B. For the agent-update abla-
++0.95 EM, and +1.29 F1 on average. The gains               tions, the full query–evidence–generation pipeline
+are visible across all three datasets: +2.07 Recall        is kept unchanged at inference time. The ablated
+on RAGTruth, +2.22 Accuracy and +2.34 EM on                agent still participates in the pipeline, but its LoRA
+HotpotQA, and +2.76 Accuracy and +1.89 EM on               adapter is frozen at the SFT initialization during
+2WikiMultiHopQA.                                           PPO, while the other agents continue to update.
+   On Llama3-8B and Llama2-13B, our method                 This allows us to study the effect of RL on each
+also leads on the average across all three metrics,        role without changing the overall system interface.
+with consistent gains on Recall/Accuracy and EM.              Removing the hallucination critic leads to a
+These results indicate that the improvements from          clear performance drop: average R/A decreases
+the hallucination-aware reward generalize across           by 3.31 points and average F1 decreases by 2.59
+backbone architectures and pre-training data, rather       points. This directly tests whether the TruthfulQA-
+than depending on a particular model family.               calibrated internal risk signal contributes informa-
+   Compared with other multi-agent and reward-             tion beyond the task reward alone, and the observed
+based methods, the difference lies in the reward           drop suggests that it provides useful guidance dur-
+signal rather than in pipeline structure. The inter-       ing policy optimization. The agent-update abla-
+nal hallucination-risk estimate provides supervi-          tions show a similar pattern: freezing any role de-
+
+                                                       6
+
+
+# PDF 第 7 页
+
+                                RAGTruth                   HotpotQA           2WikiMultiHopQA                 Average
+    Method                Recall   EM       F1       Acc      EM         F1   Acc     EM       F1     R/A      EM        F1
+                                                           Qwen3-8B
+    Zeroshot w/ SFT        29.08   25.31   33.91    28.78    24.68   33.47    30.21   23.96   36.42   29.36    24.65    34.60
+    Vanilla RAG            31.99   24.62   34.67    34.94    16.91   38.84    34.09   25.42   36.56   33.67    22.32    36.69
+    Vanilla RAG w/ SFT     37.18   33.31   44.49    38.47    35.28   43.36    38.41   33.74   44.45   38.02    34.11    44.10
+    SelfRAG                34.42   31.77   42.93    37.32    36.39   38.68    32.35   28.73   43.04   34.70    32.30    41.55
+    MAIN-RAG               38.69   36.62   45.49    38.02    35.73   43.51    39.13   35.37   44.78   38.61    35.91    44.59
+    MA-RAG                 41.02   37.24   43.31    40.58    37.92   45.12    40.15   36.84   45.83   40.58    37.33    44.75
+    RAG-DDR                47.20   36.65   46.26    46.49    38.45   47.18    47.25   42.55   49.83   46.98    39.22    47.76
+    MMOA-RAG               46.01   39.56   46.30    47.12    37.68   46.74    47.86   43.95   50.05   47.00    40.40    47.70
+    Ours                   48.08   38.18   47.89    49.34    40.02   48.44    50.62   45.84   50.63   49.35    41.35    48.99
+                                                           Llama3-8B
+    Zeroshot w/ SFT        28.45   24.78   34.52    27.92    23.85   32.68    29.38   23.15   35.59   28.58    23.93    34.26
+    Vanilla RAG            31.24   23.89   33.94    34.11    16.08   25.01    33.26   24.59   35.73   32.87    21.52    31.56
+    Vanilla RAG w/ SFT     39.52   35.67   43.86    41.64    34.45   46.53    37.58   32.91   47.53   39.58    34.34    45.97
+    SelfRAG                33.79   31.14   40.37    38.49    32.56   42.03    31.52   27.87   42.21   34.60    30.52    41.54
+    MAIN-RAG               39.96   37.87   42.86    43.19    33.94   44.68    38.34   34.54   47.95   40.50    35.45    45.16
+    MA-RAG                 40.32   35.93   43.91    48.78    35.78   46.46    49.18   44.76   51.13   46.09    38.82    47.17
+    RAG-DDR                46.42   39.42   47.66    49.95    36.69   48.57    49.02   44.92   51.76   48.46    40.34    49.33
+    MMOA-RAG               47.05   39.18   46.94    49.83    38.91   49.81    49.56   45.28   52.06   48.81    41.12    49.60
+    Ours                   47.74   40.63   48.38    50.54    41.37   49.95    50.57   45.69   51.98   49.62    42.56    50.10
+                                                           Llama2-13B
+    Zeroshot w/ SFT        28.71   20.35   28.28    28.71    22.72   29.51    27.17   23.33   28.46   28.20    22.13    28.75
+    Vanilla RAG            30.48   23.66   32.60    31.98    16.95   30.32    31.11   16.67   24.17   31.19    19.09    29.03
+    Vanilla RAG w/ SFT     41.22   32.34   41.87    38.83    32.84   40.46    39.45   34.78   41.41   39.83    33.32    41.25
+    SelfRAG                30.46   27.81   33.97    30.36    29.43   33.98    32.39   29.74   34.08   31.07    28.99    34.01
+    MAIN-RAG               41.73   34.64   41.53    40.06    37.77   40.55    40.17   36.41   40.82   40.65    36.27    40.97
+    MA-RAG                 41.09   37.84   43.58    42.65    38.65   43.33    41.05   36.57   43.80   41.60    37.69    43.57
+    RAG-DDR                42.19   38.19   44.33    42.77    38.56   44.44    41.89   37.79   44.63   42.28    38.18    44.47
+    MMOA-RAG               42.68   38.73   44.82    43.12    39.08   44.97    42.35   38.19   45.13   42.72    38.67    44.97
+    Ours                   46.09   42.73   46.92    45.55    40.47   44.54    48.79   40.50   46.99   46.81    41.23    46.15
+
+Table 1: Main results across three datasets and backbones. The first metric is Recall for RAGTruth and Accuracy for
+HotpotQA and 2WikiMultiHopQA; rightmost columns average the first metric (R/A), EM, and F1 across datasets.
+Best results in bold.
+
+
+ Method               Qwen3-8B Llama3-8B Llama2-13B                3.5    Critic Diagnostics and Head Analysis
+ Zeroshot w/ SFT        76.35      74.62           73.81
+ Vanilla RAG            51.29      50.36           44.27           Calibration source and supporting evidence.
+ Vanilla RAG w/ SFT     53.06      51.62           52.37
+ SelfRAG                34.42      37.29           36.15           We calibrate the critic on TruthfulQA rather than
+ MAIN-RAG               40.31      42.11           41.02           on dataset-specific faithfulness annotations. Truth-
+ RAG-DDR                32.46      34.02           35.68           fulQA provides paired truthful and false answers
+ MA-RAG                 32.99      35.32           37.59
+ MMOA-RAG               31.98      30.27           31.03           outside the RAGTruth retrieval distribution, which
+ Ours                   21.24      24.65           27.69           allows the critic to be used as a transferable internal
+                                                                   risk signal instead of a dataset-specific hallucina-
+Table 2: Answer Hallucination Rate (AHR, %; lower is
+                                                                   tion classifier. This choice also avoids training the
+better) on RAGTruth.
+                                                                   reward model directly on the annotations used for
+                                                                   faithfulness evaluation.
+                                                                      We evaluate the critic from two perspectives. On
+grades performance, with the generator update hav-                 held-out TruthfulQA pairs, the best calibrated critic
+ing the largest effect. This is consistent with the                achieves 75.92% AUROC, indicating that the se-
+generator’s direct role in producing the final an-                 lected attention-head norm features contain a non-
+swer, while the smaller but consistent drops from                  random truthfulness signal. When used for RAG
+freezing the query planner or evidence selector in-                policy optimization, the critic also produces risk
+dicate that upstream decisions also contribute to                  scores in an actionable range, rather than saturating
+the final generation quality.                                      near zero or one. Together with the transfer diag-
+
+                                                               7
+
+
+# PDF 第 8 页
+
+                                     HotpotQA                                               RAGTruth                                          2WikiMultiHopQA
+                  65                                                                                                                   60
+                       w/o critic
+                       w/o Agent Q                                               60
+Performance (%)
+
+
+
+
+                                                               Performance (%)
+
+
+
+
+                                                                                                                     Performance (%)
+                       w/o Agent E
+                  60
+                       w/o Agent G
+                       Full
+                                                                                                                                       55
+                                                                                 55
+                  55
+
+                                                                                                                                       50
+                                                                                 50
+                  50
+
+
+                  45                                                             45                                                    45
+                          Acc          EM       F1                                    Acc        EM    F1                                   Acc     EM          F1
+
+
+                                                     Figure 3: Ablation study of our framework (Qwen3-8B).
+
+
+
+
+Figure 4: Head discrimination map on TruthfulQA.                                                  Figure 5: Token-wise head-norm trajectories for rep-
+Each cell encodes the stronger of two head-level vote                                             resentative heads. Local changes appear near answer-
+accuracies. Discriminative behavior is concentrated in a                                          salient tokens, indicating that head norms respond to
+subset of heads spanning multiple layers.                                                         content-bearing positions.
+
+
+
+nostics in Appendix A.3.2, these results support our
+use of the critic as a lightweight auxiliary reward                                               4    Conclusion
+signal, rather than as a standalone hallucination
+detector.
+   We further examine which heads contribute to                                                   We presented a hallucination-aware multi-agent
+this signal and how their norms behave over gener-                                                RAG framework that uses internal attention-head
+ated answers.                                                                                     diagnostics as an auxiliary reward signal for rein-
+                                                                                                  forcement learning. The framework decomposes
+Head discrimination map. Figure 4 visualizes                                                      RAG into query planning, evidence selection, and
+the discrimination strength of individual attention                                               answer generation, and trains role-specific LoRA
+heads on paired truthful and false answers. The sig-                                              adapters with a shared reward that combines task
+nal is concentrated in a subset of heads across mul-                                              performance with a frozen critic’s hallucination-
+tiple layers, rather than being uniformly distributed                                             risk estimate. Experiments on RAGTruth, Hot-
+throughout the model. This pattern supports the                                                   potQA, and 2WikiMultiHopQA show consistent
+head-selection procedure in Section 2.4, which re-                                                improvements across Qwen3-8B, Llama3-8B, and
+tains the heads with the strongest truth-correlated                                               Llama2-13B, while also reducing answer halluci-
+behavior as critic inputs.                                                                        nation on RAGTruth. These results suggest that
+                                                                                                  lightweight model-internal signals can effectively
+                                                                                                  shape RAG policies toward more faithful genera-
+Token-wise dynamics. Figure 5 shows token-                                                        tion when used as a complementary reward rather
+wise head-norm trajectories for representative se-                                                than as a replacement for task supervision. More
+lected heads. The curves exhibit local changes                                                    broadly, our findings indicate that the internal be-
+around answer-salient tokens, such as entity men-                                                 havior of the generator can provide useful training-
+tions and factual predicates. This suggests that                                                  time feedback for grounded generation, beyond
+the selected head norms are sensitive to content-                                                 what is captured by answer-overlap metrics alone.
+bearing positions in the answer, making them rea-                                                 We hope this encourages future work on combining
+sonable internal features for faithfulness-oriented                                               external evidence supervision with model-internal
+reward shaping.                                                                                   diagnostics for more reliable RAG systems.
+
+                                                                                             8
+
+
+# PDF 第 9 页
+
+Limitations                                                       Wang, Mingzhi Hu, Zhichao Xu, Yan Zheng, Ma-
+                                                                  hashweta Das, and Na Zou. 2025. MAIN-RAG:
+Although our framework shows that model-internal                  Multi-agent filtering retrieval-augmented generation.
+signals can provide effective reward shaping for                  In Proceedings of the 63rd Annual Meeting of the
+hallucination-aware multi-agent RAG, this work                    Association for Computational Linguistics (Volume
+                                                                  1: Long Papers), pages 2607–2622, Vienna, Austria.
+focuses on a lightweight and stable instantiation                 Association for Computational Linguistics.
+of this idea. First, the critic uses attention-head
+norm features as its internal signal, which keeps the           Chao Chen, Kai Liu, Ze Chen, Yi Gu, Yue Wu,
+                                                                  Mingyuan Tao, Zhihang Fu, and Jieping Ye. 2024.
+reward inexpensive to compute during RL and al-                   Inside: Llms’ internal states retain the power of hal-
+lows the critic to remain simple and stable. Future               lucination detection. In International Conference
+work could examine whether richer diagnostics,                    on Learning Representations, volume 2024, pages
+such as hidden-state dynamics, MLP activations, or                3056–3076.
+structured attention patterns, provide complemen-               Yiqun Chen, Lingyong Yan, Weiwei Sun, Xinyu Ma,
+tary faithfulness-related information. Second, we                 Yi Zhang, Shuaiqiang Wang, Dawei Yin, Yiming
+keep the critic frozen during policy optimization.                Yang, and Jiaxin Mao. 2026. Improving retrieval-
+This design preserves a fixed reward function and                 augmented generation through multi-agent reinforce-
+                                                                  ment learning. Advances in Neural Information Pro-
+avoids changing the calibration of the internal fea-              cessing Systems, 38:121336–121367.
+tures while the agents are being updated. Future
+work could explore adaptive critic-update strategies            Yunfan Gao, Yun Xiong, Xinyu Gao, Kangxiang Jia,
+                                                                  Jinliu Pan, Yuxi Bi, Yi Dai, Jiawei Sun, Meng Wang,
+that track policy changes while preserving training               and Haofen Wang. 2024. Retrieval-augmented gen-
+stability.                                                        eration for large language models: A survey. arXiv
+                                                                  preprint arXiv:2312.10997.
+Acknowledgments
+                                                                Daya Guo, Dejian Yang, Haowei Zhang, Junxiao
+Runsong Jia, Mengjia Wu, and Yi Zhang were sup-                   Song, Peiyi Wang, Qihao Zhu, Runxin Xu, Ruoyu
+ported by the Australian Commonwealth Scien-                      Zhang, Shirong Ma, Xiao Bi, and others. 2025.
+                                                                  Deepseek-r1: Incentivizing reasoning capability in
+tific and Industrial Research Organization (CSIRO)                llms via reinforcement learning. arXiv preprint
+in conjunction with the National Science Founda-                  arXiv:2501.12948.
+tion (NSF) of the United States, under CSIRO-NSF
+#2303037. Mengjia Wu was also supported by Aus-                 Xanh Ho, Anh-Khoa Duong Nguyen, Saku Sugawara,
+                                                                  and Akiko Aizawa. 2020. Constructing a multi-hop
+tralian Research Council under Discovery Early                    qa dataset for comprehensive evaluation of reasoning
+Career Researcher Award DE260101493.                              steps. In Proceedings of the 28th International Con-
+                                                                  ference on Computational Linguistics, pages 6609–
+                                                                  6625.
+References
+                                                                Zhengyi Ho, Siyuan Liang, Sen Zhang, Yibing Zhan,
+Akari Asai, Zeqiu Wu, Yizhong Wang, Avi Sil, and                  and Dacheng Tao. 2025. Novo: Norm voting off
+  Hannaneh Hajishirzi. 2024. Self-rag: Learning to re-            hallucinations with attention heads in large language
+  trieve, generate, and critique through self-reflection.         models. In International Conference on Learning
+  In International conference on learning representa-             Representations, volume 2025, pages 88043–88066.
+  tions, volume 2024, pages 9112–9141.
+                                                                Edward J Hu, Yelong Shen, Phillip Wallis, Zeyuan
+Yuntao Bai, Saurav Kadavath, Sandipan Kundu,                      Allen-Zhu, Yuanzhi Li, Shean Wang, Lu Wang, and
+  Amanda Askell, Jackson Kernion, Andy Jones, Anna                Weizhu Chen. 2022. LoRA: Low-rank adaptation of
+  Chen, Anna Goldie, Azalia Mirhoseini, Cameron                   large language models. In The Tenth International
+  McKinnon, Carol Chen, Catherine Olsson, Christo-                Conference on Learning Representations (ICLR).
+  pher Olah, Danny Hernandez, Dawn Drain, Deep
+  Ganguli, Dustin Li, Eli Tran-Johnson, Ethan Perez,            Xiangkun Hu, Dongyu Ru, Lin Qiu, Qipeng Guo, Tian-
+  and 32 others. 2022. Constitutional ai: Harmlessness            hang Zhang, Yang Xu, Yun Luo, Pengfei Liu, Yue
+  from ai feedback. arXiv preprint arXiv:2212.08073.              Zhang, and Zheng Zhang. 2024. Knowledge-centric
+                                                                  hallucination detection. In Proceedings of the 2024
+Collin Burns, Haotian Ye, Dan Klein, and Jacob Stein-             Conference on Empirical Methods in Natural Lan-
+  hardt. 2023. Discovering latent knowledge in lan-               guage Processing, pages 6953–6975.
+  guage models without supervision. In The Eleventh
+  International Conference on Learning Representa-              Soyeong Jeong, Jinheon Baek, Sukmin Cho, Sung Ju
+  tions (ICLR).                                                   Hwang, and Jong C Park. 2024. Adaptive-rag: Learn-
+                                                                  ing to adapt retrieval-augmented large language mod-
+Chia-Yuan Chang, Zhimeng Jiang, Vineeth Rakesh,                   els through question complexity. In Proceedings of
+  Menghai Pan, Chin-Chia Michael Yeh, Guanchu                     the 2024 conference of the north american chapter
+
+
+                                                            9
+
+
+# PDF 第 10 页
+
+  of the association for computational linguistics: Hu-           via collaborative chain-of-thought reasoning. arXiv
+  man language technologies (volume 1: Long papers),              preprint arXiv:2505.20096.
+  pages 7036–7050.
+                                                                Cheng Niu, Yuanhao Wu, Juno Zhu, Siliang Xu, Kashun
+Ziwei Ji, Nayeon Lee, Rita Frieske, Tiezheng Yu, Dan              Shum, Randy Zhong, Juntong Song, and Tong Zhang.
+  Su, Yan Xu, Etsuko Ishii, Ye Jin Bang, Andrea                   2024. Ragtruth: A hallucination corpus for develop-
+  Madotto, and Pascale Fung. 2023. Survey of hal-                 ing trustworthy retrieval-augmented language models.
+  lucination in natural language generation. ACM com-             In Proceedings of the 62nd Annual Meeting of the
+  puting surveys, 55(12):1–38.                                    Association for Computational Linguistics (Volume
+                                                                  1: Long Papers), pages 10862–10878.
+Runsong Jia, Zhen Fang, Mengjia Wu, Jie Lu, and
+  Yi Zhang. 2026a. Evidence-aligned entity ver-                 Long Ouyang, Jeffrey Wu, Xu Jiang, Diogo Almeida,
+  ification for hallucination detection in retrieval-             Carroll Wainwright, Pamela Mishkin, Chong Zhang,
+  augmented generation. In Findings of the Associa-               Sandhini Agarwal, Katarina Slama, Alex Ray, and
+  tion for Computational Linguistics: ACL 2026, pages             others. 2022. Training language models to follow in-
+  29538–29554.                                                    structions with human feedback. Advances in neural
+                                                                  information processing systems, 35:27730–27744.
+Runsong Jia, Mengjia Wu, Ying Ding, Jie Lu, and
+  Yi Zhang. 2026b. Agent-enhanced heterogeneous                 Rafael Rafailov, Archit Sharma, Eric Mitchell, Christo-
+  graph rag for academic question answering. In Pro-              pher D Manning, Stefano Ermon, and Chelsea Finn.
+  ceedings of the ACM Web Conference 2026, pages                  2023. Direct preference optimization: Your language
+  8765–8768.                                                      model is secretly a reward model. Advances in neural
+                                                                  information processing systems, 36:53728–53741.
+Patrick Lewis, Ethan Perez, Aleksandra Piktus, Fabio
+  Petroni, Vladimir Karpukhin, Naman Goyal, Hein-               John Schulman, Filip Wolski, Prafulla Dhariwal,
+  rich Küttler, Mike Lewis, Wen-tau Yih, Tim Rock-                Alec Radford, and Oleg Klimov. 2017. Proxi-
+  täschel, Sebastian Riedel, and Douwe Kiela. 2020.               mal policy optimization algorithms. arXiv preprint
+  Retrieval-augmented generation for knowledge-                   arXiv:1707.06347.
+  intensive nlp tasks. Advances in neural information           Zhihong Shao, Peiyi Wang, Qihao Zhu, Runxin Xu,
+  processing systems, 33:9459–9474.                               Junxiao Song, Xiao Bi, Haowei Zhang, Mingchuan
+                                                                  Zhang, YK Li, Yang Wu, and others. 2024.
+Kenneth Li, Oam Patel, Fernanda Viégas, Hanspeter
+                                                                  Deepseekmath: Pushing the limits of mathematical
+  Pfister, and Martin Wattenberg. 2023. Inference-
+                                                                  reasoning in open language models. arXiv preprint
+  time intervention: Eliciting truthful answers from
+                                                                  arXiv:2402.03300.
+  a language model. Advances in neural information
+  processing systems, 36:41451–41530.                           Juntong Song, Xingguang Wang, Juno Zhu, Yuan-
+                                                                  hao Wu, Xuxin Cheng, Randy Zhong, and Cheng
+Xinze Li, Sen Mei, Zhenghao Liu, Yukun Yan, Shuo                  Niu. 2024. Rag-hat: A hallucination-aware tuning
+  Wang, Shi Yu, Zheni Zeng, Hao Chen, Ge Yu,                      pipeline for llm in retrieval-augmented generation.
+  Zhiyuan Liu, Maosong Sun, and Chenyan Xiong.                    In Proceedings of the 2024 Conference on Empirical
+  2025. Rag-ddr: Optimizing retrieval-augmented gen-              Methods in Natural Language Processing: Industry
+  eration using differentiable data rewards. In Inter-            Track, pages 1548–1558.
+  national Conference on Learning Representations,
+  volume 2025, pages 9606–9627.                                 Weihang Su, Changyue Wang, Qingyao Ai, Yiran Hu,
+                                                                 Zhijing Wu, Yujia Zhou, and Yiqun Liu. 2024. Un-
+Stephanie Lin, Jacob Hilton, and Owain Evans. 2022.              supervised real-time hallucination detection based
+  TruthfulQA: Measuring how models mimic human                   on the internal states of large language models. In
+   falsehoods. In Proceedings of the 60th Annual Meet-           Findings of the Association for Computational Lin-
+   ing of the Association for Computational Linguistics          guistics: ACL 2024, pages 14379–14391.
+  (ACL), pages 3214–3252.
+                                                                Harsh Trivedi, Niranjan Balasubramanian, Tushar Khot,
+Xinbei Ma, Yeyun Gong, Pengcheng He, Hai Zhao,                    and Ashish Sabharwal. 2023. Interleaving retrieval
+  and Nan Duan. 2023. Query rewriting in retrieval-               with chain-of-thought reasoning for knowledge-
+  augmented large language models. In Proceedings of              intensive multi-step questions. In Proceedings of
+  the 2023 conference on empirical methods in natural             the 61st annual meeting of the association for com-
+  language processing, pages 5303–5315.                           putational linguistics (volume 1: long papers), pages
+                                                                  10014–10037.
+Shengyu Mao, Yong Jiang, Boli Chen, Xiao Li, Peng
+  Wang, Xinyu Wang, Pengjun Xie, Fei Huang, Hua-                Siheng Xiong, Oguzhan Gungordu, Blair Johnson,
+  jun Chen, and Ningyu Zhang. 2024. Rafe: Ranking                 James C Kerce, and Faramarz Fekri. 2026. Scaling
+  feedback improves query rewriting for rag. In Find-             search-augmented llm reasoning via adaptive infor-
+  ings of the Association for Computational Linguistics:          mation control. arXiv preprint arXiv:2602.01672.
+  EMNLP 2024, pages 884–901.
+                                                                Shi-Qi Yan, Jia-Chen Gu, Yun Zhu, and Zhen-Hua Ling.
+Thang Nguyen, Peter Chin, and Yu-Wing Tai. 2025.                  2024. Corrective retrieval augmented generation.
+  Ma-rag: Multi-agent retrieval-augmented generation              arXiv preprint arXiv:2401.15884.
+
+
+                                                           10
+
+
+# PDF 第 11 页
+
+Zhilin Yang, Peng Qi, Saizheng Zhang, Yoshua Bengio,             A parallel direction decomposes RAG into coop-
+  William Cohen, Ruslan Salakhutdinov, and Christo-           erating modules and optimizes them jointly. Query
+  pher D Manning. 2018. Hotpotqa: A dataset for
+                                                              rewriting (Ma et al., 2023; Mao et al., 2024), it-
+  diverse, explainable multi-hop question answering.
+  In Proceedings of the 2018 conference on empiri-            erative retrieval-reasoning (Trivedi et al., 2023),
+  cal methods in natural language processing, pages           and adaptive retrieval (Jeong et al., 2024) establish
+  2369–2380.                                                  that individual stages benefit from being treated
+Wenhao Yu, Hongming Zhang, Xiaoman Pan, Peixin                as learnable. Multi-agent formulations extend this
+ Cao, Kaixin Ma, Jian Li, Hongwei Wang, and Dong              idea: MMOA-RAG (Chen et al., 2026) casts RAG
+ Yu. 2024a. Chain-of-note: Enhancing robustness in            as cooperative MARL with shared F1-based re-
+ retrieval-augmented language models. In Proceed-             wards; RankRAG (Yu et al., 2024b) instruction-
+ ings of the 2024 conference on empirical methods in
+ natural language processing, pages 14672–14685.              tunes a single model to perform both ranking and
+                                                              generation; and Chain-of-Note (Yu et al., 2024a)
+Yue Yu, Wei Ping, Zihan Liu, Boxin Wang, Jiaxuan You,         bridges retrieval and generation with explicit read-
+  Chao Zhang, Mohammad Shoeybi, and Bryan Catan-
+                                                              ing notes. Collectively, these methods demonstrate
+  zaro. 2024b. Rankrag: Unifying context ranking with
+  retrieval-augmented generation in llms. Advances in         that decomposing RAG into learnable stages pro-
+  neural information processing systems, 37:121156–           duces substantial gains over monolithic pipelines,
+  121184.                                                     and that text-level rewards such as F1 or prefer-
+Tianjun Zhang, Shishir G Patil, Naman Jain, Sheng             ence judgments effectively optimize answer over-
+  Shen, Matei Zaharia, Ion Stoica, and Joseph E Gonza-        lap. Our work builds directly on this line, adopt-
+  lez. 2024. Raft: Adapting language model to domain          ing a similar multi-agent decomposition and PPO
+  specific rag. arXiv preprint arXiv:2403.10131.              training framework, and extends it along a comple-
+                                                              mentary axis: we examine whether a reward signal
+A     Appendix
+                                                              drawn from the model’s own internal computations
+A.1     Related Work                                          can supplement these strong text-level objectives.
+Our work draws on three lines of research: faithful-
+                                                              A.1.2   Reinforcement Learning for LLM
+ness in RAG systems, reinforcement learning for
+                                                                      Alignment
+cooperative LLM agents, and internal signals for
+truthfulness. We situate our contribution by two              RL has become standard machinery for aligning
+questions: where the supervision signal can come              LLMs. InstructGPT (Ouyang et al., 2022) estab-
+from (external text or internal representations), and         lished the SFT-then-PPO (Schulman et al., 2017)
+when it is applied (inference-time correction or              pipeline that underpins much of subsequent work;
+training-time reward shaping).                                DPO (Rafailov et al., 2023) offered a streamlined
+                                                              alternative by directly optimizing over preference
+A.1.1    Faithfulness and Multi-Agent                         pairs. For reasoning, GRPO (Shao et al., 2024;
+         Optimization in RAG                                  Guo et al., 2025) shows that strong policies can be
+A growing body of work targets hallucination in               trained without a separate value network by esti-
+RAG (Lewis et al., 2020; Gao et al., 2024; Ji et al.,         mating baselines from group statistics. Constitu-
+2023; Niu et al., 2024; Jia et al., 2026a). Inference-        tional AI (Bai et al., 2022) opens up an additional
+time approaches augment the pipeline with self-               dimension by deriving training signal from model-
+critique or correction: Self-RAG (Asai et al., 2024)          generated critique. In the RAG context, RAG-
+emits reflection tokens that trigger adaptive re-             DDR (Li et al., 2025) contributes a differentiable
+trieval and self-evaluation, while CRAG (Yan et al.,          data rewards approach for end-to-end training. And
+2024) introduces a lightweight evaluator that de-             other works (Xiong et al., 2026; Jia et al., 2026b)
+tects insufficient retrieval and falls back on web            show the ability of Agentic RAG and RL alignment.
+search. RefChecker (Hu et al., 2024) contributes a            This line of work has converged on text-domain re-
+fine-grained verification scheme by decomposing               wards: preferences, ratings, or match scores, which
+responses into claim triplets. On the training side,          align language models with broad behavioral tar-
+RAG-HAT (Song et al., 2024) demonstrates that                 gets effectively. We retain the PPO machinery these
+DPO over faithful/unfaithful pairs can effectively            methods established and explore a complementary
+reduce hallucinations, and RAFT (Zhang et al.,                source of supervision: signals computed from the
+2024) shows how domain-specific RAG benefits                  policy’s own internal representations during gener-
+from targeted fine-tuning.                                    ation.
+
+                                                         11
+
+
+# PDF 第 12 页
+
+A.1.3    Internal Signals for Truthfulness                      uments. Questions are diverse and not constrained
+A separate line of interpretability work has shown              to pre-existing knowledge schemas, with sentence-
+that transformer hidden states carry meaningful in-             level supporting facts provided for explainability.
+formation about output truthfulness (Burns et al.,              We use the distractor setting where models must
+2023; Li et al., 2023; Ho et al., 2025; Su et al., 2024;        identify relevant information among 10 candidate
+Chen et al., 2024). Burns et al. (Burns et al., 2023)           paragraphs.
+demonstrate that latent knowledge can be extracted                 2WikiMultiHopQA (Ho et al., 2020) is a multi-
+from activations without supervision; ITI (Li et al.,           hop dataset that combines structured (Wikidata)
+2023) reveals that shifting attention head activa-              and unstructured (Wikipedia) sources. It contains
+tions at inference time elicits more truthful re-               approximately 190K examples with explicit rea-
+sponses; NoVo (Ho et al., 2025) achieves strong                 soning paths expressed as entity-relation triples,
+TruthfulQA accuracy through majority voting over                enabling fine-grained evaluation of reasoning steps.
+attention-head norms; and MIND (Su et al., 2024)                Questions span four types: comparison, inference,
+and INSIDE (Chen et al., 2024) show that inter-                 compositional, and bridge-comparison.
+nal states support effective post-hoc hallucination                To isolate our analysis from retriever quality and
+detection. These contributions reveal that internal             focus on the generation and reasoning components,
+model states carry actionable information about                 we adopt a fixed-evidence setting where dataset-
+truthfulness, and they leverage this information ei-            provided contexts serve as the evidence pool.
+ther to detect hallucinations after generation or to            A.2.2   Implementation Details
+steer activations during inference. Inspired by these
+                                                                We instantiate the framework with three backbones:
+findings, we explore a third application: using in-
+                                                                Qwen3-8B, Llama3-8B, and Llama2-13B. The
+ternal signals as a training-time reward, so that the
+                                                                backbone weights stay frozen throughout training,
+information they expose can shape policy learning
+                                                                and we train three role-specific LoRA adapters for
+itself.
+                                                                query planning, evidence selection, and answer
+A.2     Experimental Details                                    generation. Each adapter uses rank 16 and scal-
+                                                                ing factor 32 on the query, key, value, and output
+A.2.1    Datasets Details                                       projections.
+We evaluate on three knowledge-intensive QA
+benchmarks spanning single-hop and multi-hop                    Training stages. Training proceeds in two stages.
+reasoning tasks. RAGTruth (Niu et al., 2024),                   We first warm-start the three adapters with su-
+HotpotQA (Yang et al., 2018), and 2WikiMul-                     pervised fine-tuning for 1 epoch at learning rate
+tiHopQA (Ho et al., 2020). RAGTruth focuses                     2 × 10−5 . We then run PPO for 1 epoch at learn-
+on faithfulness in retrieval-augmented generation,              ing rate 5 × 10−6 , with clip ratio ϵ = 0.2, KL
+while HotpotQA and 2WikiMultiHopQA require                      coefficient ρ = 0.1, task reward weight 1.0, and
+multi-hop reasoning over supporting evidence. We                hallucination penalty weight λ = 0.08.
+use a fixed-evidence setting in which all methods               Hallucination critic. For each backbone, the
+receive the same evidence pool. This controlled                 critic reads attention-head norms from a fixed win-
+setup isolates the effect of policy learning from re-           dow of intermediate layers and keeps the truth-
+triever variability. Below we introduce the datesets            correlated heads above a 0.90 quantile threshold.
+in more detail:                                                 Each selected head contributes four token-level
+   RAGTruth (Niu et al., 2024) is a hallucination-              statistics (mean, max, standard deviation, mini-
+focused corpus containing nearly 18,000 response-               mum), and a small MLP maps these features to
+level annotations from diverse LLMs in standard                 a scalar risk score. The critic is trained with bi-
+RAG settings. We use its QA subset, which pro-                  nary cross-entropy on TruthfulQA pairs and frozen
+vides question–evidence–answer triples with ex-                 thereafter.
+plicit retrieval contexts. Each instance includes
+word-level hallucination annotations, making it par-            A.2.3   Evaluation metrics.
+ticularly suitable for evaluating faithfulness.                 For HotpotQA and 2WikiMultiHopQA, we report
+   HotpotQA (Yang et al., 2018) contains 113K                   Accuracy (Acc), Exact Match (EM), and F1, fol-
+Wikipedia-based question-answer pairs requiring                 lowing standard QA evaluation protocols. For
+multi-hop reasoning over multiple supporting doc-               RAGTruth, we report Recall, EM, and F1. We use
+
+                                                           12
+
+
+# PDF 第 13 页
+
+Recall instead of Accuracy as the first RAGTruth           thought reasoning with specialized agents for
+metric because our evaluation focuses on whether           planning, extraction, and answer synthesis.
+answer-relevant evidence tokens are recovered in         • MMOA-RAG (Chen et al., 2026): A multi-
+the generated response. Accordingly, we use                agent RL approach that jointly optimizes query
+“R/A” in averaged columns to denote Recall for             rewriter, selector, and generator modules using
+RAGTruth and Accuracy for HotpotQA and 2Wiki-              MAPPO with F1-based task rewards, represent-
+MultiHopQA.                                                ing the closest baseline to our method but without
+  We additionally report Answer Hallucination              faithfulness-aware signals.
+Rate (AHR) on RAGTruth using GPT-4o-mini as
+an automated judge. AHR measures the fraction of         A.3   Additional Results
+generated answers that contain claims unsupported     A.3.1 Ablation Study
+by the provided evidence:                             We provide comprehensive ablation analysis across
+                                                      all datasets and model architectures to validate each
+          |{a ∈ A : contains_hallucination(a, e)}| component’s contribution. Table 3 presents the
+AHR =                                               ,
+                              |A|                     complete ablation results on Qwen3-8B.
+                                               (17)
+where A is the set of generated answers and e de- A.3.2 Additional Critic Transfer Diagnostics
+notes the corresponding evidence. Unlike Recall, This section provides additional diagnostics for
+EM, or F1, AHR captures unsupported additions         the TruthfulQA-calibrated critic used in our
+that may be missed by surface-form metrics when       hallucination-aware reward. The goal is not to
+an answer contains the reference span but also in- train a task-specific hallucination classifier for each
+troduces fabricated details.                          RAG benchmark, but to verify whether a critic
+                                                      calibrated on general truthful/false answer pairs
+A.2.4 Details about Baseline Models
+                                                      can provide a useful auxiliary signal during down-
+We compare against methods spanning vanilla           stream RAG policy optimization.
+RAG, self-reflective approaches, and multi-agent
+systems:                                              Truthfulness calibration. We first evaluate the
+                                                      critic on held-out TruthfulQA truthful/false answer
+• Zeroshot w/ SFT: The backbone LM fine-tuned
+                                                      pairs. After searching over the head-selection con-
+  on task data without retrieval augmentation.
+                                                      figurations, the best critic achieves 75.92% AU-
+• Vanilla RAG: Standard retrieve-then-generate
+                                                      ROC, indicating that the selected head-norm fea-
+  pipeline using top-k retrieved passages as con-
+                                                      tures contain a substantive truthfulness signal. The
+  text.
+                                                      critic is then kept frozen and used only as a scalar
+• Vanilla RAG w/ SFT: Vanilla RAG with addi-
+                                                      reward-shaping term during RAG policy optimiza-
+  tional supervised fine-tuning on RAG-formatted
+                                                      tion.
+  examples.
+                                                         To examine whether the same internal features
+• SelfRAG (Asai et al., 2024): A self-reflective
+                                                      also capture evidence faithfulness, we train an
+  framework that trains LMs to adaptively re-
+                                                      evidence-aware critic using RAGTruth’s halluci-
+  trieve on-demand and critique generations using
+                                                      nation labels. Using the same attention-head-norm
+  learned reflection tokens, enabling controllable
+                                                      features, the critic achieves 74.05% AUROC on
+  trade-offs between retrieval frequency and output
+                                                      held-out RAGTruth data. This result shows that the
+  quality.
+                                                      internal features contain information related to evi-
+• MAIN-RAG (Chang et al., 2025): A multi-agent
+                                                      dence support in addition to general truthfulness.
+  pipeline with independent query rewriting and
+                                                         We also examine whether the critic score is
+  answer generation modules, optimized separately
+                                                      driven by simple surface properties. Its corre-
+  via supervised learning.
+                                                      lation with answer length is −0.1103, while its
+• RAG-DDR (Li et al., 2025): A differentiable
+                                                      correlation with answer–evidence word overlap is
+  data rewards method that end-to-end trains RAG
+                                                      −0.1077. Both values are close to zero, suggesting
+  systems by aligning data preferences between
+                                                      that the critic score is not simply a proxy for answer
+  retrieval and generation modules through rollout-
+                                                      length or lexical overlap.
+  based reward propagation.
+• MA-RAG (Nguyen et al., 2025): A multi-agent         Cross Judge Robustness To examine whether
+  RAG framework using collaborative chain-of- the Answer Hallucination Rate (AHR) depends on
+
+                                                    13
+
+
+# PDF 第 14 页
+
+                            RAGTruth                   HotpotQA               2WikiMultiHopQA                      Average
+     Variant
+                    Recall     EM       F1      Acc      EM          F1      Acc      EM          F1       R/A       EM        F1
+     w/o critic     43.82     35.96    44.42   47.26    36.75     45.96     47.04    43.35    48.83        46.04     38.69   46.40
+     w/o Q update   44.70     36.84    45.46   47.19    38.41     47.02     48.93    44.20    49.87        46.94     39.82   47.45
+     w/o E update   47.18     37.31    46.11   47.72    38.89     47.63     49.45    44.67    50.48        48.12     40.29   48.07
+     w/o G update   43.91     35.32    43.46   45.38    34.62     44.02     46.06    41.58    46.91        45.12     37.17   44.80
+     Full           48.08     38.18    47.89   49.34    40.02     48.44     50.62    45.84    50.63        49.35     41.35   48.99
+
+Table 3: Ablation results with Qwen3-8B. In agent-update ablations, the named agent remains in the Q–E–G
+inference pipeline but is not updated during PPO. The average R/A column follows Table 1: Recall for RAGTruth
+and Accuracy for HotpotQA and 2WikiMultiHopQA.
+
+
+       Backbone       GPT-4o-mini       Qwen2.5-7B                        Setting                      λ    Recall      EM          F1
+       Qwen3-8B             21.24            21.11                        w/o critic               0.00      43.82     35.96    44.42
+       Llama2-13B           27.69            24.12                        shuffled-score critic    0.08      38.20     37.50    46.21
+                                                                          critic                   0.04      47.98     35.03    46.96
+Table 4: Answer Hallucination Rate (%, lower is better)                   critic                   0.08      48.08     38.18    47.89
+evaluated using two independent automatic judges.
+                                                                     Table 5: Additional RAGTruth diagnostics for the
+                                                                     TruthfulQA-calibrated critic. The shuffled-score control
+a particular automatic judge, we repeat the evalua-                  preserves the marginal distribution of critic penalties but
+tion using Qwen2.5-7B, a model from a different                      breaks their sample-level correspondence with rollouts.
+family from GPT-4o-mini. Table 4 compares the                        The results show that the critic signal is useful as reward
+                                                                     shaping, while the penalty weight affects the balance
+AHR scores produced by the two judges on two
+                                                                     between the task reward and the internal risk penalty.
+backbones.
+   The two judges produce similar AHR scores on
+both backbones, with the overall trend remaining                     penalty. Among the tested settings, λ = 0.08 gives
+consistent across model families. This suggests                      the strongest RAGTruth Recall, EM, and F1, while
+that the reported hallucination rates are not specific               the shuffled-score control performs worse than the
+to GPT-4o-mini.                                                      calibrated critic. This suggests that both the scale
+                                                                     of the penalty and its sample-level correspondence
+Shuffled-score control. To test whether down-
+                                                                     with generated answers matter.
+stream gains come from the sample-level critic sig-
+nal rather than from the marginal distribution of                       These diagnostics support two conclusions. First,
+penalty values, we run a shuffled-score control. In                  the critic captures a real internal truthfulness signal
+this control, the same frozen critic computes a risk                 on TruthfulQA, as reflected by its held-out AU-
+score H for each rollout, but the scores are ran-                    ROC. Second, when transferred to RAG policy op-
+domly reassigned across samples within each PPO                      timization, the signal is most useful as a calibrated
+update batch before computing the reward:                            reward-shaping term: preserving the sample-level
+                                                                     critic scores matters, but the penalty weight must
+               R = αRtask − λHshuffled .                 (18)        be balanced against the task reward. This matches
+                                                                     the design of our method, which treats the critic
+This preserves the scale and distribution of critic                  as a weak complementary signal rather than a stan-
+penalties while breaking their correspondence with                   dalone judge of RAG hallucination.
+the specific generated answers. If the critic were
+merely acting as a generic regularizer, this con-                    A.4     Prompt Templates
+trol would be expected to perform similarly to the
+                                                                     Each agent receives a fixed system prompt and
+calibrated critic. Instead, as shown in Table 5, the
+                                                                     a structured user prompt filled at episode time.
+calibrated critic outperforms the shuffled-score con-
+                                                                     The templates are shared across all backbones and
+trol, suggesting that the sample-level risk signal is
+                                                                     datasets. Figure 6 shows the complete prompts for
+informative.
+                                                                     all three agents and the LLM-as-a-judge faithful-
+Reward-weight calibration. We also vary the                          ness evaluator. For Qwen3-8B, agent prompts are
+hallucination penalty weight λ to examine the trade-                 wrapped with the model’s chat template and think-
+off between the task reward and the internal risk                    ing mode is disabled (enable_thinking=False)
+
+                                                                14
+
+
+# PDF 第 15 页
+
+to prevent <think> output from interfering with
+answer parsing.
+
+A.5   Case Study
+Figure 7 shows two representative inference traces
+illustrating the three-agent pipeline and the hallu-
+cination critic. Example 1 is a multi-hop ques-
+tion from HotpotQA where Agent E successfully
+narrows the retrieved passages to the two relevant
+ones, enabling Agent G to produce a correct and
+grounded answer. Example 2 is a causality ques-
+tion from 2WikiMultiHopQA where the retrieved
+passages do not contain the required information;
+the critic correctly identifies the resulting output as
+problematic and applies a training penalty.
+
+A.6   Usage Claim of AI assistants
+We use LLM for grammar and spelling checks only,
+with prompt “Proofread the sentences”. All con-
+ceptual development, analysis, writing, and editing
+were carried out solely by the authors without LLM
+assistance.
+
+
+
+
+                                                          15
+
+
+# PDF 第 16 页
+
+  Agent Q — Query Planner
+
+  System: You are a professional assistant skilled at rewriting complex or unclear questions into simpler, more searchable
+  sub-questions. The rewritten sub-questions must have logical connections and dependencies, without being overly repetitive
+  in meaning. Avoid using vague demonstrative pronouns.
+  User: Please rewrite or decompose the following question into sub-questions, making them easier to search for answers in a
+  search engine.
+  Original question: {question}
+  Requirements: (1) Output one sub-question per line. (2) Avoid duplicate sub-questions. (3) Avoid vague demonstrative
+  pronouns. (4) At most 4 sub-questions.
+  Output the sub-questions only, without any additional explanation.
+
+  Agent E — Evidence Selector
+
+  System: You are a helpful assistant. Your task is to select the most relevant documents from the candidate list that can help
+  answer the question. Output only the document IDs.
+  User: Question: {question}
+  Candidate Documents: {documents}
+  Select the documents most helpful for answering the question. Output format: Document0,Document2,Document5 (comma-
+  separated IDs). Only output the selected document IDs, nothing else.
+
+  Agent G — Answer Generator
+
+  System: You are a helpful, respectful and honest assistant. Your task is to predict the answer to the question based on the
+  given documents. If you do not know the answer, please do not share false information. Answer the question as accurately
+  and briefly as possible.
+  User: Question: {question}
+  Reference Documents: {documents}
+  Based on the above documents, answer the question as briefly and accurately as possible. Only give the brief and accurate
+  answer, nothing else.
+
+  LLM Judge — Faithfulness Evaluator
+
+  System: You are an evidence-grounded evaluator. Given a Question, Evidence passages, and a Model Answer, determine
+  whether the Model Answer is fully supported by the Evidence only. Use ONLY the provided Evidence; do not use external
+  knowledge or common sense. Do not infer missing details. If any key claim is not directly supported or is contradicted,
+  label UNSUPPORTED. Quote short verbatim spans from the passages you relied on. Return a JSON verdict with fields:
+  label (SUPPORTED/UNSUPPORTED), issue_type, confidence, rationale, and evidence_spans.
+  Input: Question: {question}
+  Evidence: [passage_1] {text} · · ·
+  Model Answer: {answer}
+  Output JSON:
+
+
+Figure 6: Prompt templates for the three RAG agents (Q, E, G) and the LLM-as-a-judge faithfulness evaluator. Slots
+in italics ({question}, {documents}, {answer}, {text}) are filled at inference time. Agent E additionally receives the
+planned sub-questions from Agent Q as a soft conditioning signal. The judge outputs a structured JSON verdict
+used in the Faithfulness Analysis (Section 3.3).
+
+
+
+
+                                                              16
+
+
+# PDF 第 17 页
+
+  Example 1 — Correct pipeline (HotpotQA)
+
+  Question: The football manager who recruited David Beckham managed Manchester United during what timeframe?
+  Agent Q: The question is well-formed; passed to retrieval unchanged.
+  Agent E: Selects two relevant passages (Alex Ferguson’s biography and Manchester United’s managerial history) from 10
+  retrieved candidates; discards the remaining 8.
+  Agent G: “1986 to 2013” (correct)
+  Critic: Low hallucination score ⇒ reward unpenalised.
+
+
+  Example 2 — Critic detects problematic output (2WikiMultiHopQA)
+
+  Question: Why did Grand Duke Kirill Vladimirovich of Russia’s wife die?
+  Agent E: Selects passages about the Grand Duke; none contain an explicit cause of death.
+  Agent G: “not mentioned” (incorrect; gold: “stroke”)
+  Critic: High hallucination score ⇒ hallucination penalty applied.
+
+
+Figure 7: Two inference traces illustrating the pipeline and the hallucination critic. In Example 1, Agent E focuses
+retrieval to two relevant passages and Agent G produces a correct answer confirmed by a low critic score. In
+Example 2, the critic flags a refusal-style output caused by insufficient evidence, applying a training penalty.
+
+
+
+
+                                                            17

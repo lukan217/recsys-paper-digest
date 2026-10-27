@@ -1,0 +1,656 @@
+# PDF 第 1 页
+
+                                                   Reinforcement Learning for Controller Parameters in the
+                                                             Auto-Bidding System at Pinterest
+                                                              Yichu Zhou∗                                    Qinyi Chen∗                                    Fei Feng∗
+                                                           Pinterest Inc.                                    Pinterest Inc.                               Pinterest Inc.
+                                                           Seattle, USA                                   San Francisco, USA                             New York, USA
+                                                     yichuzhou@pinterest.com                           qinyichen@pinterest.com                        ffeng@pinterest.com
+
+                                                                Jacob Loh                                   Mehdi Ben Ayed                                  Lin Yang
+                                                              Pinterest Inc.                                Pinterest Inc.                              Pinterest Inc.
+                                                          San Francisco, USA                               New York, USA                    University of California, Los Angeles
+arXiv:2610.33248v1 [cs.LG] 23 Oct 2026
+
+
+
+
+                                                          jloh@pinterest.com                           mbenayed@pinterest.com                        Los Angeles, USA
+                                                                                                                                                  linyang@pinterest.com
+
+                                                                                           Andrei Curelea                         Jiajing Xu
+                                                                                         Pinterest Inc.                           Pinterest Inc.
+                                                                                      San Francisco, USA                      San Francisco, USA
+                                                                                    acurelea@pinterest.com                  jiajing@pinterest.com
+
+                                         Abstract                                                                    1    Introduction
+                                         Auto-bidding systems in online advertising must balance compet-             Pinterest is a visual discovery platform that serves approximately
+                                         ing objectives—maximizing budget delivery while minimizing cost             619 million monthly active users and generated $4.2 billion in adver-
+                                         per action—across heterogeneous campaigns under non-stationary              tising revenue in 2025 [19]. Like every large advertising platform, its
+                                         market conditions. This trade-off evolves over campaign lifespans:          ads delivery system must solve an auto-bidding problem on behalf
+                                         early on, cost optimization dominates when budgets roll over; near          of each advertiser: given a budget, a lifetime schedule, and cost-
+                                         deadlines, budget delivery becomes urgent. While PID controllers            efficiency targets such as cost-per-click (CPC) or return-on-spend
+                                         are widely used in production for their stability and interpretability,     (ROS), decide how much to bid for each user-level impression so
+                                         fixed tunings cannot adapt to diverse campaigns and shifting traffic        that the campaign delivers its budget smoothly while satisfying its
+                                         patterns. We present RLBP (Reinforcement Learning for Bidding               KPI constraints [2, 4]. Because these decisions are taken billions of
+                                         Parameters), a hybrid architecture deployed at Pinterest that uses          times per day, even fractional improvements to the bidding policy
+                                         RL as a meta-controller to select campaign-specific PID parame-             translate into substantial advertiser value and platform revenue.
+                                         ters daily while retaining PID for high-frequency bid adjustments.              A long line of work formulates auto-bidding as a budget- and
+                                         RLBP trains a multi-head 𝑄-network using a relative-lift reward             KPI-constrained optimization problem, whose optimal solution, un-
+                                         formulation normalized against the production baseline, and per-            der standard assumptions and primal–dual arguments, reduces to
+                                         forms inference-time fusion that adapts the cost–delivery trade-off         bidding a scalar multiple of the predicted impression value [2, 4,
+                                         to campaign states without retraining. Through online A/B testing           7, 10, 24, 27]. The operational question is then how to update that
+                                         at Pinterest, RLBP achieves a statistically significant reduction in        scalar online, under non-stationary traffic and in the face of daily
+                                         effective cost-per-click (eCPC) with no revenue degradation, and            variation in user behavior, advertiser entry, and competitive pres-
+                                         two months of post-rollout measurements against a holdout also              sure. In production, this online update is often implemented using
+                                         show consistent cost reductions. These results demonstrate that             a proportional–integral–derivative (PID) feedback controller that
+                                         meta-controller RL can successfully augment production control              tracks the running error between realized performance and a pacing
+                                         systems at scale.                                                           target and adjusts a bid multiplier to close the gap [1, 13, 20, 27, 28].
+                                                                                                                     PID controllers are simple, interpretable, and widely used, which
+                                         CCS Concepts                                                                is why they remain the backbone of industrial pacing systems at
+                                                                                                                     LinkedIn, Yahoo, Alibaba, and elsewhere. Their weakness, however,
+                                         • Information systems → Online advertising; Auction algo-
+                                                                                                                     is rigidity: a single fixed setup cannot be simultaneously appropri-
+                                         rithms; • Computing methodologies → Reinforcement learn-
+                                                                                                                     ate for hundreds of thousands of heterogeneous campaigns and
+                                         ing.
+                                                                                                                     shifting market conditions.
+                                                                                                                         Reinforcement learning (RL) is a natural way to replace such
+                                         Keywords                                                                    rules with a policy that adapts to campaign states. A large body of
+                                         auto-bidding, reinforcement learning, PID control, budget pacing,           work formulates real-time bidding as a Markov decision process
+                                         computational advertising                                                   and trains a deep RL agent to emit bids directly [6, 9, 10, 12, 23, 24].
+                                                                                                                     In production, however, a black-box policy that outputs bids us-
+                                                                                                                     ing advertisers’ budgets faces two stubborn obstacles. First, safety
+                                         ∗ Authors contributed equally to this research.
+
+
+# PDF 第 2 页
+
+                                                                                                                                        Zhou et al.
+
+
+and explainability: neural policies can fail catastrophically (severe        The remainder of the paper is organized as follows. Section 2
+under- or over-delivery, cost performance degradation), and such          reviews related work. Section 3 describes the formulation of the
+failures are hard to diagnose and remediate immediately and can           meta-controller MDP. Section 4 details the central techniques in-
+lead to unrecoverable revenue impact and terrible advertiser expe-        cluding the multi-head DQN, reward shaping, and adaptive fusion.
+rience [14]. Second, off-policy learning: because of safety concerns,     Section 5 covers production integration, and Section 6 presents
+online exploration with random bids is often unacceptable, so poli-       offline and online experiments, followed by concluding remarks.
+cies are constrained to be trained from logged data, exposing the
+agent to the full difficulty of offline RL [15].                          2 Related Work
+   We present RLBP (Reinforcement Learning for Bidding Parame-
+ters), the auto-bidding pacing system deployed and evaluated with         2.1 Auto-Bidding and Budget Pacing
+live traffic at Pinterest. The central design choice is to not use RL     Auto-bidding is the problem of bidding in real-time auctions on
+to produce bids directly. Instead, we retain the existing PID con-        behalf of advertisers to maximize campaign value under budget
+troller and use RL as a meta-controller that configures the controller.   and KPI constraints [2, 4, 17]. Classical analyses reduce the optimal
+Specifically, at the beginning of each day and for each campaign,         bid to a scalar multiple of the predicted impression value, so the
+the RL agent observes the campaign state, produces a set of con-          operational task reduces to online estimation of that scalar [10, 24,
+troller parameter multipliers and materializes these decisions as         27]. Production systems realize this in two ways. The feedback-
+a lightweight lookup table for serving. This table is fixed for the       control lineage drives the running spend error to a pacing target via
+next 24 hours. During online serving, the PID controller consumes         online feedback—from probabilistic throttling on a participation
+the same table and continues to perform fine-grained bid adjust-          probability at LinkedIn [1], to PI-style multiplicative bid control in
+ment at the serving cadence. We deliberately restrict the RL agent        Yahoo’s Mystique [20], Alibaba’s multivariable controller [27], and
+to operate on a small, bounded set of controller multipliers. This        the RTB work of Zhang et al. [28]; Karlsson [13] surveys this line.
+confines its decisions to modest adjustments around a validated           The optimization lineage instead solves a parametric bid-shading
+production configuration, rather than allowing it to generate bids        program online via dual-based algorithms, such as those of Balseiro
+directly or select unconstrained controller settings. Beyond safety,      et al. [4] and Chen et al. [7]. Xu et al. [25] take a complementary
+this design is also lightweight in infrastructure cost, since only a      approach that allocates delivery rate across traffic segments. Our
+flat lookup table—not a model artifact—is loaded at serving time.         work complements these pacing mechanisms by learning campaign-
+Related designs include Korenkevych et al. [14], who use offline          specific controller settings and adapting the delivery–cost trade-off
+RL to optimize the parameters of an existing base policy at Meta,         over campaign lifecycles.
+and Yang et al. [26], who apply deep RL to tune the ranking utility
+function at Pinterest. RLBP shares the philosophy of augmenting           2.2    Reinforcement Learning for Bidding
+an existing production bidder with a learned layer.
+                                                                          Starting with Cai et al. [6]’s MDP formulation of real-time bid-
+   Our main contributions are listed below:
+                                                                          ding, a substantial line of work has applied deep RL to produce bids
+• A hybrid RL–PID architecture for production auto-bidding.               directly. Wu et al. [24] introduce reward shaping tailored for budget-
+   We learn campaign-specific PID parameter multipliers while             constrained bidding; Jin et al. [12] and Wen et al. [23] address the
+   retaining high-frequency feedback control. No model inference          multi-agent setting; He et al. [10] unify constrained bidding under
+   at serving time is required.                                           a DDPG-based controller; Guo et al. [9] reformulate bidding as gen-
+• Multi-objective balancing without retraining. We train a                erative trajectory modeling via diffusion. On the offline-RL side, Ku-
+   multi-head 𝑄-network for separate goals, budget utilization and        mar et al. [15] provide the canonical CQL estimator, Mou et al. [18]
+   cost efficiency, and then fuse the values at inference time for        propose an online RL framework with a safety-constrained explo-
+   policy induction. This design adapts the delivery–cost trade-off       ration policy that bridges the offline–online gap, and Korenkevych
+   dynamically based on campaign states.                                  et al. [14] deploy at Meta a hybrid agent whose neural network is
+• Relative-lift rewards for clearer learning guidance. Instead            trained offline to adjust an existing base policy and then discarded
+   of using absolute values of the objective metrics (e.g. revenue or     at serving time. In the Pinterest setting specifically, Yang et al. [26]
+   cost in dollars), we define rewards as the metric lift against the     apply deep RL to tune the ranking utility function, a different sub-
+   production baseline. This transformation not only normalizes           system from pacing. Across most of this line, the learned policy
+   different metrics to a comparable scale but also reshapes the          ultimately determines the bid itself, which creates deployment fric-
+   reward distribution and provides a clearer learning signal for the     tion in safety-sensitive production environments.
+   agent to improve policy performance.
+• End-to-end production deployment and empirical valida-                  2.3    Hybrid RL and Classical Control
+   tion at Pinterest. We design an exploration–training–serving
+                                                                          Outside advertising, combining RL with classical controllers has a
+   pipeline that integrates seamlessly into Pinterest’s production
+                                                                          long history in robotics and process control: a line of work uses RL
+   bidding system with negligible infrastructure overhead. The on-
+                                                                          to tune the gains of a PID controller rather than replace it, trading
+   line A/B test shows a statistically significant 0.25% eCPC reduc-
+                                                                          off adaptivity against stability [5, 16, 21]; the broader safe-RL and
+   tion with no revenue degradation. The post-rollout measure-
+                                                                          constrained-MDP literature studies explicit safety constraints [3, 8].
+   ments against holdout traffic demonstrate consistent cost reduc-
+                                                                          The closest work to ours is Korenkevych et al. [14], who aug-
+   tion and click-through rate improvement.
+                                                                          ment Meta’s production bidder with offline RL. Our focus is daily,
+
+
+# PDF 第 3 页
+
+Reinforcement Learning for Controller Parameters in the Auto-Bidding System at Pinterest
+
+
+campaign-specific selection over a discrete set of PID gain multipli-                          We formulate the online bidding process as an MDP, where the
+ers around the production configuration. We further implement a                            key design is to use RL as a meta-controller which only selects
+multi-head 𝑄-network for separate business goals and use adaptive                          PID parameters (𝑘𝑝 , 𝑘𝑖 , 𝑘𝑑 ) rather than directly producing bids. In
+fusion to combine the values at inference time.                                            our implementation, the agent takes one step per day. We use 𝑡 to
+   Overall, our work sits at the intersection of the three lines above:                    index daily RL decisions and ℓ to index the controller updates in
+we retain the PID feedback-control structure, borrow offline train-                        Eq. (1). At the start of each day, the agent observes each campaign’s
+ing and IPS-based screening [11, 22] from the RL lineage, and vali-                        state and selects the corresponding parameters (𝑘𝑝 , 𝑘𝑖 , 𝑘𝑑 ). The PID
+date the design through A/B tests on live Pinterest traffic.                               controller then uses these parameters to update the campaign’s
+                                                                                           bids according to Eq. (1) throughout that day. Practitioners can use
+3     Problem Formulation                                                                  a different inference cadence as needed.
+This section formalizes the auto-bidding problem as a reinforcement                            State Space. The state 𝑠𝑡 ∈ S encodes the campaign’s status
+learning task. We first describe how PID controllers are used in                           at the beginning of day 𝑡, including the campaign ID embedding,
+production bidding systems (§ 3.1), then present our meta-controller                       lifetime remaining days, daily budget, PID controller targets (e.g.,
+MDP formulation where the RL agent learns to select PID controller                         a campaign’s target spend curve), and previous-day aggregated
+parameters (§ 3.2).                                                                        metrics (CTR, CPC, revenue). These features collectively provide
+                                                                                           the agent with information about the campaign’s lifecycle stage,
+                                                                                           performance history, and operational constraints, enabling it to
+3.1     PID Controller for Auto Bidding
+                                                                                           make informed decisions about appropriate controller tuning.
+Using PID controllers for online bidding is prevalent in industrial                            Action Space. Each action 𝑎𝑡 = (𝑚𝑝 , 𝑚𝑖 , 𝑚𝑑 ) ∈ A specifies
+applications [1, 20, 27, 28]. Based on campaign objectives, the con-                       a multiplicative adjustment to the default controller parameters
+troller can be designed to fulfill the budget smoothly or achieve                          (𝑘𝑝0 , 𝑘𝑖0, 𝑘𝑑0 ). Concretely, the deployed parameters are given by
+desired cost performance. The core idea is to track the error between
+the current performance metric (e.g., spend rate, cost efficiency)                                       (𝑘𝑝 , 𝑘𝑖 , 𝑘𝑑 ) = (𝑚𝑝 · 𝑘𝑝0 , 𝑚𝑖 · 𝑘𝑖0, 𝑚𝑑 · 𝑘𝑑0 ).    (2)
+and a target value, then adjust the bid accordingly to minimize this
+error over time.                                                                               In our implementation, we optimize only the proportional (𝑚𝑝 )
+   Once the target is given, at time step ℓ, the controller adjusts the                    and integral multipliers (𝑚𝑖 ), while keeping the derivative multiplier
+next bid value 𝑏 ℓ+1 with                                                                  (𝑚𝑑 ) fixed at 1. This design choice is motivated by the fact that
+                                                                                           the derivative error signal 𝑒𝑟𝑟𝐷 ℓ is fairly noisy, making derivative
+            𝑏 ℓ+1 = 𝑓 (𝑏 ℓ , 𝑘𝑝 · 𝑒𝑟𝑟𝑃ℓ , 𝑘𝑖 · 𝑒𝑟𝑟𝐼 ℓ , 𝑘𝑑 · 𝑒𝑟𝑟𝐷 ℓ ),       (1)           control less reliable for policy optimization. For each of the two
+                                                                                           tuned dimensions, the multiplier is chosen from the discrete set
+where the function 𝑓 encapsulates the update formula, which typi-
+                                                                                           {1 − 𝛼, 1, 1 + 𝛼 }, where 𝛼 ∈ (0, 1) controls the maximum deviation
+cally follows a conventional summation or multiplicative approach.
+                                                                                           from the production baseline. For example, 𝛼 = 0.2 corresponds to
+The terms 𝑒𝑟𝑟𝑃ℓ , 𝑒𝑟𝑟𝐼 ℓ , 𝑒𝑟𝑟𝐷 ℓ represent the proportional, integral,
+                                                                                           allowing ±20% adjustments around the default setting. The resulting
+and derivative error terms, respectively. The parameters 𝑘𝑝 , 𝑘𝑖 , 𝑘𝑑 ∈
+                                                                                           action space therefore contains 32 = 9 actions. Both the number of
+R+ are known as the controller coefficients, which determine the
+                                                                                           actions and the allowable deviation are intentionally kept small to
+relative influence of each error term on the bid adjustment.
+                                                                                           limit online exploration to bounded changes around the validated
+    Although the PID controller has been adopted for many decades,
+                                                                                           configuration.
+it remains a practical first-choice option for bidding systems due to
+                                                                                               Transition Dynamics. After the agent selects action 𝑎𝑡 at the
+its stability, interpretability, and effectiveness. However, a critical
+                                                                                           start of day 𝑡, the PID controller uses the adjusted parameters from
+challenge is dynamically selecting appropriate parameters: a fixed
+                                                                                           Eq. (2) to serve bids throughout the day. The next state 𝑠𝑡 +1 is de-
+set of parameters cannot simultaneously accommodate the diverse
+                                                                                           termined by the aggregated outcomes of these bids: total spend,
+characteristics of different campaigns (e.g., budget size, lifetime,
+                                                                                           clicks, revenue, and remaining budget. The transition 𝑃 (𝑠𝑡 +1 |𝑠𝑡 , 𝑎𝑡 )
+traffic patterns) or adapt to dynamic market conditions.
+                                                                                           is stochastic due to the inherent randomness in user behavior, auc-
+                                                                                           tion competition, and ad delivery dynamics. Importantly, the en-
+3.2     MDP for Controller-based Bidding                                                   vironment is non-stationary: market conditions, user engagement
+We adopt the standard Markov decision process (MDP) formulation                            patterns, and competitor strategies evolve daily, making adaptive
+throughout the paper. Specifically, an MDP is defined by a state                           policies crucial for sustained performance.
+space S, a finite action space A, a transition kernel 𝑃 (𝑠 ′ | 𝑠, 𝑎), a                        Reward Function. The reward 𝑟 (𝑠𝑡 , 𝑎𝑡 ) quantifies the cam-
+reward function 𝑟 : S × A → R, and a discount factor 𝛾 ∈ [0, 1). A                         paign’s performance over day 𝑡 under the selected PID parameters.
+policy 𝜋 (𝑎 | 𝑠) specifies the probability of taking action 𝑎 ∈ A at                       We aim to balance two primary objectives:
+state 𝑠 ∈ S, and induces the action-value function                                         (1) Maximizing budget utilization (BU): Spending the cam-
+                                                                                                paign’s allocated budget to maximize revenue delivery;
+                            "∞                                   #
+                             ∑︁
+           𝑄 𝜋 (𝑠, 𝑎) := E𝜋     𝛾 𝑡 𝑟 (𝑠𝑡 , 𝑎𝑡 ) 𝑠 0 = 𝑠, 𝑎 0 = 𝑎 .                        (2) Minimizing cost per click (CPC): Achieving cost-efficient
+                               𝑡 =0                                                             delivery to meet advertiser ROI expectations.
+  The objective is to learn a policy that maximizes the expected                           Note that these two objectives can easily conflict with each other.
+cumulative discounted reward, or equivalently, the corresponding                           Higher bids can increase delivery at the expense of higher CPC,
+𝑄-values over the state-action space.                                                      while lower bids may improve cost efficiency but leave part of the
+
+
+# PDF 第 4 页
+
+                                                                                                                                                           Zhou et al.
+
+
+                                                                                                                       Inference only
+budget unspent. The intricacy here is to balance the two objectives
+based on campaign states, which we will detail later.                                                                  Adaptive Fusion
+   Discount Factor. In our deployment, we instantiate this RL
+framework with 𝛾 = 0, yielding a one-step contextual-bandit ob-
+jective based on daily outcomes. This choice avoids bootstrapping
+                                                                                                       𝑄 bu Head                             𝑄 cpc Head
+errors in offline training, and the cross-day trade-off between cost
+efficiency and delivery is instead handled by the lifecycle-dependent
+fusion weight (see § 4.2). It is a deployment choice rather than a                                    Linear Layer                          Linear Layer
+
+restriction of the meta-controller architecture: practitioners can
+                                                                                                        Dropout                               Dropout
+use 𝛾 ∈ (0, 1) and train the 𝑄-heads to estimate discounted returns
+for longer-term optimization, while retaining the state, action, and              Repeat ×3           Leaky ReLU                            Leaky ReLU
+controller interface. We discuss this extension in § 7.
+                                                                                                      Layer Norm                            Layer Norm
+
+                                                                                                      Linear layer                          Linear layer
+4     Proposed Methods
+In this section, we present RLBP, an RL framework for ads bidding
+                                                                                                                     State Representation
+that jointly optimizes budget utilization and cost efficiency. We first
+describe the multi-head 𝑄-networks (§ 4.1), then explain how its
+predictions are fused (§ 4.2) and converted into a bidding-control                        Figure 1: Multi-head 𝑄-network architecture.
+policy (§ 4.3). Finally, we specify the relative-lift rewards used to
+train the agent (§ 4.4).
+                                                                                respectively are
+                                                                                                     𝑁                                              2
+                                                                                                  1 ∑︁ 𝑏𝑢
+                                                                                      𝐿𝑏𝑢 (𝜃 ) =        𝑄𝜃 (𝑠𝑖 , 𝑎𝑖 ) − 𝑟𝑖𝑏𝑢 − 𝛾 · max 𝑄𝜃𝑏𝑢 (𝑠𝑖′, 𝑎)
+4.1    Multi-head 𝑄-Networks                                                                      𝑁 𝑖=1                            𝑎∈ A
+
+Since we have multiple objectives for the agent to optimize, we                                       𝑁 
+                                                                                                   1 ∑︁ 𝑐𝑝𝑐
+                                                                                                                                                        2
+                                                                                                         𝑄𝜃 (𝑠𝑖 , 𝑎𝑖 ) − 𝑟𝑖 − 𝛾 · min 𝑄𝜃 (𝑠𝑖′, 𝑎)
+                                                                                                                           𝑐𝑝𝑐             𝑐𝑝𝑐
+define separate reward functions, e.g., reward for budget utilization                 𝐿𝑐𝑝𝑐 (𝜃 ) =
+                                                                                                  𝑁 𝑖=1                              𝑎∈ A
+and reward for cost reduction. A conventional approach is to com-
+bine these rewards into a scalar and train a 𝑄-network to predict                     𝐿𝑡𝑜𝑡𝑎𝑙 (𝜃 ) = 𝐿𝑏𝑢 (𝜃 ) + 𝐿𝑐𝑝𝑐 (𝜃 )
+the resulting value. However, in production ads bidding systems,                                                                                  𝑐𝑝𝑐
+the relative importance of different optimization objectives often              where 𝜃 denotes the model parameters; 𝑟𝑖𝑏𝑢 and 𝑟𝑖 are the budget
+changes over the lifetime of a campaign. Early in a campaign, since             utilization and CPC rewards; 𝑁 is the total number of training
+unspent budget can roll over to future days, we can prioritize cost             examples. The CPC head uses min in its Bellman backup because
+performance. Near the final day of a campaign, spending the re-                 lower CPC lift indicates better cost performance. In our deployment,
+maining budget becomes a more immediate concern. As a result,                   with 𝛾 = 0, each 𝑄-head is trained to fit the corresponding daily
+the desired trade-off between cost efficiency and revenue genera-               rewards.
+tion is inherently dynamic rather than fixed. Such a requirement                4.1.2 State Representation. The state representation is constructed
+of flexibility in objective weighting can be troublesome under a                from the state definition in § 3. Before being fed into the 𝑄-network,
+conventional RL paradigm where the reward is a fixed function. To               the campaign’s target spend curve is normalized into an hourly
+obtain different policies, practitioners often need to redefine the             distribution, and budget features are log-transformed. Categori-
+reward and retrain the model, which is computationally expensive                cal features are embedded, while all vector and scalar numerical
+and operationally inconvenient in a production environment.                     features are concatenated and batch-normalized. The final state
+   To address this issue, we propose a multi-head 𝑄-network. The                representation is the concatenation of the categorical embeddings
+model feeds a common state representation into multiple separate                and normalized numerical feature block.
+branches, each predicting 𝑄-values for one objective. As illustrated
+in Figure 1, we have a head for budget utilization that outputs                 4.2      Inference-time Adaptive 𝑄-Value Fusion
+𝑄 𝑏𝑢 (𝑠, 𝑎) and a head for CPC that outputs 𝑄 𝑐𝑝𝑐 (𝑠, 𝑎). The outputs
+                                                                                We define the fused 𝑄-value as a fusion of the two heads:
+are fused only at inference to derive a policy. Depending on how
+the predicted 𝑄-values are fused, we can generate different policies                               𝑄ˆ (𝑠, 𝑎) = 𝑄 𝑏𝑢 (𝑠, 𝑎) − 𝛽 (𝑑) · 𝑄 𝑐𝑝𝑐 (𝑠, 𝑎)
+from a single trained model.
+                                                                                where 𝑑 denotes the number of remaining days in the campaign’s
+                                                                                lifetime, and 𝛽 (𝑑) ≥ 0 is a cost-penalty weight that balances budget
+                                                                                utilization against cost reduction. The negative sign reflects that
+4.1.1 Loss Functions. The total loss comprises temporal differ-                 we seek to maximize budget utilization while minimizing CPC.
+ence losses from all heads. In our case, given a training dataset               We design 𝛽 (𝑑) to decrease as 𝑑 approaches zero, progressively
+{(𝑠𝑖 , 𝑎𝑖 , 𝑟𝑖𝑏𝑢 , 𝑟𝑖 , 𝑠𝑖′ )}𝑖=1
+                    𝑐𝑝𝑐       𝑁 , the per-objective losses and the total loss   reducing the cost penalty and shifting the policy’s emphasis toward
+
+
+# PDF 第 5 页
+
+Reinforcement Learning for Controller Parameters in the Auto-Bidding System at Pinterest
+
+
+budget utilization as the campaign approaches its deadline. We
+compare alternative adaptive weighting functions in § 6.1.2.
+   This inference-time adaptive fusion design provides two main
+advantages. First, it separates outcome prediction from business
+preferences by learning each objective separately, avoiding the
+difficulty of encoding a changing trade-off in a single reward func-
+tion. Second, it offers practical flexibility in deployment, since the
+trade-off can be adjusted directly through the fusion weight 𝛽 (𝑑)
+as campaign conditions evolve. This makes RLBP better suited for
+real-world ad systems, where optimization priorities are often non-
+stationary and must be updated in a lightweight and interpretable
+manner.
+                                                                                           Figure 2: Reward relative gap distribution comparison be-
+                                                                                           tween absolute metric values vs. metric lifts. The left panel
+4.3     Policy Induction
+                                                                                           shows the relative difference between the best and second-
+Given the fused scores in § 4.2, we construct a policy over the                            best rewards constructed with raw CPC, while the right panel
+discrete joint action space.                                                               shows the corresponding relative difference by using CPC
+   Rather than using a greedy policy that always selects the highest-                      lift.
+scoring action, we adopt a top-𝐾 stochastic policy. Specifically, the
+policy retains the 𝐾 actions with the highest fused scores, form-
+ing the state-dependent candidate set 𝐴′ (𝑠). A temperature-scaled                         using 𝑣 (𝑠, 𝑎) directly as the target reward, we define the reward as:
+softmax is applied over this reduced action set:
+                                                                                                                              𝑣 (𝑠, 𝑎) − 𝑣 𝑝𝑟𝑜𝑑 (𝑠)
+                                                                                                               𝑟 (𝑠, 𝑎) =
+                      exp 𝑄ˆ (𝑠, 𝑎)/𝜏                                                                                               𝑣 𝑝𝑟𝑜𝑑 (𝑠)
+       𝜋 (𝑎|𝑠) = Í                           for 𝑎 ∈ 𝐴′ (𝑠).                             Applied to BU and CPC, this definition yields the two training
+                         exp 𝑄ˆ (𝑠, 𝑎 ′ )/𝜏                                                rewards 𝑟 𝑏𝑢 and 𝑟 𝑐𝑝𝑐 used in § 4.1, so that each 𝑄-function learns the
+                    𝑎 ′ ∈𝐴′ (𝑠 )
+                                                                                           relative metric change of an action over the baseline system. Their
+where 𝑄ˆ (𝑠, 𝑎) is the fused score after numerical preprocessing and                       outputs are then combined through the fusion rule to construct the
+𝜏 > 0 is the temperature; the probability is zero outside 𝐴′ (𝑠). The                      action-selection policy..
+final bidding-control decision is then sampled from this distribution.                        This reward shaping provides two advantages. First, it centers
+                                                                                           targets around the existing controller and expresses deviations
+                                                                                           on a relative scale. Under squared-error training, normalization
+4.4     Reward Shaping                                                                     by the reference 𝑣 𝑝𝑟𝑜𝑑 (𝑠) weights squared prediction errors by
+We now specify the daily rewards used to train the multi-head                              1/(𝑣 𝑝𝑟𝑜𝑑 (𝑠)) 2 , emphasizing relative discrepancies across campaigns.
+𝑄-networks in § 4.1.                                                                       Figure 2 illustrates the relative action-gap distributions under the
+   Learning directly from raw business metrics, especially CPC,                            two reward formulations. In our offline study, we also evaluate their
+presents significant challenges. Since the CPC difference between                          effect on policy outcomes; see Table 1. Second, the lift values of
+candidate actions is often small relative to its absolute value (for                       different metrics, such as CPC and BU, tend to lie on more compa-
+example, $1.01 versus $1.00 per click), training the 𝑄-network to                          rable scales than their raw absolute values. This makes it easier to
+accurately rank these actions can be difficult. Furthermore, CPC                           balance multiple objectives in the inference-time 𝑄-value fusion
+ranges vary widely across campaigns, and campaigns with larger                             discussed in § 4.2, since the combination weights no longer need to
+absolute prediction errors can disproportionately dominate the loss                        compensate for large differences in metric magnitude.
+function during training.                                                                     Overall, by shaping the reward as metric lift, RLBP learns baseline-
+   An additional challenge stems from the varying scales across                            relative action values rather than absolute metric values. This design
+distinct reward signals. For instance, CPC values may span from 0                          aligns target scales across campaigns and simplifies multi-objective
+to 100, whereas budget utilization remains strictly bounded within                         trade-off control at inference time.
+the interval [0, 1]. Such scale discrepancies generate imbalanced
+gradient signals backpropagated to the shared network layers dur-                          5    Production Integration
+ing training, while simultaneously introducing complexity when
+                                                                                           This section describes the integration of RLBP into Pinterest’s pro-
+tuning fusion weights at inference.
+                                                                                           duction auction and bidding system. As illustrated in Figure 3, the
+   For policy selection, the key question is how candidate actions
+                                                                                           pipeline comprises three stages: online exploration-and-exploitation,
+compare under the two objectives. We therefore shape the reward
+                                                                                           offline training, and daily serving.
+to the metric lift over the production baseline rather than the raw
+metric value. Formally, let 𝑣 (𝑠, 𝑎) denote the observed metric (e.g.,                        Online exploration-and-exploitation. Training the DQN requires
+                                                                                                                            𝑐𝑝𝑐
+CPC) under state 𝑠 and action 𝑎, and let 𝑣 𝑝𝑟𝑜𝑑 (𝑠) denote the cor-                        logged tuples (𝑠𝑡 , 𝑎𝑡 , 𝑟𝑡𝑏𝑢 , 𝑟𝑡 , 𝑠𝑡 +1 ) collected under a known logging
+responding metric estimated from matched observations under                                policy. While serving the learned policy, we reserve a dedicated por-
+the production baseline. CPC is total spend divided by total clicks,                       tion of campaign traffic and budget for uniform random exploration.
+whereas BU is total spend divided by allocated budget. Instead of                          Specifically, each campaign’s budget is split into two segments: the
+
+
+# PDF 第 6 页
+
+                                                                                                                                            Zhou et al.
+
+
+         Online Exploitation-Exploration                     Offline Training                             Daily Serving
+
+        Action      𝑎∼𝜋         Transition Log                   Batch DQN               Daily                  (𝑘𝑝 , 𝑘𝑖 , 𝑘𝑑 )    Production
+      Assignment 𝑎 ∼ Unif ( A )   (𝑠, 𝑎, 𝑟, 𝑠 ′ )                 Training             Inference    ˆ
+                                                                                                    𝑄-fusion      Table              Bidder
+
+
+                                            Figure 3: End-to-end training-serving pipeline of RLBP.
+
+
+primary portion is allocated to the RL policy for exploitation, while        In the following section, we present the IPS lift achieved by each
+the remaining portion is used for the uniform random exploration,            technique. Because our framework incorporates dual reward func-
+with assignments refreshed daily. Each segment uses distinct user            tions—one designed to boost budget utilization and the other to
+buckets and separate budgets and bids. This separation allows ex-            minimize costs—we report the corresponding IPS lifts separately
+ploratory actions to be evaluated within their allocated traffic and         for each objective.
+budget.
+                                                                             6.1.2 Ablation study. We isolate the contribution of two core tech-
+   Offline training. A batch training job periodically aggregates            niques of RLBP: the relative-lift reward formulation (§ 4.4) and the
+the transition samples over a historical time window and retrains            choice of adaptive function 𝛽 (𝑑) in the inference-time 𝑄-fusion
+the 𝑄-network. The model learns separate 𝑄-functions for the tar-            (§ 4.2). In each ablation, all other components are held fixed at
+get objectives using the reward formulation described in Section             RLBP’s deployed configuration and results are averaged across five
+4. Once training is complete, the resulting checkpoint is used to            training runs with different random seeds. Bold rows mark the
+generate serving-time decisions for active campaigns.                        production choice.
+   Daily serving. A scheduled job runs RLBP once per day over all
+                                                                             Table 1: Reward formulation ablation. Each row reports IPS
+eligible campaigns: it computes 𝑄-values for every 𝑎 ∈ A, fuses the
+                                                                             lift (%) over the production baseline. Revenue lift is evaluated
+two heads by the adaptive rule in § 4.2, selects an action under the
+                                                                             on the final day of the campaign lifetime (𝑑 = 0), where the
+top-𝐾 stochastic policy of § 4.3, and materializes the chosen multi-
+                                                                             policy prioritizes budget utilization; CPC lift is evaluated on
+pliers as a campaign-level lookup table (Figure 4). The production
+                                                                             𝑑 > 0, where cost efficiency is the primary objective. Bold
+bidder then adjusts bids on the order of seconds, fetching the corre-
+                                                                             marks the production choice.
+sponding controller parameters from that table and applying them
+through the existing controller; it never loads the DQN or invokes
+the agent at request time, which minimizes inference latency.                   Reward variant             Revenue lift (𝑑=0)     CPC lift (𝑑>0)
+                                                                                Absolute reward                   0.08%              -2.17%
+6     Experiments                                                               Relative-lift reward              2.77%              -3.02%
+In this section, we evaluate RLBP both offline and online. In the
+offline study, we evaluate the design choices and screen candidate
+configurations against the production baseline. In the online exper-            Reward Shaping. We compare training with absolute metric val-
+iment, we validated the efficacy of RLBP through A/B testing on              ues against relative lift as the reward signal. Table 1 quantifies the
+Pinterest’s production advertising platform.                                 final policy quality: relative lift achieves 2.77% revenue lift on the
+                                                                             final campaign day and 3.02% CPC reduction on earlier days, com-
+6.1     Offline Study                                                        pared to 0.08% and 2.17% for absolute rewards. The difference in
+6.1.1 IPS-based offline lift. We use 21 days of transition data for          revenue-lift is especially pronounced.
+training and 7 days of held-out data for evaluation. Let 𝜋ˆ (𝑎 | 𝑠)
+denote the known logging propensity. Suppose the held-out dataset            Table 2: Adaptive function ablation. Each row reports IPS
+contains 𝑁 examples, {(𝑠𝑖 , 𝑎𝑖 , 𝑟𝑖 , 𝑠𝑖′ )}𝑖=1
+                                            𝑁 , where 𝑠 is the state, 𝑎 is
+                                                       𝑖               𝑖     lift (%) on a cohort of campaigns tracked across their full
+the action, 𝑟𝑖 is the observed reward, and 𝑠𝑖′ is the next state. For a      last-seven-day lifecycle. Bold marks the production choice.
+policy 𝜋, we can estimate its value with IPS:
+                                    𝑁
+                                1 ∑︁ 𝜋 (𝑎𝑖 | 𝑠𝑖 )                                     Adaptive function 𝛽 (𝑑)      Revenue lift   CPC lift
+                    IPS(𝜋) =                        · 𝑟𝑖
+                                𝑁 𝑖=1 𝜋ˆ (𝑎𝑖 | 𝑠𝑖 )                                   Step                            −1.11%       −1.23%
+                                                                                      Linear                          +0.05%       −0.34%
+The offline results below use uniformly randomized exploration
+                                                                                      Sigmoid                         +1.41%       +0.49%
+logs, with 𝜋ˆ (𝑎 | 𝑠) = 1/|A|. After rollout (§ 6.3), the logging policy
+mixes the deployed policy with uniform exploration.
+   To measure the improvements, we compare the IPS of an offline-
+                                                                                Adaptive function. We compare three forms of the fusion weight
+trained policy 𝜋 against the production policy 𝜋 prod , i.e.,
+                                                                             𝛽 (𝑑) (Figure 5a): a step function switching abruptly at 𝑑 = 1, a linear
+                                IPS(𝜋) − IPS(𝜋prod )                         ramp 𝛽 (𝑑) ∝ 𝑑, and a sigmoid between them. All increase cost
+                    lift(𝜋) =                        .
+                                    IPS(𝜋prod )                              emphasis with remaining days, differing in their transition profiles.
+
+
+# PDF 第 7 页
+
+Reinforcement Learning for Controller Parameters in the Auto-Bidding System at Pinterest
+
+
+                                                    Daily Inference (00:00)
+
+                                                                                                    Controller
+                    Campaign              observe            RL Agent           select action
+                                                                                                    Parameters
+                      State                                   (DQN)
+                                                                                                    (𝑘𝑝 , 𝑘𝑖 , 𝑘𝑑 )
+
+                                                                                                            one-time write per day
+
+
+                                                                                             Parameter Lookup Table
+
+                                                                                                            (𝑘𝑝 , 𝑘𝑖 , 𝑘𝑑 )
+
+                                                                 Campaign                              PID                              Bid
+                                                                  Signals                            Controller                      Adjustment
+
+                                                                                                  Online Serving
+
+
+Figure 4: Two-layer RL+PID architecture. The RL agent observes campaign state once daily and selects controller gains from
+a small, bounded set. The PID controller uses those fixed gains for all bid adjustments over the next 24 hours, retaining the
+existing feedback-control structure.
+
+
+Figure 5b shows the consequence for policy behavior: greater cost
+emphasis yields more CPC-reducing actions, gradually under the
+linear schedule and abruptly under the step.
+
+
+
+
+Figure 5: (a) Three adaptive functions 𝛽 (𝑑) controlling cost
+emphasis as a function of lifetime remaining days. (b) Result-
+ing learned policy behavior: fraction of campaigns assigned
+a cost-reduction action under each adaptive function.                                      Figure 6: Offline IPS CPC and revenue lift (%) by lifetime
+                                                                                           remaining days for different adaptive functions, evaluated
+    Table 2 reports the overall IPS lift on a cohort of campaigns in                       on campaigns in the last seven days of their lifetime.
+the last week of their lifetime, and Figure 6 breaks down CPC and
+revenue lift by lifetime remaining days across the same cohort. Day-
+level lifts vary across the lifecycle. The linear schedule is the only                     serving infrastructure; the production baseline uses the default
+evaluated variant with both nonnegative revenue lift (+0.05%) and                          controller with no RL-driven adjustment. Against this baseline, we
+reduced CPC (−0.34%) in the point estimates (Table 2), so we adopt                         report revenue, clicks, and effective cost-per-click (eCPC). We report
+it in production. Sigmoid has higher revenue (+1.41%) alongside                            results at two levels of aggregation: all campaigns, which includes
+higher CPC (+0.49%).                                                                       every treated campaign-day and reflects overall online impact, and
+                                                                                           lifetime-ended campaigns, restricted to campaigns whose lifetime
+6.2     Online A/B Experiments                                                             completed during the experiment. The latter captures campaign-
+                                                                                           end behavior using observations within the test window.
+We evaluate RLBP in a seven-day live A/B test using the following
+deployed configuration: relative-lift reward, linear adaptive fusion,                      6.2.1 Overall results. Table 3 summarizes online performance at
+and top-𝐾 softmax inference. All experiment arms share the same                            two levels of aggregation. Across all treated campaign-days, RLBP
+
+
+# PDF 第 8 页
+
+                                                                                                                                       Zhou et al.
+
+
+achieves a statistically significant 0.25% reduction in eCPC (𝑝 <            Results. The results for the two lifecycle groups are consistent
+0.05) while keeping revenue approximately unchanged, indicat-             with the linear adaptive fusion function (see Table 5). Where cost
+ing that the learned policy routes spend more cost-efficiently. For       receives the greatest emphasis, RLBP achieves nearly 1% lower
+lifetime-ended campaigns, revenue and budget utilization are par-         eCPC, with slightly lower BU than the control; where the weighting
+ticularly relevant because the opportunity to spend the remaining         turns toward BU, delivery is above the control while eCPC remains
+budget ends with the campaign. In this cohort, we observe a +0.43%        lower. These patterns are consistent with both earlier offline and
+revenue lift and +0.25% click lift, alongside +0.18% eCPC lift. This      online evaluations: offline, the linear schedule was selected because
+pattern is consistent with the intended shift toward delivery near        it reduced CPC while yielding nonnegative revenue lift; online,
+campaign end.                                                             the A/B test showed an eCPC reduction overall, with a positive
+                                                                          revenue-lift point estimate among lifetime-ended campaigns. These
+Table 3: Online A/B results. Bold numbers are statistically               figures are a directional reference on long-run behavior, with § 6.2
+significant (𝑝-value < 0.05).                                             remaining the controlled estimate.
+
+
+      Metric         All campaigns      Lifetime-ended campaigns          Table 5: Post-rollout performance of RLBP relative to the
+      Revenue             flat                   +0.43%                   control holdout by two lifecycle stages. BU denotes budget
+      Clicks            +0.19%                   +0.25%                   utilization (delivered spend over budget).
+      eCPC              -0.25%                   +0.18%
+                                                                                   Lifecycle stage          BU       eCPC      CTR
+                                                                                   ≥ 7 days remaining     -0.59%    -0.98%    +0.66%
+6.2.2 Segmented analysis. We further break results down by bud-                    < 7 days remaining     +0.60%    -0.72%    +0.00%
+get level and historical CPC tier (Table 4). eCPC point estimates are
+negative across all reported segments, with the largest gains in the
+high-budget (−0.90% eCPC, +0.81% clicks) and high-CPC (−0.64%
+eCPC) segments where there is the most room for optimization.
+                                                                          7   Discussion
+                                                                          In this section, we discuss several directions for extending the RLBP
+Table 4: eCPC and click lifts in online A/B experiments, seg-
+                                                                          framework in industrial systems.
+mented by budget level and historical CPC tier. Bold numbers
+are statistically significant (𝑝-value < 0.05).                              Multi-step learning. As a first step toward industrial deployment,
+                                                                          we instantiate RLBP with 𝛾 = 0. Nevertheless, this framework is not
+                         Budget level       Historical CPC tier           confined to a single-step setup. The meta-controller architecture,
+                                                                          the reward design, and the multi-head 𝑄-network (trained with
+       Metric           Low      High        Low          High
+                                                                          temporal-difference errors) with adaptive inference-time fusion
+       eCPC lift       -0.66%    -0.90%     -0.29%     -0.64%             all extend naturally to multi-step settings, enabling long-horizon
+       Clicks lift     +0.02%    +0.81%     +0.12%     +0.10%             optimization. One caveat in the multi-step setting is that each head
+                                                                          bootstraps through its own greedy policy, so the fused 𝑄-value is
+                                                                          generally not the optimal 𝑄-value of the combined reward. Fusion
+                                                                          then serves as a practical heuristic, and developing fusion schemes
+6.3    Post-Rollout Performance                                           with formal guarantees is a promising direction for future work.
+Following the online A/B experiments in § 6.2, we measured RLBP’s
+performance over two full months after rollout at Pinterest against          Expanded action space. In this work, we limit RL actions to a
+a small slice of holdout control traffic using default parameters         small number of multipliers around the production default parame-
+(𝑘𝑝0 , 𝑘𝑖0, 𝑘𝑑0 ). This extends the evaluation beyond the seven-day A/B   ters mainly due to safety considerations. This narrows down the
+test to a larger campaign population.                                     scope of exploration and simplifies deployment, at the cost of ad-
+                                                                          justment precision and range. A potential next step is to experiment
+   Measurements. We divide lifetime-budget click-optimized cam-           with a finer action grid or continuous gain multipliers for more
+paigns into two groups for evaluation: campaign-days with seven           precise tuning, but this would require broader exploration coverage,
+or more remaining days of lifetime, and those with fewer. This di-        additional safeguards, and more robust offline evaluation.
+vision aligns with our linear adaptive fusion deployment, in which
+the weighting progressively transitions from cost efficiency to bud-         More frequent inference. Another direction of improvement is to
+get utilization starting when seven days remain (§ 4.2). Since the        increase the inference frequency. Currently, inference occurs once
+holdout control has much less traffic and budget, we compare BU           per day as an initial implementation. We are actively exploring
+(instead of absolute revenue), eCPC, and click-through rate (CTR).        shorter cadences, such as hourly or minute-level updates. Elevating
+Within each group we sum spend, budget, clicks and impressions            the inference rate enables the state representation to track intra-
+over the campaigns active on each day, form that day’s metrics,           day fluctuations, traffic spikes, and shifting market dynamics with
+and average across days with equal weight. Due to the imbalanced          greater precision. This allows the RL agent to adjust decisions more
+traffic, no statistical test is conducted.                                dynamically, thereby reducing suboptimal performance driven by
+
+
+# PDF 第 9 页
+
+Reinforcement Learning for Controller Parameters in the Auto-Bidding System at Pinterest
+
+
+update delays. However, transitioning toward near-real-time serv-                          [10] Yue He, Xiujun Chen, Di Wu, Junwei Pan, Qing Tan, Chuan Yu, Jian Xu, and
+ing renders offline lookup tables unusable, requiring online model                              Xiaoqiang Zhu. 2021. A Unified Solution to Constrained Bidding in Online
+                                                                                                Display Advertising. In Proceedings of the 27th ACM SIGKDD Conference on
+deployment and leading to higher infrastructure costs.                                          Knowledge Discovery and Data Mining (KDD). ACM, New York, NY, USA, 2993–
+                                                                                                3001.
+                                                                                           [11] Daniel G. Horvitz and Donovan J. Thompson. 1952. A Generalization of Sampling
+8    Conclusion                                                                                 without Replacement from a Finite Universe. J. Amer. Statist. Assoc. 47, 260 (1952),
+We presented RLBP, an RL meta-controller that augments (rather                                  663–685.
+                                                                                           [12] Junqi Jin, Chengru Song, Han Li, Kun Gai, Jun Wang, and Weinan Zhang. 2018.
+than replaces) a production PID auto-bidder, providing a practi-                                Real-Time Bidding with Multi-Agent Reinforcement Learning in Display Adver-
+cal path for deploying RL in safety-sensitive advertising systems.                              tising. In Proceedings of the 27th ACM International Conference on Information
+RLBP introduces a multi-head DQN with inference-time adaptive                                   and Knowledge Management (CIKM). ACM, New York, NY, USA, 2193–2202.
+                                                                                           [13] Niklas Karlsson. 2020. Feedback Control in Programmatic Advertising: The
+fusion and a relative-lift reward formulation. Deployed at Pinterest,                           Frontier of Optimization in Real-Time Bidding. IEEE Control Systems Magazine
+RLBP achieves statistically significant eCPC reductions with ap-                                40, 5 (2020), 40–77.
+                                                                                           [14] Dmytro Korenkevych, Frank Cheng, Artsiom Balakir, Alex Nikulkov, Lingnan
+proximately unchanged revenue in online A/B experiments, demon-                                 Gao, Zhihao Cen, Zuobing Xu, and Zheqing Zhu. 2024. Offline Reinforcement
+strating that RL can deliver measurable value on live advertising                               Learning for Optimizing Production Bidding Policies. In Proceedings of the 30th
+traffic at scale. Future directions built upon the current framework                            ACM SIGKDD Conference on Knowledge Discovery and Data Mining (KDD). ACM,
+                                                                                                New York, NY, USA.
+include extending to multi-step optimization for longer-lived cam-                         [15] Aviral Kumar, Aurick Zhou, George Tucker, and Sergey Levine. 2020. Conser-
+paigns, relaxing to continuous action spaces, and generalizing to                               vative Q-Learning for Offline Reinforcement Learning. In Advances in Neural
+additional campaign types and controller parameters.                                            Information Processing Systems 33 (NeurIPS). Curran Associates, Inc., Red Hook,
+                                                                                                NY, USA, 13 pages.
+                                                                                           [16] Ayub I. Lakhani, Myisha A. Chowdhury, and Qiugang Lu. 2022. Stability-
+Acknowledgments                                                                                 Preserving Automatic Tuning of PID Control with Reinforcement Learning.
+                                                                                                Complex Engineering Systems 2, 1 (2022).
+We would like to express our sincere gratitude to all those who                            [17] Brendan Lucier, Sarath Pattathil, Aleksandrs Slivkins, and Mengxiao Zhang. 2024.
+contributed to the development of our RLBP model and pipeline.                                  Autobidders with Budget and ROI Constraints: Efficiency, Regret, and Pacing
+                                                                                                Dynamics. In Proceedings of the 37th Conference on Learning Theory (COLT).
+We especially thank Akanksha Baid, Adam Fer, and Amol Goyal                                [18] Zhiyu Mou, Yusen Huo, Rongquan Bai, Mingzhou Xie, Chuan Yu, Jian Xu, and
+for their general support in delivering the project; Aniket Ketkar,                             Bo Zheng. 2022. Sustainable Online Reinforcement Learning for Auto-Bidding.
+Sameer Bhide, Jorge Alberto Bayona Romo, and Jen-An Lien for                                    In Advances in Neural Information Processing Systems 35 (NeurIPS). Curran Asso-
+                                                                                                ciates, Inc., Red Hook, NY, USA, 14 pages.
+providing guidance on infrastructure implementation; Ludek Cigler                          [19] Pinterest, Inc. 2026.        Pinterest Announces Fourth Quarter and Full
+and Christina Huang for sharing their experience with real-time bid-                            Year 2025 Results, Delivers 14% Revenue Growth and Record Users.
+                                                                                                https://s204.q4cdn.com/369458543/files/doc_earnings/2025/q4/earnings-
+ding. Their expertise, dedication, and collaboration were essential                             result/Q425-PressRelease.pdf. Press release, February 12, 2026; 619M global
+to the success of this project.                                                                 monthly active users; $4.2B full-year 2025 revenue.
+                                                                                           [20] Rotem Stram, Rani Abboud, Alex Shtoff, Oren Somekh, Ariel Raviv, and Yair
+                                                                                                Koren. 2024. Mystique: A Budget Pacing System for Performance Optimization
+References                                                                                      in Online Advertising. In Companion Proceedings of the ACM Web Conference
+ [1] Deepak Agarwal, Souvik Ghosh, Kai Wei, and Siyu You. 2014. Budget Pacing                   2024 (WWW Companion). ACM, New York, NY, USA, 433–442.
+     for Targeted Online Advertisements at LinkedIn. In Proceedings of the 20th ACM        [21] J. A. van Niekerk, J. D. Le Roux, and I. K. Craig. 2025. Reinforcement Learning
+     SIGKDD International Conference on Knowledge Discovery and Data Mining (KDD).              Based Automatic Tuning of PID Controllers in Multivariable Grinding Mill
+     ACM, New York, NY, USA, 1613–1619.                                                         Circuits. Control Engineering Practice 165 (2025), 106522.
+ [2] Gagan Aggarwal, Ashwinkumar Badanidiyuru, Santiago R. Balseiro, Kshipra               [22] Yu-Xiang Wang, Alekh Agarwal, and Miroslav Dudík. 2017. Optimal and Adap-
+     Bhawalkar, Yuan Deng, Zhe Feng, Gagan Goel, Christopher Liaw, Haihao Lu,                   tive Off-Policy Evaluation in Contextual Bandits. In Proceedings of the 34th
+     Mohammad Mahdian, Jieming Mao, Aranyak Mehta, Vahab Mirrokni, Renato                       International Conference on Machine Learning (ICML) (Proceedings of Machine
+     Paes Leme, Andres Perlroth, Georgios Piliouras, Jon Schneider, Ariel Schvartz-             Learning Research). PMLR, Sydney, Australia, 3589–3597.
+     man, Balasubramanian Sivan, Kelly Spendlove, Yifeng Teng, Di Wang, Hanrui             [23] Chao Wen, Miao Xu, Zhilin Zhang, Zhenzhe Zheng, Yuhui Wang, Xiangyu Liu,
+     Zhang, Mingfei Zhao, Wennan Zhu, and Song Zuo. 2024. Auto-bidding and                      Yu Rong, Dong Xie, Xiaoyang Tan, Chuan Yu, Jian Xu, Fan Wu, Guihai Chen,
+     Auctions in Online Advertising: A Survey. arXiv preprint arXiv:2408.07685.                 Xiaoqiang Zhu, and Bo Zheng. 2022. A Cooperative-Competitive Multi-Agent
+ [3] Eitan Altman. 1999. Constrained Markov Decision Processes. CRC Press.                      Framework for Auto-Bidding in Online Advertising. In Proceedings of the Fifteenth
+ [4] Santiago R. Balseiro, Kshipra Bhawalkar, Zhe Feng, Haihao Lu, Vahab Mirrokni,              ACM International Conference on Web Search and Data Mining (WSDM). ACM,
+     Balasubramanian Sivan, and Di Wang. 2024. A Field Guide for Pacing Budget and              New York, NY, USA, 1129–1139.
+     ROS Constraints. In Proceedings of the 41st International Conference on Machine       [24] Di Wu, Xiujun Chen, Xun Yang, Hao Wang, Qing Tan, Xiaoxun Zhang, Jian Xu,
+     Learning (ICML) (Proceedings of Machine Learning Research, Vol. 235). PMLR,                and Kun Gai. 2018. Budget Constrained Bidding by Model-Free Reinforcement
+     Vienna, Austria, 2607–2638.                                                                Learning in Display Advertising. In Proceedings of the 27th ACM International
+ [5] Ghita Bujgoi and Dorin Sendrescu. 2025. Tuning of PID Controllers Using                    Conference on Information and Knowledge Management (CIKM). ACM, New York,
+     Reinforcement Learning for Nonlinear System Control. Processes 13, 3 (2025),               NY, USA, 1443–1451.
+     735.                                                                                  [25] Jian Xu, Kuang-chih Lee, Wentong Li, Hang Qi, and Quan Lu. 2015. Smart Pacing
+ [6] Han Cai, Kan Ren, Weinan Zhang, Kleanthis Malialis, Jun Wang, Yong Yu, and                 for Effective Online Ad Campaign Optimization. In Proceedings of the 21st ACM
+     Defeng Guo. 2017. Real-Time Bidding by Reinforcement Learning in Display                   SIGKDD International Conference on Knowledge Discovery and Data Mining (KDD).
+     Advertising. In Proceedings of the Tenth ACM International Conference on Web               ACM, New York, NY, USA, 2217–2226.
+     Search and Data Mining (WSDM). ACM, New York, NY, USA, 661–670.                       [26] Xiao Yang, Mehdi Ben Ayed, Longyu Zhao, Fan Zhou, Yuchen Shen, Abe En-
+ [7] Qinyi Chen, Phuong Ha Nguyen, and Djordje Gligorijevic. 2024. Optimization-                gle, Jinfeng Zhuang, Ling Leng, Jiajing Xu, Charles Rosenberg, and Prathibha
+     Based Budget Pacing in eBay Sponsored Search. In Companion Proceedings of                  Deshikachar. 2025. Deep Reinforcement Learning for Ranking Utility Tuning in
+     the ACM Web Conference 2024 (WWW Companion). ACM, New York, NY, USA,                       the Ad Recommender System at Pinterest. In Proceedings of the Nineteenth ACM
+     328–337.                                                                                   Conference on Recommender Systems (RecSys). ACM, New York, NY, USA.
+ [8] Javier García and Fernando Fernández. 2015. A Comprehensive Survey on Safe            [27] Xun Yang, Yasong Li, Hao Wang, Di Wu, Qing Tan, Jian Xu, and Kun Gai. 2019.
+     Reinforcement Learning. Journal of Machine Learning Research 16, 1 (2015),                 Bid Optimization by Multivariable Control in Display Advertising. In Proceedings
+     1437–1480.                                                                                 of the 25th ACM SIGKDD International Conference on Knowledge Discovery and
+ [9] Jiayan Guo, Yusen Huo, Zhilin Zhang, Tianyu Wang, Chuan Yu, Jian Xu, Yan                   Data Mining (KDD). ACM, New York, NY, USA, 1966–1974.
+     Zhang, and Bo Zheng. 2024. AIGB: Generative Auto-Bidding via Conditional              [28] Weinan Zhang, Yifei Rong, Jun Wang, Tianchi Zhu, and Xiaofan Wang. 2016.
+     Diffusion Modeling. In Proceedings of the 30th ACM SIGKDD Conference on                    Feedback Control of Real-Time Display Advertising. In Proceedings of the Ninth
+     Knowledge Discovery and Data Mining (KDD). ACM, New York, NY, USA, 5038–                   ACM International Conference on Web Search and Data Mining (WSDM). ACM,
+     5049.                                                                                      New York, NY, USA, 407–416.
