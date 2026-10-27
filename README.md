@@ -8,6 +8,7 @@
 
 每日检查，有符合标准的新内容才出刊；零入选日只保存筛选记录。
 
+- [2026-10-27｜Pinterest PinGER：紧凑历史与可控生成召回 · 淘宝 HiRank：长序列与异构特征统一交互 等（3 篇）](digests/2026-10-27/README.md) · [来源覆盖与筛选记录](digests/2026-10-27/SCREENING.md)
 - [2026-10-26｜美团 HGE：门店与商品分层交易价值预估（1 篇）](digests/2026-10-26/README.md) · [来源覆盖与筛选记录](digests/2026-10-26/SCREENING.md)
 - [2026-10-23｜快手 OneLatent 潜变量推理 · LinkedIn PAIR 意图检索（2 篇）](digests/2026-10-23/README.md) · [筛选记录](digests/2026-10-23/SCREENING.md)
 - [2026-10-22｜淘宝 FineSID：多模态语义 ID 用于 CTR 排序（1 篇）](digests/2026-10-22/README.md) · [筛选记录](digests/2026-10-22/SCREENING.md)
