@@ -1,0 +1,1834 @@
+# PDF 第 1 页
+
+                                         COMPOTE:      C OLLAPSE -R ESISTANT M ULTIPLE -
+                                         H YPOTHESIS L EARNING FOR S EQUENTIAL R ECOM -
+                                         MENDATION
+
+                                           Louis Castres Saint Martin1,2 , Clément Calauzènes1 , Alain Rakotomamonjy1 , Patrick Gallinari1,2
+                                          1
+                                            Criteo AI Lab, Paris, France
+                                          2
+                                            Sorbonne Université, CNRS, ISIR, 75005 Paris, France
+
+
+
+                                                                                    A BSTRACT
+arXiv:2610.37005v1 [cs.LG] 27 Oct 2026
+
+
+
+
+                                                  Next-item prediction is inherently ambiguous: a single interaction history often
+                                                  admits multiple plausible continuations across distinct catalogue regions. Stan-
+                                                  dard sequential recommenders compress these alternatives into a single prediction,
+                                                  conflating user intents. We introduce COllapse-resistant Multiple hyPOThesis
+                                                  lEarning (COMPOTE), a multi-hypothesis transformer trained with an annealed
+                                                  objective that transitions from uniform supervision to a winner-takes-all assign-
+                                                  ment. This mechanism forces hypotheses to specialize into distinct catalogue re-
+                                                  gions, while inference relies on an efficient, normalizer-free max-similarity rule.
+                                                  Theoretically, we show that in the population case, the optimal solutionsparti-
+                                                  tion the conditional next-item distribution according to a max-entropy quantiza-
+                                                  tion principle, while pooled scores preserve the Bayes-optimal ranking. We also
+                                                  prove a generalization bound scaling logarithmically with the number of hypothe-
+                                                  ses. Across three Amazon Reviews 2023 benchmarks, COMPOTE outperforms
+                                                  strong ID-based, generative, and multi-interest baselines using item IDs alone.
+                                                  Matched-capacity ablations confirm that performance gains stem directly from the
+                                                  annealed objective, preventing the head collapse observed in conventional multi-
+                                                  head architectures, rather than added capacity, ensembling, or routing.
+
+
+                                         1    I NTRODUCTION
+                                         Recommender systems filter vast product catalogues where their ranking dictates item visibility, di-
+                                         rectly driving discovery, engagement, and revenue (Covington et al., 2016). As an example, Sequen-
+                                         tial recommendation predicts the next item from ordered interactions, closely mirroring real-world
+                                         deployment where user preferences evolve and recent user’s interaction history is most informa-
+                                         tive (Rendle et al., 2010). There exists essentially two paradigms for sequential recommendation,
+                                         both of which learn a single conditional model of the next item. The first family encodes the his-
+                                         tory with an autoregressive sequence model and scores items against a learned embedding table,
+                                         moving from recurrent (Hidasi et al., 2016) and convolutional (Tang and Wang, 2018) encoders to
+                                         causal self-attention (Kang and McAuley, 2018), backbone of later variants (Sun et al., 2019; Zhou
+                                         et al., 2020; Zhai et al., 2024). The second family treats retrieval as generation (Tay et al., 2022):
+                                         TIGER (Rajput et al., 2023) quantizes item content embeddings into semantic identifiers and de-
+                                         codes the next item’s identifier token by token, which helps on rare items at the cost of a content
+                                         encoder, a learned tokenizer and beam search. Both families nonetheless learn a single conditional
+                                         model of the next item: one query representation, one score vector, one ranked list.
+
+                                         Next-item prediction is ambiguous. An user’s interaction history rarely determines the next item:
+                                         it points to a set of plausible continuations, often in unrelated parts of the catalogue, so the next-
+                                         item distribution is multimodal and a single query vector trained with cross-entropy settles between
+                                         the modes instead of matching any one. Multi-interest learning addresses this by representing each
+                                         user with several vectors, extracted by dynamic routing over capsules in MIND (Li et al., 2019), by
+                                         multi-head attention with a diversity–accuracy aggregation step in ComiRec (Cen et al., 2020), or
+                                         by activating a few concepts from a shared pool in SINE (Tan et al., 2021). REMI (Xie et al., 2023)
+                                         keeps the same architecture and instead adds interest-aware hard negatives and a regularizer against
+
+
+                                                                                           1
+
+
+# PDF 第 2 页
+
+routing collapse, where all interests attend to the same historical item. These methods already
+rely on a form of winner-takes-all (WTA) training, but it comes with the routing architecture and
+WTA is rarely examined as an objective in its own right. As a result, the optimal interests are not
+characterized, and diversity is usually encouraged through the architecture or additional penalties.
+
+Our approach: COMPOTE. We frame next-item prediction as an inherently ambiguous learning
+problem and adopt multiple-choice learning (MCL) (Guzman-Rivera et al., 2012; Lee et al., 2016;
+Rupprecht et al., 2017), where a model outputs M candidate hypotheses, but optimizes only the
+best-performing head. While this winner-takes-all objective effectively quantizes the conditional
+next-item distribution (Letzelter et al., 2024), it is prone to sub-optimal local minima where heads
+that underperform early permanently deactivate. Annealed MCL (Perera et al., 2024) mitigates this
+initialization sensitivity by annealing a soft-assignment temperature during training. We adapt this
+formulation to discrete catalogues with COllapse-resistant Multiple hyPOThesis lEarning (COM-
+POTE; Section 2). A shared causal transformer feeds M prediction heads, each defining a distinct
+distribution over the catalogue, which are optimized via the objective function ℓτ in Equation (3)
+where τ is the temperature parameter. At high temperatures, all heads update uniformly; as the
+temperature vanishes, the objective smoothly converges to pure winner-takes-all. For inference and
+retrieval, we introduce max-similarity, a normalizer-free counterpart to the loss’s max-pooling oper-
+ator (Proposition 5), which matches max-pooling accuracy on standard benchmarks while bypassing
+catalogue-wide softmax operations (Section 4.1).
+
+Contributions. Methodologically, we propose COMPOTE, extending annealed multiple-choice
+learning to sequential recommendation alongside an efficient, normalizer-free retrieval rule (Sec-
+tion 2). On the theoretical front, we first establish a generalization bound scaling logarithmically
+in the number of hypotheses M (Theorem 4). We further characterize the optimal hypotheses in
+the winner-takes-all limit, showing they partition the conditional item distribution into maximum-
+entropy regions (Theorem 7) and that pooled hypothesis scores preserve the Bayes ranking up to
+saturation ties (Proposition 6), proving head specialization emerges naturally without explicit diver-
+sity regularizers. Finally, across three Amazon Reviews 2023 benchmarks, COMPOTE consistently
+outperforms ID-based, generative, and multi-interest sequential baselines using item IDs alone, with
+capacity-matched ablations attributing these gains directly to the annealed MCL objective rather than
+model scaling, ensembling, or expert routing (Section 4).
+
+
+2   P ROBLEM S TATEMENT AND A RCHITECTURE
+
+We consider a supervised learning setting where a query x ∈ X has an associated relevant item y
+in a catalog Y of N items, and the goal is to learn a model g : X → SN mapping a query to a
+ranking of the items, i.e., a permutation of {1, . . . , N }. Data pairs (x, y) ∼ Px,y are drawn i.i.d.
+from an unknown underlying probability distribution over X × Y. In recommendation, queries are
+user histories and items are the entities being recommended (products, movies, etc.). We define
+∆N 91 = {p ∈ [0, 1]N : ∥p∥1 = 1} as the (N 91)-dimensional probability simplex over Y.
+
+Datasets. We instantiate this setting on three categories from the Amazon 2023 review cor-
+pus (Hou et al., 2024): M USICAL I NSTRUMENTS, I NDUSTRIAL AND S CIENTIFIC, and V IDEO
+G AMES. A query x is a user’s chronologically ordered interaction history, and the target y is the
+next reviewed item. Each category contains approximately 25,000 items and between 50,000 and
+95,000 users (Table 5). Because each user contributes few observations relative to the catalog size,
+several next items may be plausible given the same history.
+
+Next-item Prediction with Multiple-Hypothesis. As motivated in the introduction, the model
+aims at performing next-item prediction via multiple hypotheses. It can be formalized as a function
+f : X → (∆N 91 )M that returns, for every hypothesis m ≤ M , a probability distribution fm (x) ∈
+∆N 91 over the catalog, where pm,i ≜ fm (x)i is the probability that hypothesis m assigns to item i
+being relevant to query x. The exact architecture of f used in COMPOTE is detailed in Figure 1. At
+inference, the M per-encoder distributions p = f (x) are combined into a single score vector over
+
+
+                                                  2
+
+
+# PDF 第 3 页
+
+the catalog, which is then sorted to output the ranking
+                                                       N
+             g = argsort ◦ ω ◦ f where ω(p) = max pm,i                                 (max-pooling).                         (1)
+                                                                m≤M             i=1
+
+
+                                                                 M hypothesis heads          catalogue distributions
+
+
+                                                                    h1 (MLP)                       f1,· (x)
+ history x
+T positions                                                         h2 (MLP)                       f2,· (x)
+
+     i1
+     i2       item emb. E                                          hM (MLP)                        fM,· (x)
+                N ×d                 shared
+                             +    transformer    z ∈ Rd
+                                                                            fj,i (x) = softmaxi cos(hj , ei )/β , fj,· (x) ∈ ∆N 91
+                                                                                                               
+    in−1                            encoder     last position
+              pos. emb. P           L blocks
+     in          T ×d
+most recent
+  item
+                                                                     γ̂ (MLP)                 γ̂(x) ∈ [0, 1]M
+
+
+Figure 1: Multiple-choice transformer. An item-id history x is embedded, summed with a learned
+positional embedding, and encoded by a stack of L pre-norm causal transformer blocks shared by
+all heads; the representation z at the last (most recent) position is read off. Two modules consume
+z: the M hypothesis heads h1 , . . . , hM , each producing hj = hj (z) ∈ Rd , and the confidence score
+head γ̂, whose j-th output is the predicted probability that head j is the best expert for x. Each  
+hypothesis is turned into a distribution over the catalogue by fj,i (x) = softmaxi cos(hj , ei )/β ,
+yielding one score vector fj,· (x) ∈ ∆N 91 per head. Everything left of z is a single shared trunk;
+right of it the M branches are independent, which is what makes head specialisation possible.
+
+
+
+3         L EARNING P ROBLEM
+Ideally, to learn f avoiding hypothesis collapse, we would like to use the winner-takes-all loss,
+                                                 M
+defined for a given prediction p = f (x) ∈ ∆N 91    as
+ ℓWTA (y, p) ≜ min − log(pm,y ) with associated risk LWTA (f, Px,y ) = Ex,y [ℓWTA (y, f (x))] . (2)
+                  m≤M
+
+Optimizing directly ℓWTA is usually challenging because of the discontinuity introduced, which leads
+many people to resort to annealing methods. Following this path, we use the following loss function
+defined for temperature τ > 0 (to be annealed towards 0) as
+                      X 1 
+ ℓτ (y, p) = −τ log          pm,y
+                               τ
+                                      with associated risk Lτ (f, Px,y ) = Ex,y [ℓτ (y, f (x))] . (3)
+                            m≤M
+
+As the following result illustrates, annealing on ℓτ leads to optimizing ℓWTA .
+                                                 M
+ Proposition 1. For any (y, p) ∈ Y × ∆N 91 , limτ →0+ ℓτ (y, p) = ℓWTA (y, p).
+
+Proof can be found in Section A.2. This allows to extend by continuity the definition of ℓτ to τ = 0
+and consider τ ≥ 0 in the remainder for statements and proofs.
+
+Parallel with Annealed Multiple-Choice Learning (MCL). Methods employing a winner-takes-
+all strategy exist in other domains, such as audio source separation, under the framework of multiple-
+choice learning (MCL). In fact, our loss ℓτ recovers a formulation from this domain, namely an-
+nealed MCL, yet existing literature does not address how to recombine these hypotheses for infer-
+ence. Our primary contribution is demonstrating, both theoretically and empirically, that ω – Equa-
+tion (1) – is the principled choice for hypothesis aggregation in recommender systems. Formally,
+the annealed MCL (Perera et al., 2024) objective function is defined as
+                         X                                                       1            
+    ℓaMCL
+     τ     (y, p) = −         γm (y, p) log(pm,y ) with γ(y, p) = softmax            log(p·,y ) . (4)
+                                                                                   τ
+                            m≤M
+
+
+
+                                                       3
+
+
+# PDF 第 4 页
+
+and the following propostion establishes the link between the two losses.
+
+
+                                                                           M
+ Proposition 2 (Recovering aMCL). For any (y, p) ∈ Y × ∆N 91                    and for any τ ≥ 0,
+
+                                  ℓτ (y, p) = ℓaMCL
+                                               τ    (y, p) − τ H(γ(y, p))                            (5)
+                        P
+ where H(γ) = −            m≤M γm log γm is the Shannon entropy of the softmax weights γ(y, p).
+
+
+Proof can be found in Section A.3. An important detail strengthens the link: In Perera et al. (2024),
+during the optimization, the gradient is only backpropagated through log pm,y and not through
+γm (y, p) – i.e. there is a stop-gradient operator on the γj (y, p) term. The following result
+shows the two learning paradigm coincide exactly in practice. Proof can be found in Section A.4.
+                                                                                    M
+  Corollary 3 (Recovering the gradient of aMCL). For any (y, pθ ) ∈ Y × ∆N 91           (θ is some
+                                       M 91
+  parameter), for any τ ≥ 0, and α ∈ ∆      ,
+                                                                          X
+    ∇θ ℓτ (y, pθ ) = ∇θ ψτ y, pθ , α α=γ (y,pθ ) with ψτ (y, pθ ) = −         αm log(pθm,y ). (6)
+                                    
+                                         m
+                                                                                m≤M
+
+
+
+Learning Guarantees. We have discussed the loss function we use to train the model and have
+established a connection with the annealed MCL loss. We now turn to the theoretical analysis of the
+learning guarantees associated with this loss function. While in practice, we learn f by minimizing
+the empirical risk Lbτ (f ) = Lτ (f, P̂S ) over a training dataset. during training, τ goes to 0. Thus
+the learning guarantees need to be provided for the limiting loss ℓWTA . Over a training dataset
+S = {(xi , yi )}ni=1 ∼ Pnx,y , the empirical risk is denoted LbSWTA (f ) = LWTA (f, P̂S ) where P̂S is
+the empirical distribution of S. In order to get insights on the impact of the number of hypotheses
+M on the learning problem, we are here interested in the generalization gap between the empirical
+WTA loss and the expected WTA loss LWTA (f, PS ) and provide a bound on this gap in terms of the
+Rademacher complexity of the hypothesis class F and the number of hypotheses M . Proof is given
+in Section D.2.
+ Theorem 4 (refined log-loss generalization bound). Let F be a hypothesis class of probability-
+ generating heads fm : X → ∆N 91 . Assume there exists a constant ϵ > 0 such that fm,i (x) ≥ ϵ
+ for all m ∈ [M ], x ∈ X , and i ∈ [N ]. Then, for any δ ∈ (0, 1), with probability at least 1 − δ
+                       n
+ over the sample S ∼ Px,y  , every ensemble f = (f1 , . . . , fM ) ∈ F M satisfies:
+                                                                  r               r
+       WTA                            2                           1   2 ln M        1   ln(2/δ)
+   L         (f, PS ) ≤ LbSWTA (f ) +   max Rn (Fm,y ) + 2 log               + log              . (7)
+                                      ϵ m∈[M ]                    ϵ      n          ϵ     2n
+ where Rn (Fm,y ) is the expected Rademacher complexity of Fm,y = {x 7→ fm,y (x) : fm ∈ F}.
+
+Insights from the bounds:
+
+        • The generalization gap is controlled by the Rademacher complexities of the individual
+          heads, scaled by 1/ϵ. As the minimum predicted probability ϵ decreases, the bounds
+          become looser, reflecting increased uncertainty in predictions. Ensuring a lower bound
+          on predicted probabilities, via label smoothing, temperature scaling, or KL regularisation,
+          therefore yields tighter guarantees.
+        • Theorem
+             p      4 shows that the number of hypotheses M impacts the bound only through a
+          O( ln M/n) term, on top of the complexity of the best head. Adding more hypotheses
+          therefore does not linearly increase the risk of overfitting, provided that the individual head
+          complexities are controlled. Hence, one can benefit from the diversity of multiple heads
+          without a proportional increase in generalization error.
+
+We provide an empirical validation of this theoretical insight in Section I in which we also discuss
+the practical implications of the saturation phenomenon described in Proposition 6 in Section 4.
+
+
+                                                       4
+
+
+# PDF 第 5 页
+
+Learning Stabilization. We observe that training f can be stabilized through the joint learning
+of the confidence score head via a binary cross-entropy loss over γ̂ (see Figure 1). This finding
+aligns with the fact that the min operator is non-smooth and can be challenging to optimize. While
+beneficial, this effect is not the primary driver of the overall performance gains (see ablation study
+in Section G). Consequently, the formalization and technical details of this stabilization term are
+deferred to the appendix (see Section H).
+
+4     COMPOTE LEADS TO O PTIMAL R ANKING
+This section explains why the max-pooling aggregation ω defined in Equation (1) is the natural
+choice when learning f with ℓτ . In fact, the max-pooling aggregation ω can be seen as the limit for
+a temperature τ → 0 of some aggregation ωτ (defined below), which cross-entropy is exactly ℓτ .
+                                                           M
+  Proposition 5 (ℓτ via ω τ ). For any (y, p) ∈ Y × ∆N 91      and for any τ ≥ 0,
+
+                                                                 τ N
+                                                                   !
+                                                     X
+                                                             1/τ
+    ℓτ (y, p) = − log ωyτ (p) where ω τ (p) =              pm,i           and ω τ −−−→ ω (8)
+                                                                                          τ →0
+                                                         m≤M             i=1
+
+
+Proof can
+        be found   in Section
+                              B.1. Notice that ω τ (p) does not necessarily lie in ∆N 91 , thus Lτ (f ) =
+              τ
+−Ex,y log ωy (f (x)) can be lower than the Bayes risk inf q:X →∆N 91 −Ex,y [log qy (x)]. Because
+ω τ (p) and ω(p) do not necessarily belong to the simplex, they do not recover the Bayes predictor
+(they are not a probability). However, for prediction p⋆ that minimizes ℓWTA in expectation, ω(p⋆ )
+ranks the items in the same order as the Bayes predictor, as formalized by the following statement.
+    Proposition 6 (ω induces Bayes ranking). Let q⋆ ∈ ∆N 91 , and denote the optimal prediction
+    p⋆ ∈ argminp∈(∆N 91 )M Ey∼q⋆ [ℓWTA (y, p)]. Then
+
+           ∀ a, b ∈ Y,     q⋆a > q⋆b =⇒ ωa (p⋆ ) > ωb (p⋆ )      or   ωa (p⋆ ) = ωb (p⋆ ) = 1 .      (9)
+
+Proof can be found in Section B.2. The ranking prediction associated to COMPOTE thus preserves
+the order of the Bayes predictor strictly, except in the single saturation case ωa (p⋆ ) = ωb (p⋆ ) = 1;
+understanding this failure case is informative for the choice of M . Intuitively, it happens when (given
+some x) at least two items a and b have large probabilities q⋆a , q⋆b ≥ 1/M : for this x, one hypothesis
+m will be such that p⋆m,i = 1[i=a] (see Theorem 7 for why this happens), another hypothesis m′
+will be such that p⋆m′ ,i = 1[i=b] . Hence, even though q⋆a > q⋆b , then ϕa = ϕb = 1. This advocates
+for using values for M that are not too large, which is validated experimentally in Figure 5.
+The performance of using the aggregation ω over the learning done via annealing of ℓτ is also
+validated empirically in the recommendation setting on several Amazon 2023 datasets.
+
+Preprocessing and protocol. We evaluate on the three Amazon 2023 subsets introduced in Sec-
+tion 2. Following prior work (Rajput et al., 2023; Zhou et al., 2020; Zheng et al., 2025), we apply
+the benchmark 5-core filtering (Amazon Reviews’23 Benchmark, 2023), which iteratively discards
+users and items with fewer than five interactions, and truncate histories to 50 items at both training
+and test time. We adopt the leave-one-out split of Kang and McAuley (2018): the last interaction of
+each user is the test target, the penultimate one is used for validation and the remainder for training.
+We report Hit Rate (H@K) and NDCG (N@K) for K ∈ {5, 10}, computed by ranking the entire
+catalog rather than sampled negatives; since each test instance has a single relevant item, H@K
+coincides with Recall@K.
+
+Baselines. We compare against seven ID-based sequential recommenders (Caser (Tang and Wang,
+2018), HGN (Ma et al., 2019), GRU4Rec (Hidasi et al., 2016), BERT4Rec (Sun et al., 2019), SAS-
+Rec (Kang and McAuley, 2018), HSTU (Zhai et al., 2024) and S3-Rec (Zhou et al., 2020)) and
+against the generative recommender TIGER (Rajput et al., 2023), whose numbers we take from
+Zheng et al. (2025). Because COMPOTE predicts several hypotheses per query, we also compare
+against six multi-interest recommenders that represent a user by several vectors: MIND (Li et al.,
+2019), ComiRec-DR and ComiRec-SA (Cen et al., 2020), SINE (Tan et al., 2021), Re4 (Zhang et al.,
+
+
+                                                    5
+
+
+# PDF 第 6 页
+
+Table 1: Performance (%) on three Amazon 2023 subsets (H@K: Hit Rate@K, N@K:
+NDCG@K). First-block numbers are from Zheng et al. (2025); multi-interest models are trained
+by us under the same protocol (Section F). COMPOTE uses max-similarity aggregation (Equa-
+tion (10)), equivalent to max-softmax pooling (Section 4.1). Bold: best, underline: second best.
+
+                                          Instrument                  Scientific                    Game
+Method                            H@5 H@10 N@5 N@10 H@5 H@10 N@5 N@10 H@5 H@10 N@5 N@10
+Caser (Tang and Wang, 2018)       2.41   3.86   1.51   1.97   1.59   2.57   1.01   1.32   3.30   5.53   2.09   2.81
+HGN (Ma et al., 2019)             3.21   5.17   2.02   2.65   2.12   3.51   1.31   1.76   4.24   6.87   2.71   3.56
+GRU4Rec (Hidasi et al., 2016)     3.24   5.01   2.09   2.66   2.02   3.38   1.29   1.73   4.99   7.99   3.20   4.16
+BERT4Rec (Sun et al., 2019)       3.07   4.85   1.95   2.52   1.86   2.96   1.19   1.55   4.60   7.35   2.98   3.86
+SASRec (Kang and McAuley, 2018)   3.33   5.23   2.13   2.74   2.59   4.12   1.50   1.99   5.35   8.47   3.31   4.38
+HSTU (Zhai et al., 2024)          3.43   5.77   1.91   2.71   2.71   4.29   1.47   1.98   5.78   9.03   3.34   4.42
+S3-Rec (Zhou et al., 2020)        3.17   4.96   1.99   2.57   2.63   4.18   1.71   2.19   4.85   7.69   3.15   4.06
+TIGER (Rajput et al., 2023)       3.70   5.64   2.44   3.06   2.64   4.22   1.75   2.26   5.59   8.68   3.66   4.67
+MIND (Li et al., 2019)            2.71   4.42   1.65   2.20   2.11   3.29   1.27   1.65   3.22   5.20   1.99   2.65
+ComiRec-DR (Cen et al., 2020)     2.67   4.37   1.64   2.19   2.14   3.41   1.30   1.72   3.21   5.23   1.96   2.60
+ComiRec-SA (Cen et al., 2020)     2.64   4.31   1.62   2.15   2.08   3.31   1.26   1.65   3.20   5.19   1.95   2.61
+SINE (Tan et al., 2021)           3.08   5.20   1.52   2.24   2.36   3.83   1.21   1.68   5.26   8.80   2.77   3.87
+Re4 (Zhang et al., 2022)          2.13   3.74   1.23   1.66   1.61   2.66   0.95   1.27   3.15   5.61   1.98   2.68
+REMI (Xie et al., 2023)           2.73   4.34   1.71   2.22   2.20   3.86   1.21   1.70   4.14   7.42   2.29   3.30
+COMPOTE (ours)                    3.75   5.83   2.45   3.10   2.84   4.20   1.92   2.35   6.06   9.26   4.01   5.04
+
+
+
+2022) and REMI (Xie et al., 2023), which we train ourselves under the protocol above. Section F
+describes each method.
+In Table 1, COMPOTE is best in 11 of the 12 columns, the exception being H@10 on Scientific
+where HSTU (4.29) and TIGER (4.22) edge it out (4.20). Against TIGER, the strongest baseline on
+NDCG, COMPOTE improves N@5 by 9.7% on Scientific and 9.6% on Game, and ties on Instru-
+ment (2.44 → 2.45). Note that TIGER performs autoregressive generative retrieval over semantic
+identifiers derived from item text and decodes them with beam search at inference, while COM-
+POTE sees item identifiers only and ranks the catalogue in a single forward pass: modelling the
+multimodality of the next-item distribution suffices to beat a content-aware generative recommender.
+
+Multi-interest models trade precision for coverage. Multi-interest recommenders are the closest
+analogue of COMPOTE, yet none reaches the second-best value of any column, and only SINE on
+Game H@10 (8.80) exceeds SASRec. SINE is within 5% of COMPOTE on that column but 31%
+below on N@5 (2.77 against 4.01): maximising over interest vectors widens the candidate pool
+without placing the target near the top, whereas COMPOTE improves both.
+
+4.1   FAST R ETRIEVAL FOR COMPOTE
+
+For large-scale recommender systems, it is desirable to have a model that is compatible
+with vector databases to enable a retrieval scaling sublinearly with N . As fm,i (x) =
+softmax(cos(hm (x), ei )/β) (see Figure 1), there is already a dependency linear in N with the
+computation of the softmax. This section shows that, for the purpose of ranking the items for
+recommendation, the softmax can be dropped at inference – it is possible to apply ω directly on
+the cosine similarities to obtain scores to rank the items. Formally, it means replace at inference
+g = argsort ◦ ω ◦ f by
+                       g̃ = argsort ◦ ω ◦ s     where     sm,i (x) = cos(hm (x), ei )/β)                       (10)
+                                                                                              
+Due to the following identity: log maxm≤M (softmaxi (sm,· )) = maxm≤M sm,i − log Zm where
+        PN
+Zm =       i=1 exp(sm,i ), g and g̃ rank items identically if Zm is constant across the hypotheses.
+This turns out to happen in practice as the standard deviation of Zm across hypotheses is largely
+lower that its value (Figure 3). Experiments confirm this as using g̃ rather than g comes at no loss in
+ranking accuracy (Table 2).
+This equivalence is a key deployment result: the model requires neither a catalog-wide softmax
+nor its normalizer, making the model directly compatible with standard vector databases. For this
+reason, we report most of the results with g̃ (ex: Table 3)
+
+
+                                                         6
+
+
+# PDF 第 7 页
+
+Table 2: Effect of the inference aggregator on COMPOTE performance (%) on Game, for the same
+trained model with M = 3 heads and the same checkpoint. “Normalizer” indicates whether ranking
+requires the per-head catalogue partition function Zm . Bold: best.
+
+               Aggregator                     Normalizer      H@5         H@10     N@5     N@10
+               g – ”max softmax”              required         6.04       9.27     4.01    5.05
+               g̃ – ”max cosine similarity”   not required     6.06       9.26     4.01    5.04
+
+
+Table 3: Ablation over the prediction head and the training objective (%). Variants share the same
+encoder backbone and parameter budget, and rank items with max-similarity aggregation (Equa-
+tion (10)): MCT-SASRec is a single-hypothesis iso-parameter head, MCT-EnsCE uses an ensemble
+cross-entropy objective, and MCT-Router routes queries to a single expert. Bold: best.
+
+                             Instrument                      Scientific                        Game
+Method            H@5 H@10 N@5 N@10 H@5 H@10 N@5 N@10 H@5 H@10 N@5 N@10
+MCT-SASRec         3.63     5.70   2.34   2.97    2.55     3.87    1.71     2.13    5.73    8.84   3.78   4.78
+MCT-EnsCE          3.54     5.53   2.28   2.96    2.42     3.80    1.60     2.03    5.74    8.81   3.78   4.77
+MCT-Router         3.57     5.48   2.28   2.89    2.40     3.60    1.64     2.00    5.74    8.81   3.78   4.77
+COMPOTE (ours)     3.75     5.83   2.45   3.10    2.84     4.20    1.92     2.35    6.06    9.26   4.01   5.04
+
+
+
+4.2   A BLATIONS : W HERE D O THE G AINS C OME F ROM ?
+
+COMPOTE could outperform a single-head model for three distinct reasons, additional capacity,
+naive ensembling, or mixture-of-experts (MoE) routing. We isolate each with a matched-capacity
+variant (Table 3). COMPOTE outperforms all three on every dataset and metric.
+Not a bigger model: MCT-SASRec spends the parameter budget of COMPOTE on a single hypoth-
+esis with a deeper prediction head. It is the strongest of the three variants and still trails COMPOTE
+everywhere (N@5 of 2.34 against 2.45 on Instrument, 1.71 against 1.92 on Scientific, 3.78 against
+4.01 on Game). At equal capacity, the multi-hypothesis parameterization beats a deeper single-
+hypothesis head.
+Not an ensemble: MCT-EnsCE keeps the architecture of COMPOTE but trains every head on
+every example with equal
+                       P weight, without confidence supervision or annealing. It minimizes
+                    1
+ℓens (y, f (x)) = − M    m≤M log fm (x)y , the τ → ∞ limit of the soft assignment in Equation (4).
+It falls below COMPOTE on every dataset and metric, so the gains are not explained by architectural
+multiplicity or naive ensembling alone.
+Not a mixture of experts: MCT-Router follows the routing recipe of multi-interest recommendation
+(Section 1): it keeps the shared encoder and replaces the training of COMPOTE by a learned gate
+that selects one expert per query. It trails COMPOTE everywhere (N@5 of 2.28 against 2.45 on
+Instrument, 1.64 against 1.92 on Scientific, 3.78 against 4.01 on Game). The next section traces this
+gap to head collapse: without the annealed winner-takes-all objective, routing fails to induce distinct
+hypotheses (Section 5.1).
+
+
+5     H YPOTHESIS S PECIALIZATION
+
+We first show that, unlike the matched-capacity variants of Section 4.2, COMPOTE learns hypothe-
+ses that do not collapse and carry complementary rankings. We then explain this phenomenon by
+characterizing what each hypothesis p⋆m learns at the winner-takes-all limit τ → 0.
+
+5.1   C OLLAPSE AND O RACLE E VIDENCE
+
+We quantify collapse through the mean pairwise cosine similarity of the head outputs. For a query x,
+                                                               PM
+let h̄m (x) = hm (x)/∥hm (x)∥2 and define S(x) = M (M1 −1) j,k=1 h̄j (x)⊤ h̄k (x) . We report its
+test-set average; S = 1 means that all heads have the same direction. MCT-EnsCE and MCT-Router
+reach S = 1.00 on all three datasets, whereas COMPOTE obtains 0.64, 0.61 and 0.58 on I NSTRU -
+
+
+                                                     7
+
+
+# PDF 第 8 页
+
+MENT , S CIENTIFIC and G AME, respectively (Table 6). Thus, neither architectural multiplicity nor
+learned routing is sufficient to prevent collapse.
+
+Oracle head selection. To test whether COMPOTE’s distinct heads contain complementary rank-
+ings, we compare the max-similarity rule of Equation (10) with an oracle that observes the target
+and selects the head assigning it the highest similarity,
+                                       morc (x, y) = argmax sm,y (x) ,                                   (11)
+                                                        m≤M
+
+then ranks every item using smorc (x,y),i (x). The oracle is not deployable, but it measures whether
+one hypothesis ranks the target substantially better than the aggregated list. For MCT-EnsCE and
+MCT-Router, aggregated and oracle N@5 coincide exactly on every dataset: selecting among col-
+lapsed heads cannot help (Table 7). For COMPOTE, oracle selection raises N@5 by 53% on I N -
+STRUMENT (2.45 → 3.75), 83% on S CIENTIFIC (1.92 → 3.52) and 94% on G AME (4.01 → 7.78).
+The ranking gains therefore coincide with a qualitative change in the learned predictor: COMPOTE
+produces distinct heads whose rankings contain complementary signal.
+These findings raise a structural question: why does COMPOTE’s training create complementary
+hypotheses, whereas ensemble and routed objectives collapse?
+
+5.2     W HAT E ACH H YPOTHESIS L EARNS
+
+For a fixed query, Theorem 7 describes the optimal hypotheses through three properties:
+
+      (P1) Partition. The catalog splits into disjoint cells Y1 , . . . , YM , each hypothesis supported on
+           its own cell.
+      (P2) Faithfulness within cells. On Ym , p⋆m is q⋆ renormalized by Qm : each hypothesis ranks
+           the items of its cell exactly as the Bayes predictor does, and therefore still depends on the
+           query through q⋆ .
+      (P3) Balance. The partition maximizes the entropy of (Qm )M         m=1 , so the cells split the mass of
+           q⋆ as evenly as the catalogue allows.
+
+ Theorem 7 (Extension of Th. 1 – Rupprecht et al. (2017)). Let q⋆ ∈ ∆N 91 , and denote the
+ optimal prediction p⋆ ∈ argminp∈(∆N 91 )M Ey∼q⋆ [ℓWTA (y, p)]. Then for every m ≤ M and
+ y ∈ Y,
+                                       q⋆y                                X
+                             p⋆m,y =       1[y∈Ym ] ,       with   Qm =          q⋆y .                 (12)
+                                       Qm
+                                                                          y∈Ym
+
+ where the tessalation is Ym = y ∈ Y : ∀m′ ̸= m, − log(p⋆m,y ) < − log(p⋆m′ ,y ) . Moreover
+                                 
+
+ the tessalation (Ym )M
+                      m=1 is entropy-maximizing.
+
+
+Proof can be found in Section K.1.
+COMPOTE is trained at τ > 0 with softmax heads, so the exact zeros of Equation (12) cannot be
+reached. We test each property through its observable signature. Mirroring the tessellation of The-
+orem 7, the empirical cell of head m on query x is Ym (x) = {y ∈ Y : m = argmaxm′ fm′ ,y (x)},
+and the winning head of a test pair (x, y) is the head whose cell contains y. All diagnostics are com-
+puted on G AME, with M = 3 unless stated otherwise, and Table 4 reports them for M ∈ {3, 4, 5}.
+The protocol is detailed in Section L, which also reports the same partition on S CIENTIFIC.
+
+(P1) The hypotheses partition the catalogue. The non-collapsed head directions of Table 6 are
+a first signature of (P1). The partition holds for the full distributions and not only for the top of the
+rankings: each head keeps between 91.5% and 93.7% of its softmax mass inside its own cell, for
+every M . The retrieved sets are therefore nearly disjoint. The top-10 lists of two heads on the same
+query have a mean Jaccard overlap of 0.008, and 91.8% of the catalogue items retrieved at test time
+are reached by a single head only. Both sharpen with M , reaching 0.001 and 98.6% at M = 5.
+Figure 2 shows the resulting partition: projected onto the plane of the head directions, the catalogue
+splits into three sectors, one per hypothesis.
+
+
+                                                        8
+
+
+# PDF 第 9 页
+
+Table 4: Signatures of Theorem 7 on G AME as the number of hypotheses M varies. All columns
+are computed on the full test set of 94,762 query–target pairs. Win frequencies and sector shares are
+reported as the range over heads.
+
+    M In-cell mass Win frequency (%) Sector share (%) L̂WTA L̂WTA + log M Sector agreement
+       3     0.929         [32.0, 34.4]     [27.9, 36.3]     7.32      8.41            98.5%
+       4     0.915         [24.5, 25.6]     [23.4, 27.1]     7.02      8.41            98.7%
+       5     0.937         [18.9, 21.1]     [15.5, 25.3]     6.71      8.32            99.4%
+
+
+ 0.5                                  0.5                              0.5
+
+
+ 0.0                                  0.0                              0.0
+
+
+−0.5                                 −0.5                             −0.5
+
+
+           −0.5      0.0    0.5             −0.5       0.0     0.5             −0.5     0.0      0.5
+
+Figure 2: Catalogue tiling on G AME (M = 3). Normalized items (dots) and head outputs (stars)
+are projected onto the plane spanned by the static head directions h̄m , the average normalized output
+of each head over the test set. Items are coloured by the direction they are most aligned with, and
+the green cross marks the target. Each panel is a test query won by a different head, and in each the
+target lies in the sector of its winning head.
+
+
+(P2) Each hypothesis remains query-dependent. By (P2), a hypothesis is not a fixed list of
+items: its ranking follows q⋆ (x). Empirically, the top-10 of a given head overlaps by only 0.017 to
+0.026 Jaccard between two different histories, and in Figure 2 the head closest to the target changes
+from query to query. (P1) and (P2) together explain the oracle gap in Table 7. At the optimum, the
+target y belongs to a single cell Ym , where it competes only with the other items of Ym , ranked by
+q⋆ . Selecting that head therefore ranks y no worse than the Bayes predictor over the full catalogue.
+The cosine oracle of Equation (11) makes exactly this choice, as it picks the winning head on 98.9%
+to 99.7% of test pairs. This is the behavior of COMPOTE, where the oracle-selected head ranks the
+target substantially higher than the pooled list, while collapsed models exhibit no oracle gain.
+
+(P3) The cells split the mass evenly. The win frequency of a head (the fraction of test targets it
+wins), estimates Ex [Qm (x)] without access to q⋆ . Win frequencies stay within 1.6 points of 1/M
+for every M , and their normalized entropy exceeds 0.999. Balance holds in mass and not in item
+counts: the heads own between 15.5% and 25.3% of the catalogue at M = 5, yet each wins close
+to 20% of the targets. This is the balance (P3) predicts, since Qm weights items by q⋆ , so a head
+with fewer items holds items that are more often the next one. Balance also matters for aggregation:
+if Qm = 1/M for all m, Equation (12) gives ω(p⋆ ) = M q⋆ , so max-pooling recovers the Bayes
+ranking exactly. Balance also fixes the value of the optimal loss, and Section K.3 checks that the test
+loss follows the predicted log M law.
+
+
+6      D ISCUSSION AND C ONCLUSION
+
+We introduced COMPOTE, which uses annealed multiple-hypothesis learning to produce com-
+plementary rankings for sequential recommendation. Our theoretical and empirical results show
+that it prevents head collapse, preserves ranking quality, and improves performance across three
+benchmarks. We leave combining COMPOTE with semantic identifiers for future work, which
+could improve recommendations for rare items. It also remains to explain why its theoretically
+query-dependent cells form an almost static catalogue tiling and how this structure relates to item-
+embedding geometry (Section M).
+
+
+                                                   9
+
+
+# PDF 第 10 页
+
+AI USE STATEMENT
+
+We used generative AI tools to polish the manuscript, primarily by correcting grammar and improv-
+ing clarity, and to assist with portions of the experimental code. Parts of the theoretical proofs (the
+generalization bounds) were also drafted with the help of generative AI, but all proofs were verified
+and corrected by the authors.
+
+ACKNOWLEDGMENTS
+
+This project was provided with computing HPC and storage resources by GENCI at IDRIS thanks
+to the grant 2026-A0191016862 on the supercomputer Jean Zay’s V100 partition.
+
+R EFERENCES
+Amazon Reviews’23 Benchmark. Pure IDs (5-core) data processing. https://
+ amazon-reviews-2023.github.io/data_processing/5core.html, 2023. Ac-
+ cessed August 2026. 5, 19
+Peter L Bartlett and Shahar Mendelson. Rademacher and gaussian complexities: Risk bounds and
+  structural results. Journal of machine learning research, 3(Nov):463–482, 2002. 17
+Olivier Bousquet and André Elisseeff. Stability and generalization. Journal of machine learning
+  research, 2(Mar):499–526, 2002. 16
+Yukuo Cen, Jianwei Zhang, Xu Zou, Chang Zhou, Hongxia Yang, and Jie Tang. Controllable multi-
+  interest framework for recommendation. In Proceedings of the 26th ACM SIGKDD International
+  Conference on Knowledge Discovery & Data Mining, pages 2942–2951. ACM, 2020. doi: 10.
+  1145/3394486.3403344. 1, 5, 6, 20
+Paul Covington, Jay Adams, and Emre Sargin. Deep neural networks for YouTube recommenda-
+  tions. In Proceedings of the 10th ACM Conference on Recommender Systems, pages 191–198.
+  ACM, 2016. doi: 10.1145/2959100.2959190. 1
+Abner Guzman-Rivera, Dhruv Batra, and Pushmeet Kohli. Multiple choice learning: Learning
+  to produce multiple structured outputs. In Advances in Neural Information Processing Systems
+  25, pages 1799–1807, 2012. URL https://proceedings.neurips.cc/paper/2012/
+  hash/cfbce4c1d7c425baf21d6b6f2babe6be-Abstract.html. 2
+Balázs Hidasi, Alexandros Karatzoglou, Linas Baltrunas, and Domonkos Tikk. Session-based rec-
+  ommendations with recurrent neural networks. In 4th International Conference on Learning
+  Representations, 2016. URL http://arxiv.org/abs/1511.06939. 1, 5, 6, 20
+Yupeng Hou, Jiacheng Li, Zhankui He, An Yan, Xiusi Chen, and Julian J. McAuley. Bridging
+  language and items for retrieval and recommendation. CoRR, abs/2403.03952, 2024. URL
+  https://doi.org/10.48550/ARXIV.2403.03952. 2, 19
+Wang-Cheng Kang and Julian J. McAuley. Self-attentive sequential recommendation. In IEEE
+ International Conference on Data Mining, pages 197–206. IEEE Computer Society, 2018. doi:
+ 10.1109/ICDM.2018.00035. 1, 5, 6, 20
+Michel Ledoux and Michel Talagrand. Probability in Banach Spaces: isoperimetry and processes,
+ volume 23. Springer, 1991. 17
+Stefan Lee, Senthil Purushwalkam, Michael Cogswell, Viresh Ranjan, David J. Crandall,
+  and Dhruv Batra.     Stochastic multiple choice learning for training diverse deep en-
+  sembles.   In Advances in Neural Information Processing Systems 29, pages 2119–
+  2127, 2016.      URL https://proceedings.neurips.cc/paper/2016/hash/
+  20d135f0f28185b84a4cf7aa51f29500-Abstract.html. 2
+Victor Letzelter, David Perera, Cédric Rommel, Mathieu Fontaine, Slim Essid, Gaël Richard, and
+  Patrick Pérez. Winner-takes-all learners are geometry-aware conditional density estimators. In
+  Proceedings of the 41st International Conference on Machine Learning, ICML’24. JMLR.org,
+  2024. 2
+
+
+                                                  10
+
+
+# PDF 第 11 页
+
+Chao Li, Zhiyuan Liu, Mengmeng Wu, Yuchi Xu, Huan Zhao, Pipei Huang, Guoliang Kang, Qiwei
+  Chen, Wei Li, and Dik Lun Lee. Multi-interest network with dynamic routing for recommen-
+  dation at Tmall. In Proceedings of the 28th ACM International Conference on Information and
+  Knowledge Management, pages 2615–2623. ACM, 2019. doi: 10.1145/3357384.3357814. 1, 5,
+  6, 20
+Chen Ma, Peng Kang, and Xue Liu. Hierarchical gating networks for sequential recommendation.
+  In Proceedings of the 25th ACM SIGKDD International Conference on Knowledge Discovery &
+  Data Mining, pages 825–833. ACM, 2019. doi: 10.1145/3292500.3330984. 5, 6, 20
+Pascal Massart. Some applications of concentration inequalities to statistics. In Annales de la
+  Faculté des sciences de Toulouse: Mathématiques, volume 9, pages 245–303, 2000. 19
+Mehryar Mohri and Andres Munoz Medina. Learning theory and algorithms for revenue optimiza-
+ tion in second price auctions with reserve. In Eric P. Xing and Tony Jebara, editors, Proceed-
+ ings of the 31st International Conference on Machine Learning, volume 32 of Proceedings of
+ Machine Learning Research, pages 262–270, Bejing, China, 22–24 Jun 2014. PMLR. URL
+ https://proceedings.mlr.press/v32/mohri14.html. 17
+David Perera, Victor Letzelter, Théo Mariotte, Adrien Cortés, Mickael Chen, Slim Essid,
+  and Gaël Richard. Annealed multiple choice learning: Overcoming limitations of winner-
+  takes-all with annealing. In A. Globerson, L. Mackey, D. Belgrave, A. Fan, U. Paquet,
+  J. Tomczak, and C. Zhang, editors, Advances in Neural Information Processing Systems,
+  volume 37, pages 10541–10574. Curran Associates, Inc., 2024. doi: 10.52202/079017-0337.
+  URL https://proceedings.neurips.cc/paper_files/paper/2024/file/
+  1456560769bbc38e4f8c5055048ea712-Paper-Conference.pdf. 2, 3, 4
+Shashank Rajput, Nikhil Mehta, Anima Singh, Raghunandan Hulikal Keshavan, Trung
+  Vu, Lukasz Heldt, Lichan Hong, Yi Tay, Vinh Q. Tran, Jonah Samost, Ma-
+  ciej Kula, Ed H. Chi, and Mahesh Sathiamoorthy.      Recommender systems with
+  generative retrieval. In Advances in Neural Information Processing Systems 36,
+  2023.        URL http://papers.nips.cc/paper_files/paper/2023/hash/
+  20dcab0f14046a5c6b02b61da9f13229-Abstract-Conference.html.               1, 5,
+  6, 19, 20
+Steffen Rendle, Christoph Freudenthaler, and Lars Schmidt-Thieme. Factorizing personalized
+  Markov chains for next-basket recommendation. In Proceedings of the 19th International Con-
+  ference on World Wide Web, pages 811–820. ACM, 2010. doi: 10.1145/1772690.1772773. 1
+Christian Rupprecht, Iro Laina, Robert DiPietro, Maximilian Baust, Federico Tombari, Nassir
+  Navab, and Gregory D. Hager. Learning in an uncertain world: Representing ambiguity through
+  multiple hypotheses. In IEEE International Conference on Computer Vision, pages 3611–3620.
+  IEEE Computer Society, 2017. doi: 10.1109/ICCV.2017.388. 2, 8, 23
+Fei Sun, Jun Liu, Jian Wu, Changhua Pei, Xiao Lin, Wenwu Ou, and Peng Jiang. BERT4Rec:
+  Sequential recommendation with bidirectional encoder representations from transformer. In Pro-
+  ceedings of the 28th ACM International Conference on Information and Knowledge Management,
+  pages 1441–1450. ACM, 2019. doi: 10.1145/3357384.3357895. 1, 5, 6, 20
+Qiaoyu Tan, Jianwei Zhang, Jiangchao Yao, Ninghao Liu, Jingren Zhou, Hongxia Yang, and Xia
+  Hu. Sparse-interest network for sequential recommendation. In Proceedings of the 14th ACM
+  International Conference on Web Search and Data Mining. ACM, 2021. doi: 10.1145/3437963.
+  3441811. 1, 5, 6, 20
+Jiaxi Tang and Ke Wang. Personalized top-N sequential recommendation via convolutional sequence
+   embedding. In Proceedings of the Eleventh ACM International Conference on Web Search and
+   Data Mining, pages 565–573. ACM, 2018. doi: 10.1145/3159652.3159656. 1, 5, 6, 20
+Yi Tay, Vinh Q. Tran, Mostafa Dehghani, Jianmo Ni, Dara Bahri, Harsh Mehta, Zhen Qin, Kai
+  Hui, Zhe Zhao, Jai Gupta, Tal Schuster, William W. Cohen, and Donald Metzler. Transformer
+  memory as a differentiable search index. In Advances in Neural Information Processing Sys-
+  tems 35, 2022. URL http://papers.nips.cc/paper_files/paper/2022/hash/
+  892840a6123b5ec99ebaab8be1530fba-Abstract-Conference.html. 1
+
+
+                                              11
+
+
+# PDF 第 12 页
+
+Yueqi Xie, Jingqi Gao, Peilin Zhou, Qichen Ye, Yining Hua, Jae Boum Kim, Fangzhao Wu, and
+  Sunghun Kim. Rethinking multi-interest learning for candidate matching in recommender sys-
+  tems. In Proceedings of the 17th ACM Conference on Recommender Systems. ACM, 2023. doi:
+  10.1145/3604915.3608766. 1, 6, 20
+Jiaqi Zhai, Lucy Liao, Xing Liu, Yueming Wang, Rui Li, Xuan Cao, Leon Gao, Zhaojie Gong,
+   Fangda Gu, Jiayuan He, Yinghai Lu, and Yu Shi. Actions speak louder than words: Trillion-
+   parameter sequential transducers for generative recommendations. In Forty-first International
+   Conference on Machine Learning, 2024. URL https://openreview.net/forum?id=
+   xye7iNsgXn. 1, 5, 6, 20
+Shengyu Zhang, Lingxiao Yang, Dong Yao, Yujie Lu, Fuli Feng, Zhou Zhao, Tat-Seng Chua, and
+  Fei Wu. Re4: Learning to re-contrast, re-attend, re-construct for multi-interest recommendation.
+  In Proceedings of the ACM Web Conference 2022, pages 2216–2226. ACM, 2022. doi: 10.1145/
+  3485447.3512094. 5, 6, 20
+Wayne Xin Zhao, Shanlei Mu, Yupeng Hou, Zihan Lin, Yushuo Chen, Xingyu Pan, Kaiyuan Li,
+ Yujie Lu, Hui Wang, Changxin Tian, Yingqian Min, Zhichao Feng, Xinyan Fan, Xu Chen, Pengfei
+ Wang, Wendi Ji, Yaliang Li, Xiaoling Wang, and Ji-Rong Wen. RecBole: Towards a unified,
+ comprehensive and efficient framework for recommendation algorithms. In Proceedings of the
+ 30th ACM International Conference on Information and Knowledge Management, pages 4653–
+ 4664. ACM, 2021. doi: 10.1145/3459637.3482016. 19
+Bowen Zheng, Enze Liu, Zhongfu Chen, Zhongrui Ma, Yue Wang, Wayne Xin Zhao, and Ji-Rong
+  Wen. Pre-training generative recommender with multi-identifier item tokenization. arXiv preprint
+  arXiv:2504.04400, 2025. URL https://arxiv.org/abs/2504.04400. 5, 6, 19
+Kun Zhou, Hui Wang, Wayne Xin Zhao, Yutao Zhu, Sirui Wang, Fuzheng Zhang, Zhongyuan
+  Wang, and Ji-Rong Wen. S3-Rec: Self-supervised learning for sequential recommendation
+  with mutual information maximization. In Proceedings of the 29th ACM International Con-
+  ference on Information and Knowledge Management, pages 1893–1902. ACM, 2020. doi:
+  10.1145/3340531.3411954. 1, 5, 6, 19, 20
+
+
+A     P ROOFS - S ECTION 2
+A.1   P RELIMINARY RESULTS
+                                                                       M
+ Proposition 8 (ℓτ as a convex conjugate). For any (y, p) ∈ Y × ∆N 91     and for any τ ≥ 0,
+                                           X
+                       ℓτ (y, p) = min          −γ log(pm,y ) − τ H(γ) .                (13)
+                                   γ∈∆M 91
+                                             m≤M
+
+ with optimal γ given by
+                                                                      
+                                                        1
+                              γ(y, p) = softmax           log(p·,y )       .                      (14)
+                                                        τ
+
+
+Proof. The log-sum-exp is the convex conjugate of the negative entropy.
+
+A.2   P ROOF OF P ROPOSITION 1
+                                              M
+ Proposition 1. For any (y, p) ∈ Y × ∆N 91         , limτ →0+ ℓτ (y, p) = ℓWTA (y, p).
+
+
+Proof of Proposition 1. The proof is a direct consequence                     of   Proposition   8   as
+limτ →0+ softmax τ1 log(p·,y ) = maxm≤M τ1 log(pm,y ).
+
+A.3   P ROOF OF P ROPOSITION 2
+
+
+
+                                               12
+
+
+# PDF 第 13 页
+
+                                                                         M
+ Proposition 2 (Recovering aMCL). For any (y, p) ∈ Y × ∆N 91                   and for any τ ≥ 0,
+
+                                 ℓτ (y, p) = ℓaMCL
+                                              τ    (y, p) − τ H(γ(y, p))                            (5)
+                     P
+ where H(γ) = −         m≤M γm log γm is the Shannon entropy of the softmax weights γ(y, p).
+
+
+
+Proof of Proposition 2. This is a direct consequence of Proposition 8.
+
+A.4     P ROOF OF C OROLLARY 3
+                                                                             M
+ Corollary 3 (Recovering the gradient of aMCL). For any (y, pθ ) ∈ Y × ∆N 91    (θ is some
+                                      M 91
+ parameter), for any τ ≥ 0, and α ∈ ∆      ,
+                                                                      X
+   ∇θ ℓτ (y, pθ ) = ∇θ ψτ y, pθ , α α=γm (y,pθ ) with ψτ (y, pθ ) = −   αm log(pθm,y ). (6)
+                                   
+
+                                                                               m≤M
+
+
+
+Proof of Corollary 3.
+                                         X          ∇θ pθm,y     X   (pθm,y )1/τ −1
+    ∇θ ψτ (y, pθ , α)|α=γm (y,pθ ) = −         αm            = −              θ
+                                                                                        ∇θ pθm,y .
+                                                     pθm,y
+                                                                   P                1/τ
+                                         m≤M                        m′ ≤M (pm′ ,y )
+                                                                  m≤M
+                                                                                                    (15)
+                                                                                  
+On the other hand, differentiating ℓτ (y, pθ ) = −τ log           θ           1/τ
+                                                              P
+                                                            m≤M (pm,y )      directly gives
+                                1   θ     1/τ −1
+                                                 ∇θ pθm,y            (pθm,y )1/τ −1
+                       P
+                         m≤M τ (pm,y )
+                                                               X
+  ∇θ ℓτ (y, pθ ) = −τ        P            θ     1/τ
+                                                          = −     P           θ      1/τ
+                                                                                         ∇θ pθm,y .
+                                m′ ≤M (pm′ ,y )               m≤M   m  ′ ≤M (pm′ ,y )
+
+                                                                                                    (16)
+This concludes the proof.
+
+B     P ROOFS OF S ECTION 4
+B.1    P ROOF OF P ROPOSITION 5
+                                                                  M
+ Proposition 5 (ℓτ via ω τ ). For any (y, p) ∈ Y × ∆N 91          and for any τ ≥ 0,
+
+                                                                    τ N
+                                                                      !
+                                                            X
+                                                                1/τ
+     ℓτ (y, p) = − log ωyτ (p)     where   ω τ (p) =           pm,i          and ω τ −−−→ ω (8)
+                                                                                           τ →0
+                                                            m≤M          i=1
+
+
+
+Proof of Proposition 5. Fix (y, p). For τ > 0, by definition of ω τ in Equation (8),
+                                           τ                           
+                                   X 1                           X 1
+    − log ωyτ (p) = − log 
+                   
+                                        pm,y
+                                          τ    = −τ log             pm,y
+                                                                         τ   = ℓτ (y, p) ,         (17)
+                                     m≤M                               m≤M
+
+the last equality being the definition of ℓτ in Equation (3).
+                                                                                    
+For τ = 0, understood as the limit τ → 0+ on both sides, ω 0 = ω gives − log ωy0 (p) =
+− log maxm≤M pm,y = ℓWTA (y, p), which equals limτ →0+ ℓτ (y, p) by Proposition 1.
+
+B.2    P ROOF OF P ROPOSITION 6
+
+
+
+
+                                                      13
+
+
+# PDF 第 14 页
+
+ Proposition 6 (ω induces Bayes ranking). Let q⋆ ∈ ∆N 91 , and denote the optimal prediction
+ p⋆ ∈ argminp∈(∆N 91 )M Ey∼q⋆ [ℓWTA (y, p)]. Then
+
+           ∀ a, b ∈ Y,            q⋆a > q⋆b =⇒ ωa (p⋆ ) > ωb (p⋆ )   or   ωa (p⋆ ) = ωb (p⋆ ) = 1 .   (9)
+
+
+Proof of Proposition 6. Denote the inner risk by L(p) = Ey∼q⋆ [ℓWTA (y, p)]. By Proposition 5,
+                                              X
+                                  L(p) = −        q⋆y log ωy (p) ,                            (18)
+                                                     y∈Y
+
+so that, L(p ) being finite, ωy (p ) > 0 for every y with q⋆y > 0. Fix a, b ∈ Y with q⋆a > q⋆b ; in
+              ⋆                          ⋆
+
+particular q⋆a > 0 and ωa (p⋆ ) > 0.
+Weak inequality. Assume ωb (p⋆ ) > 0, the conclusion being trivial otherwise, and let Πab be the
+operator associated with the transposition π = (a b). Then
+    L(Πab p⋆ ) − L(p⋆ ) = −q⋆a log ωb (p⋆ ) − q⋆b log ωa (p⋆ ) + q⋆a log ωa (p⋆ ) + q⋆b log ωb (p⋆ ) (19)
+                                           ωa (p⋆ )
+                        = (q⋆a − q⋆b ) log          ,                                                (20)
+                                           ωb (p⋆ )
+               / {a, b} cancelling and the remaining logarithms being finite. Since L(Πab p⋆ ) ≥
+the terms at y ∈
+L(p ) and qa > q⋆b , this gives ωa (p⋆ ) ≥ ωb (p⋆ ).
+     ⋆       ⋆
+
+Strictness up to saturation. Assume now ωa (p⋆ ) = ωb (p⋆ ); we show that this common value is 1.
+Let (Ym )m≤M be the tessellation of Theorem 7, m(y) the index of the cell containing y and Qm the
+mass of Ym , so that ωy (p⋆ ) = p⋆m(y),y = q⋆y /Qm(y) whenever Qm(y) > 0, and, by equation 18,
+                  X                q⋆y             X
+    L(p⋆ ) = −          q⋆y log         = H(q⋆ ) +   ϕ(Qm ) ,             ϕ(t) = t log t,   ϕ(0) = 0 . (21)
+                                  Qm(y)
+                  y∈Y                                m≤M
+
+
+Suppose first q⋆b > 0, so that QA , QB > 0 where A = m(a) and B = m(b). The items a and
+b lie in distinct cells: were they in the same cell, the ratio ωa (p⋆ )/ωb (p⋆ ) = q⋆a /q⋆b > 1 would
+contradict the assumed equality. Exchanging a and b between the two cells produces a partition of
+Y with masses QA − u and QB + u, where u = q⋆a − q⋆b > 0, the other cells being unchanged; the
+predictor it defines through equation 12 is admissible, so equation 21 and the optimality of p⋆ give
+                    g(u) ≥ g(0) ,            where     g(t) = ϕ(QA − t) + ϕ(QB + t) .                  (22)
+
+Writing ∆ = QA − QB , we have g ′ (t) = log Q B +t
+                                            QA −t , so g decreases on (−∞, ∆/2] and increases
+on [∆/2, QA ); being symmetric about ∆/2, it satisfies g(u) ≥ g(0) with u > 0 only if u ≥ ∆.
+Consequently
+             q⋆a QB − q⋆b QA ≥ (q⋆b + ∆)QB − q⋆b (QB + ∆) = ∆ (QB − q⋆b ) ≥ 0 ,                        (23)
+using q⋆a ≥ q⋆b + ∆ and QB ≥ q⋆b if ∆ > 0, and q⋆a > q⋆b with QA ≤ QB if ∆ ≤ 0. The assumed
+equality reads ωa (p⋆ ) − ωb (p⋆ ) = (q⋆a QB − q⋆b QA )/(QA QB ) = 0 and therefore forces ∆ > 0,
+q⋆a = q⋆b + ∆ and QB = q⋆b , whence ωb (p⋆ ) = q⋆b /QB = 1.
+Suppose finally q⋆b = 0. If QB > 0 then ωb (p⋆ ) = q⋆b /QB = 0 < ωa (p⋆ ), excluding the equality.
+Otherwise every y ∈ YB has q⋆y = 0; let p′ be p⋆ with head B replaced by ea . For y ∈   / YB ∪ {a}
+the maximum defining ωy is attained by a head other than B, so ωy (p′ ) = ωy (p⋆ ); the items of YB
+carry no mass; and ωa (p′ ) = 1 ≥ ωa (p⋆ ). Hence L(p′ ) ≤ L(p⋆ ) with equality only if ωa (p⋆ ) = 1,
+and the optimality of p⋆ forces ωa (p⋆ ) = 1.
+
+C      P ER -H EAD N ORMALIZER
+Protocol.
+   P       For the M = 3 G AME checkpoint of Table 2, we compute log Zm (x) =
+log i≤N exp(sm,i (x)) over all N = 25,612 items for each of the 94,762 test queries, with
+sm,i = cos(hm , ei )/β and β = 0.07.
+
+
+                                                       14
+
+
+# PDF 第 15 页
+
+The normalizer is head-independent. The three distributions nearly overlap (Figure 3), with
+means 13.67, 13.63, and 13.79. At fixed x, the cross-head standard deviation of log Zm (x) is 0.13
+on average; its range has median 0.28, 95th percentile 0.62, and maximum 1.10.
+
+Effect on the ranking. Because log maxm softmaxi (sm,· ) = maxm (sm,i − log Zm ), a ranking
+change requires max-cosine scores within β times the cross-head range: 0.020 for the median query,
+0.043 at the 95th percentile, and 0.077 at most. Accordingly, Table 2 shows no measurable loss from
+dropping the normalizer.
+
+                                                      head 0 (mean 13.67, std 0.47)
+                                                      head 1 (mean 13.63, std 0.40)
+                                            15k
+                   number of test queries
+
+                                                      head 2 (mean 13.79, std 0.50)
+
+
+                                            10k
+
+
+
+                                             5k
+
+
+
+                                             0
+                                                  0   2      4       6        8       10   12   14   16
+                                                                  log Zm (x) (β = 0.07)
+
+    P 3: Distribution of the per-head log-normalizer log Zm (x). Histogram of log Zm (x) =
+Figure
+log i≤N exp sm,i (x) over the 94,762 test queries of G AME, one colour per head, for the COM-
+POTE checkpoint with M = 3 of Table 2 (β = 0.07, N = 25,612). The three heads have almost
+superimposed distributions, concentrated between 12.2 and 15.0 on a scale where log Zm could a
+priori take any value in [log N − 1/β, log N + 1/β] = [−4.1, 24.4]. For a fixed query, the standard
+deviation of log Zm (x) across the three heads is 0.13 on average, against a mean value of 13.7.
+
+
+D     G ENERALIZATION B OUND
+D.1   P ROOF OF T HEOREM 9
+
+We first provide here a generalization bound for the log-loss in Theorem 9, which is a direct con-
+sequence of the Rademacher complexity of the hypothesis class F M . We then provide a refined
+version of the generalization bound in Theorem 4, which has a milder dependence on the number of
+heads M .
+ Theorem 9 (log-loss generalization bound). Let F be a hypothesis class of probability-
+ generating heads fm : X → ∆N 91 . Assume there exists a constant ϵ > 0 such that fm,i (x) ≥ ϵ
+ for all m ∈ [M ], x ∈ X , and i ∈ [N ]. Then, for any δ ∈ (0, 1), with probability at least 1 − δ
+                       n
+ over the sample S ∼ Px,y  , every ensemble f = (f1 , . . . , fM ) ∈ F M satisfies:
+                                             M                         r
+              WTA                WTA      2 X                           1       ln(2/δ)
+             L (f, Px,y ) ≤ LS (f ) +
+                                b                Rn (Fm,y ) + log                       ,     (24)
+                                          ϵ m=1                         ϵ         2n
+
+ where Rn (Fm,y ) is the expected Rademacher complexity of the set of functions Fm,y = {x 7→
+ fm,y (x) : fm ∈ F}.
+
+
+Proof of Theorem 9. Step 1: Boundedness and Lipschitz continuity of the loss function.
+Consider the scalar loss function − log(t) restricted to t ∈ [ϵ, 1].
+
+      • Upper Bound (B): Since t ≥ ϵ, the loss is non-negative and bounded above by:
+                                                                    
+                                                                     1
+                           B = sup (− log t) = − log(ϵ) = log           .
+                                t∈[ϵ,1]                              ϵ
+
+                                                                         15
+
+
+# PDF 第 16 页
+
+           Thus, for every sample (xi , yi ), minm∈[M ] (− log fm,yi (xi )) ∈ [0, B].
+       • Lipschitz Continuity (Lϵ ): By the Mean Value Theorem, the Lipschitz constant is
+         bounded by the supremum of the derivative:
+                                                           d                     1  1
+                                             Lϵ = sup         (− log t) = sup      = .
+                                                   t∈[ϵ,1] dt            t∈[ϵ,1] t  ϵ
+
+           Therefore, for any t1 , t2 ≥ ϵ, we have |(− log t1 ) − (− log t2 )| ≤ 1ϵ |t1 − t2 |.
+
+Step 2: Concentration via McDiarmid’s Inequality.
+We want to show that the empirical loss on n finite samples LbSWTA (f ) is close to the true expected loss
+LWTA (f ) uniformly across all possible models in our hypothesis class F M . Define the worst-case
+generalisation gap function:
+                                                                         
+                           Φ(S) = sup LWTA (f, Px,y ) − LbSWTA (f ) .
+                                                f ∈F M
+
+Suppose we change a single data point in S = {(x1 , y1 ), . . . , (xn , yn )} to create a neighboring
+dataset S ′ = {(x1 , y1 ), . . . , (x′i , yi′ ), . . . , (xn , yn )}. The change in Φ(S) can be bounded as:
+                                       1                                                     B   log(1/ϵ)
+  |Φ(S) − Φ(S ′ )| ≤ sup                 min(− log fm (xi )yi ) − min(− log fm (x′i )yi′ ) ≤   =          .
+                              f ∈F M   n m                         m                         n      n
+
+Because changing one sample alters Φ(S) by at most ci = log(1/ϵ)     n    , we can apply McDiarmid’s
+inequality to bound the deviation of Φ(S) from its expectation (Bousquet and Elisseeff, 2002):
+                                                                   −2t2
+                                                                          
+                          P (Φ(S) − ES [Φ(S)] ≥ t) ≤ exp Pn 2 .
+                                                                    i=1 ci
+                                     2                                                         
+            Pn                              log2 (1/ϵ)                                    −2t2 n
+Evaluating i=1 c2i = n · log(1/ϵ)
+                                n        =      n      . Set the probability tail exp      2
+                                                                                        log (1/ϵ)
+                                                                                                    = 2δ .
+Then, solving for t gives
+                                               r
+                                                1        ln(2/δ)
+                                     t = log                     .
+                                                 ϵ         2n
+Thus, with probability at least 1 − 2δ :
+                                                             "                                    #          r
+            
+                    WTA                  WTA
+                                                                      
+                                                                               WTA      WTA
+                                                                                                            1   ln(2/δ)
+     sup        L         (f, Px,y ) − LbS     (f ) ≤ ES         sup       L         − LbS            + log              .
+   f ∈F M                                                    f ∈F M                                          ϵ     2n
+
+Step 3: Symmetrization and min-operator decomposition.
+                                                 h                     i
+Our goal now is to bound the expected supremum ES supf ∈F M LWTA − LbWTA in terms of the
+Rademacher complexity of the hypothesis class F M . For doing so, we can redefine ES [Φ(S)] as
+follows:                           "                                     #
+                                                                      
+                  ES [Φ(S)] = ES sup ES ′ [LbSWTA             bWTA (f ) ,
+                                                    ′ (f )] − LS
+                                                    f ∈F M
+
+where S ′ is an independent ghost sample drawn from the same distribution. Then by gathering the
+terms, and using Jensen’s inequality, we can pull the expectation over S ′ outside of the supremum:
+                                      "           n
+                                                                                        #
+                                               1X            ′    ′
+                  ES [Φ(S)] ≤ ES,S ′ sup             (ℓ(f ; xi , yi ) − ℓ(f ; xi , yi )) .
+                                        f ∈F M n i=1
+
+Now, since (xi , yi ) and (x′i , yi′ ) are identically distributed, introducing independent random sign
+variables σi ∈ {−1, +1} with P(σi = 1) = 1/2 does not change the distribution of their difference:
+                                          "         n
+                                                                                             #
+                                                1X                ′    ′
+                  ES [Φ(S)] ≤ ES,S ′ sup               σi (ℓ(f ; xi , yi ) − ℓ(f ; xi , yi )) ,
+                                             f n i=1
+
+
+
+                                                                 16
+
+
+# PDF 第 17 页
+
+and using the triangle inequality leads to the following decomposition:
+                                             "         n
+                                                                               #
+                                                    1X                ′    ′
+                         ES [Φ(S)] ≤ ES ′ ,σ sup            σi ℓ(f ; xi , yi )
+                                                f n i=1
+                                               "          n
+                                                                                   #
+                                                     1X
+                                      + ES,σ sup             (−σi )ℓ(f ; xi , yi )
+                                                  f n i=1
+                                            h             i
+                                    = 2 ES R  b S (Gemax ) = 2 Rn (Gemax ),
+
+where Rb S (Gemax ) is the empirical Rademacher complexity of the composite pointwise minimum
+class:                                                                 
+                       Gemax =       (x, y) 7→ min (− log fm,y (x)) : fm,· ∈ F         ,
+                                              m∈[M ]
+
+and Rn (Gemax ) = ES [R
+                      b S (Gemax )].
+For a fixed sample S, using the structural property of Rademacher complexity under pointwise
+minimum operators over M hypothesis classes (decomposition of the pointwise minimum as a
+weighted sum of indicator functions and using results from Bartlett and Mendelson (2002)), we
+bound Rb S (Gemax ) as:
+                                                     M
+                                                     X
+                                    R
+                                    b S (Gemax ) ≤         R
+                                                           b S (− log ◦Fm,y ),                    (25)
+                                                     m=1
+
+where Fm,y = {x 7→ fm,y (x) : f ∈ F }. Since t 7→ − log t is (1/ϵ)-Lipschitz on [ϵ, 1], applying
+Talagrand’s Contraction Lemma (Mohri and Medina, 2014; Ledoux and Talagrand, 1991) yields:
+                               b S (− log ◦Fm,y ) ≤ 1 R
+                               R                       b S (Fm,y ).
+                                                     ϵ
+                                                            PM
+Taking expectations ES on both sides gives Rn (Gemax ) ≤ 1ϵ m=1 Rn (Fm,y ).
+
+Final combination.       Substituting into ES [Φ(S)] ≤ 2Rn (Gemax ) and applying concentration yields
+the stated bound.
+
+D.2    P ROOF OF T HEOREM 4
+ Theorem 4 (refined log-loss generalization bound). Let F be a hypothesis class of probability-
+ generating heads fm : X → ∆N 91 . Assume there exists a constant ϵ > 0 such that fm,i (x) ≥ ϵ
+ for all m ∈ [M ], x ∈ X , and i ∈ [N ]. Then, for any δ ∈ (0, 1), with probability at least 1 − δ
+                       n
+ over the sample S ∼ Px,y  , every ensemble f = (f1 , . . . , fM ) ∈ F M satisfies:
+                                                                  r               r
+                                    2                             1   2 ln M        1   ln(2/δ)
+    LWTA (f, PS ) ≤ LbSWTA (f ) +     max Rn (Fm,y ) + 2 log                 + log              . (7)
+                                    ϵ m∈[M ]                      ϵ      n          ϵ     2n
+ where Rn (Fm,y ) is the expected Rademacher complexity of Fm,y = {x 7→ fm,y (x) : fm ∈ F}.
+
+
+Proof of Theorem 4. To prove the theorem, we need to show that the expected Rademacher com-
+plexity of the minimum operator over M heads satisfies:
+          "           n
+                                                  #                        r
+                   1X                                 1                       2 ln M
+    ES,σ sup             σi min (− log fm,y (xi )) ≤    max Rn (Fm,y ) + B           .  (26)
+            f ∈F M n i=1   m∈[M ]                     ϵ m∈[M ]                   n
+and plugging this bound into the generalization bound of Theorem 9 gives the desired result. Ba-
+sically, we replace the crude sum over heads in Equation (25) by this Massart-type control of the
+minimum operator, which yields a sharper dependence on M . Hence, we only need to prove Equa-
+tion (26). That is done in the following steps.
+Let Gm = {(x, y) 7→ − log fm,y (x) : fm ∈ F } be the loss function class for head m, where each
+function gm ∈ Gm takes values in [0, B] with B = log(1/ϵ).
+
+
+                                                       17
+
+
+# PDF 第 18 页
+
+Let gm (zi ) = − log fm,y (xi ), where zi = (xi , yi ). We analyze the empirical Rademacher process
+for a fixed sample S:
+                                      "                       n
+                                                                                #
+                                                           1X
+                   RS (Gemax ) = Eσ
+                    b                           sup              σi min gm (zi ) .
+                                        g1 ∈G1 ,...,gM ∈GM n i=1   m∈[M ]
+
+
+Pointwise minimum upper bound. For any given input zi and any choice of functions
+(g1 , . . . , gM ), the minimum can be written as:
+                       min gm (zi ) = gm∗ (zi )           where m∗ = arg min gm (zi ).
+                      m∈[M ]                                                     m∈[M ]
+
+Instead of summing over all m, we decouple the choice of the minimizing head index m∗ from the
+individual head function space. For any fixed sequence of functions (g1 , . . . , gM ), we have:
+                                   n                      n
+                                1X                     1X
+                                     σi min gm (zi ) =       σi gm∗i (zi ).
+                                n i=1 m∈[M ]           n i=1
+
+α-cover discretization of the minima vector. To apply Massart’s Lemma over the finite M choices
+of heads, we construct an empirical L2 -net N (α, Gm , S) for each function class Gm at scale α > 0.
+Hence, for every gm ∈ Gm , there exists a net element ḡm ∈ N (α, Gm , S) such that:
+                                            n
+                                        1X
+                                              |gm (zi ) − ḡm (zi )|2 ≤ α2 .
+                                        n i=1
+
+Then, using Cauchy–Schwarz, the discretization error introduced by replacing gm∗i with its closest
+net element ḡm∗i is bounded by:
+                                             v          v
+            n                                u n        u n
+        1X                                 u1 X      2
+                                                        u1 X
+               σi gm∗i (zi ) − ḡm∗i (zi ) ≤ t       σi t       |gm∗i (zi ) − ḡm∗i (zi )|2 ≤ α.
+        n i=1                                  n i=1      n i=1
+
+Decomposing into single head and Massart’s finite maximum. For any tuple of true functions
+(g1 , . . . , gM ) ∈ G1 ×· · ·×GM , we find their corresponding net approximations (ḡ1 , . . . , ḡM ) ∈ N M .
+The empirical sum splits into:
+                  n                     n                      n
+               1X                    1X                     1X                               
+                     σi gm∗i (zi ) =       σi ḡm∗i (zi ) +       σi gm∗i (zi ) − ḡm∗i (zi ) .
+               n i=1                 n i=1                  n i=1
+
+Taking the supremum over all valid choices of tuples:
+                                                          n
+                                                      1X
+                                       sup Q                σi gm∗i (zi )
+                               (g1 ,...,gM )∈    m Gm
+                                                      n i=1
+                                                              n
+                                                          1X
+                                  ≤             sup             σi ḡm∗i (zi )
+                                      (ḡ1 ,...,ḡM )∈N M n i=1
+                                                   n
+                                                1X                               
+                                      + sup           σi gm∗i (zi ) − ḡm∗i (zi ) ,
+                                         gm ∈Gm n i=1
+                                         ḡm ∈N
+
+where the final term is at most α, which gives us the following upper bound on the empirical
+Rademacher process:
+                                  "                       n
+                                                                           #
+                                                       1X
+                      R(S) ≤ Eσ             sup              σi ḡm∗i (zi ) + α.
+                                   (ḡ1 ,...,ḡM )∈N M n i=1
+
+Since m∗i ∈ [M ], we decompose ḡm∗i (zi ) into an arbitrary reference head (say m = 1) plus a
+residual vector in Rn representing the candidate selection among M heads:
+                                                                              
+                             ḡm∗i (zi ) = ḡ1 (zi ) + ḡm∗i (zi ) − ḡ1 (zi ) .
+
+
+                                                           18
+
+
+# PDF 第 19 页
+
+Table 5: Statistics of the preprocessed datasets (Zheng et al., 2025). Avg. len is the average length
+of the user interaction sequences.
+
+                  Dataset          #Users      #Items      #Interactions        Sparsity     Avg. len
+                  Instrument       57,439      24,587              511,836     99.964%            8.91
+                  Scientific       50,985      25,848              412,947     99.969%            8.10
+                  Game             94,762      25,612              814,586     99.966%            8.60
+
+
+Then, taking expectation gives the following decomposition of the empirical Rademacher process:
+                        "           n
+                                                   #     "            n
+                                                                                 #
+                                 1X                                1X
+         R(S) ≤ Eσ sup                 σi g1 (zi )   + Eσ max           σi vm (i) + α,
+                          g1 ∈G1 n i=1                     m∈[M ] n
+                                                                    i=1
+                    |             {z               }   |           {z            }
+                   Empirical Rademacher of single head R
+                                                       b S (G1 )    Finite maximum over M candidate vectors
+
+where vm (i) = ḡm (zi ) − ḡ1 (zi ) ∈ [−B, B] as ḡm and ḡ1 are both in the loss function class Gm and
+hence bounded by B = log(1/ϵ).
+                                                                          √
+For M vectors v1 , . . . , vM ∈ Rn with bounded norm ∥vm ∥2 ≤ nB, Massart’s Finite Class
+Lemma (Massart, 2000, Lemma 5.2) states that:
+                 "              n
+                                             #
+                                                        ∥vm ∥2 √
+                                                                                r
+                            1X                                                     2 ln M
+             Eσ max                 σi vm (i) ≤ max               2 ln M ≤ B              .
+                   m∈[M ] n                     m∈[M ]     n                          n
+                               i=1
+
+We apply Talagrand’s Contraction Lemma on the single-head term and use the fact that the loss
+function is 1/ϵ-Lipschitz.
+              √            In addition, by taking the infimum over all valid cover radii α > 0 (or
+letting α = 1/ n), the residual discretization error α is absorbed into the standard covering-number
+bound of the individual head complexity Rn (F1,y ). This gives us the following upper bound on the
+empirical Rademacher process:
+                                                   1
+                                          ES [R
+                                              b S (G1 )] ≤
+                                                      Rn (F1,y ).
+                                                    ϵ
+Finally, since the choice of head m = 1 as reference was arbitrary, we take the maximum over all
+m ∈ [M ]:
+            "           n
+                                                     #                           r
+                     1X                                   1                        2 ln M
+      ES,σ sup             σi min (− log fm (xi )yi ) ≤     max Rn (Fm,y ) + B            .
+              f ∈F M n i=1
+                              m∈[M ]                      ϵ m∈[M  ]                   n
+
+Substituting this refined bound for Rn (Gemax ) into the symmetrization argument of Section D.1 and
+combining with McDiarmid’s inequality yields the corollary.
+
+E    DATASET D ESCRIPTION
+We use three category subsets of the Amazon 2023 review corpus (Hou et al., 2024) M USICAL
+I NSTRUMENTS, I NDUSTRIAL AND S CIENTIFIC, and V IDEO G AMES, abbreviated Instrument, Sci-
+entific, and Game which span May 1996 to September 2023. Following prior work (Rajput et al.,
+2023; Zhou et al., 2020; Zheng et al., 2025), we apply the benchmark 5-core filtering (Amazon
+Reviews’23 Benchmark, 2023), which iteratively discards users and items with fewer than five in-
+teractions. We then group the interactions by user, order them chronologically, and truncate the
+histories to 50 items at both training and test time. The resulting statistics are reported in Table 5.
+
+F    C OMPARED M ODELS
+We detail here the baselines summarized in Section 4. Numbers for the sequential and generative
+recommenders come from Zheng et al. (2025), who train them with RecBole (Zhao et al., 2021)
+under a common protocol and tune them by grid search. The multi-interest models are trained by
+us.
+
+
+                                                           19
+
+
+# PDF 第 20 页
+
+ID-based sequential recommenders.
+1. Caser (Tang and Wang, 2018) applies horizontal and vertical convolutions to the embedded in-
+   teraction sequence, capturing both positional and skip-behaviour patterns.
+2. HGN (Ma et al., 2019) combines feature-level and instance-level gating to modulate item em-
+   beddings according to the user representation.
+3. GRU4Rec (Hidasi et al., 2016) encodes the interaction sequence with gated recurrent units
+   trained for session-based next-item prediction.
+4. BERT4Rec (Sun et al., 2019) uses a bidirectional transformer encoder trained with a masked-
+   item objective, so that each position is predicted from both past and future context.
+5. SASRec (Kang and McAuley, 2018) uses a unidirectional (causal) self-attention encoder and pre-
+   dicts the next item by inner product with the item embeddings; it is the closest single-hypothesis
+   analogue of our backbone.
+6. HSTU (Zhai et al., 2024) introduces hierarchical sequential transducers that consume actions and
+   timestamps jointly, and is designed for scalability while remaining ID-based.
+7. S3-Rec (Zhou et al., 2020) pre-trains the sequence encoder with self-supervised objectives built
+   from item–attribute correlations, then fine-tunes it for next-item prediction.
+
+Generative recommender. TIGER (Rajput et al., 2023) quantizes item text embeddings into se-
+mantic identifiers with an RQ-VAE and casts recommendation as autoregressive generation of the
+target identifier, retrieving items by beam search over the identifier space.
+
+Multi-interest recommenders. These models represent a user by M vectors instead of one, and
+are the closest existing analogue of our multi-hypothesis parameterization. We train them with the
+sampled-softmax objective and the readout rule of their reference implementations, and rank the
+catalogue by the maximum inner product over the M interest vectors, which is the retrieval rule all
+of them adopt.
+1. MIND (Li et al., 2019) extracts interests with a dynamic-routing capsule network over the history
+   and trains the interest whose inner product with the target is largest.
+2. ComiRec (Cen et al., 2020) comes in two variants: ComiRec-DR keeps the capsule routing of
+   MIND with a bilinear mapping, while ComiRec-SA replaces it by a multi-head self-attentive
+   pooling of the history.
+3. SINE (Tan et al., 2021) selects a sparse subset of concepts from a large learned concept pool,
+   forms one interest per selected concept, and aggregates them back into a single user vector used
+   for retrieval.
+4. Re4 (Zhang et al., 2022) augments ComiRec-SA with three backward-flow regularizers—
+   contrasting interests against each other, realigning the attention with the retrieval criterion, and
+   reconstructing the assigned items from each interest.
+5. REMI (Xie et al., 2023) augments ComiRec-SA with interest-aware hard-negative mining in
+   the sampled softmax and a variance-based regularizer on the item-to-interest routing matrix that
+   prevents routing collapse.
+
+
+G    A BLATION ON THE S CORE -L OSS W EIGHT
+
+This appendix measures how much of the performance of COMPOTE comes from the score loss of
+Equation (31), whose weight in the training objective is α (Equation (33)).
+
+Protocol. We train COMPOTE on S CIENTIFIC with M                          =      3 for α          ∈
+{0, 0.05, 0.1, 0.2, 0.3, 0.5, 0.7}, all other hyperparameters being fixed to the values of Sec-
+tion 4. Rankings use max-similarity aggregation (Equation (1)), which does not read γ̂ at inference.
+The score loss can therefore only change the ranking through its gradient on the shared encoder;
+the oracle assignments it regresses are detached from the computation graph. We report N@5 at the
+best checkpoint.
+
+The score loss helps. The best weight, α = 0.1, reaches 1.91 N@5 against 1.82 without the score
+loss (Figure 4), and four of the six positive weights improve over α = 0. We use α = 0.1 in all other
+experiments.
+
+
+                                                  20
+
+
+# PDF 第 21 页
+
+It is not the main contributor. With α = 0, COMPOTE already outperforms every single-
+hypothesis variant of Table 3 on S CIENTIFIC: 1.82 N@5 against 1.71 for MCT-SASRec, 1.64 for
+MCT-Router and 1.60 for MCT-EnsCE. The gain over single-hypothesis training is therefore ob-
+tained by the multiple-hypothesis objective alone. Moreover, the curve is not monotonic: α = 0.2
+and α = 0.5 fall below α = 0, so the effect of the score loss is of the same order as the variation
+across weights. The score loss acts as an auxiliary regularizer of the shared encoder rather than as
+the source of the improvement.
+
+                                    1.95
+
+                                    1.90
+                          N@5 (%)
+                                    1.85
+
+                                    1.80
+
+                                    1.75
+
+                                    1.70
+                                            0    0.05   0.1    0.2   0.3   0.5   0.7
+                                                        Mixture weight α
+
+Figure 4: Effect of the score-loss weight α. N@5 (%) on S CIENTIFIC with M = 3 under max-
+similarity aggregation, as a function of the weight α of the score loss in Equation (33). Ticks are
+evenly spaced and do not follow the scale of α. Without the score loss (α = 0), COMPOTE already
+reaches 1.82, above every single-hypothesis variant of Table 3; the best weight α = 0.1 adds 0.09
+points.
+
+
+H    T HE C ONFIDENCE -S CORE S TABILIZATION
+This appendix formalizes the regularization term mentioned at the end of Section 3. It is an auxiliary
+supervised objective attached to the confidence-score head γ̂ of Figure 1, which is trained to predict
+which hypothesis the target item belongs to.
+
+Confidence-score head. Recall the architecture of Figure 1: the shared causal encoder maps the
+history to the hidden state z = Enc(x) ∈ Rd at the most recent position, the M hypothesis heads
+h1 , . . . , hM map z to query representations hm (x) ∈ Rd , and the catalogue scores sm,i (x) of
+Equation (10) are turned into the per-hypothesis distributions fm,· (x) = softmaxi sm,· (x) ∈
+∆N 91 . In parallel, an MLP taking the same z as input, followed by a coordinate-wise sigmoid,
+defines the confidence-score head
+                                         γ̂ : X → (0, 1)M ,                                      (27)
+where γ̂m (x) is read as the predicted probability that hypothesis m is the one containing the target
+of query x. Note that the M outputs are independent sigmoids and not a softmax: γ̂(x) need not
+sum to one.
+
+Supervision target: belonging to Ym . Following the tessellation of Theorem 7, the empirical cell
+of hypothesis m on query x is the set of items for which m is the most confident hypothesis,
+                        n                                                        o
+               Ym (x) = y ∈ Y : ∀m′ ̸= m, − log fm,y (x) < − log fm′ ,y (x) ,                (28)
+so that (Ym (x))m≤M is a partition of Y up to ties. The winning hypothesis of a training pair (x, y)
+is the index of the cell that contains the target,
+                    m⋆ (x, y) = argmin − log fm,y (x) i.e. y ∈ Ym⋆ (x,y) (x) ,                  (29)
+                                           m≤M
+which is exactly the hypothesis realizing the min in ℓWTA (y, f (x)). The regression target of γ̂ is the
+corresponding membership vector
+                                                     M
+                            γ ⋆ (x, y) = 1[y∈Ym (x)]        ∈ {0, 1}M ,                            (30)
+                                                                 m=1
+
+
+
+                                                          21
+
+
+# PDF 第 22 页
+
+Table 6: Mean pairwise cosine similarity between hypothesis heads on the test set. A value of 1
+means the heads are indistinguishable, lower is more specialized.
+
+                           Method             Instrument     Scientific     Game
+                           MCT-EnsCE             1.00           1.00        1.00
+                           MCT-Router            1.00           1.00        1.00
+                           COMPOTE (ours)        0.64           0.61        0.58
+
+
+which is a one-hot vector, with its non-zero coordinate at m⋆ (x, y).
+
+Binary cross-entropy on γ̂. The regularizer is the binary cross-entropy between the membership
+indicators equation 30 and the predicted confidences, summed over the M coordinates,
+                               M h
+                               X                                                        i
+         ℓscore (x, y, γ̂) = −                                  / m (x)] log 1 − γ̂m (x)
+                                   1[y∈Ym (x)] log γ̂m (x) + 1[y∈Y                         , (31)
+                              m=1
+which, the target being one-hot, can be written equivalently as
+                                                           X
+                ℓscore (x, y, γ̂) = − log γ̂m⋆ (x,y) (x) −
+                                                                                        
+                                                                         log 1 − γ̂m (x) .        (32)
+                                                           m̸=m⋆ (x,y)
+The cells equation 28, and hence the labels equation 30, depend on f : they are recomputed at every
+training step from the current hypotheses, and are detached from the computation graph, so that no
+gradient flows from ℓscore back to the heads hm through m⋆ . The only gradient path of ℓscore is
+through γ̂, i.e. through the confidence MLP and the shared encoder producing z.
+
+Full training objective.   Weighting this term by α > 0, the objective minimized by COMPOTE is
+                                      h           i          h              i
+                   Lτ,α (f, γ̂) = Ex,y ℓτ y, f (x) + α Ex,y ℓscore (x, y, γ̂) ,           (33)
+with ℓτ the annealed loss of Equation (3) – equivalently ℓaMCL
+                                                           τ      of Equation (4) by Proposition 2
+and Corollary 3. We use α = 0.1 in all experiments; the sensitivity to α is reported in Section G.
+
+I     I MPACT OF THE NUMBER OF HYPOTHESES M ON LEARNING
+In Theorem 4 in Section 3, we have established that the generalization gap between the empirical
+WTA loss and the expected WTA loss has a sublinear dependence on the number of hypotheses M .
+We present here an empirical validation of this theoretical insight.
+Keeping the experimental setup used for performance evaluation described in Section 4, we vary
+the number of hypotheses M from 1 to 12 and measure the ranking quality on S CIENTIFIC using
+N@5. Figure 5 shows that increasing M from 1 to 3 improves ranking quality, which suggests that
+having multiple hypotheses is beneficial for capturing the ambiguity of the next-item distribution.
+However, beyond M = 3, the performance plateaus, indicating that adding more hypotheses does
+not necessarily lead to better ranking quality. This empirical finding is consistent with the sublin-
+ear dependence on M in Theorem 4, and provides practical guidance for selecting an appropriate
+number of hypotheses in real-world applications.
+For those larger value of M , a phenomenom we have described in Proposition 6 in Section 4 can
+also occur, which is the saturation of the max-similarity aggregation ω. Section 4. We have stated
+that this saturation can happen when at least two items have large probabilities q⋆a , q⋆b ≥ 1/M . This
+means that as M increases, the probability of this saturation event increases, which can lead to a
+degradation of the ranking quality.
+
+J     C OLLAPSE AND O RACLE E VIDENCE
+
+K     P ROOFS OF S ECTION 5
+K.1    P ROOF OF T HEOREM 7
+
+
+                                                  22
+
+
+# PDF 第 23 页
+
+                                    2.0
+
+                                    1.9
+
+
+
+
+                          N@5 (%)
+                                    1.8
+
+                                    1.7
+
+                                    1.6
+
+                                    1.5
+
+                                            1    2   3          5        7         9             12
+                                                         Number of hypotheses M
+
+Figure 5: Effect of the number of hypotheses. N@5 on S CIENTIFIC under max-similarity aggre-
+gation, as a function of M . Performance improves sharply from M = 1 to M = 3, then plateaus:
+increasing M from 3 to 12 does not degrade ranking quality, in line with the sublinear dependence
+on M in Theorem 4.
+
+Table 7: NDCG@5 (%) under max-similarity aggregation (Equation (10)) and under oracle head se-
+lection (Equation (11)). Equal columns indicate that all heads induce the same ranking, i.e. complete
+collapse.
+
+                                           Instrument                        Scientific                     Game
+         Method                     Aggregated       Oracle          Aggregated        Oracle     Aggregated       Oracle
+         MCT-EnsCE                        2.28           2.28            1.60             1.60           3.78       3.78
+         MCT-Router                       2.28           2.28            1.64             1.64           3.78       3.78
+         COMPOTE (ours)                   2.45           3.75            1.92             3.52           4.01       7.78
+
+
+
+ Theorem 7 (Extension of Th. 1 – Rupprecht et al. (2017)). Let q⋆ ∈ ∆N 91 , and denote the
+ optimal prediction p⋆ ∈ argminp∈(∆N 91 )M Ey∼q⋆ [ℓWTA (y, p)]. Then for every m ≤ M and
+ y ∈ Y,
+                                            q⋆y                                            X
+                         p⋆m,y =                1[y∈Ym ] ,           with       Qm =             q⋆y .                      (12)
+                                            Qm
+                                                                                          y∈Ym
+
+ where the tessalation is Ym = y ∈ Y : ∀m′ ̸= m, − log(p⋆m,y ) < − log(p⋆m′ ,y ) . Moreover
+                                 
+
+ the tessalation (Ym )M
+                      m=1 is entropy-maximizing.
+
+
+Proof of Theorem 7. The characterization of p⋆ using Qm and the tessalation Ym are a direct appli-
+cation of Theorem 7.
+The only part remaining is to prove the tessalation Ym is entropy-maximizing. Given a tessalation
+C = {C1 , . . . , Cm } of Y, define
+                                    q⋆y                          X
+                            pCm,y =  C
+                                        1[y∈Cm ] where QC  m =       q⋆y                     (34)
+                                    Qm
+                                                                                           y∈Cm
+
+
+                                                                     M
+                                                                     X X
+                        Ey∼q⋆ [ℓWTA (y, pC )] = −                                  q⋆y log(pC
+                                                                                            m,y )                            (35)
+                                                                     m=1 y∈Cm
+                                                                     M
+                                                                                                 q⋆y
+                                                                     X X                              
+                                                           =−                      q⋆y log                                   (36)
+                                                                     m=1 y∈Cm
+                                                                                                 QC
+                                                                                                  m
+
+                                                           = H(q⋆ ) − H(QC )                                                 (37)
+
+
+                                                                    23
+
+
+# PDF 第 24 页
+
+                                                                                     ⋆
+The choice C ⋆ = (Ym )M
+                      m=1 coincides with the optimal predictor – i.e. p
+                                                                       C
+                                                                         = p⋆ , leading to
+                                         ⋆
+                  Ey∼q⋆ [ℓWTA (y, pC )] =             min          Ey∼q⋆ [ℓWTA (y, pC )]          (38)
+                                               C:M-tessalation ofY
+                                                  ⋆
+                           ⇔ H(q⋆ ) − H(QC ) =                     min      H(q⋆ ) − H(QC )       (39)
+                                                           C:M-tessalation ofY
+                                     ⋆
+                           ⇔ H(QC ) =              max         H(QC )                             (40)
+                                             C:M-tessalation ofY
+
+
+
+
+K.2    O PTIMAL R ISK
+
+The following corollary makes explicit the value of the optimal winner-takes-all risk.
+ Corollary 10 (Optimal winner-takes-all risk). Under the setting of Theorem 7, with Q =
+ (Qm )M                                           M
+      m=1 the cell masses of the tessalation (Ym )m=1 ,
+
+                  min       Ey∼q⋆ [ℓWTA (y, p)] = H(q⋆ ) − H(Q) ≥ H(q⋆ ) − log M ,              (41)
+              p∈(∆N 91 )M
+
+ with equality in the inequality if and only if Qm = 1/M for every m ≤ M .
+
+                                                       ⋆
+Proof of Corollary 10. By Theorem 7, p⋆ = pC with C ⋆ = (Ym )M
+                                                             m=1 , and the computation in the
+proof of Theorem 7 gives
+                                                                            ⋆
+               min        Ey∼q⋆ [ℓWTA (y, p)] = Ey∼q⋆ [ℓWTA (y, pC )] = H(q⋆ ) − H(Q) .           (42)
+            p∈(∆N 91 )M
+
+Since Q ∈ ∆M 91 , H(Q) ≤ log M , with equality if and only if Q is uniform.
+
+K.3    T HE L OSS F OLLOWS THE log M L AW
+
+Theorem 7 also predicts how the loss should change with M . For a given query, the optimal winner-
+takes-all loss is the Bayes loss minus the entropy H(Q(x)) of the cell masses (Corollary 10). Exact
+querywise balance would therefore yield a log M reduction relative to the Bayes loss. Although the
+win frequencies of Section 5.2 establish only marginal balance, empirically L̂WTA + log M varies
+by less than 0.1 across M ∈ {3, 4, 5} (Table 4), showing that the learned models approximately
+follow this scaling law, where L̂WTA = E[minm − log fm,y (x)] is the test loss. Equivalently, going
+from M = 3 to M = 5 multiplies the geometric-mean probability that the winning head assigns to
+the target by e0.61 ≈ 1.83, close to and slightly above the ratio 5/3 ≈ 1.67 predicted under exact
+balance.
+
+L     L ATENT T ILING ACROSS M
+This appendix details the protocol behind Table 4, reports additional diagnostics on the three COM-
+POTE checkpoints trained on G AME with M ∈ {3, 4, 5}, and checks that the partition also appears
+on S CIENTIFIC.
+
+Protocol. Win frequencies, static sectors, and sector agreement use the full test set of 94,762
+query–target pairs. In-cell mass and the winner-takes-all loss use the softmax
+                                                                          P       fm (x) over the whole
+catalogue, with β = 0.07, on the same full test set. The in-cell mass is y∈Ym (x) fm,y (x), averaged
+over heads and test pairs. The static direction h  e m of head m is the renormalized average of its
+normalized outputs over the test set. Writing ēi = ei /∥ei ∥2 for the normalized embedding of item
+i, its sector is argmaxm ⟨ēi , h
+                                e m ⟩. Sector agreement is the fraction of test targets whose sector is
+their winning head. Cross-head Jaccard, region loyalty, and single-head reach are computed from
+the top-10 lists on 4,000 test queries sampled uniformly. Among catalogue items retrieved at least
+once, an item is reached by a single head if it appears in the top-10 of exactly one head. Within-head
+overlap compares the top-10 list of a head between randomly paired queries from this sample.
+
+
+                                                       24
+
+
+# PDF 第 25 页
+
+Table 8: Latent-space tiling on G AME as the number of hypotheses M varies. Mean off-diagonal
+cosine similarity is computed between the static head directions h      e m (the dataset-wide average of
+normalized head outputs). The top-10 diagnostics use 4,000 test queries sampled uniformly without
+replacement. Cross-head Jaccard is the mean pairwise overlap of these lists across heads. Region
+loyalty is the fraction of a head’s top-10 items that fall in its catalogue sector.
+
+                       M           Mean off-diag. cos(h)
+                                                      e                          Cross-head top-10 Jaccard                             Region loyalty
+                       3                   −0.09                                                0.008                                          98.9%
+                       4                   −0.17                                                0.003                                          99.4%
+                       5                   −0.04                                                0.001                                          99.8%
+
+
+
+Cosine and softmax winners agree. The oracle of Equation (11) selects heads by cosine simi-
+larity, whereas the cells of Theorem 7 are defined by probabilities, and each head carries its own
+softmax normalizer. The two definitions of the winning head agree on 98.9%, 99.4%, and 99.7% of
+test pairs for M = 3, 4, 5.
+
+The tiling sharpens with M . The static directions are well separated for every M (Figure 6).
+Cross-head top-10 Jaccard falls from 0.008 at M = 3 to 0.001 at M = 5, while region loyalty rises
+from 98.9% to 99.8% (Table 8). Theorem 7 predicts an exact partition for every M , so this trend
+describes how close training gets to the optimum rather than a property of the optimum itself.
+
+The same partition appears on S CIENTIFIC. We repeat the overlap diagnostics on 4,000 sam-
+pled test queries for the COMPOTE checkpoint trained on S CIENTIFIC with M = 3. The top-10
+lists of two heads on the same query have a mean Jaccard overlap of 0.001, and 94.5% of the cat-
+alogue items retrieved at test time are reached by a single head only. The top-10 of a given head
+overlaps by 0.025 to 0.044 Jaccard between two different histories, so each head still adapts to the
+query. Figure 7 shows three test queries. A plain PCA of the normalized catalogue already reveals
+three arms, and the heads sit along distinct arms, with the target close to one of them.
+                                         1.0                                                            1.0                                                                1.0
+                                                                    h̄0 +1.00 -0.14 -0.14 -0.25                                    h̄0 +1.00 -0.11 -0.03 -0.02 -0.05
+h ̄0   +1.00   -0.07       -0.13
+                                                cosine similarity
+
+
+
+
+                                                                                                               cosine similarity
+
+
+
+
+                                                                                                                                                                                  cosine similarity
+                                         0.5                                                            0.5                                                                0.5
+                                                                                                                                   h̄1 -0.11 +1.00 -0.10 -0.06 -0.05
+                                                                    h̄1 -0.14 +1.00 -0.08 -0.15
+h ̄1   -0.07   +1.00       -0.07         0.0                                                            0.0                        h̄2 -0.03 -0.10 +1.00 +0.01 -0.03       0.0
+                                                                    h̄2 -0.14 -0.08 +1.00 -0.23
+                                                                                                                                   h̄3 -0.02 -0.06 +0.01 +1.00 +0.01
+                                         −0.5                                                           −0.5                                                               −0.5
+h ̄2   -0.13   -0.07       +1.00
+                                                                    h̄3 -0.25 -0.15 -0.23 +1.00                                    h̄4 -0.05 -0.05 -0.03 +0.01 +1.00
+                                         −1.0                                                           −1.0                                                               −1.0
+        h ̄0    h ̄1        h ̄2                                        h ̄0   h ̄1      h ̄2   h ̄3                                    h ̄0   h ̄1   h ̄2   h ̄3   h ̄4
+
+               (a) M = 3                                                              (b) M = 4                                                       (c) M = 5
+
+Figure 6: Latent-space tiling on G AME. Cosine similarity between the static head directions h̄m
+(the dataset-wide average of normalized head outputs) for M ∈ {3, 4, 5}. Off-diagonal values
+remain near zero or negative, indicating that the heads occupy separated directions rather than col-
+lapsing onto one another.
+
+
+M         B EYOND THE T HEOREM : A S TATIC T ILING
+
+Theorem 7 allows the cells to depend on the query. To test whether they do, we average the nor-
+malized outputs of each head over the test set and assign every catalogue item to the static sector
+of the direction it is most aligned with (protocol in Section L). The sector of the target predicts its
+winning head on 98.5% to 99.4% of test pairs (last column of Table 4), and more than 98.9% of
+each head’s top-10 items lie in its sector. Cell membership is thus almost a function of the item
+alone. COMPOTE learns a fixed tiling of the catalogue, and only the ranking inside each tile adapts
+to the history, as (P2) requires. A static tiling cannot balance every query: for a user whose likely
+next items all lie in one tile, Q(x) is concentrated on a single head, and that head gets no boost from
+
+
+                                                                                         25
+
+
+# PDF 第 26 页
+
+       0.5                               0.5                                  0.5
+
+PC2
+
+
+
+
+                                  PC2
+
+
+
+
+                                                                       PC2
+       0.0                               0.0                                  0.0
+
+
+      −0.5                              −0.5                                 −0.5
+
+
+             −0.5   0.0     0.5                −0.5   0.0        0.5                −0.5   0.0     0.5
+                      PC1                                  PC1                               PC1
+
+
+Figure 7: Catalogue partition on S CIENTIFIC (M = 3). PCA projections on three test sequences
+(queries 4934, 23025, and 26314) under COMPOTE. Each panel shows the L2-normalized item
+catalogue in two dimensions (grey), the target next item (green cross), and the three head query
+embeddings (stars). The heads occupy distinct regions of the catalogue rather than collapsing onto
+a single direction.
+
+
+the partition. The balance reported in Section 5.2 holds on average over queries, which is what win
+frequencies measure.
+
+
+
+
+                                                      26

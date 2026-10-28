@@ -1,0 +1,805 @@
+# PDF 第 1 页
+
+                                               F ROM G ENERATION TO S CORING : S CALING LLM-BASED S EMANTIC
+                                                                  L ABELING AT L INKED I N
+
+
+                                                Jian Sheng 1 * Sriram Vasudevan 1 * Sundara Raman Ramachandran 1 * Yang Hu 1 * Junyu Zhou 1 *
+                                                Xiaojing Ma 1 * Haolan Qin 1 Tiffany Zhou 1 Vedant Jhaveri 1 Ashwini Bhingare 1 Chinmay Kini 1
+                                                                Qing Lan 1 Xiaoqing Wang 1 Suleyman Cetintas 1 Fedor Borisyuk 1
+
+
+                                                                                                 A BSTRACT
+arXiv:2610.36383v1 [cs.LG] 26 Oct 2026
+
+
+
+
+                                              For efficiency, industrial large language model (LLM) labelers often pack many candidate labels into one prompt
+                                              and generate a YES/NO answer for each, even when each decision depends only on the entity and one candidate.
+                                              Generating these independent decisions as one answer list couples them, spends decoding on the list, and relies on
+                                              the list being well-formed. In this paper, we present an end-to-end recipe that reformulates the labeler as semantic
+                                              scoring, fine-tuning it on single-candidate prompts to return each decision as one answer-token score from a
+                                              prefill-only pass, and we adapt Multiple-Item Scoring (MIS) to score hundreds of candidates in one sequence
+                                              with attention masked between them. Deployed for profile qualification labeling at LinkedIn, semantic scoring
+                                              changes at most 0.01% of decisions when candidates are reordered and matches the agreement with reference
+                                              labels that packed generation reaches only with about 4.7× as many training pairs, and the MIS-based stack raises
+                                              throughput over the deployed stack by 1.24× offline and 1.9× in model serving under a one-second p99 latency
+                                              target. For offline batch inference, we implement MIS-based scoring as a reusable, model-agnostic Ray Data API,
+                                              proposed upstream, and model serving uses MIS support contributed to SGLang.
+
+                                         1    I NTRODUCTION                                                  each answer depend on the other qualifications and on earlier
+                                                                                                             answers (Section 2.4). The key distinction is between shar-
+                                         Large language models (LLMs) are increasingly used to la-           ing computation and coupling predictions. Packing shares
+                                         bel, classify, and judge content (Gilardi et al., 2023; Zheng       the profile encoding, but generating independent decisions
+                                         et al., 2023). A common industrial pattern precomputes              as one answer list also couples them, spends decoding on
+                                         which candidate labels apply to each entity and serves the          the list, and relies on the list being well-formed.
+                                         decisions from storage, so labeling cost depends on the num-
+                                         ber of entity–label judgments and on execution efficiency.          We instead use an end-to-end recipe that reformulates la-
+                                                                                                             beling as semantic scoring, which treats each judgment as
+                                         At LinkedIn, the qualification labeling system identifies           pointwise ranking and assigns an independent score to each
+                                         which qualifications from a catalog of skills, experience,          profile–qualification pair from one prefill pass (Section 3).
+                                         education, and licenses are supported by the information            Scoring one candidate per request keeps decisions inde-
+                                         in a member profile. Labeling runs in offline batch infer-          pendent but repeats the profile in every request, sustaining
+                                         ence and on a streaming update path for profile changes,            only about 90 labels/s in model serving against 2.5K for
+                                         and downstream matching and ranking reuse the stored pre-           packed generation (Section 6.4). Multiple-Item Scoring
+                                         dictions. Each prediction should therefore depend only on           (MIS), which our prior work introduced for online LLM
+                                         its profile–qualification pair. The catalog and downstream          ranking (Li et al., 2026; Borisyuk et al., 2026), makes the
+                                         models are outside the paper’s scope.                               formulation practical by executing a round of these scores
+                                         Each member’s workload pairs one long profile with many             in one request, sharing profile encoding without cross-item
+                                         short candidate qualifications supplied by retrieval. The ex-       interaction (Section 4).
+                                         isting LLM labeler uses packed generation, a form of batch          Semantic scoring changes at most 0.01% of labels when
+                                         prompting (Cheng et al., 2023), to answer several qualifica-        candidates are reordered, at least 86× fewer than packed
+                                         tions in one prompt, sharing profile encoding but making            generation with the most training data (Section 6.2). Its
+                                            *
+                                              Equal contribution 1 LinkedIn. Correspondence to: Jian Sheng   agreement with reference labels at 45K training pairs takes
+                                         <jsheng@linkedin.com>.                                              packed generation about 210K pairs to match. Compared
+                                                                                                             with the deployed packed-generation stack, our MIS-based
+                                                                                                             scoring stack raises labeling throughput by 1.24× in of-
+
+
+# PDF 第 2 页
+
+                                                   From Generation to Scoring
+
+fline batch inference at each stack’s best batch configura-                                                   Supplied catalog
+                                                                            Member profile
+tion and by 1.9× in model serving for profile updates at                                                  qualification IDs and text
+a matched one-second 99th-percentile latency target (Sec-
+tion 6.3). These are stack-level comparisons: the stacks also                               Candidate retrieval
+differ in engine, checkpoint, prompt format, and runtime                                   ranked qualifications
+tuning, so the ratios measure the integrated system rather
+than MIS alone.                                                                           Qualification labeling
+                                                                                      Packed generation (baseline)
+Answer-token readout, label-only fine-tuning, and MIS with
+its candidate-isolating mask each have precedents (Sec-                                  Stored label predictions
+tion 8); MIS-based scoring as a batch-inference API in                                    accepted catalog IDs
+Ray Data is new. We contribute a training and inference
+system that moves a production labeler from generation to                                Downstream consumers
+scoring:                                                                                  matching and ranking
+
+    1. Generation-to-scoring recipe. We replace generated
+       answer lists with independent per-item scores through       Figure 1. Profile qualification labeling against a supplied catalog.
+       shared-prefix prompts, label-only fine-tuning on refer-     The baseline uses packed generation for the highlighted labeling
+       ence labels, and an answer-token readout whose deci-        stage. Sections 3 and 4 replace that stage with semantic scoring
+       sion threshold can be set without retraining (Section 3).   and MIS. Stored predictions are reused by downstream consumers.
+    2. MIS scoring for batch inference. We adapt MIS
+       (Li et al., 2026) from online ranking to labeling and       utive rounds of N candidates (Figure 1). Here K is in the
+       analyze its cost in prefill tokens per label (Section 4).   thousands and N in the hundreds. The labeler evaluates
+       We implement it as a model-agnostic scoring API for         at most K qualifications per member in at most ⌈K/N ⌉
+       Ray Data batch inference, proposed upstream, which          rounds. After each round, labeling stops if the accepted
+       turns one shared query and its candidates into item-        fraction falls below a threshold. The rule assumes that
+       aligned scores (Section 5).                                 lower-ranked qualifications are less likely to be accepted by
+                                                                   the labeler. Both retrieval and early stopping trade recall for
+    3. Deployment and evaluation on both paths. We run
+                                                                   cost: qualifications outside the top K are never judged, and
+       one per-candidate decision contract in both offline
+                                                                   stopping can miss positive labels later in the list. Accepted
+       batch inference and model serving for profile updates,
+                                                                   IDs form the profile’s stored label set, which downstream
+       with MIS in SGLang for model serving (Section 5).
+                                                                   systems reuse without rerunning the labeler. These labels
+       We evaluate agreement with reference labels, order
+                                                                   are model predictions from profile information, not indepen-
+       sensitivity, stack-level throughput, and request sizing
+                                                                   dently verified qualifications. Stored labels are one input
+       for one long profile with hundreds of short candidates
+                                                                   to downstream systems, and this paper does not evaluate
+       (Sections 6–7).
+                                                                   downstream decisions. Profile changes trigger a stream-
+                                                                   ing update path that recomputes the profile’s full label set.
+2     BACKGROUND AND P ROBLEM S ETTING                             Offline batch inference processes recent updates and period-
+                                                                   ically refreshes labels. Semantic scoring and MIS replace
+2.1    Case study: profile qualification labeling
+                                                                   the labeling stage without changing retrieval, early stopping,
+The qualification labeling system takes a supplied catalog         or the stored-label interface.
+of qualifications describing skills, experience, education,
+or licenses. Each entry has a canonical ID, description,           2.2   Workload shape and notation
+category, and embedding. For example, the synthetic profile
+“Registered nurse; five years in intensive care” supports the      Each judgment combines a query q, which holds the task
+qualifications “holds a registered nurse license” and “has         instruction, member profile, and other candidate-invariant
+intensive-care nursing experience.”                                text, with an item ci . The item contains the i-th candidate
+                                                                   qualification ℓi and the template suffix ending immediately
+The labeler is fine-tuned on profile–qualification pairs with      before the model’s YES or NO answer. We write Lq = |q|
+reference YES/NO labels. How these reference labels are            and Li = |ci | in tokens. Across the benchmark workload,
+produced, and how the retriever is trained, are outside the        the mean query is about 27 times as long as the mean item
+scope of this paper and unchanged by this work.                    (ρwork ≈ 27, Section 6.1). In independent scoring, each
+The retrieve-then-label process embeds a profile, retrieves a      query–item pair forms a separate request. Without prefix
+ranked list of K catalog qualifications, and labels consec-        reuse, most input tokens are copies of the shared query.
+
+
+# PDF 第 3 页
+
+                                                          From Generation to Scoring
+
+2.3   System requirements                                                    2. Decoding and output format. The T answer-list to-
+                                                                                kens are generated autoregressively, then parsed and
+Quality. The semantic-scoring labeler should reach label
+                                                                                mapped to qualifications by position, so labeling relies
+quality comparable to the packed-generation baseline’s. We
+                                                                                on the expected list format. The model is fine-tuned to
+measure label quality as agreement with reference labels
+                                                                                produce this format, so its loss supervises both label
+(RQ1, Section 6.2).
+                                                                                decisions and answer-list formatting.
+Consistency. For a fixed model and profile–qualification                     3. Fixed decisions. The labeler returns hard decisions
+pair, the judgment must be consistent across offline batch                      rather than scores that can be thresholded to trade pre-
+inference and the streaming update path, regardless of the                      cision for recall. Answer-token probabilities could be
+other candidates in the prompt or their order. We measure                       read during decoding, but each is conditioned on earlier
+decision flips under candidate reordering (RQ1).                                answers, so it is not an independent per-item score.
+
+Throughput and cost. Offline throughput determines how                   Independent semantic scoring, defined in Section 3, evalu-
+quickly stored labels can be refreshed after a model or cata-            ates each profile–qualification pair in its own request. This
+log update and how much GPU time each refresh consumes                   preserves independence but requires N requests per round,
+(RQ2, RQ3).                                                              each containing the same query. Prefix caching (Kwon et al.,
+                                                                         2023; Zheng et al., 2024) reduces this recomputation only
+Freshness. The streaming update path must absorb bursts                  when requests reach a worker still holding the query’s cache
+of profile edits within a latency target so members’ labels              (Section 4.2).
+can be updated without waiting for the next batch refresh.
+We evaluate it as throughput at a fixed tail-latency target              The surrounding workflow already resembles a ranking
+(RQ2), not as end-to-end label freshness.                                pipeline: retrieval supplies an ordered candidate list, and
+                                                                         early stopping controls how much of that list is judged. The
+2.4   Packed-generation baseline and its trade-off                       recipe keeps that pipeline and recasts the labeler as a point-
+                                                                         wise ranker with q as the query and each ci as an item,
+Within each round (Section 2.1), the packed-generation base-             changing one part of the labeler per stage (Table 1).
+line divides the N candidates into ⌈N/g⌉ prompts of up to
+g candidates, each sent as a separate request. Each full
+                                                                         3     F ROM G ENERATION TO S EMANTIC
+prompt contains q and an ordered list ℓ1:g of qualifications,
+and a fine-tuned LLM generates a comma-separated answer                        S CORING
+list such as YES, NO, YES. The i-th answer labels ℓi . Let               The first three stages of the recipe define the prompt, train
+o = (o1 , . . . , oT ) be the T generated tokens of the serial-          the labeler, and convert its answer-token logits into a score.
+ized answer list, including commas and the end-of-sequence               In our case study, each input pairs a profile with one qualifi-
+token.                                                                   cation, and a reference answer, used only for training and
+For model parameters θ, the probability of the answer list               validation, indicates whether the profile supports it. Seman-
+factorizes autoregressively as                                           tic scoring assigns one score to each query–item pair [q; ci ]
+                                                                         (Section 2.2), and MIS later computes many such scores
+                               T
+                               Y                                         together without changing them.
+         Pθ (o | q, ℓ1:g ) =         Pθ (ot | q, ℓ1:g , o<t ),    (1)
+                               t=1
+                                                                         3.1    Prompt design
+where o<t = (o1 , . . . , ot−1 ) is the prefix before token t.
+Packing encodes the profile once per prompt and spreads                  Decision contract. The prompt asks for a decision about
+request overhead across g decisions, but generating the an-              a single candidate and states what counts as supporting evi-
+swers jointly involves three design trade-offs:                          dence and how to treat missing or ambiguous information.
+
+  1. Prompt dependence. Each answer is conditioned on                    Shared-prefix layout. Instructions, shared context, and
+     every qualification in the prompt and on earlier an-                other candidate-invariant text belong in q, while ci contains
+     swers (Equation (1)), so a judgment can vary with its               the candidate and the suffix leading to the answer position.
+     companions, its position, or earlier answers. Section 6             For example, the field marker Qualification: can end q
+     measures decision flips under reordering. Cheng et al.              instead of repeating in every item, but candidate-dependent
+     (2023) likewise report that the number of samples per               text must stay in ci , and moving this boundary requires
+     prompt affects accuracy. Training on shuffled lists of              revalidation.
+     varying length exposes the model to different counts
+     and orders but does not enforce invariant answers.
+
+
+# PDF 第 4 页
+
+                                                        From Generation to Scoring
+
+                                                                        in validation and on both labeling paths, where its masking
+Table 1. Recipe stages: the change each makes to the packed-
+                                                                        keeps each packed item isolated as in single-item training
+generation labeler and the check the recipe calls for before the
+next stage.                                                             (Section 4). Model size is then chosen by held-out quality
+                                                                        at the desired operating point and by cost (Section 6.5).
+Stage         Change                      Check before the next
+                                          stage
+                                                                        Prompt–checkpoint contract. Training, validation, and
+Prompt        One decision per            Single-token answers, split
+(§3.1)        prompt, shared text in q    tokens match                  serving use the same prompt renderer, answer-token map-
+Training      Reference label per         Held-out quality on the       ping, and answer position, so a checkpoint is validated in
+(§3.2)        item, label-only loss       served prompt                 the format it is served in. A compact prompt or a differ-
+Readout       Score from YES/NO           Held-out FP/FN against        ent readout token therefore needs matched fine-tuning and
+(§3.3)        logits, tuned threshold τ   references at chosen τ        validation.
+Inference     MIS scores a round in       Matches single-item
+(§4)          one request                 scores, N fits limits
+Integration   Only the labeler            Same checkpoint, answer       3.3   Score readout and validation
+(§5)          changes, on both paths      tokens, and τ on all paths
+                                                                        The single-item prompt [q; ci ] ends immediately before the
+                                                                        answer, so a prefill pass provides the next-token logits zi
+Answer position. The rendered prompt asks for a single                  at the item’s last token (⟨asst⟩ in the chat prompt, ⟨r⟩ in the
+answer, and a compact format removes the chat-template                  compact prompt) without decoding. Renormalizing over the
+trailer that would otherwise repeat in every item, as in this           YES and NO answer tokens gives the score
+synthetic example:
+                                                                                                    exp zi (YES)
+                                                                                     si =                              ,            (2)
+Prompt     Query q ∥ item ci
+                                                                                            exp zi (YES) + exp zi (NO)
+Chat    Profile: . . . ∥ Qualification: ICU nurse ⟨eot⟩⟨asst⟩           and qualification ℓi is accepted when si ≥ τ . The default
+Compact Profile: . . . Qualification: ∥ ICU nurse ⟨r⟩                   τ = 0.5 selects the more likely answer, with ties assigned
+                                                                        to YES. Tuning τ on validation data selects the precision–
+Here ⟨eot⟩⟨asst⟩ closes the user turn and opens the assistant           recall operating point without retraining the labeler. Re-
+turn, and ⟨r⟩ is a single readout token, an existing special to-        tained scores support calibration analysis and inspection of
+ken of the base model. The compact prompt shortens items                borderline cases, but two-token renormalization does not
+from about 28 to about 24 tokens on average. The readout                calibrate them. Each score depends only on [q; ci ], so it is
+needs single-token answer labels in the rendered answer                 invariant to other candidates and their order.
+context, and tokenizing the query and item separately must
+yield the same tokens as the full single-item prompt.                   Before enabling MIS, the recipe fixes τ on validation data
+                                                                        and compares held-out agreement with reference labels
+3.2     Model training                                                  against the packed-generation baseline on the same refer-
+                                                                        ence set (Section 6.2).
+Reference data. Training regroups the reference-labeled
+pairs used for packed generation into one qualification per
+                                                                        4     I NFERENCE WITH M ULTIPLE -I TEM
+example (Section 2.1). Each example (q, ci , ai ) carries a ref-
+erence answer token ai ∈ {YES, NO}, with ai = YES when                        S CORING
+the reference judgment indicates that the profile information           4.1   Mechanism
+supports ℓi . The decision semantics are unchanged, so the
+labeler is trained on these hard labels through supervised              In the recipe’s inference stage, MIS computes all N scores
+fine-tuning (SFT). Members are split before pairing, so the             of a round in one prefill pass while keeping each score
+member-disjoint holdout is unchanged.                                   si dependent only on [q; ci ] (Section 3). We adapt MIS,
+                                                                        introduced for online LLM ranking (Li et al., 2026; Borisyuk
+Model and objective. Fine-tuning starts from the base                   et al., 2026) and contributed by us to FlashInfer and SGLang
+instruction-tuned model and minimizes the answer label’s                (Ye et al., 2025; Zheng et al., 2024), to semantic labeling.
+negative log-likelihood, − log Pθ (ai | q, ci ), masking all            Each [q; ci ] uses the single-item prompt of Section 3.1. The
+other tokens. This standard causal-LM loss over the full                engine prefills one physical token sequence
+vocabulary concentrates supervision on the qualification
+                                                                                         x = [ q; c1 ; c2 ; . . . ; cN ],           (3)
+decision, and inference later renormalizes over the two an-
+swer tokens (Section 3.3). Single-item training removes                 with segment delimiters omitted from the notation. Segment
+answer-list length and formatting from the prediction target.           boundaries come from the item lengths, which set the atten-
+Training does not use MIS: MIS is applied only at inference,            tion mask and position IDs. Let j and k be token indices
+
+
+# PDF 第 5 页
+
+                                                    From Generation to Scoring
+
+in the packed sequence x. Write Q for the set of indices                                                 query q            c1           c2            c3
+occupied by q and Ii for those occupied by ci . These sets               position id                 0   1    2    3    4        5   4        5    4        5
+are contiguous and disjoint.                                                                                      1  2  1  2  1  2
+                                                                                                     q1 q2 q3 q4 c1 c1 c2 c2 c3 c3
+                                                                                               q1
+Position IDs encode token positions for the model, and
+unlike packed-sequence indices, they can be reused across                                      q2
+
+items. Query tokens receive position IDs 0, . . . , Lq − 1, and                                q3
+the token at zero-based offset d in every item receives Lq +d,
+
+
+
+
+                                                                           attending token j
+                                                                                               q4
+as in its single-item prompt. Every item therefore starts at                                   c11
+position ID Lq , as if it immediately followed q in a separate
+                                                                                               c21                                                              s1
+request. Recovering independent scoring requires both the
+                                                                                               c12
+attention mask and these reused position IDs, because later
+items would otherwise have different positions relative to                                     c22                                                              s2
+
+the query.                                                                                     c13
+                                                                                               c23                                                              s3
+Attention is restricted by the additive mask
+                                                                                                                  attended token k
+                   0
+                           if k ≤ j and k ∈ Q,
+         Mjk = 0            if k ≤ j and j, k ∈ Ii ,         (4)    Figure 2. MIS attention mask for a synthetic packed sequence x =
+                     −∞ otherwise.                                  [q; c1 ; c2 ; c3 ]: each item token attends only to q and its own causal
+                   
+                   
+                                                                    prefix, and every item reuses the position IDs that follow q.
+The first case lets every token, in q or in any item, attend
+causally to the query tokens, so all items share q; the sec-
+                                                                    Table 2. Work to score the N items of one query (g items per
+ond lets item tokens attend causally within their own item
+                                                                    packed-generation prompt; delimiters and template tokens omit-
+ci . Each item attends only to q and its own causal prefix          ted).
+(Figure 2). Together, the mask and reused position IDs give
+                                                                                    Packed gen. Independent + prefix cache MIS
+the final token of ci the same context as in [q; ci ]. Equa-
+tion (2) yields the independent score si up to floating-point       Requests          ⌈N/g⌉                                  N                        N                1
+                                                                    Query prefill    ⌈N/g⌉Lq                                N Lq                  Lq to N Lq          Lq
+differences, regardless of other items or their order; such         Decoded tokens    Θ(N )                                   0                        0               0
+differences can still flip a thresholded decision whose score       Cross-item attn.   yes                                   no                       no              no
+lies very close to τ . Section 6.2 tests the resulting invariance   Output             text                                 score                   score            score
+to candidate order.
+
+4.2   Cost of scoring one query                                     of MIS, because MIS prefills the query once per round
+                                                                    instead of once per prompt, and MIS also removes answer-
+Table 2 compares the work required to score the N items of          list decoding. The measured 1.9× model-serving speedup
+a round for one query. Prefix caching can reuse the query           is of similar size (Section 6.3), but throughput also depends
+only while its cache entries remain resident on the worker          on cache hits, batching, host-side work, and the engine, so
+handling each request. Even with perfect reuse, the engine          the token ratio does not by itself explain it.
+must schedule N sequences, maintain their metadata, and
+collect N outputs. MIS consolidates that work into one              More generally, for a request with N items, let L̄req =
+                                                                       PN
+sequence with all N scores in one output. Generating a              N
+                                                                     1
+                                                                          i=1 Li be the mean item length and ρreq = Lq /L̄req
+single answer token would also need only one prefill pass,          the query-to-item length ratio. Then the prefill-token reduc-
+so the decode savings in Table 2 come from removing the             tion factor relative to independent scoring without prefix
+baseline’s multi-token answer list.                                 reuse is
+                                                                                               P
+                                                                                       N Lq + i Li       N (1 + ρreq )
+4.3   Cost model                                                             R(N ) =          P       =                 ,     (5)
+                                                                                        Lq + i Li          N + ρreq
+We measure cost in prefill tokens per label, because MIS
+decodes nothing and long prefill-only requests saturate the         which approaches 1 + ρreq as N grows. R(N ) is an ex-
+GPU at the latency knee (Section 6.3). On the benchmark             act ratio of prefill tokens, and compute follows it only up
+(Section 6.1), independent requests without reuse prefill           to constant factors. Feed-forward (MLP) and projection
+about 770 tokens per label, packed generation about 63,             work scale with this token count. For items no longer than
+before reuse of its cached instruction prefix, plus up to two       the query, attention work is O(L2q + N Lq L̄req ) rather than
+                                                                    O (Lq + N L̄req )2 for a fully causal packed sequence, be-
+                                                                                         
+decoded tokens, and MIS at N = 200 about 32. Packed
+generation thus takes about 2.0× the input tokens per label         cause MIS computes the query’s self-attention once and
+
+
+# PDF 第 6 页
+
+                                                    From Generation to Scoring
+
+each item attends only to q and itself, and the FlashInfer                                        bypassed for scoring
+kernels skip fully masked tiles. Section 6.4 compares R(N )                                Chat template        Detokenize
+with measured speedups.
+                                                                                               Score              SGLang
+                                                                         Query rows                                                      Scores
+                                                                                            tokenization           + MIS
+4.4   Request sizing                                                     (q, c1:N )
+                                                                                             CPU pool            GPU pool
+                                                                                                                                   s1 , . . . , s N
+
+Each item has the logical context [q; ci ], and the largest posi-
+                                                                                                                                    Checkpoint
+tion ID in a packed request is Lq +maxi Li −1. The longest                               skip committed rows on resume
+single-item prompt therefore determines the positional      span.
+The physical MIS request still contains Lq + i Li tokens,
+                                                  P                                         (a) Offline batch pipeline
+so it must satisfy the engine’s aggregate input-length limit                                       gRPC model server
+and the request’s key–value (KV) cache budget. Splitting                                      Servicer
+items across requests reduces aggregate length, but each                                                         SGLang
+                                                                          Request             processes                                  Scores
+                                                                                                                  + MIS
+split request prefills q again unless prefix caching reuses              (q, c1:N )           tokenize,
+                                                                                                                preﬁll-only
+                                                                                                                                    s1 , . . . , s N
+                                                                                                pack
+it. Large requests also leave less room for batching, which
+matters most for model serving for profile updates. In pro-                         one request per query; KV cache freed after preﬁll
+duction, each retrieval round of Section 2.1 becomes one
+MIS request, so N is the round size. The benchmark in                                 (b) Model serving for profile updates
+Section 6 uses N = 200 so that one MIS request scores
+the same candidates per member as packed generation’s ten           Figure 3. MIS changes only the scoring stage of both serving paths.
+                                                                    (a) Offline: tokenization and scoring (blue) run in separate autoscal-
+prompts of g = 20.
+                                                                    ing actor pools and bypass the generation-only stages (dashed).
+                                                                    (b) Profile updates: a multi-process gRPC server (Li et al., 2026)
+5     BATCH AND M ODEL -S ERVING                                    sends each packed request to a prefill-only SGLang engine.
+      I NTEGRATION
+In the case study, MIS replaces only the labeler in of-             follows Section 2.1, with only eligible members proceeding
+fline batch inference and the streaming update path (Fig-           to the next round. Accepted labels are written to a key-value
+ure 3). Retrieval, rounds, early stopping, and the stored-          store for downstream reuse.
+label schema are unchanged (Section 2.1), so downstream
+consumers need no interface changes. Each round becomes             Profile updates. Profile updates trigger a service that em-
+one request carrying the profile as the query and the N             beds the profile, retrieves candidates, and sends each round
+candidate IDs with their item text. It returns one score per        as a request to a prefill-only SGLang model server (Fig-
+candidate in the same order, thresholded as in Section 3.3.         ure 3(b)), whose MIS support is available in open-source
+Both paths share the checkpoint, answer tokens, and thresh-         SGLang (Zheng et al., 2024). The server reuses components
+old. The item layout is set per path: the offline benchmark         from prior LLM ranking systems (Behdin et al., 2026; Li
+uses the compact layout and model serving uses the chat             et al., 2026). Servicer processes tokenize and pack each
+layout (Section 3.1), so cross-path agreement depends on            request with the mask in Equation (4), keeping request
+validating each layout.                                             handling off the engine’s event loop. The engine returns
+                                                                    item-aligned scores without sampling or decoding. It col-
+Offline. A scheduled workflow prepares one input row                lects a request’s scores in one GPU-side gather, avoiding
+per member and round, then scores it in a Ray Data pipeline         many small device-to-host copies, and frees the request’s
+(Moritz et al., 2018) (Figure 3(a)). Separate autoscaling ac-       KV cache once prefill completes. Because each round of
+tor pools let CPU tokenization and GPU inference with               candidates is processed as one sequence, the scheduler needs
+SGLang scale independently. Ray Data’s open-source                  neither coordinated batching of separate item requests nor
+SGLang integration supported only text generation, which            in-batch prefix caching to share the profile (Behdin et al.,
+maps each input row to one prompt and one completion. We            2026).
+implemented a model-agnostic MIS scoring API for it, us-
+able with any MIS-compatible SGLang model and proposed              6    E VALUATION
+upstream, that maps each row to one shared query and its
+items, tokenizes them as separate segments, and returns one         We evaluate the recipe on the case study through decision
+score per item in input order. Inputs already include the           quality and efficiency: RQ1: How does semantic scoring
+chat template, so the API skips further templating and deto-        compare with packed generation in agreement with refer-
+kenization. Completed rows are persisted, so an interrupted         ence labels, consistency under reordering, and training-data
+job resumes where it stopped. Round-level early stopping            needs? RQ2: What throughput do the deployed generation
+
+
+# PDF 第 7 页
+
+                                                From Generation to Scoring
+
+and scoring stacks achieve under matched workload and
+                                                                                       90%
+latency requirements? RQ3: How does MIS throughput
+vary with request size? RQ4: (Exploratory) How much                                    80%
+
+
+
+
+                                                                         Agreement
+further can a smaller scoring labeler raise throughput?                                70%
+
+                                                                                       60%
+6.1   Setup                                                                                                          Semantic scoring (MIS)
+                                                                                       50%                           Packed generation (g = 20)
+Workload. The throughput benchmark contains approx-
+imately 500K member profiles, each with 200 retrieved                                          45K         89K               220K              443K
+
+candidate qualifications, for a total of approximately 100M                                                  Training data size
+
+query–item pairs. The query averages 744 tokens (median
+543, 95th percentile 2,047) and items average 28 tokens,        Figure 4. Agreement with reference labels against training-data
+so the query-to-item ratio of workload mean lengths is          size (profile–qualification pairs) for semantic scoring and packed
+ρwork ≈ 27. Query lengths vary by more than an order            generation.
+of magnitude across members, whereas item lengths are
+nearly constant. Label quality is measured against reference
+                                                                                       10%
+judgments (Section 2.1) on a held-out set split by mem-
+
+
+
+
+                                                                 Inconsistency rate
+ber, so no member contributes pairs to both training and                                1%
+evaluation. Both the training and held-out sets are fairly
+                                                                                                                      Semantic scoring (MIS)
+balanced, with a positive rate of about 50%. The metric                               0.1%
+                                                                                                                      Packed generation (g = 20)
+thus measures agreement with these references, and catalog
+gaps, retrieval misses, qualifications skipped by early stop-                         0.01%
+ping, and product-level outcomes fall outside this evaluation                                 45K    89K             220K         443K          877K
+(Section 9).                                                                                                 Training data size
+
+
+Methods. Packed generation is the production baseline
+from Section 2.4, with g = 20 qualifications per prompt,        Figure 5. Inconsistency rate (share of labels that change when a
+about 1,300 tokens per prompt, and up to 40 greedily de-        member’s qualifications are reordered and regrouped, log scale)
+coded tokens. Independent semantic scoring places one           against training-data size.
+qualification in each request. It appears as the N = 1 point
+of RQ3, with cross-request prefix caching disabled. MIS
+packs N qualifications per request. With the chat-template      training data and is consistent at every training size, whereas
+item layout, a member’s request at N = 200 holds about          packed generation needs several times more data to match
+6,400 tokens, against 154,000 for independent requests with-    its agreement and never matches its consistency. Semantic-
+out reuse. Using ρwork in Equation (5) gives the workload-      scoring checkpoints are trained pointwise and evaluated
+level estimate R(200) ≈ 24. Unless noted, all methods run       with MIS inference.
+internally fine-tuned 1.5B-parameter decoder-only LLMs.
+Packed generation uses its answer-list fine-tune, and the       Agreement with reference labels. Agreement is the per-
+scoring methods share the single-item fine-tune.                centage of predicted qualification labels that match the ref-
+                                                                erence labels of Section 6.1. We train semantic-scoring and
+Hardware and engines. Offline runs use one NVIDIA               packed-generation labelers at several training-data sizes, and
+H100 GPU in the pipeline of Section 5, and model-serving        Figure 4 plots their agreement. Semantic scoring reaches
+benchmarks for profile updates use one NVIDIA H200 GPU,         86.3% with 45K training pairs. Packed generation improves
+matching the production serving hardware. As in produc-         more slowly: at 45K pairs it reaches 50.8%, near the 50%
+tion, packed generation runs on vLLM (Kwon et al., 2023)        positive rate of this balanced set, and it needs about 210K
+with chunked prefill and prefix caching. Independent scor-      pairs, interpolating between measured sizes, or about 4.7×
+ing and MIS run on SGLang with FlashInfer kernels (Zheng        as much data, to match semantic scoring’s agreement at
+et al., 2024; Ye et al., 2025), because MIS is supported in     45K. At the largest size with agreement results, 443K pairs,
+SGLang but not in vLLM.                                         the two are comparable, at 88.0% and 87.8%; we make no
+                                                                significance claim for this difference.
+6.2   RQ1: Quality
+                                                                Consistency. Consistency rate is measured as the percent-
+We evaluate output quality as agreement with the reference      age of qualification labels that stay the same when a mem-
+labels and consistency when qualifications are reordered.       ber’s qualifications are randomly reordered and regrouped
+Semantic scoring agrees well with the references with little
+
+
+# PDF 第 8 页
+
+                                                   From Generation to Scoring
+
+during evaluation, with the profile and qualification text
+                                                                   Table 3. Throughput of the deployed inference stacks, in labels
+held fixed. Figure 5 plots the inconsistency rate, the share
+                                                                   per second per GPU, with the ratio to packed generation in paren-
+of labels that change across orderings, for the same training      theses. Offline (H100): steady state at the best batch size and
+sizes plus an 877K set, for which agreement is not reported.       concurrency; profile updates (H200): highest arrival rate with p99
+Semantic scoring keeps it at or below 0.01% at every size;         latency ≤1 s. The stacks differ in engine, checkpoint, prompt
+the mechanism predicts no change, so this residual reflects        format, and runtime tuning as well as method.
+floating-point differences in batched execution (Section 4.1).      Method                                Offline   Profile updates
+Packed generation changes 24.8% of labels at the small-
+                                                                    Packed generation (g = 20)      5.1K (1.0×)        2.5K (1.0×)
+est training size and, although it improves with more data,         MIS (N = 200)                  6.3K (1.24×)        4.8K (1.9×)
+still changes 0.86% at the largest, at least 86× the rate of
+semantic scoring.
+                                                                   list decoding, but because the comparison changes both the
+A possible explanation. Both formulations are fine-tuned           formulation and the inference stack, we cannot quantify
+on the same reference-labeled pairs and differ only in how         each factor’s contribution.
+pairs are grouped into training examples (Section 3.2). A
+packed-generation example supervises both the individual           Offline batch inference. On the 500K-member job, the
+judgments and the output format: the model must emit a             MIS-based stack processes about 6.3K labels/s per GPU
+complete answer list whose length and order match its can-         against 5.1K for packed generation, a 1.24× throughput
+didates. Semantic scoring supervises a single answer token         ratio (Table 3). Reaching this rate required tuning the offline
+per pair, so list length, formatting, and alignment never enter    pipeline, not only changing the method. Our first MIS run,
+the target, and each decision is independent of candidate or-      with the chat-template layout and a single engine process,
+der by construction. This is consistent with both gaps above:      reached only 4.4K labels/s, below packed generation, and
+packed generation likely spends its early training budget on       left the GPU partly idle, which points to host-side work
+the list format, leaving agreement near the positive rate at the   such as tokenization, packing, and result handling rather
+smallest size, and its decisions remain sensitive to candidate     than GPU compute. The reported run uses the compact
+position at every size. Semantic scoring has a training-cost       readout-token layout of Section 3.1, which shortens each
+trade-off: single-item examples repeat the profile for every       item, and runs two SGLang engine processes that share
+pair, so training processes more tokens per labeled pair, and      the GPU through CUDA Multi-Process Service (MPS), so
+MIS recovers this sharing only at inference.                       one engine’s host-side work overlaps the other’s GPU work.
+                                                                   Together with smaller per-engine batches, these changes
+6.3   RQ2: Throughput                                              raise offline MIS throughput by 44%. The offline ratio is
+Protocol. Throughput is measured in labels, i.e., scored           lower, likely because packed generation amortizes decoding
+query–item pairs, per second per GPU on the same candidate         across large batches without a latency target, and unchanged
+workload. Offline, each method runs at its best batch size         input and output stages take part of the job time. Both offline
+and concurrency. For model serving for profile updates,            numbers are steady-state throughput, excluding job start-up.
+every method is measured at the knee: the highest Poisson-         The MIS-based stack thus raises per-GPU throughput in
+arrival request rate that holds the 99th-percentile end-to-end     both settings under the benchmark protocol, most under a
+request latency at or below one second with at least 99%           latency target.
+success. Each rate runs for 60 seconds after a 200-request
+warmup on disjoint client and server CPU sets, with the            6.4   RQ3: Request size
+model server restarted so every run begins with an empty           RQ2 reports MIS at N = 200 only, and Figure 6 shows how
+prefix cache. Each member’s ten packed-generation prompts          its speedup changes from single-item scoring (N = 1) to
+are separate requests that may reach different hosts, so fan-      larger requests, against the token-count ratio R(N ).
+out limits cache reuse to the shared instruction prefix. MIS
+issues one request per member and is insensitive to routing.       In model serving for profile updates, the sweep varies N
+                                                                   from 1 to 200 for the 1.5B checkpoint under the protocol
+Model serving for profile updates. At the one-second               of Section 6.3, with cross-request prefix caching disabled
+p99 target, the MIS-based stack at N = 200 sustains about          so that each request prefills its own profile. Requests grow
+4.8K labels/s per GPU against 2.5K for packed generation,          from about 770 tokens at N = 1 to about 6,400 at N = 200.
+a 1.9× speedup at equal latency (Table 3). At the knee,            Throughput rises from about 90 labels/s per GPU at N = 1
+MIS is latency-bound and the GPU is saturated by long              to 2.0K at N = 20, 3.9K at N = 50, and 4.8K at N =
+prefill-only requests. The gain is consistent with removing        200, so MIS overtakes packed generation (2.5K) between
+repeated query prefill, per-request overhead, and answer-          N = 20 and N = 50. Figure 6 also shows the exploratory
+
+
+# PDF 第 9 页
+
+                                                                                 From Generation to Scoring
+
+                                       MIS, 0.6B                      MIS, 1.5B                 7    P RODUCTION D EPLOYMENT AND
+                                       R(N ), scaled (1.5B)           Packed gen. (g=20)             I MPACT
+                             4×
+                                                                                                Previously, packed generation ran on vLLM, using H100
+ Speedup vs. packed gen.
+
+
+
+
+                             2×
+                             1×
+                                                                                                GPUs for daily incremental and weekly offline runs and
+                           0.5×                                                                 H200 GPUs in multiple regions for model serving for profile
+                                                                                                updates, including multilingual profiles.
+                           0.2×
+                           0.1×
+                           0.05×                                                                MIS deployment. Offline incremental runs and periodic
+                                                                                                refreshes (e.g., after a model or catalog update) keep the
+                                   1            5               20          50    100   200
+                                                                                                same schedule and completion window. Both paths now
+                                                   Items per request (N )
+                                                                                                run the MIS-based scoring stack. The benchmarks of Sec-
+                                                                                                tion 6.3 use the production hardware, engine configuration,
+                                                                                                and pipeline, so their measured throughput implies about
+Figure 6. Model-serving speedup over 1.5B packed generation ver-                                20% fewer GPU-hours for the labeling stage of each of-
+sus items per request for MIS with the 1.5B checkpoint (chat                                    fline run. MIS does not accelerate the retrieval, prompt-
+format) and the exploratory 0.6B checkpoint (readout-token for-                                 preparation, and output stages of each run, so end-to-end
+mat, Section 6.5), on one H200 at the one-second p99 knee without                               offline savings are smaller. On the streaming update path,
+cross-request prefix caching. The dotted curve is R(N ) (Equa-                                  it implies about 50% fewer provisioned GPUs at the same
+tion (5)) scaled to the 1.5B N = 1 speedup. The two curves differ                               peak update rate and latency target, assuming capacity scales
+in model, checkpoint, and layout, so they do not isolate model size.                            with per-GPU throughput.
+
+0.6B labeler (Section 6.5), which follows the same shape at                                     8    R ELATED W ORK
+higher throughput. Splitting a member’s 200 candidates into
+two N = 100 requests lowers throughput by about 14%, to                                         Answer-token readout, hard-label fine-tuning, and MIS, in-
+4.1K labels/s, because the split repeats the profile prefill and                                cluding its candidate-isolating mask and reused position
+adds requests. The measured speedup exceeds the R(N )                                           IDs, have precedents; our contributions are combining them
+curve scaled to its N = 1 point, possibly because packing                                       to move a production labeler from generation to scoring on
+also amortizes scheduling and output work across items.                                         both labeling paths and implementing MIS-based scoring
+                                                                                                as a reusable Ray Data batch-inference API.
+6.5                        RQ4: A smaller decision model (exploratory)
+                                                                                                Catalog-grounded semantic labeling. Systems that un-
+Semantic scoring reads a single per-item decision instead                                       derstand job postings map posting text to standardized at-
+of a generated answer list (Section 3.3), so a good decision                                    tributes through candidate generation and semantic selection.
+model, rather than a strong completion model, may suffice.                                      Li et al. (2020) generate taxonomy-based entity candidates
+We explore this with an internally fine-tuned 0.6B-parameter                                    and use learned ranking to select the most important stan-
+labeler on the readout-token layout of Section 3.1.                                             dardized entities for a job. Xu et al. (2026) retrieve attribute
+In exploratory runs, its label quality was comparable to the                                    candidates using embeddings and apply small-language-
+1.5B scoring labeler’s; we do not report these metrics and                                      model classification to select the corresponding values, with
+make no general claim about the size–quality trade-off, so                                      occupation as the worked large-cardinality example. Our
+we report only throughput here.                                                                 profile labeler follows the same retrieve-then-label structure
+                                                                                                but assigns each candidate qualification an independently
+The smaller labeler raises throughput on both paths. For pro-                                   thresholded support score, so one profile can receive mul-
+file updates, under the protocol of RQ2, MIS with the 0.6B                                      tiple qualifications. Packed generation batches these deci-
+labeler sustains about 10.9K labels/s per GPU at N = 200                                        sions into one answer list, whereas we share computation
+(Figure 6), 4.4× packed generation and 2.3× the 1.5B la-                                        with MIS while isolating predictions.
+beler, a ratio that also reflects checkpoint and layout differ-
+ences. Offline, with the configuration of RQ2, it reaches                                       Pointwise and listwise judgments. Pointwise ranking
+an estimated 11.3K labels/s per GPU, 2.2× packed gener-                                         with sequence-to-sequence models (Nogueira et al., 2020)
+ation, although this run’s prompts did not use the model’s                                      formulates document ranking as relevance-label prediction
+own chat template, so it measures throughput only. These                                        and uses the answer-token probabilities as relevance scores.
+results suggest that MIS and a smaller decision model can                                       Semantic scoring applies this readout to binary qualification
+be combined, pending a full quality evaluation.                                                 judgments with a causal language model (Section 3). Sun
+                                                                                                et al. (2023), by contrast, generate an ordering after seeing
+
+
+# PDF 第 10 页
+
+                                                From Generation to Scoring
+
+candidates together, making cross-candidate comparisons         or numerical parity across serving paths. Throughput com-
+part of the task. Batch prompting (Cheng et al., 2023) packs    parisons are stack-level, so we do not attribute the gains
+separate samples into one prompt, whereas packed genera-        to MIS alone (Section 6.3). The smaller-model results are
+tion packs one entity’s candidates, and both couple answers     exploratory, and how small a scoring labeler can be without
+that qualification labeling needs to keep independent.          losing quality remains open (Section 6.5).
+
+Shared-context execution. Our prior work introduced             Deployment lessons. First, the prompt, the checkpoint,
+MIS in MixLM (Li et al., 2026) and used it in semantic          the answer-token mapping, and the threshold form one ver-
+search (Borisyuk et al., 2026), sharing query computation       sioned artifact across both paths, so changing the prompt
+across independent item scores to rank candidates for a live    means retraining and revalidating (Table 1). Second, MIS
+request. We instead threshold scores into stored labels in      makes shared-context reuse explicit within each request, so
+offline batch inference and the streaming update path, which    its benefit does not depend on cache residency or request
+requires a generative labeler to become a scorer (Section 3).   routing (Section 6.3). Finally, request size trades amor-
+Our recent article describes the SGLang scoring API for         tized query work against latency and batching headroom
+pointwise decision models (Ramachandran et al., 2026).          (Section 6.4).
+Prefix caching (Kwon et al., 2023; Zheng et al., 2024; Gim
+et al., 2024) and shared-prefix attention kernels such as Hy-   10    C ONCLUSION
+dragen (Juravsky et al., 2024), ChunkAttention (Ye et al.,
+                                                                We presented an end-to-end recipe that reformulates a gen-
+2024), and FlashInfer’s cascade attention (Ye et al., 2025)
+                                                                erative YES/NO labeler as semantic scoring through single-
+reuse or speed up query computation without coupling can-
+                                                                candidate prompts, label-only training, answer-token read-
+didate judgments, but each candidate remains a separate
+                                                                out, and prefill-only execution with MIS. In our case study, it
+sequence. MIS instead shares the query inside one packed
+                                                                changes at most 0.01% of labels under reordering, matches
+sequence, relying on candidate-isolating attention masks in
+                                                                packed generation’s agreement with reference labels with
+FlashInfer. Parallel Context Windows (Ratner et al., 2023)
+                                                                about 4.7× fewer training pairs, and, as a stack-level com-
+similarly mask attention between context segments with
+                                                                parison, raises throughput by 1.24× in offline batch infer-
+reused positions, but to extend the context of one generated
+                                                                ence and 1.9× in model serving for profile updates. For
+answer rather than to read out independent per-item scores.
+                                                                offline batch inference, we implement MIS-based scoring as
+                                                                a reusable Ray Data API, proposed upstream; model serv-
+9   D ISCUSSION AND L IMITATIONS                                ing uses MIS in SGLang. More broadly, industrial LLM
+                                                                labelers need not inherit a generative interface: when de-
+Applicability. Semantic scoring with MIS applies when
+                                                                cisions are independent, the recipe separates the semantic
+many candidates share one context, each decision depends
+                                                                contract, judging each candidate alone, from the systems
+only on that context and its candidate, and one answer po-
+                                                                optimization that executes many such judgments together.
+sition yields the score. Candidate tasks, none evaluated
+here, include taxonomy tagging, checking content against
+independent policies (Inan et al., 2023), search relevance      R EFERENCES
+judgments (Thomas et al., 2024), and skill tagging of course    Behdin, K., Song, Q., Vasudevan, S., Sheng, J., Ma, X.,
+transcripts (Yan et al., 2023). The recipe does not apply to      Zhou, Z., Zhu, C., Li, G., Nguyen, C., Ghosh, S., Sang,
+listwise reranking (Sun et al., 2023) or joint deduplication,     H., Baarzi, A. F., Ramachandran, S. R., Wang, X., Lan,
+whose decisions require the cross-candidate interactions that     Q., S, V. Y., Guo, Q., Johnson, C., Wang, Z., and
+the MIS mask blocks. Normalizing over single-token class          Borisyuk, F. Scaling up large language models serving
+labels could extend the readout to graded or multi-class          systems for semantic job search. In Proceedings of the
+decisions, though we evaluate only binary labels.                 9th Conference on Machine Learning and Systems
+                                                                  (MLSys), 2026. Industry Track.
+Limitations. We measure quality as agreement with ref-
+erence judgments on the candidates the retriever surfaces       Borisyuk, F., Vasudevan, S., Wu, M., Li, G., Le, B., Zhang,
+(Sections 2.1 and 6.1), not as product-level outcomes. The        S., Shen, Q. K., Juan, Y., Behdin, K., Dong, L., Yang, K.,
+catalog, retriever, and early-stopping rule are unchanged by      Jing, S., Pothamsetty, R., Arora, R., Sheng, S. Y.,
+this work, so an absent label can mean either a negative pre-     Abdrashitov, V., Zhao, Y., Su, L., Wang, X., Zheng, C.,
+diction or a qualification that was never evaluated. We eval-     Metkar, S., Gupta, R., Lapchuk, I., Racca, D. N., Mohan,
+uate the recipe end to end: an inconsistency rate of at most      M., Li, Y., Li, H., Gandhi, S., Lu, X., Bhole, C.,
+0.01% under reordering bounds MIS’s sensitivity to packing        Hooshmand, A., Yang, X., Muthuregunathan, R., Zhang,
+(Section 6.2), but we do not isolate per-stage contributions      J., Teoh, M., Coler, A., Gupta, A., Ma, X.,
+
+
+# PDF 第 11 页
+
+                                                 From Generation to Scoring
+
+  Ramachandran, S. R., Ramezani, M., Wang, Y., Zhang,              Discovery and Data Mining V.2 (KDD), pp. 7588–7599,
+  L., Li, R., Sheng, J., Nguyen, C., Chen, Y.-C., Zhu, C.,         2026. doi: 10.1145/3770855.3818448.
+  Zhang, C., Xu, J., Kulkarni, D., Lan, Q., Subramaniam,
+  A., Fatahibaarzi, A., Shimizu, S., Chen, Y., Wang, Z., He,     Li, S., Shi, B., Yang, J., Yan, J., Wang, S., Chen, F., and He,
+  R., Zhou, Z., Song, Q., Dai, Y., Johnson, C., Liu, P.,            Q. Deep job understanding at LinkedIn. In Proceedings
+  Gharghabi, S., Mohanasundaram, G., Bottaro, J.,                   of the 43rd International ACM SIGIR Conference on
+  Sachindran, S., Guo, Q., Ren, Y., Jiang, C., Mo, D.,             Research and Development in Information Retrieval
+  Simon, L., Shen, J., Wu, J., and Zhang, W. Semantic              (SIGIR), pp. 2145–2148, 2020. doi:
+  search at LinkedIn. In Proceedings of the 35th ACM               10.1145/3397271.3401403.
+  International Conference on Information and Knowledge          Moritz, P., Nishihara, R., Wang, S., Tumanov, A., Liaw, R.,
+  Management (CIKM), 2026. Accepted; to appear.                   Liang, E., Elibol, M., Yang, Z., Paul, W., Jordan, M. I.,
+  arXiv:2602.07309.                                               and Stoica, I. Ray: A distributed framework for
+Cheng, Z., Kasai, J., and Yu, T. Batch prompting: Efficient       emerging AI applications. In Proceedings of the 13th
+  inference with large language model APIs. In                    USENIX Symposium on Operating Systems Design and
+  Proceedings of the 2023 Conference on Empirical                 Implementation (OSDI), pp. 561–577, 2018.
+  Methods in Natural Language Processing: Industry               Nogueira, R., Jiang, Z., Pradeep, R., and Lin, J. Document
+  Track (EMNLP), pp. 792–810, 2023. doi:                           ranking with a pretrained sequence-to-sequence model.
+  10.18653/v1/2023.emnlp-industry.74.                              In Findings of the Association for Computational
+Gilardi, F., Alizadeh, M., and Kubli, M. ChatGPT                  Linguistics: EMNLP 2020, pp. 708–718, 2020. doi:
+  outperforms crowd workers for text-annotation tasks.            10.18653/v1/2020.findings-emnlp.63.
+  Proceedings of the National Academy of Sciences                Ramachandran, S. R., Zhu, C., Lan, Q., Vasudevan, S. R.,
+  (PNAS), 120(30):e2305016120, 2023. doi:                          Sheng, J., Chen, I.-T., and Borisyuk, F. Scaling JEV-like
+  10.1073/pnas.2305016120.                                         decision models with SGLang. LMSYS Org blog,
+Gim, I., Chen, G., Lee, S.-s., Sarda, N., Khandelwal, A.,          https://www.lmsys.org/blog/2026-09-
+  and Zhong, L. Prompt cache: Modular attention reuse              25-sglang-decision-models, 2026. Accessed
+  for low-latency inference. In Proceedings of Machine             2026-10-04.
+  Learning and Systems (MLSys), 2024.                            Ratner, N., Levine, Y., Belinkov, Y., Ram, O., Magar, I.,
+Inan, H., Upasani, K., Chi, J., Rungta, R., Iyer, K., Mao, Y.,     Abend, O., Karpas, E., Shashua, A., Leyton-Brown, K.,
+  Tontchev, M., Hu, Q., Fuller, B., Testuggine, D., and            and Shoham, Y. Parallel context windows for large
+  Khabsa, M. Llama Guard: LLM-based input-output                   language models. In Proceedings of the 61st Annual
+  safeguard for human-AI conversations.                            Meeting of the Association for Computational Linguistics
+  arXiv:2312.06674, 2023.                                          (ACL), 2023.
+
+Juravsky, J., Brown, B., Ehrlich, R., Fu, D. Y., Ré, C., and     Sun, W., Yan, L., Ma, X., Wang, S., Ren, P., Chen, Z., Yin,
+  Mirhoseini, A. Hydragen: High-throughput LLM                     D., and Ren, Z. Is ChatGPT good at search?
+  inference with shared prefixes. arXiv:2402.05099, 2024.          Investigating large language models as re-ranking agents.
+                                                                   In Proceedings of the 2023 Conference on Empirical
+Kwon, W., Li, Z., Zhuang, S., Sheng, Y., Zheng, L., Yu,            Methods in Natural Language Processing (EMNLP), pp.
+ C. H., Gonzalez, J. E., Zhang, H., and Stoica, I. Efficient       14918–14937, 2023. doi:
+ memory management for large language model serving                10.18653/v1/2023.emnlp-main.923.
+ with PagedAttention. In Proceedings of the 29th ACM
+ Symposium on Operating Systems Principles (SOSP), pp.           Thomas, P., Spielman, S., Craswell, N., and Mitra, B.
+ 611–626, 2023. doi: 10.1145/3600006.3613165.                      Large language models can accurately predict searcher
+                                                                   preferences. In Proceedings of the 47th International
+Li, G., He, R., Jing, S., Behdin, K., Wang, Y.,                    ACM SIGIR Conference on Research and Development
+  Ramachandran, S. R., Nguyen, C., Sheng, J., Ma, X.,              in Information Retrieval (SIGIR), pp. 1930–1940, 2024.
+  Zhu, C., Vasudevan, S., Wu, M., Ghosh, S., Song, Q.,             doi: 10.1145/3626772.3657707.
+  Wang, X., Wang, Z., Lan, Q., Chen, Y., Wu, J., Simon,
+  L., Zhang, W., Guo, Q., and Borisyuk, F. MixLM:                Xu, D., Zheng, B., Shen, J., Xiao, Q., Le, B. H., Pu, W.,
+  High-throughput and effective LLM ranking via                    Gupta, S., Zhou, R., Saraf, N., Leung, A., Shen, Q.,
+  text-embedding mix-interaction. In Proceedings of the            Hong, L., Wu, J., and Zhang, W. Unified semantic
+  32nd ACM SIGKDD Conference on Knowledge                          modeling framework for large-scale job understanding at
+                                                                   LinkedIn. In Proceedings of the 49th International ACM
+
+
+# PDF 第 12 页
+
+                                                  From Generation to Scoring
+
+  SIGIR Conference on Research and Development in
+  Information Retrieval (SIGIR), pp. 5015–5020, 2026.
+  doi: 10.1145/3805712.3808402.
+Yan, J., Macskassy, S., Sun, L., Zhou, D., Kou, R., and Li,
+  Z. Extracting skills from content to fuel the LinkedIn
+  Skills Graph. https://www.linkedin.com/
+  blog/engineering/skills-
+  graph/extracting-skills-from-content,
+  2023. Accessed 2026-09-30.
+Ye, L., Tao, Z., Huang, Y., and Li, Y. ChunkAttention:
+  Efficient self-attention with prefix-aware KV cache and
+  two-phase partition. In Proceedings of the 62nd Annual
+  Meeting of the Association for Computational Linguistics
+  (ACL), pp. 11608–11620, 2024. doi:
+  10.18653/v1/2024.acl-long.623.
+Ye, Z., Chen, L., Lai, R., Lin, W., Zhang, Y., Wang, S.,
+  Chen, T., Kasikci, B., Grover, V., Krishnamurthy, A., and
+  Ceze, L. FlashInfer: Efficient and customizable attention
+  engine for LLM inference serving. In Proceedings of the
+  8th Conference on Machine Learning and Systems
+  (MLSys), 2025.
+Zheng, L., Chiang, W.-L., Sheng, Y., Zhuang, S., Wu, Z.,
+  Zhuang, Y., Lin, Z., Li, Z., Li, D., Xing, E. P., Zhang, H.,
+  Gonzalez, J. E., and Stoica, I. Judging LLM-as-a-Judge
+  with MT-Bench and Chatbot Arena. In Advances in
+  Neural Information Processing Systems 36 (NeurIPS),
+  Datasets and Benchmarks Track, pp. 46595–46623, 2023.
+  doi: 10.52202/075280-2020.
+
+Zheng, L., Yin, L., Xie, Z., Sun, C., Huang, J., Yu, C. H.,
+  Cao, S., Kozyrakis, C., Stoica, I., Gonzalez, J. E., Barrett,
+  C., and Sheng, Y. SGLang: Efficient execution of
+  structured language model programs. In Advances in
+  Neural Information Processing Systems 37 (NeurIPS),
+  pp. 62557–62583, 2024. doi: 10.52202/079017-2000.

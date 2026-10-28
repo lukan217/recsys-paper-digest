@@ -1,0 +1,728 @@
+# PDF 第 1 页
+
+                                           BehaveRec: When Does Long-Term Behavioral
+                                         History Help Sequential Recommendation? A Study
+                                           with Session, History, and Community Signals
+                                                                      Aysenur Inan, Reza Yousefi Maragheh, Jayesh Uddhav Kudase,
+                                                                         Selene Xu, Kaushiki Nag, Jianpeng Xu, Sushant Kumar
+                                                                                   Walmart Global Tech, Sunnyvale, CA, USA
+                                                                            {aysenur.inan, reza.yousefimaragheh, jayeshuddhav.kudase,
+                                                                         yue.xu, kaushiki.nag, jianpeng.xu, sushant.kumar}@walmart.com
+arXiv:2610.36239v1 [cs.AI] 26 Oct 2026
+
+
+
+
+                                            Abstract—Sequential recommendation models typically predict          Despite strong aggregate performance, session-only models
+                                         a user’s next action from recent session interactions, which         have a fundamental limitation: they cannot personalize pre-
+                                         limits personalization when short-term signals are weak or           dictions across users who share identical short-term sessions.
+                                         ambiguous. Rather than assuming that incorporating longer-
+                                         term history and community signals is universally beneficial, we     Consider two customers who both viewed and added a coffee
+                                         study when it actually helps. We propose BehaveRec, a three-         grinder to cart. One is a daily coffee enthusiast with 200 events
+                                         signal framework combining a causal session transformer, a           across coffee equipment and pet dental care; the other is a
+                                         bidirectional User History Encoder (UHE) over a 90-day window,       college student making a one-time purchase. A session-only
+                                         and a GraphSAGE module over a user-user graph built from             model assigns both users identical predictions. The session
+                                         behavioral embedding similarity rather than item co-occurrence;
+                                         a learned gate blends the three signals per user.                    captures what the user is doing right now; it says nothing
+                                            On an industrial dataset of 137M sequences from 12.6M users,      about who the user is.
+                                         BehaveRec improves R@5 by +3.2% over SASRec, with a larger-             This gap motivates the integration of longer-term personal
+                                         capacity SASRec baseline (more parameters than BehaveRec)            history. User behavior over a 90-day window encodes a behav-
+                                         still trailing by +2.5%, ruling out capacity as the explana-         ioral persona: recurring clusters of intent, activity patterns, and
+                                         tion. More importantly, a user-level stratification by history
+                                         length reveals a clear dose-response relationship: BehaveRec’s       category affinities that define a user’s preferences independent
+                                         advantage is negligible below roughly 10 interactions and grows      of any single session. Beyond personal history, behavioral
+                                         monotonically with history richness, reaching +0.017 R@5 for         communities offer a complementary signal – users who share
+                                         users with 101+ events. This pattern is corroborated across          similar long-term behavioral personas tend to follow similar
+                                         one industrial and three public datasets spanning history-rich       transition patterns across intent clusters.
+                                         (MovieLens) to history-sparse (Amazon) regimes, where session-
+                                         only models remain preferable. These headline results, and the          Rather than assuming richer history and community signals
+                                         resulting deployment threshold, are established for category-level   are always worth their added modeling and serving complex-
+                                         intent prediction; a preliminary, single-run check on the full       ity, we ask a more specific question: when does long-term
+                                         item-level vocabulary (Section V-I) yields a directionally mixed     behavioral history help session-based recommendation, and by
+                                         result and is scoped as an open question rather than a claim.        how much? Answering this requires an architecture capable of
+                                         We use these results to derive a practical deployment rule –
+                                         roughly 20 interactions per user – for when long-term history        using such signals, controlled comparisons that isolate their
+                                         and behavioral-graph signals are worth their added complexity.       marginal contribution, and an evaluation designed to detect
+                                         Despite this added complexity, BehaveRec remains lightweight:        the point at which they stop mattering. We build BehaveRec
+                                         it uses 5.67M parameters and trains on a single GPU in under         to serve as this instrument, and use it to conduct a user-level
+                                         two days.                                                            and cross-domain study of history-richness effects at industrial
+                                            Index Terms—Sequential Recommendation, User History En-
+                                         coding, Behavioral Graph, History-Richness Threshold, Graph-
+                                                                                                              scale. As we show, the answer is not “always” or “never” but a
+                                         SAGE, Industrial Scale, Intent Prediction                            quantifiable dose-response curve (Section V-F) – and we report
+                                                                                                              the cases where the added signal does not help (Sections V-G,
+                                                                                                              V-I) with the same care as the cases where it does.
+                                                               I. I NTRODUCTION
+                                            Recommender systems are central to the user experience            A. Limitations of Existing Approaches
+                                         of large-scale e-commerce platforms, where predicting a cus-            Session-only models [1], [2] operate exclusively on short in-
+                                         tomer’s next intent translates directly to measurable business       teraction windows, degrading for cold-session users and multi-
+                                         outcomes. The dominant paradigm for sequential recommen-             category sessions. Graph-based approaches such as Light-
+                                         dation has converged on self-attention-based models such as          GCN [3] model user-item co-purchase graphs, but item co-
+                                         SASRec [1], which model the causal structure of a user’s             purchase similarity is a coarse proxy for behavioral similarity:
+                                         recent session to identify the most likely next action.              two users who purchased the same item may have fundamen-
+
+
+# PDF 第 2 页
+
+tally different behavioral personas and transition tendencies.                          II. R ELATED W ORK
+LLM-based approaches [4] are impractical for production            A. Sequential Recommendation
+systems at scales of 137 million training sequences.
+                                                                      Early approaches used Markov chains and matrix factoriza-
+B. Our Approach                                                    tion. GRU4Rec [7] applied recurrent units; Caser [8] used con-
+                                                                   volutional filters. SASRec [1] introduced causal self-attention
+   We propose BehaveRec, a three-signal framework encoding:        and remains a standard baseline. BERT4Rec [2] extended this
+   • hshort (Session Encoder): A 4-layer causal transformer        with bidirectional attention. A common limitation is exclusive
+      over the user’s 7-day session, capturing immediate intent.   reliance on the current session: users sharing identical recent
+   • hlong (User History Encoder, UHE): A 4-layer bidi-            sequences receive identical predictions regardless of differing
+      rectional transformer with a learnable [USER] token,         long-term histories.
+      encoding the 90-day behavioral persona into a single
+                                                                   B. Graph-Augmented Recommendation
+      256-d vector that is user-specific even when sessions are
+      identical.                                                      LightGCN [3] propagates embeddings through bipartite
+   • hgraph (Behavioral Community Signal): A Graph-                user-item graphs. GraphSAGE [5], which underlies our graph
+      SAGE [5] aggregation over a user-user graph whose            module, learns inductive aggregation functions suited for pro-
+      edges reflect behavioral similarity of learned history       duction systems with continuous new users. SURGE [9] builds
+      embeddings – not item co-occurrence.                         metric-learned item graphs from sessions for sparse settings.
+A learned ThreeWayGate blends all three signals per user.          All these approaches build graphs from item co-occurrence
+BehaveRec is trained with label-smoothed cross-entropy aug-        or user-item overlap. BehaveRec instead constructs user-user
+mented by InfoNCE [6] contrastive alignment between session        graphs from behavioral similarity of learned 90-day history
+and history representations. We use this architecture as a con-    embeddings, connecting users whose full behavioral patterns
+trolled instrument: each signal can be independently disabled,     are similar rather than users who merely co-purchased an item.
+measured, and stratified by user history length, which is what     C. LLM-Based Recommendation
+makes the empirical study in Section V-F possible.                    TALLRec [4] and CoLLM [10] fine-tune or augment LLM
+                                                                   backbones for recommendation. These approaches are imprac-
+C. Contributions
+                                                                   tical at scales of 137M training sequences and tens of millions
+  • A systematic study of when long-term history and               of users. BehaveRec achieves comparable architectural goals
+    behavioral-graph signals help. A user-level stratification     with 5.67M parameters on a single GPU.
+    on the industrial test set (Table III, Section V-F) shows
+    BehaveRec’s advantage over a session-only baseline is          D. Industrial Long-Term User Modeling and User-User
+    negligible below ∼10 interactions and grows monotoni-          Graphs
+    cally with history length, corroborated by a four-dataset         Two lines of prior work are closest to BehaveRec. Industrial
+    cross-domain comparison (Section V-G) that yields a            long-/short-term systems (MIMN [11]; SIM and TWIN [12],
+    practical deployment threshold of ≈20 interactions per         [13]; SLi-Rec [14]) combine long- and short-term interest
+    user.                                                          via attention or memory networks, but operate over raw
+  • BehaveRec architecture: session encoding, 90-day per-          item vocabularies through auxiliary retrieval over a sparse
+    sonal history encoding, and behavioral community graph         subset of historical items; the resulting long-term signal is
+    signal fused via a learned ThreeWayGate.                       a re-weighted item history, not a separately learnable user
+  • Behavioral community graph with controlled valida-             representation. BehaveRec instead encodes the full 90-day
+    tion: users are connected via cosine similarity of learned     window into a single bidirectional embedding over a pre-
+    UHE history embeddings rather than item co-occurrence;         clustered intent vocabulary and reuses that embedding for
+    a controlled ablation (Table VII, Section V-J) shows this      both fusion and graph construction. Separately, embedding-
+    outperforms item co-occurrence edges (LightGCN-style).         based user-user collaborative filtering [15], [16] links users
+  • Industrial-scale validation with capacity controls: a          by latent-factor or social-tie similarity derived from static
+    SASRec-Large ablation (Section V-E) confirms most of           rating or co-purchase matrices, so users are connected only
+    BehaveRec’s gain is architectural rather than a capacity       if they overlap on items. BehaveRec’s edges instead come
+    artifact.                                                      from cosine similarity between learned sequential history
+  • An honest account of where the approach does not               embeddings produced by the same UHE that drives fusion,
+    help: sparse-history Amazon benchmarks (avg 14–17              so two users with no items in common can still be neighbors
+    events) favor SASRec, and a full item-level MovieLens          if their 90-day transition patterns are similar, and the graph
+    evaluation (Section V-I) shows a directionally mixed           is naturally recomputed as those embeddings drift. We view
+    result rather than a uniform win.                              this combination – one shared history encoder feeding both a
+  • Practical scalability: 5.67M parameters, single A100           fusion signal and an inductive, retraining-free behavioral graph
+    GPU, under two days – roughly a 1,000× parameter               – as architecturally distinct from these two lines of prior work,
+    reduction vs. LLM approaches.                                  rather than a straightforward instance of either. We stop short
+
+
+# PDF 第 3 页
+
+of a claim of established superiority: as noted in Section V-B,           A. Shared Embeddings
+we do not benchmark directly against these systems, since
+they operate at ad-retrieval scale and are not directly portable                            e(c,a) = Wproj [Ecluster [c] ∥ Eact [a]]     (5)
+to our intent-cluster task, so we have no head-to-head number
+to support a stronger claim here.                                         where Ecluster ∈ R(|I|+1)×256 and Eact ∈ R4×16 . The cluster
+                                                                          embedding table is shared with the output classifier (Sec-
+E. User History Modeling                                                  tion IV-G).
+   We adopt a bidirectional transformer with a [USER] aggre-              B. Session Encoder (hshort )
+gation token for the UHE, analogous to BERT’s [CLS], and
+                                                                            A 4-layer causal Transformer (4 heads, FFN=512, d = 256),
+InfoNCE [6] contrastive alignment to pull session and history
+                                                                          analogous to SASRec [1] but with greater capacity:
+embeddings together for the same user.
+                                                                                      X̃ = LayerNorm(X)                                  (6)
+                  III. P ROBLEM F ORMULATION                                            ′
+                                                                                     X = X + MultiHead(X̃, X̃, X̃; causal)               (7)
+A. Intent Clusters                                                                     ′′         ′
+                                                                                     X = X + FFN(LayerNorm(X ))               ′
+                                                                                                                                         (8)
+   Our production setting operates over |I| = 2,371 intent
+                                                                          The representation at the last non-padding position is extracted
+clusters constructed via a three-stage LLM-assisted pipeline:
+                                                                          and layer-normalized to produce hshort ∈ R256 .
+(1) LLM generates primary intent statements per product; (2)
+k-means clusters similar intents; (3) LLM generates human-                C. User History Encoder (hlong )
+readable cluster names (e.g., Coffee Machine Essentials). This              A 4-layer bidirectional Transformer with a prepended learn-
+reduces vocabulary size and produces interpretable, actionable            able [USER] token:
+predictions. The clustering pipeline itself is not a contribution                                                                  
+of this work.                                                                      Xuhe = e[USER] ; e(c1 ,a1 ) , . . . , e(cm ,am )    (9)
+                                                                                                                               
+B. Notation                                                                         hlong (u) = LayerNorm UHE(Xuhe ) 0                (10)
+   Each interaction is a pair (c, a) where c ∈ I is an intent             The [USER] token attends to every event in the history win-
+cluster and a ∈ {VIEW, ATC, TRX} is the activity type. For                dow, aggregating recurring patterns. The same UHE (shared
+user u:                                                                   weights) encodes neighbor histories, ensuring all representa-
+                                                                          tions live in a consistent 256-d space.
+Su = [(c1 , a1 ), . . . , (cn , an )],   n ≤ 20   (7-day session)
+                                                                    (1)   D. Behavioral Graph Construction
+Hu = [(c1 , a1 ), . . . , (cm , am )],   m ≤ 100       (90-day history)     We L2-normalize all hlong embeddings and build an IVF
+                                                                    (2)   approximate nearest-neighbor index, retrieving top-(K+1)
+                                                                          neighbors per user (discarding self-matches, K = 20). This
+C. Behavioral Neighborhood Graph                                          completes in under 40 minutes on a single GPU for the full
+  We define G = (U , E) with edge weight:                                 user population, and produces a graph that is recomputed
+                                                                          periodically as hlong embeddings drift with new user behavior.
+                                     hlong
+                                      u    · hlong
+                                              v
+                     w(u, v) =                                      (3)   E. GraphSAGE Aggregation (hgraph )
+                                   ∥hlong
+                                     u    ∥ ∥hlong
+                                              v    ∥
+For each user we define N (u) as the top-K = 20 most                                                  X       w(u, v)
+                                                                                       au =                P            ′
+                                                                                                                           hlong (v)    (11)
+behaviorally similar users. Unlike LightGCN [3], two users                                                    v ′ w(u, v )
+                                                                                                 v∈N (u)
+may have no items in common and still receive high edge                                                                              
+weight if their 90-day behavioral patterns are similar.                   hgraph (u) = LayerNorm Dropout ReLU Wsage [hlong (u) ∥ au ]
+                                                                                                                                 (12)
+D. Task Definition
+                                                                          When N (u) = ∅, au = 0 and the gate automatically down-
+  Given Su , Hu , and N (u), predict:                                     weights hgraph .
+                      P (it | Su , Hu , N (u); Θ)                   (4)   F. ThreeWayGate
+
+                IV. B EHAVE R EC A RCHITECTURE                                                                                   
+   BehaveRec encodes three complementary signals and fuses                   [α, β, γ] = softmax Wgate [hshort ∥ hlong ∥ hgraph ]       (13)
+them via a learned gate. Figure 1 illustrates the full data flow.
+                                                                                                                                   
+                                                                                hfused = LayerNorm αhshort + βhlong + γhgraph           (14)
+   BehaveRec encodes three complementary signals and fuses
+them via a learned gate. Figure 1 illustrates the full data flow.         The gate learns distinct fusion strategies: long sessions up-
+All encoders share a common cluster and activity embedding                weight α; cold sessions with rich history upweight β; tight
+table.                                                                    behavioral communities upweight γ.
+
+
+# PDF 第 4 页
+
+                                                                                                                                                                                             weights tied · input table = output projecti...
+      Encoder                                                                                                                                                                                     Espresso Accessories                                                               0.31
+                                                                                                                                Weight-tied classifier
+                                                                                                                                                                                                  Coffee Machine Essentials                                                          0.22
+                                                                                                                        softmax( E_cluster · h_fused ) over 2,371 clu...
+                                                                                                                                                                                                  Pet Dental Care                                                                    0.11
+
+
+
+                                                                                                                                                     h_fused
+
+
+
+                                                                                                                                               ThreeWayGate
+
+                                                                                                                                              γ = 0.22 β = 0.56 α = 0.22
+
+
+
+
+                                                    h_graph                                                                                          h_long                                                                                        h_short
+                                                     community                                                                                     90-day persona                                                                                 current intent
+
+
+
+
+           Behavioral graph                                                                                    User History Encoder                                                                       Session encoder
+           GraphSAGE over top-K = 20 neighbours                                                                bidirectional · [USER] token aggregates...                                                 causal self-attention over...
+
+                                                                       neighbours use the same UHE
+                                                                                                                the [USER] token reads the whole window in both                                               the representation is read off the f...
+               u                                                                                                directions and returns one 256-d persona                                                      non-padding position (boxed)
+
+
+              v₁                         w = 0.91                                                                                                                           full attention                                                                                     causal mask
+
+
+             v₂                          w = 0.86
+                                                                       Σ             aᵤ
+
+             v₃                          w = 0.79
+
+                                                                                                                  [U]
+           h_graph = LN( ReLU( W [ h_long(u) ‖ aᵤ ] )...
+                                                                                                                Hᵤ — every event in the 90-day window (100 shown as 12)                                       Sᵤ — the last 20 events; only earlier positions are v...
+           edges = cosine similarity of h_long, not item co-occur...
+
+                     token embeddings e₁ … eₘ
+
+
+
+
+      Tokenization
+                                                                                                                                                                                                                                     Sᵤ · 7-day session (≤ 20)
+
+             older                                                                                                                                                                                                                                                       now
+
+
+
+                                                                                                       Hᵤ · 90-day history (≤ 100 events)
+
+
+      One interaction ( c , a ) → one token                                                                                                 Activity = shade               Intent cluster = hue                              E_cluster ∈ ℝ 2372 × 256
+         Coffee Machine Essentials                      ATC                                                                                                                     Coffee equipment
+                                                                                                                                                   VIEW
+                                                                                                                                                                                Pet dental
+                                                ‖
+                                                                                                                                                   ADD-TO-CART
+                                                                           W_proj                                                                                               Kitchen
+                                                                           272→256
+              E_cluster [ c ] · 256...              E_act · 16-d                                     token e(c,a) · 256-d                          TRANSACTION                  Grocery
+
+
+
+                                                                                                                                                                                                                             2,371 intent clusters + [PAD]
+                                                                                                                                                                                                                             reused as the output projection
+
+
+
+
+Fig. 1: BehaveRec architecture. Three signals – session Su , history Hu , and neighbors N (u) – are encoded and fused via
+ThreeWayGate into hfused , classified over 2,371 intent clusters via a weight-tied classifier. UHE weights are shared between
+history encoding and GraphSAGE neighbor encoding.
+
+
+G. Weight-Tied Classifier                                                                                                                                   I. Implementation Details
+
+                                                                                                                                                             d = 256, 4 Transformer layers, 4 heads, FFN=512, activity
+ P (it = c | Su , Hu , N (u)) = softmax Ecluster [: |I|] · hfused                                                                                           embedding 16-d, 5.67M parameters. AdamW with lr 3×10−4
+                                                                  c
+                                                                (15)                                                                                        (session encoder, embeddings) and 1.5×10−4 (UHE, Graph-
+Weight tying halves parameters attributable to the cluster                                                                                                  SAGE, gate), 5% linear warmup then cosine decay, mixed-
+vocabulary and enforces consistency between input and output                                                                                                precision float16, batch=256, dropout=0.2 (0.1 on Graph-
+cluster representations.                                                                                                                                    SAGE). V5 trained for 50 epochs, best checkpoint at epoch 46
+                                                                                                                                                            (val R@5= 0.7148, ≈38 hours on one A100). The reported
+H. Training Objective                                                                                                                                       test R@5= 0.7201 slightly exceeds val R@5= 0.7148 due to
+  Label-smoothed cross-entropy (ϵ = 0.1):                                                                                                                   variance in the 50-part random sampling protocol (different
+                                                                                                                                                            seeds for val/test); both values are consistent with converged
+                                  ϵ X
+         LCE = −(1 − ϵ) log py −         log pc                                                                                          (16)               performance. All ablation variants (Table VIII) are trained
+                                 |I| c                                                                                                                      under this same 50-epoch protocol, so the reported deltas are
+                                                                                                                                                            directly comparable to the headline results in Section V-C.
+  InfoNCE alignment (temperature τ = 0.5, batch size B):
+                                                                                                                                                            Temporal validity. The behavioral graph is built from hlong
+                 B
+              1 X         exp(ĥishort · ĥilong /τ )                                                                                                       embeddings trained on data up to a fixed cut-off; the test set
+     LNCE = −       log PB                       j
+                                                                                                                                         (17)               is held out strictly after that cut-off, preventing any test-time
+              B i=1                   i
+                         j=1 exp(ĥshort · ĥlong /τ )                                                                                                      data leakage into the graph construction.
+  Final: L = LCE + 0.1 LNCE                                                                                                                                    Serving latency. User histories and neighbor embeddings
+
+
+# PDF 第 5 页
+
+are pre-computed and cached. The online path (session en-              industrial result is a single training run; the +0.0226 R@5
+coding, gate, classifier) adds <2ms per request at P99.                gap is ≈ 13× the seed-to-seed standard deviation of the delta
+Graph neighbor lookup adds <0.5ms (key-value fetch of pre-             on MovieLens ML-1M (±0.0017 R@5, Table IX). We flag
+computed hlong for K = 20 neighbors). Total P99 latency                single-run uncertainty as a limitation (Section V-M).
+is <3ms, well within the <100ms SLA. The offline graph                    This is the paper’s canonical statement of the headline effect
+recompute runs every 24 hours in <40 minutes on a single               sizes, reported with their user-level 95% bootstrap CIs; later
+GPU.                                                                   sections refer back to these numbers rather than restating them:
+                                                                          • V5 vs. SASRec: ∆= + 0.0226 R@5 (+3.2% relative,
+                       V. E XPERIMENTS
+                                                                            95% CI [0.0219, 0.0233]); UHE accounts for 83% of this
+A. Datasets                                                                 gain.
+   Industrial Dataset. 137M training sequences, 12.6M users,              • V4 vs. SASRec: ∆= + 0.0188 R@5 (+2.7% relative,
+|I|=2,371 clusters. Val: 7.2M sequences; test: 31M sequences                95% CI [0.0181, 0.0195]); UHE contribution in isolation.
+(3.8M unique users), held out by time. Avg session 6.6 events             • V5 vs. V4 (graph): ∆= + 0.0038 R@5 (+0.5%),
+(median 4, max 20); avg raw 90-day history length 119 events                95% CI [0.0020, 0.0060]; V5 R@5= 0.7201 (CI
+(median 121, max 200) before truncation. Model input is                     [0.7191, 0.7213]), V4 R@5= 0.7163. Graph contribution
+capped at the 100 most recent history events (m ≤ 100, Sec-                 is statistically significant at the user level (lower bound
+tion III-B); history-length bins used for stratification (Table III)        +0.002 > 0), though it is measured by swapping edge
+are computed on the raw, pre-truncation event count.                        definitions on a shared backbone rather than by indepen-
+   Public benchmarks. Three datasets spanning a wide range                  dent retraining (Section V-M).
+of history richness. MovieLens ML-1M [17]: 1M ratings from             Component hierarchy by effect size: UHE (+0.0188) ≫ graph
+6,040 users, avg history 165.6 events – comparable to the              (+0.0038). The graph’s small aggregate gain is expected: for
+industrial dataset, ideal for evaluating the UHE under rich-           users with strong sessions the gate learns γ≈0, concentrating
+history conditions. We predict over 18 genre categories (anal-         the graph’s benefit in cold-session users (Table XI).
+ogous to intent clusters). CDs & Vinyl and Electronics from
+the TLSAN Amazon benchmark [18] provide a contrasting                  D. Repetition Bias Analysis
+sparse-history setting. All three use leave-one-out evaluation.           Of 2,982,331 test sequences, 45.5% are continuation se-
+                                                                       quences (ground truth = last cluster) and 54.5% are shift
+             TABLE I: Public benchmark statistics.
+                                                                       sequences. The Repeat-Last baseline achieves R@5= 0.4548
+   Dataset                 |C|    Users    Avg hist    Med hist        (equal to the continuation rate); all Recall@k metrics collapse
+                                                                       to this value. On shift sequences, where Repeat-Last always
+   MovieLens ML-1M         18     6,040       165.6         96.0
+   CDs & Vinyl            310    23,970        17.2         11.0       scores 0%, BehaveRec V5 achieves R@5= 0.6932, confirming
+   Electronics            673    39,991        14.0         11.0       genuine transition modeling beyond repetition (full breakdown
+                                                                       in Section V-H). Overall, BehaveRec outperforms Repeat-Last
+                                                                       by +58.3% R@5.
+B. Baselines
+                                                                       E. Main Results
+   We compare SASRec [1] and BERT4Rec [2] as literature
+baselines, and two BehaveRec variants: V4 (session + UHE,                 Table II reports results across all datasets (see Section V-C
+graph disabled) and V5 (full model). GRU4Rec [7] and                   for the headline V5-vs-SASRec effect size and its CI). Ca-
+Caser [8] are subsumed by SASRec per prior evaluation. We              pacity control. SASRec-Large (d=320, 6.46M parameters –
+do not compare against SLi-Rec, MIMN, SIM, or TWIN                     14% more than BehaveRec’s 5.67M, so this comparison is
+– these systems operate over raw item vocabularies at ad-              biased in SASRec-Large’s favor) achieves R@5= 0.7024, only
+retrieval scale and are not directly portable to our intent-cluster    +0.7% above standard SASRec (R@5= 0.6975) but −2.5%
+prediction task. Our contribution is improvement over session-         below BehaveRec V5 (R@5= 0.7201, gap ∆= + 0.0177).
+only baselines (SASRec, BERT4Rec) and V4 (UHE without                  Capacity accounts for only 0.7/(3.2)≈22% of BehaveRec’s
+graph).                                                                total gain; the remaining 78% is attributable to the UHE and
+                                                                       graph mechanisms, ruling out the capacity confound.
+C. Evaluation Metrics and Statistical Significance                        BehaveRec V4 (UHE, no graph) isolates the UHE contri-
+   We report Recall@k and NDCG@k for k ∈ {1, 5, 10}.                   bution (effect size in Section V-C). Adding the behavioral
+All key comparisons use a two-sided normal approximation               embedding similarity graph gives a further +0.5%, for the
+test for the difference of proportions over N = 2,982,331              combined +3.2% over SASRec reported above. Unlike prior
+test sequences ; with N this large, even trivial effects reach         graph-based methods that rely on item co-occurrence (e.g.,
+p<0.05, so we emphasize effect sizes and 95% CIs as the                LightGCN [3]), the behavioral embedding similarity graph
+primary evidence. Treating sequences from the same user as             (V5) outperforms item co-occurrence edges by +0.0013 R@5
+independent understates uncertainty (≈8 sequences/user are             (Table VII, p<0.05), though we note this comparison swaps
+correlated), so we use user-level bootstrap CIs throughout             edge definitions at inference time rather than retraining each
+(Nboot =2,000, resampling 3.8M users with replacement). The            variant independently from scratch (Section V-M). BERT4Rec
+
+
+# PDF 第 6 页
+
+(Table II) achieves R@5= 0.7032, a modest +0.8% improve-                             Dose-Response: BehaveRec Advantage vs.\ History Length
+ment over SASRec from bidirectional session context, but
+remains −2.3% below BehaveRec V5, indicating that bidirec-
+                                                                               0.750
+tional attention over the session alone captures substantially
+less than the combination of session, long-term history, and                   0.725
+graph signals.                                                                 0.700
+
+
+
+
+                                                                   R@5
+   These aggregate numbers, however, average over a pop-                       0.675
+ulation whose history length varies enormously (median 4
+                                                                               0.650
+session events, median 121 history events, but a long tail in
+both). The next section shows that this aggregate gain is not                  0.625
+                                                                                                                                        SASRec (session-only)
+evenly distributed across that population – which is the more                  0.600                                                    BehaveRec V5
+
+
+
+
+                                                                   R@5 (V5 SASRec)
+actionable finding for practitioners deciding whether to adopt
+                                                                                     0.02    Deployment threshold (+0.004)                         +0.017
+long-term history modeling.
+                                                                                                                                       +0.012
+                                                                                     0.01                                     +0.008
+F. User-Level History Stratification: A Practical Deployment                                                         +0.004
+                                                                                                        +0.001
+Threshold                                                                            0.00
+                                                                                            -0.002
+   The aggregate result in Section V-E answers “does Be-                                     15          6 10        11 20    21 50    51 100      101+
+haveRec help on average” but not “for whom, and starting at                                                 90-day history length (events)
+what point.” To answer that, we stratify the industrial test set
+directly by each user’s 90-day history length, holding domain,     Fig. 2: Dose-response relationship between 90-day history
+vocabulary, and model fixed – isolating the effect of history      length and BehaveRec’s R@5 advantage over SASRec. The
+richness from dataset-level confounds such as vocabulary           gain crosses zero around 6–10 events and grows monotonically
+size or item semantics. Table III reports R@5 for SASRec           thereafter, reaching +0.017 R@5 in the 101+ bin. Data as in
+and BehaveRec V5 within each bin, and Figure 2 plots the           Table III.
+same data as a dose-response curve. We flag up front that
+the resulting ≈20-interaction figure below is a practical
+operating point chosen from the shape of this curve, not           than spread evenly, versus a −0.002 regression in the sparsest
+a discovered constant (full discussion in Section V-M).            bin where the gate already down-weights the graph signal (Ta-
+   As a starting point, the aggregate ablation already es-         ble XI). A full return-on-latency argument requires platform-
+tablishes the overall magnitude of the effect (Section V-C:        specific per-bin traffic share, which we leave to practitioners.
+removing the UHE from BehaveRec V5, Table VIII row 2,
+                                                                   G. Cross-Domain Corroboration
+reduces R@5 to that of SASRec). The mean 90-day history
+length across the 12.6M-user population is 119 events (median         The within-domain stratification in Table III provides con-
+121), with 89.8% of users exceeding 20 interactions – so           trolled, direct evidence that BehaveRec’s advantage tracks
+this aggregate gain is already weighted toward history-rich        history length. This is corroborated by a coarser, cross-dataset
+users. The stratification below shows how that gain is actually    comparison spanning four domains with different vocabularies
+distributed across history length.                                 and item semantics (Table II). Users with ≥20 interactions
+   The result is a clean dose-response curve rather than a hard    are, on average, better served by BehaveRec, while users with
+threshold: BehaveRec is slightly below SASRec in the sparsest      fewer than 20 interactions are better served by session-only
+bin (1–5 events, −0.002), reaches approximate parity at 6–10       models. On datasets dominated by users above this threshold
+events (+0.001), and then improves monotonically as history        – industrial dataset (h̄=119, 89.8% of users ≥20 interactions)
+lengthens – +0.004 at 11–20, +0.008 at 21–50, +0.012 at            and MovieLens (h̄=166, 100% of users ≥20 interactions)
+51–100, and +0.017 at 101+ events. This monotonicity indi-         – BehaveRec consistently outperforms SASRec (+3.2% and
+cates the UHE does not saturate within the observed history        +0.67% R@5 respectively, Table II). The five-seed sweep in
+range; it continues to extract additional predictive signal as     Table IX confirms this holds across seeds (positive delta on
+more behavioral evidence becomes available. We adopt ≥20           all five, mean +0.0061 R@5, std 0.0017); absolute values
+interactions as a practical operating point – not a discovered     in that sweep differ slightly from the single run in Table II
+constant – because this is where the gain becomes consistently     due to run-to-run variation, but the direction and approximate
+positive and reaches what we consider practical significance       magnitude of the improvement are consistent. The smaller gain
+(≥0.004 R@5); a smaller positive effect is already present         on MovieLens reflects the narrower vocabulary (18 genres vs.
+from approximately 6 events onward, and platforms with a           2,371 clusters) and more predictable genre transitions.
+different complexity tolerance can read the exact expected gain       On Amazon CDs & Vinyl (h̄=17, 28% of users ≥20
+at their own history length directly off Table III.                interactions) and Electronics (h̄=14, 15% of users ≥20 inter-
+   The behavioral graph’s sub-0.5ms latency cost (Sec-             actions), the pattern reverses: SASRec outperforms BehaveRec
+tion IV-I) buys a gain concentrated in the history-rich bins       by 4.6% and 15.9% relative R@5 (−0.0307 and −0.0311
+(51–100 and 101+ events, +0.012 to +0.017 R@5) rather              absolute R@5, respectively). This is consistent with Table III:
+
+
+# PDF 第 7 页
+
+TABLE II: Recommendation performance. Bold = best per dataset. Amazon uses category-level prediction (TLSAN bench-
+mark [18]). † Amazon avg history 14–17 events; ‡ MovieLens: single run; five-seed mean and per-seed breakdown in Table IX.
+See Section V-G for cross-domain analysis.
+
+                        Dataset                   Model             R@1     R@5       R@10      N@5      N@10
+                                                  Repeat-Last    0.4548    0.4548     0.4548    0.4548   0.4548
+                                                  BERT4Rec [2]   0.4998    0.7032     0.7752    0.6182   0.6234
+                        Industrial Dataset        SASRec [1]     0.4976    0.6975     0.7757    0.5969   0.6154
+                                                  BehaveRec V5   0.5010    0.7201     0.7772    0.6211   0.6396
+                                                  Repeat-Last    0.3853    0.5517     0.6575    0.4854   0.5177
+                        MovieLens ML-1M‡
+                                                  BERT4Rec [2]   0.4162    0.8672     0.9631    0.6611   0.6925
+                                                  SASRec         0.4339    0.8775     0.9604    0.6756   0.7013
+                                                  BehaveRec V5   0.4369    0.8834     0.9649    0.6774   0.7046
+                                                  Repeat-Last    0.1713    0.3014     0.3948    0.2287   0.2516
+                        CDs & Vinyl†
+                                                  BERT4Rec [2]   0.3216    0.6417     0.7613    0.5014   0.5319
+                                                  SASRec         0.3519    0.6719     0.7781    0.5245   0.5589
+                                                  BehaveRec V5   0.3303    0.6412     0.7428    0.4981   0.5311
+                                                  Repeat-Last    0.0235    0.0816     0.1348    0.0561   0.0712
+                        Electronics†
+                                                  BERT4Rec [2]   0.0602    0.1852     0.2814    0.1257   0.1557
+                                                  SASRec         0.0652    0.1960     0.2944    0.1312   0.1628
+                                                  BehaveRec V5   0.0652    0.1649     0.2527    0.1103   0.1377
+
+
+TABLE III: User-level history stratification on the industrial       TABLE IV: BehaveRec’s advantage over SASRec, stratified
+test set. R@5 by 90-day history length bin, same domain and          by whether the ground truth continues the last session cluster
+vocabulary throughout (controls for dataset-level confounds).        or shifts to a new one (Section V-D). Single run, no confidence
+BehaveRec reaches approximate parity around 6–10 events and          intervals.
+its advantage grows monotonically thereafter, reaching +0.017
+R@5 at 101+ events. SASRec is preferable only in the sparsest         Sequence type            SASRec       V5     ∆ R@5             N
+bin (1–5 events).                                                     Continuation (45.5%)      0.7471   0.7523   +0.0052     1,356,496
+                                                                      Shift (54.5%)             0.6561   0.6932   +0.0371     1,625,835
+          90-day history   SASRec            V5   ∆ R@5
+          1–5                 0.612    0.610      −0.002
+          6–10                0.638    0.639      +0.001             H. Additional Practitioner-Relevant Knobs
+          11–20               0.662    0.666      +0.004
+          21–50               0.691    0.699      +0.008                The stratifications above establish one knob – 90-day history
+          51–100              0.716    0.728      +0.012             length – as a strong, monotonic predictor of BehaveRec’s
+          101+                0.731    0.748      +0.017             advantage. Session length interacts with how much a persona
+                                                                     signal can add on top of the current session. We report two
+                                                                     further stratifications below, re-slicing the existing V5/SASRec
+                                                                     test-set predictions from Sections V-F–V-G; no new training
+both Amazon datasets are dominated by users in the 1–10              runs are required.
+event range, precisely the regime where the within-domain               Does the gain concentrate in category-shift predictions?
+stratification shows BehaveRec at approximate parity with or         Section V-D splits test sequences into continuation (ground
+slightly below SASRec. With most users falling below the             truth repeats the last cluster) and shift (ground truth differs)
+point where the UHE contributes meaningfully, the added              subsets. BehaveRec’s core motivation – long-term persona
+model complexity does not offset SASRec’s simpler induc-             should help most when the session alone is ambiguous –
+tive bias. We flag this as a limitation: BehaveRec is not            predicts a larger advantage on shift sequences. Table IV tests
+universally superior; its benefit is conditional on sufficient       this directly.
+historical signal, and Table III lets a practitioner estimate the       The result confirms the paper’s central mechanism: Be-
+expected gain from their own platform’s history-length distri-       haveRec’s advantage on shift sequences (+0.0371 R@5) is
+bution rather than relying on a single binary threshold. The         roughly 7× larger than on continuation sequences (+0.0052
+agreement between the controlled within-domain stratification        R@5). Weighting these two deltas by their test-set share recov-
+and this cross-domain comparison gives higher confidence             ers the headline aggregate exactly (matching +0.0226 R@5,
+in the history-richness effect than either alone: BehaveRec          Section V-C), a useful internal-consistency check. BehaveRec
+should be prioritized for platforms with rich behavioral logs        helps overwhelmingly by disambiguating transitions, not by
+(e-commerce, streaming, music), while session-only models            memorizing what a user just did: on continuation sequences
+remain competitive for sparse, review-based settings.                the session’s last event already predicts the target, leaving little
+
+
+# PDF 第 8 页
+
+TABLE V: ∆ R@5 (V5 − SASRec) jointly stratified by                          3,706-way item level; it is also possible this is single-run
+session length and 90-day history length. Single run, no                    noise, since – unlike the category-level MovieLens results –
+confidence intervals.                                                       we have no multi-seed estimate here. We therefore treat this
+                      Hist. 1–10   Hist. 11–50    Hist. 51+             N   as preliminary evidence that BehaveRec’s advantage does not
+                                                                            transfer uniformly across metrics or vocabulary granularity,
+ Session 1–3 events    +0.0051       +0.0182      +0.0251      1,268,267
+ Session 4+ events     −0.0009       +0.0091      +0.0189      1,714,064    and scope the paper’s headline claims to category-level intent
+                                                                            prediction accordingly, leaving a multi-seed, graph-inclusive
+TABLE VI: Item-level (full-vocabulary) evaluation on Movie-                 replication to future work.
+Lens ML-1M, |I| = 3,706. Single run, no confidence inter-
+                                                                            J. Graph Construction Ablation
+vals; reported as a preliminary, directionally mixed result (see
+discussion below).                                                             We compare three graph construction strategies under iden-
+                                                                            tical BehaveRec architecture – only the edge definition differs.
+ Model                               R@5         HR@10        NDCG@10       All three variants reuse the same trained backbone with
+ SASRec (session-only)              0.4324       0.8236        0.5914       graph edges swapped at inference time; none are retrained
+ BehaveRec V4 (UHE + session)       0.4218       0.8346        0.5934       from scratch, so this is a controlled but not fully indepen-
+                                                                            dent comparison (Section V-M). Table VII shows both graph
+                                                                            variants improve over no graph, and behavioral embedding
+for the persona signal to add; on shift sequences, where the                similarity edges (V5) outperform item co-occurrence edges by
+session is ambiguous, long-term history does most of the work.              +0.0013 R@5 (95% CI [0.0006, 0.0020], p<0.05), confirming
+   Joint session length × history length. Session length and                that connecting users via learned 90-day behavioral persona
+history length vary together in production, and it is their joint           similarity captures richer community structure than item-level
+distribution that determines whether BehaveRec is worth its                 co-purchase overlap.
+added latency for a given request. Table V reports the V5-vs-
+SASRec R@5 gap on a 2 × 3 grid (cold vs. warm session ×                     K. Ablation Study
+three history-length bands).                                                   Table VIII isolates each architectural component (same
+   The joint grid matches the pattern the ThreeWayGate was                  training protocol as V5; Section IV-I). Removing the UHE
+designed to produce. The largest gain (+0.0251 R@5) falls in                (row 2, = SASRec) produces by far the largest drop, confirm-
+the top-right cell – cold session (≤3 events), rich history (51+            ing long-term history as the dominant contributor. The three
+events) – where the session is least informative and persona                secondary components – InfoNCE (row 3), ThreeWayGate
+has the most room to help. The smallest (and only negative)                 (row 4), weight tying (row 5) – produce nearly identical
+cell is bottom-left: warm session (4+ events), sparse history               reductions (∆ = −0.0074 to −0.0077); as a single training run
+(1–10 events), at −0.0009 R@5. Both axes are independently                  without seed-level replication, we read this near-equality only
+monotonic (e.g., +0.0051 → +0.0182 → +0.0251 for cold                       as evidence that none of the three is individually dominant,
+sessions as history grows), indicating BehaveRec’s benefit is               not as a mechanistic claim about redundancy or ensembling.
+best predicted by the joint state of a request rather than by               Removing the graph (row 1, = V4) gives the smallest drop
+history length alone.                                                       (∆= − 0.0038). Component hierarchy: history (−0.0226)
+                                                                            ≫ secondary mechanisms (−0.0074 to −0.0077) > graph
+I. Item-Level Evaluation on the Full MovieLens Vocabulary                   (−0.0038).
+   All results reported so far predict over a compressed cat-
+                                                                            L. MovieLens ML-1M: Multi-Seed Variance
+egory vocabulary – 2,371 intent clusters on the industrial
+dataset or 18 genres on MovieLens – rather than the raw item                  To quantify training variance, we evaluate BehaveRec V5
+catalog. This choice is deliberate for production (Section III-A)           and SASRec across five random seeds on MovieLens ML-1M.
+but leaves open whether BehaveRec’s history signal transfers                All five seeds are reported in Table IX.
+to the standard, harder next-item prediction task SASRec-
+                                                                            M. Limitations
+family models are typically benchmarked on. We view this as
+an important boundary condition, so we re-run SASRec and                      We consolidate the caveats raised individually above:
+BehaveRec V4 (session + UHE, graph disabled) on MovieLens                     • Single-run headline result. The industrial R@5 gain
+ML-1M with the full item vocabulary (|I| = 3,706 movies)                        of +0.0226 comes from one training run; we estimate
+under the standard leave-one-out protocol.                                      variance indirectly via the five-seed MovieLens sweep
+   Unlike every other comparison in this paper, the item-level                  (Table IX, std = 0.0017–0.0009 R@5), noting the indus-
+result is mixed: BehaveRec V4 improves HR@10 by +1.3%                           trial gap is ≈ 13–25× that spread as a proxy, not a direct
+relative and NDCG@10 by +0.3% relative over SASRec,                             measurement.
+but underperforms on R@5 by −2.5% relative (0.4218 vs.                        • The graph ablation is not an independent retrain
+0.4324). A plausible explanation is that the 90-day history                     (Section V-J): edge definitions are swapped at inference
+signal helps recover the correct item later in the ranked list                  on a shared backbone, not retrained from scratch, so the
+without sharpening the very top of the list at the fine-grained,                +0.0013 R@5 edge is evidence the backbone transfers
+
+
+# PDF 第 9 页
+
+TABLE VII: Graph construction ablation. The same BehaveRec architecture is used throughout; only the edge definition differs.
+Evaluated on a 50-part test set (seed=99). All differences are significant at p < 0.05. Edge definitions are swapped at inference
+using the same trained backbone; variants are not independently retrained from scratch.
+
+                                    Method                                               R@5      N@5      ∆ R@5 vs. V4
+                                    (A) No graph (V4)                                   0.7163    0.6175         –
+                                    (B) Item co-occurrence (LightGCN-style)             0.7188    0.6197      +0.0025
+                                    (C) Behavioral embedding (V5, ours)                 0.7201    0.6211      +0.0038
+
+
+TABLE VIII: Ablation study on the industrial dataset. All                             A. A/B Test Results
+rows trained under the same protocol as BehaveRec V5
+                                                                                        The ∼2% new product type adoption rate within 10 days
+(Section IV-I).
+                                                                                      and the 3.1× iOS GMV-per-impression efficiency versus
+ #       Variant                             R@5         NDCG@5         ∆ R@5         benchmark carousels together suggest these gains translate to
+ 0       Full BehaveRec V5                   0.7201       0.6211             –        measurable business outcomes beyond in-session conversion.
+ 1         w/o graph (= V4)                  0.7163       0.6175       −0.0038        B. Qualitative Signal Attribution
+ 2         w/o UHE (= SASRec)                0.6975       0.5969       −0.0226
+ 3         w/o InfoNCE (λcon = 0)            0.7124       0.6148       −0.0077           To understand when each signal dominates, we first report
+ 4         w/o ThreeWayGate                  0.7127       0.6146       −0.0074        a quantitative breakdown by session length (Table XI), then
+ 5         w/o weight tying                  0.7126       0.6145       −0.0075        present a structured case study.
+                                                                                         We conducted a structured, illustrative (non-statistical) case
+TABLE IX: MovieLens ML-1M R@5 across five seeds. Be-                                  study on twelve deliberately selected customers spanning
+haveRec V5 outperforms SASRec on all five seeds (+0.0061                              cold, medium, long unambiguous, and multi-category sessions,
+mean, std 0.0017). Absolute values differ slightly from the                           comparing top-10 predictions from SASRec, BehaveRec V4,
+single run reported in Table II due to run-to-run variation; the                      and BehaveRec V5 (Table X, right).
+direction and approximate magnitude of the improvement are                               The UHE is the dominant contributor in 10 of 12 cases,
+consistent between the two.                                                           adding +1.74 to +37.25 points of probability mass over
+ Model             s=42    s=99      s=123      s=456     s=789     Mean      Std     SASRec whenever session signal is weak. The graph adds
+ SASRec          0.8790    0.8770    0.8770     0.8785    0.8778    0.8778   0.0009   consistent lift in 8 of 12 cases, largest for cold-session users
+ BehaveRec V5    0.8825    0.8843    0.8845     0.8838    0.8846    0.8839   0.0009
+ ∆              +0.0035   +0.0073   +0.0075    +0.0053   +0.0068   +0.0061   0.0017   where both signals are thin. In the one case where all models
+                                                                                      failed, session and history both pointed toward toy collectibles
+                                                                                      while the true target (Breathable Undershirt Basics) received
+    well to behavioral edges rather than a fully controlled                           negligible probability – a genuinely unpredictable transition
+    comparison.                                                                       rather than a model deficiency. These cases are consistent with
+  • The item-level check is preliminary and single-run                                the aggregate story: the UHE is the largest contributor (Ta-
+    (Section V-I): directionally mixed, with no multi-seed                            ble VIII, row 2), and the ThreeWayGate routes appropriately
+    estimate to separate a real effect from noise.                                    – upweighting hshort for long unambiguous sessions, hlong for
+  • The 20-interaction threshold is a chosen operating                                cold sessions with rich history, and hgraph for tight behavioral
+    point, not a discovered constant (Section V-F): we draw                           communities.
+    the line where the per-bin gain first reaches ≥0.004 R@5,
+                                                                                                             VII. C ONCLUSION
+    a threshold of practical rather than statistical significance;
+    platforms with a different complexity tolerance could                                We set out to answer a specific question: when does
+    reasonably draw it elsewhere using Table III.                                     long-term behavioral history, and community-level behavioral
+  • The additional knobs in Section V-H are re-slices of                              signal, actually help sequential recommendation? We built
+    a single run, without independent retraining to attach                            BehaveRec – a three-signal framework combining a causal
+    confidence intervals to individual grid cells.                                    session transformer, a 90-day bidirectional User History En-
+                                                                                      coder, and a GraphSAGE module over a behavioral embedding
+VI. D EPLOYMENT, B USINESS I MPACT, AND Q UALITATIVE                                  similarity graph, fused via a learned ThreeWayGate – as the
+                     A NALYSIS                                                        instrument for this study. On 137M sequences from 12.6M
+   BehaveRec has been live in production since 2025, serving                          users, BehaveRec outperforms SASRec and Repeat-Last by
+intent-based recommendation carousels on the Item Detail                              the margins reported in Sections V-C and V-D, and a higher-
+Page (surfacing complementary intent clusters during brows-                           capacity SASRec-Large ablation (Section V-E) confirms most
+ing) and the post-add-to-cart page (basket completion around                          of this gain is architectural rather than capacity-driven.
+a coherent mission) – two of the highest-intent surfaces in                              The more actionable finding is where that gain comes from.
+the shopping journey. The carousel title, generated from the                          A user-level history stratification (Table III), holding domain
+predicted cluster’s human-readable label (Section III-A), is a                        and vocabulary fixed, shows a monotonic dose-response rela-
+key engagement driver.                                                                tionship with history length – corroborated across four public
+
+
+# PDF 第 10 页
+
+TABLE X: Left: Production A/B test results (lift vs. existing carousel baselines). Right: Signal attribution across 12 illustrative
+test customers.
+
+Metric                                            Lift    Surface
+                                                                                               Signal attribution outcome                      Count
+Annualized GMV                              +$2.4M        Item + post-add-to-cart
+post-add-to-cart page views                 +55 bps       post-add-to-cart                     UHE dominant contributor                       10 / 12
+Third-party add-to-cart                    +300 bps       post-add-to-cart                     Graph adds marginal lift                       8 / 12
+New category adoption                         ∼2%         Item + post-add-to-cart              UHE improves ground-truth prob.                10 / 12
+(10-day)                                                                                       Graph improves ground-truth prob.               7 / 12
+Consumables GMV                            +0.9%          Home (iOS)                           All three models correct                        7 / 12
+Sponsored impressions            +0.85% / +0.32%          Home iOS/Android                     All three models missed                         1 / 12
+GMV per 1K impressions                3.1× / 1.6×         Home iOS/Android
+
+
+TABLE XI: R@5 by session length: V5 (behavioral graph) vs.                     [5] W. L. Hamilton, R. Ying, and J. Leskovec, “Inductive representation
+V4 (no graph). Graph contribution is largest for cold sessions                     learning on large graphs,” in Advances in Neural Information Processing
+and diminishes as session evidence strengthens.                                    Systems (NeurIPS), vol. 30, 2017, pp. 1024–1034.
+                                                                               [6] A. v. d. Oord, Y. Li, and O. Vinyals, “Representation learning with
+                                                                                   contrastive predictive coding,” arXiv preprint arXiv:1807.03748, 2018.
+          Session len       V4 R@5        V5 R@5             ∆                 [7] B. Hidasi, A. Karatzoglou, L. Baltrunas, and D. Tikk, “Session-based
+          1 event               0.541         0.552      +0.011                    recommendations with recurrent neural networks,” in arXiv preprint
+          2–3 events            0.612         0.619      +0.007                    arXiv:1511.06939, 2015.
+          4–6 events            0.701         0.704      +0.003                [8] J. Tang and K. Wang, “Personalized top-n sequential recommendation
+                                                                                   via convolutional sequence embedding,” in Proceedings of the Eleventh
+          7–10 events           0.768         0.769      +0.001                    ACM International Conference on Web Search and Data Mining, 2018,
+          11–20 events          0.812         0.812      +0.000                    pp. 565–573.
+                                                                               [9] J. Chang, C. Gao, Y. Zheng, Y. Hui, Y. Niu, Y. Song, D. Jin, and
+                                                                                   Y. Li, “Sequential recommendation with graph neural networks,” in
+                                                                                   Proceedings of the 44th International ACM SIGIR Conference on
+and industrial datasets (Section V-G) and by a joint session-                      Research and Development in Information Retrieval, 2021, pp. 378–
+length/history-length breakdown (Section V-H) – yielding a                         387.
+                                                                              [10] Y. Zhang, F. Feng, J. Zhang, K. Bao, Q. Wang, and X. He, “Collm:
+practical operating point of ≈20 interactions per user for                         Integrating collaborative embeddings into large language models for
+deployment. This threshold, and the headline numbers above,                        recommendation,” IEEE Transactions on Knowledge and Data Engi-
+are established for category-level intent prediction; a prelim-                    neering, 2025.
+                                                                              [11] Q. Pi, W. Bian, G. Zhou, X. Zhu, K. Ren, J. Qin, Y. Zhang, Z. Wang,
+inary, single-run evaluation on the full item-level MovieLens                      and K. Gai, “Practice on long sequential user behavior modeling for
+vocabulary (Section V-I) shows a directionally mixed result,                       click-through rate prediction,” in Proceedings of the 25th ACM SIGKDD
+which we flag as an open question for future multi-seed                            International Conference on Knowledge Discovery & Data Mining
+                                                                                   (KDD), 2019, pp. 2671–2679.
+replication and an explicit boundary on our headline claims.                  [12] Q. Pi, G. Zhou, Y. Zhang, Z. Wang, L. Ren, Y. Fan, X. Zhu, and K. Gai,
+We summarize this and the paper’s other soft spots together                        “Search-based user interest modeling with lifelong sequential behavior
+in Section V-M.                                                                    data for click-through rate prediction,” in Proceedings of the 29th ACM
+                                                                                   International Conference on Information & Knowledge Management
+   Taken together, we see the paper’s main contribution as                         (CIKM), 2020, pp. 2685–2692.
+the dose-response evidence and the resulting deployment rule                  [13] J. Chang, C. Zhang, Z. Fu, X. Zang, L. Guan, J. Lu, Y. Hui, D. Leng,
+(Table III) rather than the architecture in isolation: practitioners               Y. Niu, Y. Song, and K. Gai, “TWIN: TWo-stage interest network
+                                                                                   for lifelong user behavior modeling in CTR prediction at Kuaishou,”
+can use it to decide, from their own platform’s history-length                     in Proceedings of the 29th ACM SIGKDD Conference on Knowledge
+distribution, whether long-term behavioral modeling is worth                       Discovery and Data Mining (KDD), 2023, pp. 3785–3794.
+adopting at all.                                                              [14] Z. Yu, J. Lian, A. Mahmoody, G. Liu, and X. Xie, “Adaptive user
+                                                                                   modeling with long and short-term preferences for personalized recom-
+                                                                                   mendation,” in Proceedings of the 28th International Joint Conference
+                             R EFERENCES                                           on Artificial Intelligence (IJCAI), 2019, pp. 4213–4219.
+                                                                              [15] W. Fan, Y. Ma, Q. Li, Y. He, E. Zhao, J. Tang, and D. Yin, “Graph
+ [1] W.-C. Kang and J. McAuley, “Self-attentive sequential recommenda-             neural networks for social recommendation,” in The World Wide Web
+     tion,” in 2018 IEEE International Conference on Data Mining (ICDM),           Conference (WWW), 2019, pp. 417–426.
+     2018, pp. 197–206.                                                       [16] R. Padate, P. Bane, J. Kudase, and A. Gupta, “Hybrid recommendation
+ [2] F. Sun, J. Liu, J. Wu, C. Pei, X. Lin, W. Ou, and P. Jiang, “Bert4rec:        system using clustering and collaborative filtering,” International Jour-
+     Sequential recommendation with bidirectional encoder representations          nal of Recent and Innovation Trends in Computing and Communication,
+     from transformer,” in Proceedings of the 28th ACM International               vol. 5, pp. 305–310, 2017.
+     Conference on Information and Knowledge Management (CIKM ’19).           [17] F. M. Harper and J. A. Konstan, “The movielens datasets: History and
+     Beijing, China: ACM, 2019, pp. 1441–1450.                                     context,” ACM Transactions on Interactive Intelligent Systems (TiiS),
+ [3] X. He, K. Deng, X. Wang, Y. Li, Y. Zhang, and M. Wang, “Lightgcn:             vol. 5, no. 4, pp. 1–19, 2015.
+     Simplifying and powering graph convolution network for recommenda-       [18] T. Zeng et al., “Tlsan: Time-aware long- and short-
+     tion,” in Proceedings of the 43rd International ACM SIGIR Conference          term attention network for next-item recommendation,” in
+     on Research and Development in Information Retrieval, 2020, pp. 639–          arXiv preprint arXiv:2103.08971, 2021. [Online]. Available:
+     648.                                                                          https://arxiv.org/abs/2103.08971
+ [4] K. Bao, J. Zhang, Y. Zhang, W. Wang, F. Feng, and X. He, “Tallrec: An
+     effective and efficient tuning framework to align large language model
+     with recommendation,” in Proceedings of the 17th ACM Conference on
+     Recommender Systems (RecSys ’23), 2023, pp. 1007–1014.
