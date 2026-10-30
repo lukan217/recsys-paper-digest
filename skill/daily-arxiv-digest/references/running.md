@@ -2,12 +2,18 @@
 
 下文 `<脚本>` 指本 skill 的 `scripts/arxiv_digest.py`，`<发布脚本>` 指 `scripts/publication.py`，`<工作区>` 为恢复的仓库根目录。所有命令使用同一个 Python 解释器；运行目录为 `runtime/runs/YYYYMMDD/`，日报为 `digests/YYYY-MM-DD/README.md`。
 
+## 版本加载
+
+默认跟随任务指定仓库与分支，任务说明不必手写版本号、fingerprint 或 commit。启动时先解析分支 HEAD 为一个精确 commit；从这个 commit 恢复完整 `skill/daily-arxiv-digest/`（包括 `release.json`），执行 `release` 校验，之后读取并遵循这份 `SKILL.md` 及引用文档。不得从移动中的分支分别拼接文件，也不能只信任预装副本的自检：复用本地副本时，其版本和 fingerprint 还须与本次精确 commit 的清单一致。
+
+本轮源码固定使用该快照，checkpoint 或发布时刷新远端提交不改变本轮代码版本。未完成任务按其 `prepared.json` 记录的 release 与 fingerprint 恢复原始源码后接续；不能直接改写为当前版本。源码、清单或状态恢复失败时停止并报告，不重写清单、不重置状态。若任务明确要求固定版本，则遵循该约束，并用 `--expect-version`、`--expect-fingerprint` 校验。
+
 ## 抓取与接续
 
 从任务指定的精确远端 commit 恢复 `runtime/state.json`、已有批次、补查结果、inbox 和未完成运行，不能用对话记忆或另一个临时目录代替。状态缺失或损坏时报告；仅明确建立新历史才用 `init-state --new-history`。只剩已发布索引时，`init-state --published-index` 可恢复已交付去重，不能恢复历史排除和覆盖。
 
 ```text
-python "<脚本>" release --expect-version 3.3.2 --expect-fingerprint "<任务固定fingerprint>"
+python "<脚本>" release
 python "<脚本>" --workspace "<工作区>" capture
 python "<发布脚本>" --workspace "<工作区>" checkpoint --batch "<batch.json>"
 python "<脚本>" --workspace "<工作区>" status
@@ -79,5 +85,5 @@ python "<脚本>" --workspace "<隔离工作区>" finish --prepared "<回放prep
 
 发布源码统一使用 LF 换行，Git 检出由仓库的 `.gitattributes` 保证。通过 Connector 恢复源码时按 blob 原始字节写入，保留文件末尾换行；不要用会去除空白的字符串处理重建文件。
 
-源码修改后，维护者生成新版本的 `release.json`，运行 `release` 和 `python -m unittest discover -s <Skill目录>/tests -v`，并从全新检出再次校验。日常任务只校验清单，不能重写以绕过版本不符。上线时同步更新定时任务固定的版本、fingerprint 和不可变 commit；升级不重置 `runtime/state.json`，旧版未完成运行仍按原版接续。
+源码修改后，维护者生成新版本的 `release.json`，运行 `release` 和 `python -m unittest discover -s <Skill目录>/tests -v`，并从全新检出再次校验。日常任务只校验清单，不能重写以绕过版本不符。跟随分支的任务在更新合入后自动加载新版本，无需修改任务说明；只有明确固定版本的任务需要同步更新其版本约束。升级不重置 `runtime/state.json`，旧版未完成运行仍按原版接续。
 
