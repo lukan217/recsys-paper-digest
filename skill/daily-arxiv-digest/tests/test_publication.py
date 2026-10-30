@@ -39,6 +39,31 @@ class IndexTests(unittest.TestCase):
             self.assertNotIn("日报（0 篇）", index)
             self.assertTrue(index.endswith("## Skill\n\nKeep.\n"))
 
+    def test_reader_index_omits_screening_and_does_not_restore_unlisted_editions(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            run = root / "runtime/runs/20261011"
+            d.atomic_write_json(run / "selected.json", {"paper_ids": ["2610.00001v1"]})
+            d.atomic_write_text(root / "digests/2026-10-11/README.md",
+                                "# 搜广推论文速递｜2026-10-11｜Topic\n")
+            d.atomic_write_text(root / "digests/2026-10-11/SCREENING.md", "Internal screening")
+            d.atomic_write_text(root / "digests/2026-09-06/README.md", "Archived weekly digest")
+            for heading in ("## 论文解读", "## 日报与周报"):
+                with self.subTest(heading=heading):
+                    text = (f"# Archive\n\n{heading}\n\n"
+                            "- [2026-10-09｜Earlier](digests/2026-10-09/README.md)"
+                            " · [来源覆盖与筛选记录](digests/2026-10-09/SCREENING.md)\n"
+                            "\n## About\n\nKeep this section.\n")
+                    index = p.update_index(root, run / "prepared.json", run / "selected.json",
+                                           text).read_text(encoding="utf-8")
+                    self.assertIn("## 论文解读", index)
+                    self.assertIn("2026-10-11｜Topic（1 篇）", index)
+                    self.assertIn("[2026-10-09｜Earlier](digests/2026-10-09/README.md)", index)
+                    self.assertNotIn("SCREENING.md", index)
+                    self.assertNotIn("2026-09-06", index)
+                    self.assertTrue(index.endswith("## About\n\nKeep this section.\n"))
+                    self.assertTrue((root / "digests/2026-10-11/SCREENING.md").is_file())
+
 
 class PublicationTests(unittest.TestCase):
     def setUp(self):

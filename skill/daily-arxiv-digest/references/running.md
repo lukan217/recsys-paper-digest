@@ -7,7 +7,7 @@
 从任务指定的精确远端 commit 恢复 `runtime/state.json`、已有批次、补查结果、inbox 和未完成运行，不能用对话记忆或另一个临时目录代替。状态缺失或损坏时报告；仅明确建立新历史才用 `init-state --new-history`。只剩已发布索引时，`init-state --published-index` 可恢复已交付去重，不能恢复历史排除和覆盖。
 
 ```text
-python "<脚本>" release --expect-version 3.3.1 --expect-fingerprint "<任务固定fingerprint>"
+python "<脚本>" release --expect-version 3.3.2 --expect-fingerprint "<任务固定fingerprint>"
 python "<脚本>" --workspace "<工作区>" capture
 python "<发布脚本>" --workspace "<工作区>" checkpoint --batch "<batch.json>"
 python "<脚本>" --workspace "<工作区>" status

@@ -56,6 +56,15 @@ async function publishConnectorPlan(config) {
   const head = await fetch(`git/ref/heads/${config.branch}`);
   if (head.object.sha !== plan.base_commit) throw new Error("Branch advanced after plan; recreate the plan from its new exact state.");
   const elements = [];
+  const written = new Set(plan.files.map(file => file.path));
+  for (const file of plan.deletions || []) {
+    if (!/^runtime\/(?:runs\/\d{8}|batches\/[^/]+)\/.+/.test(file.path)
+        || file.path.split("/").some(part => part === ".." || part === ".")
+        || file.path.includes("\\") || written.has(file.path)) {
+      throw new Error(`Unsafe runtime cleanup path: ${file.path}`);
+    }
+    elements.push({ path: file.path, mode: "100644", type: "blob", sha: null });
+  }
   for (const file of plan.files) {
     const result = await tools.mcp__codex_apps__github_create_blob({
       repository_full_name: config.repository, content: file.content, encoding: "base64",

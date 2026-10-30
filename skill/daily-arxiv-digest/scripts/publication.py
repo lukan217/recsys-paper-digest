@@ -18,6 +18,7 @@ import tempfile
 from common import UTC, atomic_write_bytes, atomic_write_json, atomic_write_text
 from edition import publication_manifest
 from review import read_screening
+from retention import deletion_path, retention_deletions, sync_deleted_files
 from run_state import complete_run
 from state_store import blob_sha, json_hash, repository_path, validate_state, verify_publication
 
@@ -93,11 +94,11 @@ def checkpoint_paths(root: Path, prepared: Path | None, batch: Path | None,
 
 
 def update_index(root: Path, prepared: Path, selected: Path, text: str) -> Path:
-    """Index delivered content only, retaining legacy weekly entries."""
+    """Index delivered content only, preserving existing entries and other prose."""
     path = root / "README.md"
-    marker = "## 日报与周报"
-    if marker not in text:
-        raise ValueError("README needs the 日报与周报 index section")
+    marker = next((heading for heading in ("## 论文解读", "## 日报与周报") if heading in text), None)
+    if marker is None:
+        raise ValueError("README needs the 论文解读 index section")
     prefix, section = text.split(marker, 1)
     following = re.search(r"\n## ", section)
     old, suffix = (section[:following.start()], section[following.start():]) if following else (section, "")
@@ -109,7 +110,9 @@ def update_index(root: Path, prepared: Path, selected: Path, text: str) -> Path:
         if match:
             index_lines.append(number)
             if not re.search(r"日报（0 篇）", line):
-                records[match.group(1)] = line.rstrip("\r\n")
+                records[match.group(1)] = re.sub(
+                    r"\s*·\s*\[[^\]]+\]\(digests/\d{4}-\d{2}-\d{2}/SCREENING\.md\)",
+                    "", line.rstrip("\r\n"))
     run_id = prepared.parent.name
     count = len(read_json(selected)["paper_ids"])
     date = f"{run_id[:4]}-{run_id[4:6]}-{run_id[6:]}"
@@ -122,8 +125,6 @@ def update_index(root: Path, prepared: Path, selected: Path, text: str) -> Path:
         topic = heading[len(heading_prefix):].strip() if heading.startswith(heading_prefix) else "日报"
         label = topic.replace("\\", "\\\\").replace("[", r"\[").replace("]", r"\]")
         line = f"- [{date}｜{label}（{count} 篇）](digests/{date}/README.md)"
-        if (directory / "SCREENING.md").is_file():
-            line += f" · [来源覆盖与筛选记录](digests/{date}/SCREENING.md)"
         records[date] = line
     body = "\n".join(records[key] for key in sorted(records, reverse=True))
     if index_lines:
@@ -136,7 +137,7 @@ def update_index(root: Path, prepared: Path, selected: Path, text: str) -> Path:
         section = "".join(replacement)
     else:
         section = old.rstrip("\r\n") + "\n\n" + body + "\n"
-    atomic_write_text(path, prefix + marker + section + suffix)
+    atomic_write_text(path, prefix + "## 论文解读" + section + suffix)
     return path
 
 
@@ -159,6 +160,7 @@ def make_plan(root: Path, phase: str, commit: str, tree: dict, *,
     root = root.resolve()
     remote = entries(tree, commit)
     already_complete = False
+    deletions = []
     if phase == "checkpoint":
         files = checkpoint_paths(root, prepared, batch, inbox, paths or [])
         if prepared:
@@ -219,11 +221,14 @@ def make_plan(root: Path, phase: str, commit: str, tree: dict, *,
             descriptions = [describe(root, path) for path in sorted(set(files))]
             # The staged state is part of this transaction, not local history.
             descriptions.append(describe_bytes("runtime/state.json", json_bytes(next_state)))
+            deletions = retention_deletions(root, next_state, remote,
+                                            (item["path"] for item in descriptions))
     else:
         raise ValueError("Publication phase must be checkpoint or complete")
     return {"schema_version": 1, "phase": phase, "base_commit": commit,
             "base_tree": tree["sha"], "prepared": repository_path(prepared, root) if prepared else None,
             "already_complete": already_complete,
+            "deletions": deletions,
             "message": f"digest: {phase} {prepared.parent.name if prepared else 'capture'}",
             "files": sorted(descriptions, key=lambda item: item["path"])}
 
@@ -242,9 +247,14 @@ def verify_plan(root: Path, plan: dict, tree: dict, commit: str) -> dict:
         if expected.get("sha") != item["sha"] or expected.get("size") != item["size"]:
             raise ValueError(f"Remote bytes differ or missing: {item['path']}")
         planned[item["path"]] = data
+    for item in plan.get("deletions", []):
+        deletion_path(root, item["path"])
+        if item["path"] in planned or item["path"] in remote:
+            raise ValueError(f"Runtime cleanup not reflected in remote tree: {item['path']}")
     result = {"phase": plan["phase"], "commit": commit, "verified_files": len(planned),
               "state_saved": plan["phase"] == "complete",
               "already_complete": plan.get("already_complete", False)}
+    result["removed_files"] = len(plan.get("deletions", []))
     if plan["phase"] == "complete":
         state = validate_state(json.loads(planned["runtime/state.json"]))
         run_id = Path(plan["prepared"]).parent.name
@@ -253,6 +263,7 @@ def verify_plan(root: Path, plan: dict, tree: dict, commit: str) -> dict:
         result.update(digest_path=record["digest_path"], counts=record["counts"],
                       delivery_status="published" if record["digest_path"] else "not_needed",
                       new_delivery=bool(record["digest_path"]) and not result["already_complete"])
+    result.update(sync_deleted_files(root, plan.get("deletions", [])))
     return result
 
 
@@ -290,6 +301,12 @@ class GitRepository:
             environment = {**os.environ, "GIT_INDEX_FILE": str(Path(directory) / "index")}
             self.git("read-tree", plan["base_commit"], env=environment)
             records = []
+            written = {item["path"] for item in plan["files"]}
+            for item in plan.get("deletions", []):
+                deletion_path(self.root, item["path"])
+                if item["path"] in written:
+                    raise ValueError("A publication cannot write and delete the same path")
+                records.append(f"0 {'0' * 40}\t{item['path']}\0".encode())
             for item in plan["files"]:
                 data = base64.b64decode(item["content"])
                 sha = self.git("hash-object", "-w", "--stdin", data=data).decode().strip()

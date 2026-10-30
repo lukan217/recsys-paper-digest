@@ -12,9 +12,13 @@ python "<发布脚本>" --workspace "<工作区>" publish --prepared "<prepared.
 
 Git 默认使用 origin/main，可用 `--remote`、`--branch` 指定目标。checkpoint 保存公告或运行输入，不推进筛选状态；prepared checkpoint 包含已有 shortlist、selected、草稿及引用的筛选文本，不上传 PDF 缓存。
 
-首页保持 `## 日报与周报` 索引区。新增入口从已经 assemble 的日报标题取论文主题，并附日期、篇数；索引区外的介绍、复用说明和既有历史入口均保留。
+首页使用 `## 论文解读` 索引区，发布脚本兼容并转换旧的 `## 日报与周报` 标题。入口只展示日期、论文主题和篇数，不附筛选记录链接；索引区外的介绍、复用说明和已列出的历史入口均保留。未列在首页的历史成刊不会被重新加入。
 
-`runtime/` 是当前流程的持久存储，包含去重状态、公告快照、待核实项和断点，并非可整体删除的缓存。发布目录与状态存储拆分前，应保持它可从远端恢复。
+`runtime/` 是当前流程的持久存储，不能整体删除。`state.json` 累计保留已筛选、已交付、待核实、覆盖缺口和已完成运行标识。每次完成发布时，当前 Git 树只保留最新一轮已完成运行及全部未完成任务；它们引用的来源、证据和仍有未处理候选的公告也会保留。inbox、独立 backfill 输入和迁移记录不自动删除。
+
+清理与新结果、状态写入同一个提交。新结果未提交时不删旧运行；回读同时核对新增文件和旧文件确实已移除，再同步清理未改动的本地副本。无法从精确远端 commit 恢复保留任务的元数据时停止，不能猜测依赖后删除。已经归档的运行依赖 `state.json` 防重复，不从旧提交重新下载或重跑。历史回放如确有需要，在隔离目录恢复原提交和原 release。
+
+这项策略限制当前树中的运行快照数量，不清除 Git 历史，也不改变论文材料的授权范围。
 
 `publish` 校验本轮结果，生成新状态，再用一次最终提交保存运行记录、筛选记录和状态；有日报时一并保存正文、图片及首页索引。零入选只保存运行结果，不创建 `digests/<日期>/`，不更新首页。筛选记录始终保存在运行目录的 `SCREENING.md`。
 
@@ -31,9 +35,9 @@ python "<发布脚本>" --workspace "<工作区>" plan --phase checkpoint --batc
 python "<发布脚本>" --workspace "<工作区>" plan --phase complete --prepared "<prepared.json>" --base-commit "<SHA>" --remote-tree "<tree.json>" --remote-state "<state.json>" --remote-readme "<远端README.md>" --output "<plan.json>"
 ```
 
-prepared checkpoint 同样提供 `--prepared` 与精确 `--remote-state`。有日报时从完整远端 README 生成索引，保留其他日报、周报和说明。`complete` 计划已包含最终状态，不再分 artifacts/state 两次提交。
+prepared checkpoint 同样提供 `--prepared` 与精确 `--remote-state`。有日报时从完整远端 README 生成索引，保留已列出的解读和说明。`complete` 计划已包含最终状态，不再分 artifacts/state 两次提交。
 
-用 [Connector 执行函数](connector-publish.js) 在 code mode 传输 `plan.files`：分块读取 base64，逐 blob 比对 SHA，创建 tree/commit，以 `expected_sha` 约束分支更新，再从该 commit 读取 tree 并执行 `verify`。Windows PowerShell 配置 `shell: "powershell"`；Bash 使用默认值。不要打印或手工复制整段 base64。分支冲突时读新 HEAD 并重新生成计划，不强推。
+用同一 release 的 [Connector 执行函数](connector-publish.js) 在 code mode 传输 `plan.files` 和 `plan.deletions`：分块读取 base64，逐 blob 比对 SHA；删除项使用 `sha: null` 与新文件一起创建 tree/commit，以 `expected_sha` 约束分支更新，再从该 commit 读取 tree 并执行 `verify`。不能忽略删除项，也不能单独先删文件。Windows PowerShell 配置 `shell: "powershell"`；Bash 使用默认值。不要打印或手工复制整段 base64。分支冲突时读新 HEAD 并重新生成计划，不强推。
 
 ## 通知
 
