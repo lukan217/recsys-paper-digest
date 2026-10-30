@@ -53,9 +53,9 @@ LLM-based embedding 希望在压缩成单个向量之前，先显式分析查询
 
 第一阶段是 Reasoning Restoration Learning。输入是指令与查询/文档文本，模型生成对应 reasoning text，并取结束 token 的最后一层隐状态作为 embedding。训练同时包含语言建模损失、带难负例和 batch 内负例的对比损失，以及参考引导损失。整体目标为：
 
-$$
+```math
 \mathcal{L}_{\mathrm{SFT}} = \mathcal{L}_{\mathrm{LM}} + \mu \mathcal{L}_{\mathrm{CL}} + \gamma \mathcal{L}_{\mathrm{RG}}
-$$
+```
 
 $\mathcal{L}_{\mathrm{LM}}$ 让模型重新学会生成教师构造的推理文本，$\mathcal{L}_{\mathrm{CL}}$ 让正文档在 reasoning-conditioned embedding 中靠近查询、负文档与其他查询远离。$\mathcal{L}_{\mathrm{RG}}$ 则把“原文加推理”后的向量拉回冻结 backbone 对原始文本产生的向量，避免恢复生成时灾难性遗忘原先的表示能力。
 
@@ -63,21 +63,21 @@ SFT 的监督数据来自 RTED。作者从约 700 万原始实例中过滤得到
 
 第二阶段是 Reasoning Augmentation RL。对每个三元组 $(q,d^{+},d^{-})$，当前策略为查询采样一组 reasoning candidates，并为正负文档生成推理。embedding reward 直接取向量余弦相似度的正负差：
 
-$$
+```math
 \mathcal{R}_{\mathrm{emb}}(q,r_q^i) = \phi^i(q,d^{+}) - \phi^i(q,d^{-})
-$$
+```
 
 reasoning reward 则把“原文 + 推理”送入 Qwen3-Reranker-4B，取正负相关性分数差：
 
-$$
+```math
 \mathcal{R}_{\mathrm{reason}}(q,r_q^i) = s(q \oplus r_q^i,d^{+} \oplus r_{d^{+}}) - s(q \oplus r_q^i,d^{-} \oplus r_{d^{-}})
-$$
+```
 
 使用 margin 而非单个正例得分很重要：一段泛化套话若让正负文档同时涨分，奖励不会增加，从机制上抑制 reward hacking。GRPO 在同组采样轨迹之间估计相对优势，无需额外 value network；同时引入 embedding-space MSE，将策略向量约束到 SFT 后冻结副本。最终目标把双奖励与 MSE 合在一起：
 
-$$
+```math
 \mathcal{L}_{\mathrm{RL}} = \mathcal{L}_{\mathrm{GRPO}}(\lambda \mathcal{R}_{\mathrm{emb}}, \mathcal{R}_{\mathrm{reason}}) + \eta \mathcal{L}_{\mathrm{MSE}}
-$$
+```
 
 推理时，模型先为查询和文档生成推理文本，再把原文与推理拼接编码为向量。线上部署没有替换全部召回，而是将 CoFree 作为现有 Qwen3 系 embedding 方法之外的新增召回通道；这降低了切换风险，也意味着公布的 A/B 收益是“增加 CoFree 通道”的系统级效果，并非对单一旧模型等容量替换的纯模型增益。
 

@@ -51,11 +51,11 @@ GEAR 的阅读价值在于解释一个工业生成式召回难题：**码本越�
 
 **1. BasisVQ：让活跃码的梯度带动整个码本，同时约束形变。** 对基础码本与共享基矩阵，作者采用以下重新参数化（第 3.1 节，式 3—4）：
 
-$$
+```math
 \widehat C=C\widehat W,\qquad
 W\leftarrow\frac{W}{\max(\lVert W\rVert_F,\epsilon)},\qquad
 W\leftarrow\frac12W(3I-W^\top W).
-$$
+```
 
 后两步用于归一化并迭代得到近似正交的基。一个被选中码的梯度更新共享基，就会带动其他码的位置；正交约束使这种共享运动接近刚性旋转，减少任意线性变换对失活码的拉伸或扭曲。它提高失活码重新遇到数据的机会，并不意味着每个码都必然被激活。作者经验上使用五次迭代；每次前向增加与批大小无关的立方维度计算和平方维度参数，推理前可缓存变换后的码本（第 3.1 节）。
 
@@ -69,11 +69,11 @@ $$
 
 直接为每个样本构造一份码本会产生“批大小 × 码数 × 维度”的三维张量。作者对平方距离展开，令偏置平移后的残差为 $\widetilde x=x-\beta$，得到（式 6、附录 B）：
 
-$$
+```math
 D=(\widetilde x\odot\widetilde x)\mathbf1_d\mathbf1_N^\top
 +(\gamma\odot\gamma)(\widehat C\odot\widehat C)^\top
 -2(\widetilde x\odot\gamma)\widehat C^\top.
-$$
+```
 
 其中批残差与缩放均为“批大小 × 维度”，码本为“码数 × 维度”，输出是“批大小 × 码数”的距离矩阵。式子把样本条件码本转换成矩阵乘法，避免三维展开；保持普通 VQ 的渐近复杂度，**不等于所有常数开销都相同**。
 
@@ -81,20 +81,20 @@ $$
 
 生成一个完整 ID 后，再解码一步并用 MLP 得到条件用户向量。对该 ID 桶中的物品打分（第 3.3 节）：
 
-$$
+```math
 s_i^{\mathrm{rerank}}=u_{\mathrm{rerank}}(u,t_1,\ldots,t_m)^\top v_i.
-$$
+```
 
 这里的用户向量依赖用户**和当前 ID 路径**。因此同一请求生成不同 ID 时，会得到不同的桶内打分方向；物品向量复用 tokenizer 的物品塔，可预计算。它解决的是同一 ID 内的选择，不是对全库再做一次点积搜索。
 
 **4. 联合目标与逐阶段启用。** 每个请求采样一组带真实排序标签的物品，标签大小表达偏好次序；两塔与重排头都用按交换 NDCG 变化加权的 LambdaLoss。量化采用码本与 commitment 损失，生成采用 teacher forcing 的逐 token 交叉熵（第 3.4 节，式 8—12）。
 
-$$
+```math
 \mathcal L=\lambda_{\mathrm{LTR}}\mathcal L_{\mathrm{LTR}}
 +\lambda_{\mathrm{RQ}}\mathcal L_{\mathrm{RQ}}
 +\lambda_{\mathrm{Gen}}\mathcal L_{\mathrm{Gen}}
 +\lambda_{\mathrm{Rerank}}\mathcal L_{\mathrm{Rerank}}.
-$$
+```
 
 生成损失还按排序阶段的收益指标 secpm 加权：已曝光样本权重为 $\log(1+\mathrm{secpm})$，其他样本为零（式 10）。原文未给出标签各档的完整业务映射，不应补造为某个具体点击/转化组合。训练先暖启两塔排序，再启用量化，最后启用生成与重排，避免生成器追逐尚不稳定的 ID。附录 C 的四项权重依次为 1、1、10、1，量化 commitment 系数为 0.1。
 

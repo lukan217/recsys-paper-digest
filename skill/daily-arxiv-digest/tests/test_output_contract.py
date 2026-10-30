@@ -128,7 +128,7 @@ class PaperMetadataTests(unittest.TestCase):
 
 class MarkdownMathTests(unittest.TestCase):
     def test_supported_math_passes(self):
-        text = "变量 $x$ 表示兴趣。\n\n$$\nL = L_{main} + \\lambda L_{aux}\n$$\n\n其中 $L$ 是训练目标。"
+        text = "变量 $x$ 表示兴趣。\n\n```math\nL = L_{main} + \\lambda L_{aux}\n```\n\n其中 $L$ 是训练目标。"
         self.assertEqual([], digest.lint_markdown_math(text))
 
     def test_escaped_delimiters_and_unbalanced_math_fail(self):
@@ -142,12 +142,44 @@ class MarkdownMathTests(unittest.TestCase):
 
     def test_github_rejected_operatorname_fails(self):
         errors = digest.lint_markdown_math(
-            "$$\n\\operatorname{SNIPS}=1\n$$"
+            "```math\n\\operatorname{SNIPS}=1\n```"
         )
         self.assertTrue(any("operatorname" in error for error in errors))
         self.assertEqual(
-            [], digest.lint_markdown_math("$$\n\\mathrm{SNIPS}=1\n$$")
+            [], digest.lint_markdown_math("```math\n\\mathrm{SNIPS}=1\n```")
         )
+
+    def test_kl_mopd_needs_markdown_protection_even_when_tex_is_valid(self):
+        tex = (r"\mathbb E_{x,\;y\sim\pi_\theta}"
+               r"\sum_{t=1}^{T}\sum_{j\in\{c,v\}}\alpha_{j,t}"
+               r"D_{\mathrm{KL}}\!\left(\pi_\theta(\cdot\mid x,y_{<t})"
+               r"\,\Vert\,\pi_j(\cdot\mid x,y_{<t})\right)")
+        self.assertEqual([], digest.validate_math_syntax([{"tex": tex, "display": True}]))
+        self.assertTrue(digest.lint_markdown_math("$$\n" + tex + "\n$$"))
+        self.assertEqual([], digest.lint_markdown_math("```math\n" + tex + "\n```"))
+
+    def test_math_fences_are_parsed_and_must_be_closed(self):
+        for tex in (r"\frac{x}{", r"\thisMacroDoesNotExist{x}"):
+            self.assertTrue(digest.lint_markdown_math("```math\n" + tex + "\n```"))
+        self.assertTrue(digest.lint_markdown_math("```math\nx^2\n"))
+        self.assertEqual([], digest.lint_markdown_math("~~~math\nx^2\n~~~"))
+
+    def test_ordinary_code_does_not_trigger_math_checks(self):
+        text = "````markdown\n```math\n\\badMacro{x}\n```\n$$\n````\n`$not math`"
+        self.assertEqual([], digest.lint_markdown_math(text))
+
+    def test_row_break_is_protected_from_github_line_end_escaping(self):
+        tex = "\\begin{cases}\nx, & x > 0,\\\\\n0, & x \\le 0.\n\\end{cases}\n"
+        self.assertTrue(digest.lint_markdown_math("```math\n" + tex + "```"))
+        protected = tex.replace("\\\\\n", "\\\\[0pt]\n")
+        self.assertEqual([], digest.lint_markdown_math("```math\n" + protected + "```"))
+
+    def test_protected_inline_is_validated_and_unsafe_plain_inline_rejected(self):
+        tex = r"A=\{q_1,\ldots,q_m\}"
+        self.assertTrue(digest.lint_markdown_math("$" + tex + "$"))
+        self.assertEqual([], digest.lint_markdown_math("$`" + tex + "`$"))
+        self.assertTrue(digest.lint_markdown_math(r"$`\badMacro{x}`$"))
+        self.assertTrue(digest.lint_markdown_math(r"| 值 | $`x`$ |"))
 
 
 class ReviewAssemblyTests(unittest.TestCase):

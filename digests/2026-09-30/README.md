@@ -48,15 +48,15 @@
 
 硬样本预热策略先压低难样本权重，再逐渐恢复到 1：
 
-$$
+```math
 w = 1 - \alpha d(1-p)
-$$
+```
 
 双向难度策略则让训练重点从易样本平滑切换到难样本：
 
-$$
+```math
 w = 1 + \alpha(2p-1)(2d-1)
-$$
+```
 
 当 $p=0$ 时，易样本被放大、难样本被抑制；当 $p=1$ 时，两者关系反转。所有样本仍保留在 batch 中，权重乘法直接在 TPU/GPU 上执行，因而避免了动态数据拒绝造成的 CPU 瓶颈。为降低随机 batch 中难度构成变化带来的 A/A 方差，论文还把每个 batch 的权重归一化到均值为 1，使总体梯度尺度更稳定。
 
@@ -109,9 +109,9 @@ HELIX 把特征分成三类：非序列特征、同时依赖用户与候选的 U
 
 单头交叉注意力可概括为：
 
-$$
+```math
 \mathcal{A}(Q,K,\widetilde{V}) = \mathrm{softmax}\!\left(\frac{\widetilde{Q}\widetilde{K}^{\mathsf{T}}}{\sqrt{d_h}}\right)\widetilde{V}W^O
-$$
+```
 
 其中查询来自候选条件化的 mix-token，键和值来自相应序列或可复用 cache。模型还使用分组查询注意力、门控值流、金字塔式查询压缩和变长内核，降低长序列训练与服务开销。M-FALCON 在训练时让同一用户的序列计算跨样本摊销，服务时则把同一份用户 cache 跨候选复用。
 
@@ -162,9 +162,9 @@ GRP 的价值不只在于“生成下一个物品 ID”，而在于把一个端�
 
 mGRPO 目标可概括为：
 
-$$
+```math
 \mathcal{L}_{\mathrm{mGRPO}} = \mathcal{L}_{\mathrm{GRPO}} + \beta\,\mathrm{KL}(\pi_\theta\,\|\,\pi_{\mathrm{ref}}) + \lambda\,\mathcal{L}_{\mathrm{margin}}
-$$
+```
 
 其中参考策略约束整体漂移，单侧 margin 仅在策略开始把日志目标让位给高奖励样本时启动。服务侧保留现有漏斗：GRP 先作为约 50 个召回源中的新增来源，异步语义 ID—物品目录解决新鲜度，配置开关控制部分候选绕过早排。KV cache、CUDA graph、C++ 预处理和批量反向查表共同把端到端召回延迟降低 69%。
 

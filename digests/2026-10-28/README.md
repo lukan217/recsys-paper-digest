@@ -115,14 +115,14 @@ mask 也随之扩展：一个候选的 reasoning token 只能访问自己的候�
 
 按§3.3，以原文记号写出累计分数和监督：
 
-$$
+```math
 S_{\mathrm{cum},r}=S_0+\sum_{i=1}^{r}S_i,
 \qquad
 \mathcal L_{\mathrm{reasoning}}
 =\sum_{r=1}^{R_{\mathrm{steps}}}
 \frac{1}{KT}\sum_{k=1}^{K}\sum_{t=1}^{T}
 \left(S_{\mathrm{cum},r,k,t}-L_{k,t}\right)^2.
-$$
+```
 
 S0 是冻结骨干的初始分数，Si 是第 i 步残差头输出的连续修正，L 是二元业务标签。每一步都监督“截至这一步的总分”，而不是给每步单独再做一次 BCE。目标允许正负修正；原文公式没有额外给出每步修正后的概率约束，不能自行补成“每步 sigmoid 后再相加”。
 
@@ -175,7 +175,7 @@ Steam 消融（表4）中，完整模型 AUC/GAUC 为0.7872/0.7594；去掉 hist
 
 按式(3.1)–(3.3)，先用固定初始学生的轨迹估计每位教师、每个位置的平均差异：
 
-$$
+```math
 d_{j,t}=
 \mathbb E_{x,\;y\sim\pi_{\theta_0}}
 D_{\mathrm{KL}}\!\left(
@@ -184,13 +184,13 @@ D_{\mathrm{KL}}\!\left(
 \right),
 \qquad
 \alpha_{j,t}=\frac{d_{j,t}}{d_{c,t}+d_{v,t}}.
-$$
+```
 
 j 为点击教师 c 或价值教师 v。较远、较难蒸馏的教师获得较大权重；这些是按解码位置汇总的权重，并非每个请求新算一个自适应 gate，也不随训练步骤重估。
 
 之后的训练仍按当前学生采样：
 
-$$
+```math
 \mathcal L=
 \mathbb E_{x,\;y\sim\pi_\theta}
 \sum_{t=1}^{T}\sum_{j\in\{c,v\}}
@@ -199,7 +199,7 @@ D_{\mathrm{KL}}\!\left(
 \pi_\theta(\cdot\mid x,y_{<t})
 \,\Vert\,\pi_j(\cdot\mid x,y_{<t})
 \right).
-$$
+```
 
 关键区别是：校准期望使用初始学生，蒸馏期望使用当前学生。权重一次预计算，因此相对普通双教师 MOPD 没有新增训练期前向；“额外开销可忽略”不包括原有双教师评估和 rollout 本身。推理只保留学生，不需要在线同时跑两个教师。
 
@@ -313,7 +313,7 @@ BehaveRec 最有价值的问题是“长历史什么时候值得用”，而不�
 
 三路门控按请求产生融合权重：
 
-$$
+```math
 [\alpha,\beta,\gamma]
 =\mathrm{softmax}\!\left(W_{\mathrm{gate}}
 [h_{\mathrm{short}}\Vert h_{\mathrm{long}}\Vert h_{\mathrm{graph}}]\right),
@@ -322,7 +322,7 @@ h_{\mathrm{fused}}
 =\mathrm{LayerNorm}\!\left(
 \alpha h_{\mathrm{short}}+\beta h_{\mathrm{long}}+\gamma h_{\mathrm{graph}}
 \right).
-$$
+```
 
 最终用与输入簇 embedding 共享权重的分类器输出2371个意图簇概率（式13–15）。标签平滑交叉熵学习下一簇；batch内 InfoNCE 将同一用户的短期、长期向量拉近，权重为0.1、温度0.5（式16–17）。这不是直接在所有商品上做匹配，意图簇构造本身也不是本文声称的新贡献。
 
@@ -371,18 +371,18 @@ LCM-Promo 只有四页，但把 LLM 用于促销响应建模的接口交代得�
 
 折扣按力度从小到大排列为 d0 至 dK，各有标识 a0 至 aK，另设 a∅ 表示在可选折扣下都不购买。式(1)只对这些合法 token 的概率重新归一化：
 
-$$
+```math
 q_i(x)=
 \frac{p_\theta(a_i\mid x)}
 {\sum_{j=0}^{K}p_\theta(a_j\mid x)+p_\theta(a_\varnothing\mid x)},
 \qquad i\in\{0,\ldots,K,\varnothing\}.
-$$
+```
 
 作者将 q 解释为潜在最低转化折扣 T 的概率质量：T=dk 表示至少需要该折扣才能转化，T=∞对应不购买。于是发放第 k 档优惠的转化概率由式(2)得到：
 
-$$
+```math
 r_k(x)=P(T\le d_k\mid x)=\sum_{j=0}^{k}q_j(x).
-$$
+```
 
 累加非负概率自然得到单调不减曲线，且不购买质量使最高折扣的转化概率仍可小于1。相对无折扣的模型内 uplift 则由曲线差得到。这种约束来自解码后处理，不要求 LLM 自己在独立概率预测中学会单调。
 

@@ -73,9 +73,9 @@ Netflix 用探索日志上的逆倾向加权、位置对齐和 Leave-One-Out 反
 
 §3.1 使用自归一化逆倾向评分 SNIPS。为保留原文符号，$m(a_{j,\pi_e},a_{j,\pi_0})$ 表示目标策略与日志策略动作的匹配程度：
 
-$$
+```math
 \mathrm{SNIPS}=\frac{\sum_{j=1}^{N}r_j\,m(a_{j,\pi_e},a_{j,\pi_0})/\pi_0(a_j\mid x_j)}{\sum_{j=1}^{N}m(a_{j,\pi_e},a_{j,\pi_0})/\pi_0(a_j\mid x_j)}.
-$$
+```
 
 低概率但匹配目标动作的样本获得更大权重，分母再归一化，使估计不直接被样本曝光量主导。精确匹配可令 $m$ 为 0/1；使用柔性匹配时则是在覆盖、方差与偏差之间折中。原文讨论了精确匹配的无偏性质，但自归一化与截断后的有限样本估计不能笼统视为严格无偏（§3.1；附录 §6.2.2 对 Hájek 的说明）。
 
@@ -87,9 +87,9 @@ $$
 
 原文公式 1 将增量定义为各位置上原探索策略与删除策略的 SNIPS 之差：
 
-$$
+```math
 \sum_{k=1}^{K}w_k\left(\mathrm{SNIPS}_{\mathrm{Exploration},k}-\mathrm{SNIPS}_{\mathrm{Leave\text{-}One\text{-}Out},k}\right).
-$$
+```
 
 这个差衡量替代发生后的净损失，而非目标内容自己的 CTR。比如仅作理解示意：某内容获得了点击，但次优内容也很可能获得点击，则它的原始互动可以很高，增量仍然较小。实现中将记录概率的第 10 百分位作为下限以减小极端逆概率权重；这是降低方差的设计，可能引入截断偏差（§3.2）。
 
@@ -101,9 +101,9 @@ $$
 
 对于内容创作者，完整重放“删除内容后整个级联会发生什么”成本过高，作者转而分解全局值（§3.3，公式 2）：
 
-$$
+```math
 \mathrm{Incrementality}(i)=\mathrm{Irreplaceability}(i)\cdot\mathrm{Universality}(i).
-$$
+```
 
 Irreplaceability 是内容 $i$ 具有候选资格时的条件增量；Universality 是全部样本中它具有候选资格的比例（附录 §6.2.4）。资格不等于已经曝光，也不等于曝光概率。将二者分开能辨认“在适用人群中有价值但覆盖窄”和“覆盖广但容易替代”，而不需要先把所有低曝光内容判断为低质量。
 
@@ -113,17 +113,17 @@ Irreplaceability 是内容 $i$ 具有候选资格时的条件增量；Universali
 
 用于实际 row 验证的是更稳定的 Hájek 形式：
 
-$$
+```math
 \mathrm{Irreplaceability}_{\mathrm{Hajek}}(i)=\frac{\sum_{j\in\mathcal{E}_i}T_jr_j/\pi_j}{\sum_{j\in\mathcal{E}_i}T_j/\pi_j}-\frac{\sum_{j\in\mathcal{E}_i}(1-T_j)r_j/(1-\pi_j)}{\sum_{j\in\mathcal{E}_i}(1-T_j)/(1-\pi_j)}.
-$$
+```
 
 其中 $\mathcal E_i$ 仅包含内容具有候选资格的样本。前半项是经过逆概率校正的出现组平均 reward，后半项是不出现组的对应平均；各自归一化提高异质概率下的稳定性，代价是有限样本偏差。它依赖同一候选资格条件下的选择概率与结果日志，不能拿任意历史“出现/没出现”两组直接比较后就称为因果估计（附录 §6.2.2）。
 
 对于无放回生成的页面、播放列表或 feed，不能拿某一个位置的选择概率代替“整个页面至少出现一次”的概率。附录 §6.2.3 用尚未在前面位置入选条件下的逐位置概率 $\pi_{ik}$，计算：
 
-$$
+```math
 p_{iK}=1-\prod_{k=1}^{K}(1-\pi_{ik}).
-$$
+```
 
 然后用累计选择概率替代单次曝光概率。实际页面长度不同，就按对应序列长度计算；这个处理与 Netflix 首页多行、不同长度页面的应用相衔接。它要求日志记录与顺序生成过程一致，不能把无条件边际概率直接代入条件概率的位置（附录 §6.2.3、§4.2）。
 
@@ -206,9 +206,9 @@ MuSeR 以既有 MGS 为基础。原文将 MGS 描述为支持多目标索引与�
 
 Hierarchical Temporal Compression（HTC）把历史按时间分为近期、中期、早期三段：近期完整保留；中期每 16 个相邻行为做一次 sum 或 attentive pooling；早期每 64 个做一次池化。原文给出的有效长度是（§II-B，Eqs. 3–6）：
 
-$$
+```math
 L_c=N_r+\frac{N_m-N_r}{16}+\frac{T-N_m}{64}.
-$$
+```
 
 其中 $N_r$ 是近期段边界，$N_m$ 是中期段结束边界，$T$ 为原始历史长度。直觉是用同一数量的 token，为较早行为保留更长的时间覆盖，而把最近变化留在高分辨率段。池化后的序列加入物品及位置表示，再由 Transformer 编码为 $\mathbf{H}_u$。实验配置为 6 层、512 维隐藏状态、8 个 Transformer attention head；这个 8 与后文 6 个兴趣查询不是同一超参数（§II-B，Eqs. 7–8；§IV-A）。
 
@@ -220,19 +220,19 @@ $$
 
 对候选表示 $\boldsymbol{e}_i$，分别计算它与每个兴趣向量的余弦相似度，再经温度 softmax 得到权重并融合用户向量（§II-C，Eq. 10）：
 
-$$
+```math
 \alpha_m=\frac{\exp(\mathrm{sim}(\boldsymbol{u}_m,\boldsymbol{e}_i)/\tau)}{\sum_n\exp(\mathrm{sim}(\boldsymbol{u}_n,\boldsymbol{e}_i)/\tau)},\qquad
 \boldsymbol{u}=\sum_m\alpha_m\boldsymbol{u}_m.
-$$
+```
 
 温度 $\tau$ 控制分配有多集中，实验设为 0.07。该步骤使用户最终表征与候选相关：同一个用户面对不同内容，可以主要激活不同兴趣，但并不承诺每个兴趣头对应稳定、可解释的内容类别。
 
 训练使用 next-K 行为预测：未来交互物品构成正例集合，采样物品构成负例集合，每个兴趣头做正负对比学习。Eq. 11 对所有兴趣头、所有未来正例求和，并未给出将不同正例排他分配给某一兴趣头的机制；负采样分布、K 的具体数值和正反馈口径也没有完整披露。为避免各头趋同，加入（§II-E，Eqs. 11–13）：
 
-$$
+```math
 \mathcal{L}=\mathcal{L}_{\mathrm{pred}}+\lambda\mathcal{L}_{\mathrm{orth}},\qquad
 \mathcal{L}_{\mathrm{orth}}=\frac{1}{M^2}\sum_{m\ne n}\left\|\boldsymbol{u}_m^\top\boldsymbol{u}_n\right\|_2^2.
-$$
+```
 
 这项正则惩罚兴趣向量间的内积，鼓励表示不冗余；实验中 $\lambda=0.01$。它不是内容多样性标签，也不直接保证最终曝光的多样性。具体训练配置采用 AdamW、warm-up、混合精度，公共集与工业集 batch size 分别为 256 和 4096（§IV-A）。
 
@@ -339,15 +339,15 @@ UNIQUE 的目标因此不是取消工业级多阶段链路，而是统一最关�
 
 EQN 先用多任务 DSSM 双塔学习 item 向量：每个反馈任务有独立用户塔，item 塔共享；正交互与 batch 内随机重配的 item 构成监督，相关性、CTR、完播采用二元目标，时长采用回归目标。量化对象因而已经吸收行为后验。归一化 item 向量再与单层码本做最近邻分配（§3.3.2–3.3.3，式5–8）：
 
-$$
+```math
 c_i=\arg\min_{j\in\{1,\ldots,M\}}\lVert\bar{\mathbf z}_i-\mathbf e_j\rVert_2^2.
-$$
+```
 
 前向使用离散码，反向通过 straight-through estimator 把梯度传回 item encoder；码向量本身按被分到该码的 item 向量做 EMA 更新。为抑制“马太效应”，论文令 $r_j=p_j/\bar p$ 表示码 $j$ 的使用率相对均值，以 $a_j=r_j^\tau$ 调整距离（§3.3.4，式9–11）：
 
-$$
+```math
 d_j(\mathbf z)=\lVert\bar{\mathbf z}-\mathbf e_j\rVert_2^2\,r_j^\tau.
-$$
+```
 
 因此，使用过多的码代价增大、使用不足的码代价减小；当 $\tau=0$ 时退化为普通最近邻。这个机制是“均衡分配倾向”，不是硬性保证每个码等量，也不意味着每个 item 拥有唯一 code——多个 item 仍可共享一个码，线上还需 code-to-item 索引把码展开成候选。
 
@@ -361,9 +361,9 @@ UIGN 把画像及短、中、长期行为投影到同一隐空间，组成用户
 
 训练总目标联合四类信号（§3.6，式20–25）：
 
-$$
+```math
 \mathcal L=\mathcal L_{\mathrm{disc}}+\alpha\mathcal L_{\mathrm{gen}}+\eta\mathcal L_{\mathrm{code}}+\beta\mathcal L_{\mathrm{quant}}.
-$$
+```
 
 $\mathcal L_{\mathrm{gen}}$ 是真实下一交互码的交叉熵；$\mathcal L_{\mathrm{disc}}$ 汇总相关性、CTR、完播的加权二元交叉熵与观看时长的均方误差，不满意点击可以降权；$\mathcal L_{\mathrm{code}}$ 用同一组工业反馈训练 EQN 的 DSSM 双塔；$\mathcal L_{\mathrm{quant}}$ 是 commitment 或码本使用正则。论文未报告四项损失权重及生产负采样、标签窗口、样本比例，复现时不能从公开实验参数直接推断。
 

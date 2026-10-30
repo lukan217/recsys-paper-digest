@@ -66,15 +66,15 @@ Spotify 用查询—物品—国家粒度的历史搜索成功率 QSS 增强 0.6
 
 对每条标注查询—候选样本，构造完整提示词 $x^+$ 和仅移除 QSS 的匹配提示词 $x^-$，二者共享标签 $y$。基础监督微调损失为：
 
-$$
+```math
 L_{\mathrm{SFT}}(x,y)=-\log p_{\theta}(y\mid x)
-$$
+```
 
 双样本目标写成：
 
-$$
+```math
 L_{\mathrm{dual}}=\alpha L_{\mathrm{SFT}}(x^+,y)+(1-\alpha)L_{\mathrm{SFT}}(x^-,y)
-$$
+```
 
 $\alpha=0$ 相当于训练时不用 QSS，$\alpha=1$ 相当于每次都给 QSS，论文主推的 $\alpha=0.5$ 对两个视图等权。与隐藏层 dropout 不同，这里是在 token 化之前删除具有业务语义的完整特征；与随机 QSS dropout 相比，确定性成对构造保证每个原样本都贡献两个可对照视图，便于控制暴露比例和复现实验（第 4.2 节）。
 

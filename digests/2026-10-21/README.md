@@ -43,15 +43,15 @@ Meta这篇论文的核心判断是：不要在“原始预测”和“去基线�
 
 原始价值模型是多个预测的加权和。对第$j$个信号，论文把分数改为：
 
-$$
+```math
 s(c)=\sum_j\left[w_j^{r}p_j(c)+w_j^{i}\Delta_j(c)\right].
-$$
+```
 
 $p_j(c)$是原始预测，$\Delta_j(c)$是相对基线的增量；$w^r$与$w^i$分别控制绝对强度和增量贡献。增量统一写成：
 
-$$
+```math
 \Delta=m(p,b)\left[\sigma\!\left(kd(p,b)\right)-\mathrm{shift}\right].
-$$
+```
 
 这里$b$可以来自三个轴：viewer轴用用户历史动作率，item轴用物品历史热度或媒体格式/尺寸，request轴则从当前候选池的预测分布取均值或分位数。概率信号常用$\mathrm{logit}(p)-\mathrm{logit}(b)$比较，回归信号在原单位上比较。$m$决定增量幅度，$k$决定是平滑门控还是近似硬阈值。（§3、式3）
 
@@ -121,9 +121,9 @@ $$
 
 第一段RQ-PIB离线构建三层SID。它先做残差K-Means并冻结码本，然后只在同一个父前缀内部修复过载分支。父前缀$p$下，总历史负载为$W_p$，最大单物品负载为$m_p$，$K_\ell$个子分支的平均负载为$C_p=W_p/K_\ell$。允许的上界是：
 
-$$
+```math
 B_p=\max\left\{\tau_\ell C_p,\ C_p+\left(1-\frac{1}{K_\ell}\right)m_p\right\}.
-$$
+```
 
 第二项考虑物品不可拆分：若单个物品本身很重，仅按平均值限流可能无可行解。对过载分支中的每个正权重物品，算法寻找不会使目标分支超过$B_p$的最近码字，计算移动造成的残差重构增量，并贪心执行当前增量最小的移动。（§3.3、式12—15）
 
@@ -131,21 +131,21 @@ $$
 
 第二段PATH Decoder把长期行为按SID前缀深度形成三种视图：仅第一层、前两层和完整三层。每种视图用独立查询token、共享Q-Former压成记忆，再在生成第$\ell$层SID前用当前解码状态$\mathbf h_{u,\ell}$做cross-attention：
 
-$$
+```math
 \mathbf r_{u,\ell}=\sum_t
 \frac{\exp(\mathbf q_{u,\ell}^{\top}\mathbf k_{u,t}/\sqrt{d_a})}
 {\sum_{t'}\exp(\mathbf q_{u,\ell}^{\top}\mathbf k_{u,t'}/\sqrt{d_a})}
 \mathbf v_{u,t}.
-$$
+```
 
 因为查询包含已生成前缀，读到的长期证据随树节点变化。随后把近期SID主干状态、长期检索结果、用户画像token和请求事件token拼接，经MLP预测当前层SID。三类长期记忆在每层都可访问，key/value可跨beam与步骤复用。（§3.2、式1—10）
 
 第三段偏好对齐从一次请求的受约束beam search取$K$个合法物品，用冻结排序模型打分；Top-$M$与Bottom-$M$组成$M^2$个偏好对。训练以冻结SFT模型为参考做标准DPO，同时保留下一物品SFT损失：
 
-$$
+```math
 \mathcal L_{\mathrm{total}}=\mathcal L_{\mathrm{SFT}}+
 \lambda_{\mathrm{DPO}}\mathcal L_{\mathrm{DPO}}.
-$$
+```
 
 这里的DPO奖励来自已有点击/观看时长排序模型，不是线上业务指标直接强化；它让生成结果靠近当前请求下的生产偏好。（§3.4）
 
@@ -206,12 +206,12 @@ Distilled Selector（DS）只读用户画像与每条历史事件，给长度$L$
 
 训练期教师同时读取候选与全历史，为每个候选产生逐位置相关性分布。DS的软蒸馏损失对齐教师分布：
 
-$$
+```math
 \mathcal L_{\mathrm{KD}}=
 -\frac{T^2}{|\mathcal B|}
 \sum_{b\in\mathcal B}\sum_{j=1}^{L_b}
 \mathrm{sg}\!\left[p^T_{b,j}\right]\log p^S_{b,j}.
-$$
+```
 
 仅做分布匹配仍可能把教师最在意的记录挤在Top-$K$边界外，因此论文另挖掘“教师高分但DS漏掉”的位置，与“已入选但教师低分”的位置配对，用加权softplus排序损失把前者推过边界。挖掘与教师权重停止梯度，只有学生logit更新。（§3.3.2、式4—7）
 
@@ -221,10 +221,10 @@ $$
 
 ECHO有两条并行训练图。selector图用多任务预测训练活教师，并用$\mathcal L_{\mathrm{KD}}$与边界辅助损失训练DS；ranking图读取已保留记录，用自己的多任务目标训练。线上固定$K$和$M$后，主要序列交互成本为：
 
-$$
+```math
 \Delta_{\mathrm{ECHO}}
 =O(CH_rKd_r)+O(CH_aMd_a),
-$$
+```
 
 其中$C$为一次请求评分的候选数。它不再随原始$L$线性增长，但仍随候选数与保留预算增长。（§3.5—3.6）
 

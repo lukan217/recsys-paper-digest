@@ -46,9 +46,9 @@ ESP 将单向量双编码器拆成目标专属子空间，以服务时加权点�
 
 作者认为目标冲突不只是优化器问题，而是共享输出几何的容量问题。若各目标的有效相关性子空间为 $V_i^\delta$，同时近似所有目标的共享表示至少要满足：
 
-$$
+```math
 d\geq \dim\left(\sum_i V_i^\delta\right).
-$$
+```
 
 在各目标有效秩均为 $r$、冲突度为 $\epsilon$ 的对称情形，每目标可保留的有效秩至多为 $d/[1+(k-1)\epsilon]$（§3.2，定理 3）。因此 PCGrad 只能缓解梯度冲突，不能消除同一输出向量里的表示竞争；正交分块才给每个目标一块冲突无关的输出容量。这个保证落在输出分区上，共享 encoder trunk 仍会收到多个损失的混合梯度（§4.1）。
 
@@ -56,11 +56,11 @@ $$
 
 ESP 为每个目标产生 L2 归一化子向量 $e_i$，把它们拼成统一表示，并计算：
 
-$$
+```math
 S(q,d)=\sum_{i=1}^{k} w_i\langle e_i,e'_i\rangle,
 \qquad
 \mathcal{L}=\sum_{i=1}^{k}\alpha_i\mathcal{L}_i.
-$$
+```
 
 训练权重 $\alpha_i$ 决定学习过程，服务权重 $w_i$ 可在请求侧即时改变取舍。Transformer 版本用 EOS 分隔属性与正文，分段注意力掩码限制每个 EOS 只汇聚本段，并在段边界重置 position ID；生产 DNN 版本则在 query/document 共享 trunk 后接 $k$ 个目标投影头（§4.1–4.2）。
 
@@ -122,15 +122,15 @@ KuaFu 将每个行为 item 独立压成少量低维 memory token，经四阶段�
 
 给定按时间排序的行为序列 $X=(x_1,\ldots,x_n)$ 和任务指令 $q$，KuaFu 在每个 item 后追加 $m$ 个 memory token，取末层状态：
 
-$$
+```math
 h_i=\mathrm{Enc}_E\left(x_i\oplus[\mathrm{MEM}]_{1:m}\right)\in\mathbb{R}^{m\times d}.
-$$
+```
 
 双轴 projector 先降宽度，再以 $C\in\mathbb{R}^{k\times m}$ 融合 token，并通过升维与 pooled residual 接入 decoder：
 
-$$
+```math
 z_i=\mathrm{Up}\left(C\cdot\mathrm{Down}(h_i)\right)+\mathrm{Pool}(h_i).
-$$
+```
 
 典型配置把 8 个 memory token 合并成 2 个，宽度由 2560 降到 128。论文公式对 $z_i$ 最终维度与图中缓存标注略有歧义；结合图 1，更合理的实现解释是缓存低维结果，注入 decoder 前再升维。
 
@@ -140,9 +140,9 @@ $$
 
 四阶段训练依次为：原文重建预训练；压缩输入问答后训练；compressor、projector、decoder 联训；冻结压缩侧、只更新 decoder 的幻觉感知 DAPO。最终奖励为：
 
-$$
+```math
 r(y)=b(\mathrm{comp}(y))-\sum_{c=1}^{4}w_c\,\mathbb{1}[y\text{ 命中错误 }c].
-$$
+```
 
 部署时 item 侧每日压缩新增内容并写入 embedding bank；user 侧每周把十亿用户两年历史替换成缓存表示，生成四类画像并写入在线 feature store。主推荐模型不变，只读取新的画像特征（§4.9，图 5）。
 
@@ -205,9 +205,9 @@ Target 将行为标签微调的双编码器、属性级精度控制和加权交�
 
 训练数据来自匿名 web/mobile 日志，共约 2000 万 query-product 对，并按类目及 head/torso/tail 频率分层采样。正样本行为分数为：
 
-$$
+```math
 S=\alpha\cdot\mathrm{Conversion}+\beta\cdot\mathrm{ATC}+\gamma\cdot\mathrm{CTR},
-$$
+```
 
 其中 $\alpha+\beta+\gamma=1$ 且 $\alpha>\beta>\gamma>0$；只有跨周稳定超过阈值的 pair 才保留。负样本包含批内负例、多次曝光但三类行为全为零的曝光难负例，以及频繁进入 top-$K$ 却不属于正例的相似难负例（§4.1）。
 
@@ -331,9 +331,9 @@ T-RoPE 让 key 采用反向旋转，使相位依赖 query 预测时刻与历史 
 
 训练时位置 $m$ 的 query 使用下一事件时间 $t_{m+1}$，key 仍用历史时刻 $t_n$；推理时最终 query 使用当前 session 时间 $t_{\mathrm{now}}$。query 采用 $R(\phi_m^q)$，key 采用 $R(-\phi_n^k)$，最终相位依赖：
 
-$$
+```math
 -\frac{\alpha_d^q t_{m+1}+\alpha_d^k t_n}{\beta_d}.
-$$
+```
 
 公开实验使用 SampledSoftmaxLoss、128 个负样本和 0.05 温度（附录 D）；工业和线上损失未单独披露。实现中时间角度以 FP32 计算再转回模型 dtype，每层只增加 query/key 两组系数，额外计算随序列长度和 head 维度线性增长。完整模型仍保留 Time RAB，因为余弦相位本身不保证时间越远权重单调下降（§5.2）。
 

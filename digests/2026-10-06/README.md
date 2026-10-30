@@ -75,7 +75,7 @@
 
 对偏好三元组，论文采用标准 DPO 目标：
 
-$$
+```math
 \mathcal{L}_{\mathrm{DPO}}
 =
 -\mathbb{E}_{(d,q_w,q_l)}
@@ -87,7 +87,7 @@ $$
 \beta \log \frac{f^*(q_l\mid d)}{f(q_l\mid d)}
 \right)
 \right].
-$$
+```
 
 其中 $f$ 是 SFT 基线，$f^*$ 是正在训练的 QGDPO；目标是相对基线提高 winning query 的概率、压低 losing query 的概率。$\beta$ 控制偏好约束相对基础模型的强度。论文在大规模离线集上比较后采用 $\beta=0.1$；更大的 $\beta$ 反而带来更多幻觉。
 

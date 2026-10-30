@@ -57,9 +57,9 @@
 
 核心组合是第3.3节式5：
 
-$$
+```math
 \hat y_{\mathrm{pll}}=\hat p_{\mathrm{cvt}}\sum_{k=1}^{K}\hat p_{\mathrm{item},k}\hat q_k\,\mathrm{Price}_k.
-$$
+```
 
 其中，$\hat p_{\mathrm{cvt}}$ 表示门店 Top-K 商品中发生购买的概率；$\hat p_{\mathrm{item},k}$ 是发生转化条件下购买第 $k$ 个商品的概率；$\hat q_k$ 为预测购买数量，用 Softplus 保证为正；$\mathrm{Price}_k$ 是已知单价，不是另一个预测头。两级概率头用 sigmoid，并以 BCE 监督；数量头用 Huber 回归。它把一个高方差金额标签拆成是否成交、成交什么、购买多少，避免商品售价差异全部挤进单一回归目标。
 
@@ -71,10 +71,10 @@ $$
 
 用户不一定只购买所展示的 Top-K 商品，因此先加一个只依赖用户、门店和上下文等特征的残差塔：
 
-$$
+```math
 \hat y_{\mathrm{deal}}=\hat y_{\mathrm{pll}}+\hat y_{\mathrm{res}},\qquad
 \hat y_{\mathrm{final}}=\alpha(x)\hat y_{\mathrm{deal}}+[1-\alpha(x)]\hat y_{\mathrm{reg}}.
-$$
+```
 
 直接回归塔采用 DIN 与 DCN；融合权重 $\alpha(x)$ 是轻量门控网络给出的逐样本权重，并非固定常数，也不是推理时依赖已知成交标签的硬切换（第3.4节、第4.1节）。结构化路径负责可解释的商品聚合，直接回归路径在商品级信息不足时提供更稳的估计。
 

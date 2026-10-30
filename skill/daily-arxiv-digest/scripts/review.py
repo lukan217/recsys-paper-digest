@@ -587,55 +587,66 @@ def validate_review_structure(review: str) -> list[str]:
     return errors
 
 
-def _without_code(markdown: str) -> str:
-    markdown = re.sub(r"```.*?```", "", markdown, flags=re.S)
-    return re.sub(r"`[^`\n]*`", "", markdown)
+def _math_fences(markdown: str) -> tuple[str, list[dict[str, Any]], list[str]]:
+    """Keep math fences for validation; ignore ordinary code, including examples."""
+    visible, expressions, errors, body = [], [], [], []
+    fence, language, start = "", "", 0
+    for number, line in enumerate(markdown.splitlines(keepends=True), 1):
+        if fence:
+            visible.append("\n")
+            if re.fullmatch(r" {0,3}" + re.escape(fence[0]) +
+                            "{" + str(len(fence)) + r",}[ \t]*", line.rstrip("\r\n")):
+                if language == "math":
+                    expressions.append({"tex": "".join(body), "display": True})
+                fence, body = "", []
+            else:
+                body.append(line)
+            continue
+        match = re.match(r"^ {0,3}(`{3,}|~{3,})([^\r\n]*)", line)
+        if match:
+            fence, language, start = match.group(1), match.group(2).strip(), number
+            visible.append("\n")
+        else:
+            visible.append(line)
+    if fence and language == "math":
+        errors.append(f"line {start}: math fence is not closed")
+    return "".join(visible), expressions, errors
 
 
 def lint_markdown_math(markdown: str) -> list[str]:
-    text = _without_code(markdown)
-    errors = []
-    for match in re.finditer(r"\\operatorname\b", text):
-        line_number = text.count("\n", 0, match.start()) + 1
-        errors.append(
-            f"line {line_number}: \\operatorname is outside the digest compatibility profile; use \\mathrm for fixed names"
-        )
+    text, expressions, errors = _math_fences(markdown)
+
+    def protected_inline(match):
+        expressions.append({"tex": match.group(1), "display": False})
+        return " " * len(match.group(0))
+
+    # These code spans are math on GitHub, so validate them before removing code.
+    for number, line in enumerate(text.splitlines(), 1):
+        without_code = re.sub(r"(`+).*?\1(?!`)", "", line)
+        if line.lstrip().startswith("|") and "$" in without_code:
+            errors.append(f"line {number}: math is not allowed in Markdown tables")
+    text = re.sub(r"(?<!\\)\$`([^`\n]+)`\$", protected_inline, text)
+    text = re.sub(r"(`+).*?\1(?!`)", "", text)
     if re.search(r"\\[()[\]]", text):
-        errors.append("use $ or $$ instead of escaped LaTeX delimiters")
-    in_block = False
-    lines = text.splitlines()
-    for index, line in enumerate(lines):
-        stripped = line.strip()
-        if "$$" in stripped and stripped != "$$":
-            errors.append(f"line {index + 1}: block math delimiter must be on its own line")
+        errors.append("use fenced math blocks or $`...`$ instead of escaped LaTeX delimiters")
+    for number, line in enumerate(text.splitlines(), 1):
+        if "$$" in line:
+            errors.append(f"line {number}: use a fenced math block instead of $$; GitHub Markdown can alter TeX")
             continue
-        if stripped == "$$":
-            before = lines[index - 1].strip() if index else ""
-            after = lines[index + 1].strip() if index + 1 < len(lines) else ""
-            if not in_block and before:
-                errors.append(f"line {index + 1}: block math needs a blank line before it")
-            if in_block and after:
-                errors.append(f"line {index + 1}: block math needs a blank line after it")
-            in_block = not in_block
-            continue
-        if in_block:
-            continue
-        if stripped.startswith("|") and "$" in stripped:
-            errors.append(f"line {index + 1}: math is not allowed in Markdown tables")
         if len(re.findall(r"(?<!\\)\$", line)) % 2:
-            errors.append(f"line {index + 1}: inline math delimiters are unbalanced")
-    if in_block:
-        errors.append("block math delimiters are unbalanced")
-    if not errors:
-        expressions = []
-        without_blocks = text
-        for match in re.finditer(r"(?ms)^\s*\$\$\s*$\n(.*?)^\s*\$\$\s*$", text):
-            expressions.append({"tex": match.group(1), "display": True})
-            without_blocks = without_blocks.replace(match.group(0), "")
-        for match in re.finditer(r"(?<!\\)\$([^$\n]+?)(?<!\\)\$", without_blocks):
-            expressions.append({"tex": match.group(1), "display": False})
-        if expressions:
-            errors.extend(validate_math_syntax(expressions))
+            errors.append(f"line {number}: inline math delimiters are unbalanced")
+        for match in re.finditer(r"(?<!\\)\$((?:\\.|[^$\\\n])+?)(?<!\\)\$", line):
+            tex = match.group(1)
+            if re.search(r"\\[^\w\s]|[<>&*]|(?<=})_", tex):
+                errors.append(f"line {number}: protect Markdown-sensitive inline math with $`...`$")
+            expressions.append({"tex": tex, "display": False})
+    if any(re.search(r"\\operatorname\b", item["tex"]) for item in expressions):
+        errors.append("\\operatorname is outside the digest compatibility profile; use \\mathrm for fixed names")
+    if any(item["display"] and re.search(r"(?m)\\{2,}[ \t]*$", item["tex"])
+           for item in expressions):
+        errors.append(r"write line-ending TeX row breaks as \\[0pt]; GitHub can escape trailing backslashes")
+    if not errors and expressions:
+        errors.extend(validate_math_syntax(expressions))
     return errors
 
 
