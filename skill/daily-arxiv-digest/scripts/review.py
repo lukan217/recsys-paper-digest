@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime
 import hashlib
+from html import unescape
 import json
 import os
 from pathlib import Path
@@ -640,6 +641,14 @@ def lint_markdown_math(markdown: str) -> list[str]:
             if re.search(r"\\[^\w\s]|[<>&*]|(?<=})_", tex):
                 errors.append(f"line {number}: protect Markdown-sensitive inline math with $`...`$")
             expressions.append({"tex": tex, "display": False})
+    # GitHub's browser component parses textContent as HTML before MathJax.
+    # Even fenced/protected math must therefore avoid tags and HTML entities.
+    for number, item in enumerate(expressions, 1):
+        if "<" in item["tex"] or unescape(item["tex"]) != item["tex"]:
+            errors.append(
+                f"formula {number}: use TeX commands such as \\lt instead of literal < or HTML entities; "
+                "GitHub reparses formula text as HTML"
+            )
     if any(re.search(r"\\operatorname\b", item["tex"]) for item in expressions):
         errors.append("\\operatorname is outside the digest compatibility profile; use \\mathrm for fixed names")
     if any(item["display"] and re.search(r"(?m)\\{2,}[ \t]*$", item["tex"])

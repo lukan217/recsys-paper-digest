@@ -156,6 +156,25 @@ class MarkdownMathTests(unittest.TestCase):
                r"\,\Vert\,\pi_j(\cdot\mid x,y_{<t})\right)")
         self.assertEqual([], digest.validate_math_syntax([{"tex": tex, "display": True}]))
         self.assertTrue(digest.lint_markdown_math("$$\n" + tex + "\n$$"))
+        self.assertTrue(digest.lint_markdown_math("```math\n" + tex + "\n```"))
+        fixed = tex.replace("<", r"\lt ")
+        self.assertEqual([], digest.lint_markdown_math("```math\n" + fixed + "\n```"))
+
+    def test_html_sensitive_tex_fails_in_every_math_container(self):
+        # The browser turns y_{<t} into y_{ before MathJax sees it, although
+        # KaTeX accepts the original source. Code fences do not prevent this.
+        for tex in (r"y_{<t}", r"x<y", r"\text{<b>word</b>}"):
+            self.assertEqual([], digest.validate_math_syntax([{"tex": tex, "display": True}]))
+            for wrapper in ("```math\n%s\n```", "~~~math\n%s\n~~~", "$`%s`$", "$%s$"):
+                with self.subTest(tex=tex, wrapper=wrapper):
+                    self.assertTrue(digest.lint_markdown_math(wrapper % tex))
+        for wrapper in ("```math\n%s\n```", "~~~math\n%s\n~~~", "$`%s`$", "$%s$"):
+            self.assertEqual([], digest.lint_markdown_math(wrapper % r"y_{\lt t}"))
+
+    def test_html_entities_fail_without_rejecting_tex_alignment(self):
+        for tex in ("x &lt; y", "x &#60; y", "x &#x3c; y", "x &amp; y"):
+            self.assertTrue(digest.lint_markdown_math("```math\n" + tex + "\n```"))
+        tex = r"\begin{aligned}x &\lt y\end{aligned}"
         self.assertEqual([], digest.lint_markdown_math("```math\n" + tex + "\n```"))
 
     def test_math_fences_are_parsed_and_must_be_closed(self):

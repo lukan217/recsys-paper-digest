@@ -68,7 +68,7 @@ S = O \cdot P(ar_{rel})
 ```
 
 ```math
-P(ar_{rel}) = \operatorname{clip}\left(1-\tanh\left(k(ar_{rel}-1)\right),0,1\right)
+P(ar_{rel}) = \mathop{\mathrm{clip}}\nolimits\left(1-\tanh\left(k(ar_{rel}-1)\right),0,1\right)
 ```
 
 $P(\cdot)$ 是取值在 $[0,1]$ 的单调递减惩罚，$k$ 控制惩罚强度。候选越高，只有 CCFN 预测的增益足够大，才能抵消像素惩罚并胜出。作者用历史请求的候选分数和纵横比做离线 replay，模拟赢家分布，按目标平均纵横比选择 $k$；这使产品目标可以通过一个易控制的参数落到在线选择上。论文也明确指出 tanh 只是当前简单实现，其他惩罚形式尚未比较。
@@ -272,7 +272,7 @@ C=[w_1C^{(1)};w_2C^{(2)};\ldots;w_BC^{(B)}]
 第四步是 Chronicle Alignment 预训练。每个分支用已经遮蔽近期窗口的历史生成 Token，再由轻量目标注意力头预测被留出的近期行为标签。各分支的二元交叉熵按归一化分支权重联合优化：
 
 ```math
-\mathcal{L}_{align}=\sum_{j=1}^{B}\bar{w}_j\operatorname{BCE}(\hat{y}_j,y),\qquad \bar{w}_j=\frac{w_j}{\sum_{k=1}^{B}w_k}
+\mathcal{L}_{align}=\sum_{j=1}^{B}\bar{w}_j\mathop{\mathrm{BCE}}\nolimits(\hat{y}_j,y),\qquad \bar{w}_j=\frac{w_j}{\sum_{k=1}^{B}w_k}
 ```
 
 预训练完成后，辅助预测头被移除，压缩器迁移到正式排序模型，可冻结或端到端微调。下游使用统一的 Pre-LN 自注意力层和目标注意力读出：候选向量查询 Chronicle Token，所得兴趣向量再与候选拼接并由 MLP 打分。模型既可只使用压缩 Token，也可把它们作为前缀与少量近期原始行为一起输入；这使长期记忆与已有短序列主干可以渐进式结合。

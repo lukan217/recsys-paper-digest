@@ -179,8 +179,8 @@ Steam 消融（表4）中，完整模型 AUC/GAUC 为0.7872/0.7594；去掉 hist
 d_{j,t}=
 \mathbb E_{x,\;y\sim\pi_{\theta_0}}
 D_{\mathrm{KL}}\!\left(
-\pi_{\theta_0}(\cdot\mid x,y_{<t})
-\,\Vert\,\pi_j(\cdot\mid x,y_{<t})
+\pi_{\theta_0}(\cdot\mid x,y_{\lt t})
+\,\Vert\,\pi_j(\cdot\mid x,y_{\lt t})
 \right),
 \qquad
 \alpha_{j,t}=\frac{d_{j,t}}{d_{c,t}+d_{v,t}}.
@@ -196,8 +196,8 @@ j 为点击教师 c 或价值教师 v。较远、较难蒸馏的教师获得较�
 \sum_{t=1}^{T}\sum_{j\in\{c,v\}}
 \alpha_{j,t}
 D_{\mathrm{KL}}\!\left(
-\pi_\theta(\cdot\mid x,y_{<t})
-\,\Vert\,\pi_j(\cdot\mid x,y_{<t})
+\pi_\theta(\cdot\mid x,y_{\lt t})
+\,\Vert\,\pi_j(\cdot\mid x,y_{\lt t})
 \right).
 ```
 
