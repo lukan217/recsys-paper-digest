@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import re
 
-from common import parse_time
+from common import base_arxiv_id, parse_time
 from state_store import blob_sha, repository_path
 
 
@@ -74,6 +74,8 @@ def retention_deletions(root: Path, state: dict, remote: dict,
     held = {key for key, item in state["pending_versions"].items()
             if item.get("retry", item.get("decision", {}).get("retry", "automatic")) == "manual"}
     processed = set(state["screened_versions"]) | set(state["digested_versions"]) | held
+    seen_bases = {base_arxiv_id(key) for field in ("screened_versions", "pending_versions", "digested_versions")
+                  for key in state[field]}
     last_batch = parse_time(state.get("last_rss_batch", ""))
     batch_prefixes = {"/".join(name.split("/")[:3]) + "/" for name in available
                       if name.startswith("runtime/batches/")}
@@ -89,8 +91,12 @@ def retention_deletions(root: Path, state: dict, remote: dict,
         announced = parse_time(batch.get("announcement_at", ""))
         if not last_batch or not announced or announced > last_batch:
             continue
-        if any(paper.get("announce_type") in {"new", "cross"}
-               and paper["versioned_id"] not in processed for paper in batch.get("papers", [])):
+        if any(paper["versioned_id"] not in processed
+               and (paper.get("announce_type") in {"new", "cross"}
+                    or paper["versioned_id"] in state["pending_versions"]
+                    or (paper.get("announce_type") in {"replace", "replace-cross"}
+                        and base_arxiv_id(paper["versioned_id"]) not in seen_bases))
+               for paper in batch.get("papers", [])):
             continue
         removable_batches.add(prefix)
 

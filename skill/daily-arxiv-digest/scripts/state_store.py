@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 from typing import Any
 
-VERSION = "3.3.5"
+VERSION = "3.3.6"
 SCHEMA = 3
 
 

@@ -28,7 +28,7 @@ python "<脚本>" --workspace "<工作区>" prepare
 python "<发布脚本>" --workspace "<工作区>" checkpoint --prepared "<prepared.json>"
 ```
 
-`prepare` 完全离线，合并已保存公告的 new/cross、成功历史补查、可自动重试的 pending 和显式 intake，按完整版本 ID 去重。忽略 replace；不能用首次提交时间截掉新 cross-list。同日已有 prepared 时直接恢复，不另抓一份候选。挂起项留在状态中，需要明确重审时用 `enqueue`。state schema 3 原样沿用；旧 release 的未完成运行使用其原 release 完成，历史已完成记录无需迁移。
+`prepare` 完全离线，合并已保存公告的 new/cross、成功历史补查、可自动重试的 pending 和显式 intake，按完整版本 ID 去重。replace/replace-cross 仅回收论文 ID 在 screened、pending、digested 中均未出现的项；同论文优先已有正常候选、pending 或显式 intake，否则仅保留最高数值版本。已处理论文的修订不自动重审；不能用首次提交时间截掉新 cross-list。同日已有 prepared 时直接恢复，不另抓一份候选。挂起项留在状态中，需要明确重审时用 `enqueue`。state schema 3 原样沿用；旧 release 的未完成运行使用其原 release 完成，历史已完成记录无需迁移。
 
 ## 筛选与解读
 

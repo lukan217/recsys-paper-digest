@@ -286,6 +286,8 @@ def prepare(workspace: Path, *, initial_hours: int = 72, overlap_hours: int = 6,
     start, end = determine_window(state, now, initial_hours, overlap_hours)
     screened, pending = state["screened_versions"], state["pending_versions"]
     delivered = state["digested_versions"]
+    seen_bases = {base_arxiv_id(key) for bucket in (screened, pending, delivered) for key in bucket}
+    replacement_types = {"replace", "replace-cross"}
     held = {key for key, item in pending.items()
             if item.get("retry", item.get("decision", {}).get("retry", "automatic")) == "manual"}
     fetched, batches, sources, source_paths = {}, [], [], []
@@ -294,7 +296,10 @@ def prepare(workspace: Path, *, initial_hours: int = 72, overlap_hours: int = 6,
     saved = [(path, load_json(path, None)) for path in sorted((paths.base / "batches").glob("*/batch.json"))]
     saved = [(path, batch) for path, batch in saved if parse_time(batch["announcement_at"]) <= end]
     for index, (path, batch) in enumerate(saved):
-        new_papers = [paper for paper in batch["papers"] if paper["announce_type"] in {"new", "cross"}
+        new_papers = [paper for paper in batch["papers"]
+                      if (paper["announce_type"] in {"new", "cross"}
+                          or (paper["announce_type"] in replacement_types
+                              and base_arxiv_id(paper["versioned_id"]) not in seen_bases))
                       and paper["versioned_id"] not in screened and paper["versioned_id"] not in delivered
                       and paper["versioned_id"] not in held]
         for_coverage = parse_time(batch["announcement_at"]).date() >= coverage_start or index == len(saved) - 1
@@ -330,6 +335,21 @@ def prepare(workspace: Path, *, initial_hours: int = 72, overlap_hours: int = 6,
             continue
         merged[key] = paper
         intake[key] = {"reason": item["reason"], "requested_at": item["requested_at"]}
+    # Prefer explicit/pending/normal candidates; recover one latest unseen revision.
+    normal_bases = {base_arxiv_id(key) for key, paper in merged.items()
+                    if key in pending or key in intake
+                    or paper.get("announce_type") not in replacement_types}
+    recoveries = {}
+    for key, paper in list(merged.items()):
+        if key in pending or key in intake or paper.get("announce_type") not in replacement_types:
+            continue
+        del merged[key]
+        base = base_arxiv_id(key)
+        previous = recoveries.get(base)
+        if base not in normal_bases and (previous is None
+                or int(key.rsplit("v", 1)[1]) > int(previous["versioned_id"].rsplit("v", 1)[1])):
+            recoveries[base] = paper
+    merged.update({paper["versioned_id"]: paper for paper in recoveries.values()})
     candidates = list(merged.values())
     payload = {
         "schema_version": SCHEMA, "status": "prepared", "category": CATEGORY,
