@@ -166,8 +166,8 @@ class RetryPublicationTests(unittest.TestCase):
 
     def test_suffix_paths_and_index_use_plain_calendar_date(self):
         run, selected, report = p.run_paths(self.root, self.prepared)
-        self.assertEqual(self.run, run)
-        self.assertEqual(self.root / "digests/2026-09-14/README.md", report)
+        self.assertEqual(self.run.resolve(), run.resolve())
+        self.assertEqual((self.root / "digests/2026-09-14/README.md").resolve(), report.resolve())
         d.atomic_write_text(report, "# 搜广推论文速递｜2026-09-14｜Fixture\n")
         result = p.update_index(self.root, self.prepared, selected, "# Archive\n\n## 论文解读\n").read_text()
         self.assertIn("digests/2026-09-14/README.md", result)
@@ -246,12 +246,29 @@ class RetryEndToEndTests(unittest.TestCase):
         git = test_publication.git
         old_run, report, _, _ = fixture_run(self.root)
         run = old_run.with_name(old_run.name + "-r01")
+        path_moves = [(str(old_run), str(run)), (str(old_run.resolve()), str(run.resolve()))]
         old_run.rename(run)
         for name in ("publication-manifest.json", "receipt.json"):
             (run / name).unlink(missing_ok=True)
-        # Fixture materialization manifests contain absolute local source paths.
+        # Decode JSON first: Windows paths contain escaped backslashes, and
+        # tempfile paths may have both 8.3 and resolved long-name spellings.
+        def relocate(value):
+            if isinstance(value, dict):
+                return {key: relocate(item) for key, item in value.items()}
+            if isinstance(value, list):
+                return [relocate(item) for item in value]
+            if isinstance(value, str):
+                for old, new in path_moves:
+                    if value == old or value.startswith(old + "/") or value.startswith(old + "\\"):
+                        return new + value[len(old):]
+            return value
+
+        source_bytes = {path: path.read_bytes() for path in (run / "papers").rglob("*")
+                        if path.is_file() and path.suffix != ".json"}
         for path in run.rglob("*.json"):
-            path.write_text(path.read_text().replace(str(old_run), str(run)))
+            d.atomic_write_json(path, relocate(d.load_json(path, {})))
+        for path, original in source_bytes.items():
+            self.assertEqual(original, path.read_bytes())
 
         initial = d.new_state()
         parent = d.load_json(run / "prepared.json", {})
