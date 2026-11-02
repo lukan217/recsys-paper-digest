@@ -1,6 +1,6 @@
 # 运行与状态
 
-下文 `<脚本>` 指本 skill 的 `scripts/arxiv_digest.py`，`<发布脚本>` 指 `scripts/publication.py`，`<工作区>` 为恢复的仓库根目录。所有命令使用同一个 Python 解释器；运行目录为 `runtime/runs/YYYYMMDD/`，日报为 `digests/YYYY-MM-DD/README.md`。
+下文 `<脚本>` 指本 skill 的 `scripts/arxiv_digest.py`，`<发布脚本>` 指 `scripts/publication.py`，`<工作区>` 为恢复的仓库根目录。所有命令使用同一个 Python 解释器；运行目录为 `runtime/runs/YYYYMMDD/`，受控同日补筛使用 `YYYYMMDD-rNN/`，日报仍为 `digests/YYYY-MM-DD/README.md`。
 
 ## 版本加载
 
@@ -21,12 +21,14 @@ python "<脚本>" --workspace "<工作区>" status
 
 `capture` 只取得官方 cs.IR RSS，将原始响应及解析结果存入 `runtime/batches/<公告日期>/`，不读取日报状态、不调用历史 API，也不要求 PDF、图片或公式依赖。即使旧日报尚未完成，也先保存当前公告，避免源刷新后丢失。原生 Git 不可用时按发布说明使用 Connector 完成同一 checkpoint。
 
-`status.unfinished_runs` 包含只有 prepared 的早期中断。按日期接续已有输入；同日已经完成时直接对当日 prepared 重跑 `publish` 校验远端，以 `already_complete=true` 结束，不再 prepare 或重复通知。没有未完成运行且当天尚未准备时才准备新一轮：
+`status.unfinished_runs` 包含只有 prepared 的早期中断。按日期接续已有输入；同日已经完成时，重复 `publish` 只校验该轮远端结果，以 `already_complete=true` 结束，不重新筛选或重复通知。没有未完成运行且当天尚未准备时才准备新一轮：
 
 ```text
 python "<脚本>" --workspace "<工作区>" prepare
 python "<发布脚本>" --workspace "<工作区>" checkpoint --prepared "<prepared.json>"
 ```
+
+同日仅完成过覆盖不足的空跑时，允许执行 `python "<脚本>" --workspace "<工作区>" prepare --retry-empty`：最新一轮必须为 `coverage_status=limited`，selected/excluded/pending 计数均为零，且当天从未出刊；更新的官方 RSS 批次必须实际提供去重后仍待筛的候选。命令新建 `YYYYMMDD-r01` 等独立轮次并记录 `retry_of`，不改原 prepared、manifest 或累计完成记录。继续 checkpoint、筛选及发布新轮次即可。已有未完成轮次先接续；仅有 inbox、旧公告或相同输入不准入，当天已出刊不自动覆盖或补发。原历史覆盖缺口不会因此自动清除。此入口不改变同公告日期内容冲突的处理，也不修复空 RSS、调度或网络重试。
 
 `prepare` 完全离线，合并已保存公告的 new/cross、成功历史补查、可自动重试的 pending 和显式 intake，按完整版本 ID 去重。replace/replace-cross 仅回收论文 ID 在 screened、pending、digested 中均未出现的项；同论文优先已有正常候选、pending 或显式 intake，否则仅保留最高数值版本。已处理论文的修订不自动重审；不能用首次提交时间截掉新 cross-list。同日已有 prepared 时直接恢复，不另抓一份候选。挂起项留在状态中，需要明确重审时用 `enqueue`。state schema 3 原样沿用；旧 release 的未完成运行使用其原 release 完成，历史已完成记录无需迁移。
 

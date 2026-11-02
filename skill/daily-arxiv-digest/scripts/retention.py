@@ -10,7 +10,7 @@ from state_store import blob_sha, repository_path
 
 
 def deletion_path(root: Path, name: str) -> Path:
-    if not re.fullmatch(r"runtime/(?:runs/\d{8}|batches/[^/]+)/.+", name):
+    if not re.fullmatch(r"runtime/(?:runs/\d{8}(?:-r\d+)?|batches/[^/]+)/.+", name):
         raise ValueError(f"Not a retained-runtime cleanup path: {name}")
     path = root / name
     if repository_path(path, root) != name:
@@ -30,10 +30,10 @@ def retention_deletions(root: Path, state: dict, remote: dict,
     protected = set(writes)
     available = set(remote) | writes
     completed = state["completed_runs"]
-    latest = max(completed, default=None)
+    latest_date = max((run[:8] for run in completed), default=None)
     run_ids = {m.group(1) for name in available
-               if (m := re.match(r"runtime/runs/(\d{8})/", name))}
-    keep = {run for run in run_ids if run not in completed or run == latest}
+               if (m := re.match(r"runtime/runs/(\d{8}(?:-r\d+)?)/", name))}
+    keep = {run for run in run_ids if run not in completed or run[:8] == latest_date}
 
     def metadata(name: str) -> dict:
         path = root / name
@@ -104,7 +104,7 @@ def retention_deletions(root: Path, state: dict, remote: dict,
     for name, item in sorted(remote.items()):
         if name in protected:
             continue
-        match = re.match(r"runtime/runs/(\d{8})/", name)
+        match = re.match(r"runtime/runs/(\d{8}(?:-r\d+)?)/", name)
         old_run = match and match.group(1) in completed and match.group(1) not in keep
         old_batch = any(name.startswith(prefix) for prefix in removable_batches)
         if old_run or old_batch:
