@@ -83,6 +83,8 @@ def build_parser() -> argparse.ArgumentParser:
     prepare_parser = sub.add_parser("prepare")
     prepare_parser.add_argument("--initial-hours", type=int, default=72)
     prepare_parser.add_argument("--overlap-hours", type=int, default=6)
+    prepare_parser.add_argument("--retry-empty", action="store_true",
+                                help="Start a same-day retry only after a limited empty run and a newer RSS batch")
     audit = sub.add_parser("screening-audit")
     audit.add_argument("--prepared", type=Path, required=True)
     audit.add_argument("--selected", type=Path, required=True)
@@ -163,7 +165,8 @@ def main() -> int:
     elif args.command == "enqueue":
         result = enqueue(workspace, args.paper.resolve(), args.reason)
     elif args.command == "prepare":
-        result = prepare(workspace, initial_hours=args.initial_hours, overlap_hours=args.overlap_hours)
+        result = prepare(workspace, initial_hours=args.initial_hours, overlap_hours=args.overlap_hours,
+                         retry_empty=args.retry_empty)
     elif args.command == "screening-audit":
         print(json.dumps(screening_audit(args.prepared.resolve(), args.selected.resolve()), ensure_ascii=False, indent=2))
         return 0

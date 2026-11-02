@@ -58,7 +58,7 @@ async function publishConnectorPlan(config) {
   const elements = [];
   const written = new Set(plan.files.map(file => file.path));
   for (const file of plan.deletions || []) {
-    if (!/^runtime\/(?:runs\/\d{8}|batches\/[^/]+)\/.+/.test(file.path)
+    if (!/^runtime\/(?:runs\/\d{8}(?:-r\d+)?|batches\/[^/]+)\/.+/.test(file.path)
         || file.path.split("/").some(part => part === ".." || part === ".")
         || file.path.includes("\\") || written.has(file.path)) {
       throw new Error(`Unsafe runtime cleanup path: ${file.path}`);

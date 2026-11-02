@@ -51,10 +51,10 @@ def entries(tree: dict, commit: str) -> dict:
 def run_paths(root: Path, prepared: Path) -> tuple[Path, Path, Path]:
     prepared = prepared.resolve()
     relative = repository_path(prepared, root)
-    if not re.fullmatch(r"runtime/runs/\d{8}/prepared\.json", relative):
-        raise ValueError("Expected runtime/runs/YYYYMMDD/prepared.json")
+    if not re.fullmatch(r"runtime/runs/\d{8}(?:-r\d+)?/prepared\.json", relative):
+        raise ValueError("Expected runtime/runs/YYYYMMDD[-rNN]/prepared.json")
     date = prepared.parent.name
-    report = root / "digests" / f"{date[:4]}-{date[4:6]}-{date[6:]}" / "README.md"
+    report = root / "digests" / f"{date[:4]}-{date[4:6]}-{date[6:8]}" / "README.md"
     return prepared.parent, prepared.parent / "selected.json", report
 
 
@@ -115,7 +115,7 @@ def update_index(root: Path, prepared: Path, selected: Path, text: str) -> Path:
                     "", line.rstrip("\r\n"))
     run_id = prepared.parent.name
     count = len(read_json(selected)["paper_ids"])
-    date = f"{run_id[:4]}-{run_id[4:6]}-{run_id[6:]}"
+    date = f"{run_id[:4]}-{run_id[4:6]}-{run_id[6:8]}"
     directory = root / "digests" / date
     if not count:
         records.pop(date, None)
@@ -143,10 +143,14 @@ def update_index(root: Path, prepared: Path, selected: Path, text: str) -> Path:
 
 def check_state(prepared: Path, remote_tree: dict, remote_state: bytes) -> dict:
     """Read authoritative state from the same commit used to build the plan."""
-    remote_entry = {x["path"]: x for x in remote_tree["tree"]}.get("runtime/state.json", {})
+    remote_entries = {x["path"]: x for x in remote_tree["tree"]}
+    remote_entry = remote_entries.get("runtime/state.json", {})
     if remote_entry.get("sha") != blob_sha(remote_state) or remote_entry.get("size") != len(remote_state):
         raise ValueError("Remote state must be read from the same exact commit as its tree")
     state = validate_state(json.loads(remote_state))
+    saved = remote_entries.get(f"runtime/runs/{prepared.parent.name}/prepared.json")
+    if saved and saved["sha"] != blob_sha(prepared.read_bytes()):
+        raise ValueError("Prepared input is immutable after checkpoint; resume its original snapshot")
     if prepared.parent.name not in state["completed_runs"] and json_hash(state) != read_json(prepared)["state_sha256"]:
         raise ValueError("Persistent state changed since prepare; reconcile before publication")
     return state
@@ -196,6 +200,17 @@ def make_plan(root: Path, phase: str, commit: str, tree: dict, *,
                 if expected.get("sha") != item["sha"] or expected.get("size") != item["size"]:
                     raise ValueError(f"Completed run differs from remote: {item['path']}")
         else:
+            if "-r" in run.name:
+                prior = state["completed_runs"].get(saved.get("retry_of"), {})
+                if (saved.get("retry_of", "")[:8] != run.name[:8]
+                        or prior.get("coverage_status") != "limited"
+                        or set(prior.get("counts", {})) != {"selected", "excluded", "pending"}
+                        or any(prior["counts"].values())):
+                    raise ValueError("Retry must retain its completed limited empty parent run")
+                if (repository_path(report, root) in remote
+                        or any(key[:8] == run.name[:8] and value.get("digest_path")
+                               for key, value in state["completed_runs"].items())):
+                    raise ValueError("A same-day digest already exists; retry cannot overwrite it")
             has_digest = bool(read_json(selected)["paper_ids"])
             if has_digest:
                 if remote_readme is None:

@@ -272,16 +272,38 @@ def enqueue(workspace: Path, paper_path: Path, reason: str, *, now: datetime | N
 
 
 def prepare(workspace: Path, *, initial_hours: int = 72, overlap_hours: int = 6,
-            now: datetime | None = None) -> Path:
+            now: datetime | None = None, retry_empty: bool = False) -> Path:
     """Build one review run from durable sources, without network or rendering tools."""
     now = (now or datetime.now(UTC)).astimezone(UTC)
     paths = Paths(workspace, now.astimezone(SHANGHAI).strftime("%Y%m%d"))
     state = read_state(paths.state)
-    if paths.prepared.exists():
+    if not retry_empty and paths.prepared.exists():
         raise ValueError("run already exists; reuse its prepared.json or use an isolated workspace")
     unfinished = unfinished_runs(workspace, state)
     if unfinished:
         raise ValueError("Resume unfinished run before prepare: " + ", ".join(unfinished))
+    retry_of, previous_batch = None, None
+    if retry_empty:
+        day = paths.run_date
+        today = {key: value for key, value in state["completed_runs"].items()
+                 if re.fullmatch(day + r"(?:-r\d+)?", key)}
+        if not today:
+            raise ValueError("Retry needs a completed empty run from today")
+        sequence = lambda key: int(key.split("-r", 1)[1]) if "-r" in key else 0
+        retry_of = max(today, key=sequence)
+        prior = today[retry_of]
+        if (prior.get("coverage_status") != "limited"
+                or set(prior.get("counts", {})) != {"selected", "excluded", "pending"}
+                or any(prior["counts"].values())):
+            raise ValueError("Retry requires an empty run with limited coverage")
+        if paths.digest.exists() or any(run.get("digest_path") for run in today.values()):
+            raise ValueError("A same-day digest already exists; retry cannot overwrite it")
+        previous_batch = parse_time(prior.get("coverage", {}).get("rss_batch", ""))
+        known = set(today) | {p.name for p in (paths.base / "runs").glob(day + "-r*")
+                             if p.is_dir() and re.fullmatch(day + r"-r\d+", p.name)}
+        paths = Paths(workspace, f"{day}-r{max(map(sequence, known)) + 1:02d}")
+    if paths.prepared.exists():
+        raise ValueError("run already exists; reuse its prepared.json or use an isolated workspace")
     skill = release_identity(Path(__file__).resolve().parent.parent)
     start, end = determine_window(state, now, initial_hours, overlap_hours)
     screened, pending = state["screened_versions"], state["pending_versions"]
@@ -291,6 +313,7 @@ def prepare(workspace: Path, *, initial_hours: int = 72, overlap_hours: int = 6,
     held = {key for key, item in pending.items()
             if item.get("retry", item.get("decision", {}).get("retry", "automatic")) == "manual"}
     fetched, batches, sources, source_paths = {}, [], [], []
+    fresh_rss_ids = set()
     previous = parse_time(state.get("last_rss_batch", ""))
     coverage_start = previous.date() + timedelta(days=1) if previous else start.date()
     saved = [(path, load_json(path, None)) for path in sorted((paths.base / "batches").glob("*/batch.json"))]
@@ -310,6 +333,8 @@ def prepare(workspace: Path, *, initial_hours: int = 72, overlap_hours: int = 6,
             raise ValueError(f"Captured RSS differs from batch metadata: {raw}")
         if for_coverage:
             batches.append(batch)
+        if retry_empty and (previous_batch is None or parse_time(batch["announcement_at"]) > previous_batch):
+            fresh_rss_ids.update(paper["versioned_id"] for paper in new_papers)
         sources.append(batch["source"])
         source_paths += [repository_path(path, workspace), repository_path(raw, workspace)]
         fetched.update({paper["versioned_id"]: paper for paper in new_papers})
@@ -351,6 +376,8 @@ def prepare(workspace: Path, *, initial_hours: int = 72, overlap_hours: int = 6,
             recoveries[base] = paper
     merged.update({paper["versioned_id"]: paper for paper in recoveries.values()})
     candidates = list(merged.values())
+    if retry_empty and not fresh_rss_ids.intersection(merged):
+        raise ValueError("Retry needs unprocessed candidates from a newer official RSS batch")
     payload = {
         "schema_version": SCHEMA, "status": "prepared", "category": CATEGORY,
         "primary_only": False, "generated_at": now.isoformat(),
@@ -363,6 +390,8 @@ def prepare(workspace: Path, *, initial_hours: int = 72, overlap_hours: int = 6,
         "intake": intake, "candidates": candidates,
         "deferred_pending": sorted(held - set(merged)),
     }
+    if retry_of:
+        payload["retry_of"] = retry_of
     atomic_write_json(paths.run_dir / "state-before.json", state)
     atomic_write_json(paths.prepared, payload)
     return paths.prepared
