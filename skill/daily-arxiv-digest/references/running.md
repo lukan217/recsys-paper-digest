@@ -28,7 +28,7 @@ python "<脚本>" --workspace "<工作区>" prepare
 python "<发布脚本>" --workspace "<工作区>" checkpoint --prepared "<prepared.json>"
 ```
 
-同日仅完成过覆盖不足的空跑时，允许执行 `python "<脚本>" --workspace "<工作区>" prepare --retry-empty`：最新一轮必须为 `coverage_status=limited`，selected/excluded/pending 计数均为零，且当天从未出刊；更新的官方 RSS 批次必须实际提供去重后仍待筛的候选。命令新建 `YYYYMMDD-r01` 等独立轮次并记录 `retry_of`，不改原 prepared、manifest 或累计完成记录。继续 checkpoint、筛选及发布新轮次即可。已有未完成轮次先接续；仅有 inbox、旧公告或相同输入不准入，当天已出刊不自动覆盖或补发。原历史覆盖缺口不会因此自动清除。此入口不改变同公告日期内容冲突的处理，也不修复空 RSS、调度或网络重试。
+同日 RSS 内容变化时另存不可变快照（日期加解析内容哈希）；相同内容复用原快照。已完成当日运行但尚未出刊时，执行 `prepare --retry-new`（兼容旧参数 `--retry-empty`）：仅从未使用的新快照补筛去重后的新增论文，不重复处理当日候选、pending 或仅由 inbox 提供的条目。覆盖标记或旧 pending 不阻止新论文进入筛选。没有新增候选则不创建轮次。命令新建 `YYYYMMDD-r01` 等轮次，原 prepared、manifest 和累计完成记录保持不变。已有未完成轮次先接续；已出刊则只保存新快照，留给下一日，不覆盖、不重发。历史覆盖缺口不会自动清除。
 
 `prepare` 完全离线，合并已保存公告的 new/cross、成功历史补查、可自动重试的 pending 和显式 intake，按完整版本 ID 去重。replace/replace-cross 仅回收论文 ID 在 screened、pending、digested 中均未出现的项；同论文优先已有正常候选、pending 或显式 intake，否则仅保留最高数值版本。已处理论文的修订不自动重审；不能用首次提交时间截掉新 cross-list。同日已有 prepared 时直接恢复，不另抓一份候选。挂起项留在状态中，需要明确重审时用 `enqueue`。state schema 3 原样沿用；旧 release 的未完成运行使用其原 release 完成，历史已完成记录无需迁移。
 

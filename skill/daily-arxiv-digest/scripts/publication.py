@@ -174,6 +174,10 @@ def make_plan(root: Path, phase: str, commit: str, tree: dict, *,
             if prepared.parent.name in state["completed_runs"]:
                 raise ValueError("This run is complete; use publish to verify its existing commit")
         descriptions = [describe(root, path) for path in files]
+        for item in descriptions:
+            if (item["path"].startswith("runtime/batches/") and item["path"] in remote
+                    and item["sha"] != remote[item["path"]]["sha"]):
+                raise ValueError("Cannot overwrite an immutable RSS snapshot")
     elif phase == "complete":
         if prepared is None or remote_state is None:
             raise ValueError("Publishing requires --prepared and exact remote state")
@@ -202,11 +206,8 @@ def make_plan(root: Path, phase: str, commit: str, tree: dict, *,
         else:
             if "-r" in run.name:
                 prior = state["completed_runs"].get(saved.get("retry_of"), {})
-                if (saved.get("retry_of", "")[:8] != run.name[:8]
-                        or prior.get("coverage_status") != "limited"
-                        or set(prior.get("counts", {})) != {"selected", "excluded", "pending"}
-                        or any(prior["counts"].values())):
-                    raise ValueError("Retry must retain its completed limited empty parent run")
+                if saved.get("retry_of", "")[:8] != run.name[:8] or not prior:
+                    raise ValueError("Retry must retain its completed same-day parent run")
                 if (repository_path(report, root) in remote
                         or any(key[:8] == run.name[:8] and value.get("digest_path")
                                for key, value in state["completed_runs"].items())):

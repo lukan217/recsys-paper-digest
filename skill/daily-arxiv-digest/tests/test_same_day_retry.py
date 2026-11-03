@@ -84,10 +84,10 @@ class SameDayRetryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.retry()
 
-    def test_only_completed_empty_limited_run_is_eligible(self):
+    def test_requires_completed_unpublished_parent(self):
         self.capture()
         base = deepcopy(self.state)
-        variants = ["unfinished", "covered", "excluded", "pending", "partial_published", "success_published"]
+        variants = ["unfinished", "partial_published", "success_published"]
         for variant in variants:
             with self.subTest(variant=variant):
                 self.state = deepcopy(base)
@@ -107,6 +107,35 @@ class SameDayRetryTests(unittest.TestCase):
     def test_any_unfinished_run_blocks_retry(self):
         self.capture()
         d.atomic_write_json(self.root / "runtime/runs/20260913/prepared.json", {"candidates": []})
+        with self.assertRaises(ValueError):
+            self.retry()
+
+    def test_empty_then_populated_same_pubdate_keeps_both_and_allows_pending_parent(self):
+        import xml.etree.ElementTree as ET
+        root = ET.fromstring(RSS_ITEM); channel = root.find("channel")
+        item = channel.find("item")
+        if channel.find("pubDate") is None:
+            ET.SubElement(channel, "pubDate").text = item.findtext("pubDate")
+        channel.remove(item)
+        with patch.object(sources, "request_bytes", return_value=(ET.tostring(root), d.RSS_URL, "rss")):
+            empty = sources.capture(self.root, now=EARLY)
+        old = empty.read_bytes(), empty.with_name("rss.xml").read_bytes()
+        self.prepared["source_paths"] = [empty.relative_to(self.root).as_posix()]
+        d.atomic_write_json(self.original, self.prepared)
+        record = self.state["completed_runs"][DAY]
+        record.update(coverage_status="covered", counts={"selected": 0, "excluded": 0, "pending": 1})
+        record["coverage"]["rss_batch"] = d.load_json(empty, {})["announcement_at"]
+        revised = self.capture()
+        self.assertNotEqual(empty, revised)
+        self.assertEqual(revised, self.capture())
+        self.assertEqual(old, (empty.read_bytes(), empty.with_name("rss.xml").read_bytes()))
+        payload = d.load_json(self.retry(), {})
+        self.assertEqual(["2609.12345v1"], [p["versioned_id"] for p in payload["candidates"]])
+
+    def test_pending_does_not_admit_another_retry(self):
+        self.capture()
+        self.prepared["candidates"] = [{"versioned_id":"2609.12345v1"}]
+        d.atomic_write_json(self.original, self.prepared)
         with self.assertRaises(ValueError):
             self.retry()
 

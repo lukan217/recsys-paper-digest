@@ -83,8 +83,8 @@ def build_parser() -> argparse.ArgumentParser:
     prepare_parser = sub.add_parser("prepare")
     prepare_parser.add_argument("--initial-hours", type=int, default=72)
     prepare_parser.add_argument("--overlap-hours", type=int, default=6)
-    prepare_parser.add_argument("--retry-empty", action="store_true",
-                                help="Start a same-day retry only after a limited empty run and a newer RSS batch")
+    prepare_parser.add_argument("--retry-new", "--retry-empty", dest="retry_empty", action="store_true",
+                                help="Screen only new candidates in a fresh same-day RSS snapshot")
     audit = sub.add_parser("screening-audit")
     audit.add_argument("--prepared", type=Path, required=True)
     audit.add_argument("--selected", type=Path, required=True)
