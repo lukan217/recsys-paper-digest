@@ -56,10 +56,10 @@ class PaperMetadataTests(unittest.TestCase):
         metadata = {**METADATA, "short_title": "多兴趣召回：减少兴趣表示坍缩"}
         self.assertEqual([], digest.validate_paper_metadata(metadata))
         card = digest.render_paper_card(PAPER, metadata)
-        self.assertTrue(card.startswith("# 多兴趣召回：减少兴趣表示坍缩\n"))
+        self.assertTrue(card.startswith("## 多兴趣召回：减少兴趣表示坍缩\n\n### 📄 论文信息\n"))
         self.assertIn(f"[{PAPER['title']}]({PAPER['abs_url']})", card)
         self.assertIn(PAPER["title"], digest.render_overview_row(PAPER, metadata))
-        self.assertTrue(digest.render_paper_card(PAPER, METADATA).startswith(f"# {PAPER['title']}\n"))
+        self.assertTrue(digest.render_paper_card(PAPER, METADATA).startswith(f"## {PAPER['title']}\n"))
 
     def test_short_title_rejects_empty_multiline_or_oversized_values(self):
         for title in ("", "  ", None, 123, "标题\n第二行", "标题\u2028第二行", "文" * 81):
@@ -69,11 +69,38 @@ class PaperMetadataTests(unittest.TestCase):
 
     def test_issue_heading_shows_two_topics_without_dropping_other_reviews(self):
         from edition import format_digest
-        reviews = [f"# 主题{i}\n\n正文{i}" for i in (1, 2, 3)]
+        reviews = [f"## 主题{i}\n\n正文{i}" for i in (1, 2, 3)]
         text = format_digest({}, "20261023", [], reviews)
         self.assertEqual("# 搜广推论文速递｜2026-10-23｜主题1 · 主题2 等", text.splitlines()[0])
-        self.assertIn("# 主题3\n\n正文3", text)
+        self.assertIn("## 主题3\n\n正文3", text)
         self.assertIn("大厂线上 A/B 论文：3", text)
+
+    def test_overview_is_for_readers_not_bookkeeping(self):
+        from edition import format_digest
+        prepared = {"window": {"start": "2026-11-03T05:49:53.787444+00:00", "end": "2026-11-04T10:56:59.719363+00:00"},
+                    "coverage": {"status": "covered", "announcement_date": "2026-11-04"},
+                    "open_coverage_gaps": [{"id": "g"}], "deferred_pending": ["2610.00001v1"]}
+        text = format_digest(prepared, "20261104", [], ["## 主题\n\n正文"], {})
+        self.assertIn("- 抓取窗口：2026-11-03 13:49 至 2026-11-04 18:56（北京时间）", text)
+        self.assertIn("[SCREENING.md](SCREENING.md)", text)
+        for noise in ("历史尚有", "待核实", "787444", "## 详细解读"):
+            self.assertNotIn(noise, text)
+
+    def test_papers_are_ordered_by_reading_priority_then_screening_order(self):
+        from edition import priority_order
+        self.assertEqual([2, 0, 3, 1], priority_order([2, 3, 1, 2]))
+        self.assertEqual([0, 1], priority_order([1, 1]))
+
+    def test_review_headings_nest_under_the_paper_heading(self):
+        from edition import render_review, shift_headings
+        body = "## 导读\n\n#### 细节\n\n```math\n# not a heading\n```\n\n```python\n## comment\n```\n\n## 实验"
+        self.assertEqual("### 导读\n\n##### 细节\n\n```math\n# not a heading\n```\n\n```python\n## comment\n```\n\n### 实验",
+                         shift_headings(body))
+        self.assertEqual("### 问题\n\n#### 细节", shift_headings("#### 问题\n\n##### 细节"))
+        self.assertEqual("正文，没有小节。", shift_headings("正文，没有小节。"))
+        rendered = render_review(PAPER, METADATA, "#### 问题\n\n正文")
+        self.assertIn("### 📄 论文信息", rendered)
+        self.assertTrue(rendered.endswith("### 问题\n\n正文"))
 
     def test_overview_row_contains_link_and_compact_metadata(self):
         row = digest.render_overview_row(PAPER, METADATA)

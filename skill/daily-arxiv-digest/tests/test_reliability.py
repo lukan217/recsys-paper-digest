@@ -184,6 +184,40 @@ class RssCoverageTests(unittest.TestCase):
             self.assertEqual("2026-09-11T05:00:00+00:00", after["last_rss_batch"])
 
 
+class AutomaticRetryBudgetTests(unittest.TestCase):
+    PENDING = {"status": "pending", "stage": "fulltext", "retry": "automatic",
+               "reason": "两个官方精确版本 PDF 地址均返回 404"}
+
+    def run_once(self, state, intake=None):
+        prepared = {"candidates": [PAPER], "state_sha256": d.json_hash(state), "intake": intake or {},
+                    "window": {"start": "2026-11-03T00:00:00+00:00", "end": "2026-11-04T05:00:00+00:00"},
+                    "coverage": {"status": "covered"}}
+        return d.complete_run(state, prepared, {PAPER["versioned_id"]: dict(self.PENDING)}, run_id="20261104",
+                              digest_path=None, manifest_hash="x", completed_at="2026-11-04T05:00:00+00:00")
+
+    def test_repeated_automatic_failure_is_held_for_enqueue(self):
+        state = d.new_state()
+        for expected in ("automatic", "automatic", "automatic", "manual"):
+            state, run = self.run_once(state)
+            state["completed_runs"].clear()
+            item = state["pending_versions"][PAPER["versioned_id"]]
+            self.assertEqual(expected, item["retry"])
+        self.assertEqual(4, item["automatic_attempts"])
+        self.assertIn("enqueue", item["decision"]["retry_escalated"])
+        self.assertEqual({"automatic": 0, "manual": 1}, run["pending_retries"])
+
+    def test_legacy_attempt_count_and_explicit_wake(self):
+        state = d.new_state()
+        state["pending_versions"][PAPER["versioned_id"]] = {
+            "paper": PAPER, "decision": dict(self.PENDING), "retry": "automatic", "attempts": 3}
+        held, _ = self.run_once(state)
+        self.assertEqual("manual", held["pending_versions"][PAPER["versioned_id"]]["retry"])
+        held["completed_runs"].clear()
+        woken, _ = self.run_once(held, intake={PAPER["versioned_id"]: {"reason": "retry", "requested_at": "2026-11-04T00:00:00+00:00"}})
+        item = woken["pending_versions"][PAPER["versioned_id"]]
+        self.assertEqual(("automatic", 1, 5), (item["retry"], item["automatic_attempts"], item["attempts"]))
+
+
 class AssetTests(unittest.TestCase):
     def test_fake_png_is_rejected(self):
         with tempfile.TemporaryDirectory() as td:

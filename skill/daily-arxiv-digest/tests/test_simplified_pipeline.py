@@ -18,13 +18,13 @@ PAPER = {"arxiv_id": "2609.12345", "versioned_id": "2609.12345v1",
          "pdf_url": "https://arxiv.org/pdf/2609.12345v1", "html_url": "https://arxiv.org/html/2609.12345v1"}
 
 
-def pdf(directory, stamp="2609.12345v1", reference=False):
+def pdf(directory, stamp="2609.12345v1", reference=False, title="A 24 Factorial Study"):
     path = directory / "2609.12345v1.pdf"
     with pymupdf.open() as doc:
         page = doc.new_page()
         if stamp:
             page.insert_text((40, 20), "arXiv:" + stamp + " [cs.IR] 30 Sep 2026")
-        page.insert_text((72, 100), "A 24 Factorial Study")
+        page.insert_text((72, 100), title)
         if reference:
             page.insert_text((72, 140), "References: arXiv:2609.12345v1")
         page.insert_textbox(pymupdf.Rect(72, 180, 550, 760),
@@ -78,12 +78,23 @@ class SourceTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'version mismatch'):
                 d.ensure_pdf(PAPER,root)
 
-    def test_missing_stamp_or_reference_match_requires_manual_identity(self):
+    def test_missing_stamp_with_other_first_page_requires_manual_identity(self):
+        # A bibliography ID naming this version is not identity evidence either.
         for reference in (False,True):
             with self.subTest(reference=reference), tempfile.TemporaryDirectory() as td:
-                root=Path(td);pdf(root,stamp=None,reference=reference)
+                root=Path(td);pdf(root,stamp=None,reference=reference,title="An Unrelated Survey of Graphs")
                 with self.assertRaisesRegex(ValueError,'manual identity review'):
                     d.ensure_pdf(PAPER,root)
+
+    def test_unstamped_author_pdf_matching_title_and_abstract_is_accepted(self):
+        # arXiv does not stamp author-uploaded PDFs; bytes came from the exact-version URL.
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td);path=pdf(root,stamp=None,title="A 2^4 Factorial Study")
+            self.assertEqual(path,d.ensure_pdf(PAPER,root))
+            self.assertEqual("exact_url_title_abstract",d.pdf_source(PAPER,root)["checks"]["identity_method"])
+            with pymupdf.open(path) as doc:
+                with self.assertRaises(review.IdentityReviewRequired):
+                    review.pdf_identity(doc,{**PAPER,"abstract":""})  # title alone is not enough
 
     def test_extraction_is_reused_but_changed_bytes_invalidate_review(self):
         with tempfile.TemporaryDirectory() as td:

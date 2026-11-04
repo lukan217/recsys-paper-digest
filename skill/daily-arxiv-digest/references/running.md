@@ -46,7 +46,7 @@ python "<脚本>" assemble --prepared "<prepared.json>" --selected "<selected.js
 
 `shortlist.json` 为 `{"paper_ids":["完整版本ID"]}`。`screen` 下载精确版本 PDF，提取首页、按页全文和候选 A/B 片段。片段无匹配不等于没有 A/B，判断依据及 selected 格式见选题规则。`screening-audit` 列出全部摘要排除项，重新阅读并修正原决定。零入选时跳过 `materialize`，仍执行 `assemble` 保存运行目录的筛选记录；它不会生成日报。随后调用发布命令保存本轮结果。
 
-`materialize` 仅处理入选项，优先官方 HTML，失败记录在 `html_attempt` 并回退缓存 PDF；与筛选共用提取结果。PDF 身份取首页边缘自身完整版本标识；URL、参考文献中的 ID 或标题相似不能替代。版本冲突不能批准，材料不足保留 pending。
+`materialize` 仅处理入选项，优先官方 HTML，失败记录在 `html_attempt` 并回退缓存 PDF；与筛选共用提取结果。PDF 身份优先取首页边缘自身完整版本标识；参考文献中的 ID 不能替代。arXiv 只给 TeX 编译的论文加印记，作者直传的 PDF 没有印记：此时仅当字节来自精确版本下载地址、且首页复现记录的标题、前两页覆盖原始摘要时接受，`checks.identity_method` 记为 `exact_url_title_abstract`。印记指向其他版本、标题或摘要对不上时不能批准，保留 manual pending。
 
 ```text
 python "<脚本>" render-pages --manifest "<manifest.json>" --pages "1,4,7"

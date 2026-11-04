@@ -7,6 +7,10 @@ from typing import Any
 from common import CATEGORY, parse_time
 from state_store import json_hash, validate_state
 
+# Downloads that keep failing (e.g. an exact-version PDF returning 404) stop
+# being retried daily and wait for an explicit enqueue instead.
+MAX_AUTOMATIC_ATTEMPTS = 4
+
 
 def complete_run(state: dict[str, Any], prepared: dict[str, Any], decisions: dict[str, Any],
                  *, run_id: str, digest_path: str | None, manifest_hash: str,
@@ -47,12 +51,24 @@ def complete_run(state: dict[str, Any], prepared: dict[str, Any], decisions: dic
             retry = decision.get("retry", "automatic")
             if retry not in retry_counts:
                 raise ValueError(f"{key}: pending retry must be automatic or manual")
+            automatic_attempts = None
+            if retry == "automatic":
+                # An explicit enqueue restarts the budget; otherwise count consecutive failures.
+                woken = key in prepared.get("intake", {})
+                automatic_attempts = 1 if woken else previous.get(
+                    "automatic_attempts", previous.get("attempts", 0)) + 1
+                if automatic_attempts >= MAX_AUTOMATIC_ATTEMPTS:
+                    retry = "manual"
+                    decision["retry_escalated"] = (
+                        f"automatic retry stopped after {automatic_attempts} attempts; enqueue to retry")
             decision["retry"] = retry
             result["screened_versions"].pop(key, None)
             result["pending_versions"][key] = {
                 "paper": deepcopy(paper), "decision": decision, "retry": retry,
                 "last_attempt_at": completed_at, "attempts": previous.get("attempts", 0) + 1,
             }
+            if automatic_attempts is not None:
+                result["pending_versions"][key]["automatic_attempts"] = automatic_attempts
             retry_counts[retry] += 1
         else:
             result["pending_versions"].pop(key, None)

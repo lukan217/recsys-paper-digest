@@ -27,7 +27,7 @@
 
 - 摘要排除：`gate: "off_topic"`，按上述任务依据记录理由。
 - 正文排除：`gate: "company"` 或 `"online_ab"`，记录 `read_status` 和 `source: {path, locator, sha256}`。材料充分时为 `available`；只有首页可读时，可用 `partial` 判断机构，不能据此判断实验没有 A/B。
-- 待核实：记录 `retry: "automatic"`（临时超时、下载失败）或 `retry: "manual"`（材料身份不清、版本冲突、需要视觉核验），保留候选元数据、已有证据和缺失材料原因。manual 项保留在状态中，不随日常 prepare 重跑；获得新材料或明确重审时用 `enqueue` 唤醒。已有充分排除证据时按该来源排除。
+- 待核实：记录 `retry: "automatic"`（临时超时、下载失败）或 `retry: "manual"`（材料身份不清、版本冲突、需要视觉核验），保留候选元数据、已有证据和缺失材料原因。同一版本连续 4 次自动重试仍失败（例如精确版本 PDF 持续 404）时，发布状态自动转为 manual，不再每日重试。manual 项保留在状态中，不随日常 prepare 重跑；获得新材料或明确重审时用 `enqueue` 唤醒。已有充分排除证据时按该来源排除。
 
 入选的 `evidence` 保留可读说明，并分别关联机构和实验原文。3.2.0 起的新运行必须提供 `company_source` 和 `online_ab_source`；`path` 相对运行目录，`locator` 指向页码、章节或表号，`sha256` 使用 screen 输出的对应来源哈希。历史已发布记录无需补写。
 

@@ -3,11 +3,12 @@ from __future__ import annotations
 
 import json
 import hashlib
+import re
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 from state_store import blob_sha, make_publication_manifest, release_identity, repository_path
-from common import Paths, UTC, atomic_write_json, atomic_write_text, load_json
+from common import SHANGHAI, Paths, UTC, atomic_write_json, atomic_write_text, load_json
 from review import lint_markdown_math, read_screening, read_selected, sources_unchanged, validate_figures, validate_paper_metadata, validate_review_structure
 
 
@@ -16,9 +17,9 @@ def render_paper_card(paper: dict[str, Any], metadata: dict[str, Any]) -> str:
     affiliations = "、".join(metadata["affiliations"])
     keywords = "、".join(metadata["keywords"])
     return "\n".join([
-        f"# {metadata.get('short_title', paper['title']).strip()}",
+        f"## {metadata.get('short_title', paper['title']).strip()}",
         "",
-        "## 📄 论文信息",
+        "### 📄 论文信息",
         "",
         f"> - 🔗 **论文链接**：[{paper['title']}]({paper['abs_url']})",
         f"> - 👥 **作者**：{authors}",
@@ -29,8 +30,46 @@ def render_paper_card(paper: dict[str, Any], metadata: dict[str, Any]) -> str:
     ])
 
 
+REVIEW_TOP_LEVEL = 3  # digest H1 > paper H2 > review sections H3
+
+
+def shift_headings(markdown: str, top: int = REVIEW_TOP_LEVEL) -> str:
+    """Re-level ATX headings outside code/math fences so the shallowest one is `top`."""
+    lines = markdown.split("\n")
+    fence, headings = "", []
+    for number, line in enumerate(lines):
+        marker = re.match(r"^ {0,3}(`{3,}|~{3,})", line)
+        if fence:
+            if (marker and marker.group(1)[0] == fence[0] and len(marker.group(1)) >= len(fence)
+                    and not line.strip().lstrip(fence[0])):
+                fence = ""
+            continue
+        if marker:
+            fence = marker.group(1)
+            continue
+        heading = re.match(r"^(#{1,6})[ \t]+", line)
+        if heading:
+            headings.append((number, len(heading.group(1))))
+    if not headings:
+        return markdown
+    offset = top - min(level for _, level in headings)
+    for number, level in headings:
+        lines[number] = "#" * max(1, min(6, level + offset)) + lines[number][level:]
+    return "\n".join(lines)
+
+
 def render_review(paper: dict[str, Any], metadata: dict[str, Any], review: str) -> str:
-    return f"{render_paper_card(paper, metadata)}\n\n{review.strip()}"
+    return f"{render_paper_card(paper, metadata)}\n\n{shift_headings(review.strip())}"
+
+
+def format_window(window: dict[str, Any]) -> str:
+    def local(value: str) -> str:
+        try:
+            moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            return moment.astimezone(SHANGHAI).strftime("%Y-%m-%d %H:%M")
+        except (AttributeError, ValueError):
+            return value or "未知"
+    return f"{local(window.get('start', ''))} 至 {local(window.get('end', ''))}（北京时间）"
 
 
 def escape_markdown_table_cell(value: Any) -> str:
@@ -49,7 +88,7 @@ def validated_inputs(prepared_path: Path, selected_path: Path, digest_dir: Path)
     prepared = load_json(prepared_path, {})
     selected = read_selected(prepared, selected_path, require_evidence=True)
     decisions = read_screening(prepared, selected_path)
-    rows, reviews = [], []
+    rows, reviews, order = [], [], []
     for paper in selected:
         key = paper["versioned_id"]
         manifest = load_json(prepared_path.parent / "papers" / key / "manifest.json", {})
@@ -72,7 +111,15 @@ def validated_inputs(prepared_path: Path, selected_path: Path, digest_dir: Path)
             raise ValueError(f"{key} information card: {'; '.join(errors)}")
         rows.append(render_overview_row(paper, metadata))
         reviews.append(render_review(paper, metadata, review))
+        order.append(metadata["reading_guide"]["priority"])
+    ranked = priority_order(order)
+    rows, reviews = [rows[i] for i in ranked], [reviews[i] for i in ranked]
     return prepared, selected, decisions, rows, reviews
+
+
+def priority_order(priorities: list[int]) -> list[int]:
+    """Suggested-first papers lead the title, table and body; ties keep screening order."""
+    return sorted(range(len(priorities)), key=lambda index: (priorities[index], index))
 
 
 def assemble(prepared_path: Path, output: Path | None, selected_path: Path) -> Path | None:
@@ -113,31 +160,26 @@ def format_digest(prepared: dict[str, Any], date: str, overview_rows: list[str],
                   rendered_reviews: list[str], decisions: dict[str, Any] | None = None) -> str:
     if not rendered_reviews:
         raise ValueError("No completed reviews: save screening results without generating a digest")
-    titles = [review.splitlines()[0].removeprefix("# ") for review in rendered_reviews]
+    titles = [re.sub(r"^#{1,2} ", "", review.splitlines()[0]) for review in rendered_reviews]
     topic = " · ".join(titles[:2]) + (" 等" if len(titles) > 2 else "")
     lines = [f"# 搜广推论文速递｜{date[:4]}-{date[4:6]}-{date[6:8]}｜{topic}", "", "## 今日概览", "",
-             f"- 抓取窗口：{prepared.get('window', {}).get('start', '')} 至 {prepared.get('window', {}).get('end', '')}",
+             f"- 抓取窗口：{format_window(prepared.get('window', {}))}",
              f"- cs.IR 候选：{len(prepared.get('candidates', []))}",
              f"- 大厂线上 A/B 论文：{len(rendered_reviews)}"]
     if decisions is not None:
-        current_pending = sum(x["status"] == "pending" for x in decisions.values())
-        deferred = len(prepared.get("deferred_pending", []))
-        manual = deferred + sum(x["status"] == "pending" and x.get("retry") == "manual" for x in decisions.values())
-        lines.append(f"- 待核实：{current_pending + deferred}（含挂起 {manual}）")
+        # Pending items and historical gaps are bookkeeping; they live in the screening record.
+        lines.append("- 筛选记录：[SCREENING.md](SCREENING.md)")
     if prepared.get("coverage", {}).get("announcement_date"):
         lines.append(f"- RSS 公告日期（UTC）：{prepared['coverage']['announcement_date']}")
     if prepared.get("coverage", {}).get("status") != "covered":
         lines += ["", "> 覆盖说明：本次未认证公告完整性；入选结论仅针对已取得的候选，缺口保留补查。"]
-    if prepared.get("open_coverage_gaps"):
-        lines += ["", f"> 历史尚有 {len(prepared['open_coverage_gaps'])} 个公告覆盖缺口。"]
     if prepared.get("replay"):
         lines += ["", "> 历史快照回放预览，不发布、不推进正式状态；不证明快照外的召回完整性。"]
     if overview_rows:
         lines += ["", "### 入选论文概览", "", "优先级：1 优先读，2 按需读，3 留作参考。", "",
                   "| 论文 | 优先级 | 解决的问题 | 方法增量 | 生产变更与证据 |",
                   "| --- | --- | --- | --- | --- |", *overview_rows]
-    lines += ["", "## 详细解读", "",
-              "\n\n---\n\n".join(rendered_reviews), ""]
+    lines += ["", "---", "", "\n\n---\n\n".join(rendered_reviews), ""]
     return "\n".join(lines)
 
 

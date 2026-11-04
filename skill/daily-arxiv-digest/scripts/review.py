@@ -95,12 +95,30 @@ def ensure_pdf(paper: dict[str, Any], output_dir: Path) -> Path:
     with pymupdf.open(path) as doc:
         if not doc.page_count:
             raise ValueError("PDF has no pages")
-        detected = pdf_version_id(doc[0])
-        if not detected:
-            raise IdentityReviewRequired("PDF own version stamp unavailable; manual identity review required")
+        pdf_identity(doc, paper)
+    return path
+
+
+def pdf_identity(doc: Any, paper: dict[str, Any]) -> str:
+    """Bind PDF bytes to the exact version; return the evidence used.
+
+    arXiv stamps TeX-built PDFs only, so author-uploaded PDFs carry no margin
+    stamp. Those are accepted only when the bytes came from the exact-version
+    URL (checked at download) and the first pages reproduce the recorded title
+    and abstract. A stamp naming another version always needs manual review.
+    """
+    detected = pdf_version_id(doc[0])
+    if detected:
         if detected.lower() != paper["versioned_id"].lower():
             raise IdentityReviewRequired(f"PDF version mismatch: expected {paper['versioned_id']}, found {detected}")
-    return path
+        return "pdf_stamp"
+    first = doc[0].get_text("text", sort=True)
+    lead = first + "\n" + (doc[1].get_text("text", sort=True) if doc.page_count > 1 else "")
+    if (title_similarity(paper.get("title", ""), first) >= 0.82
+            and source_coverage(paper.get("abstract", ""), lead) >= 0.65):
+        return "exact_url_title_abstract"
+    raise IdentityReviewRequired("PDF own version stamp unavailable and first pages do not match the "
+                                 "recorded title/abstract; manual identity review required")
 
 
 def pdf_version_id(page: Any) -> str:
@@ -187,7 +205,7 @@ def pdf_source(paper: dict[str, Any], directory: Path) -> dict[str, Any]:
     with pymupdf.open(pdf) as doc:
         atomic_write_text(directory / "first-page.txt", doc[0].get_text("text", sort=True))
         checks = {"expected_versioned_id": paper["versioned_id"], "detected_versioned_id": pdf_version_id(doc[0]),
-                  "version_match": True, "page_count": doc.page_count, "characters": len(text),
+                  "version_match": True, "identity_method": pdf_identity(doc, paper), "page_count": doc.page_count, "characters": len(text),
                   "abstract_coverage": source_coverage(paper.get("abstract", ""), " ".join(pages[:2])),
                   "replacement_character_ratio": text.count("�") / max(1, len(text)),
                   "extracted_pages": len(pages), "pdf_sha256": hashlib.sha256(pdf.read_bytes()).hexdigest()}
@@ -583,7 +601,7 @@ def validate_review_structure(review: str) -> list[str]:
         errors.append("review is empty")
     if re.search(r"(?m)^#[ \t]+", review):
         errors.append("title comes from metadata; do not repeat a level-1 heading")
-    if "## 📄 论文信息" in review:
+    if re.search(r"(?m)^#{1,6}[ \t]+📄 论文信息", review):
         errors.append("information card comes from metadata; do not handwrite it")
     return errors
 
