@@ -45,6 +45,25 @@ def base_arxiv_id(value: str) -> str:
     return re.sub(r"v\d+$", "", extract_arxiv_id(value), flags=re.I)
 
 
+def markdown_headings(markdown: str) -> list[tuple[int, int, str]]:
+    """ATX headings outside code/math fences as (line index, level, text)."""
+    headings, fence = [], ""
+    for number, line in enumerate(markdown.split("\n")):
+        marker = re.match(r"^ {0,3}(`{3,}|~{3,})", line)
+        if fence:
+            if (marker and marker.group(1)[0] == fence[0] and len(marker.group(1)) >= len(fence)
+                    and not line.strip().lstrip(fence[0])):
+                fence = ""
+            continue
+        if marker:
+            fence = marker.group(1)
+            continue
+        heading = re.match(r"^(#{1,6})[ \t]+(.*?)[ \t#]*$", line)
+        if heading:
+            headings.append((number, len(heading.group(1)), heading.group(2).strip()))
+    return headings
+
+
 def normalize_text(value: str) -> str:
     return " ".join(re.findall(r"[a-z0-9]+", (value or "").lower()))
 

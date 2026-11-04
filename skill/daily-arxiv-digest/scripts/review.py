@@ -11,7 +11,7 @@ import re
 import shutil
 import subprocess
 from typing import Any, Iterable
-from common import ARXIV_ID_PATTERN, SUCCESS_STATUSES, UTC, atomic_write_bytes, atomic_write_json, atomic_write_text, base_arxiv_id, extract_arxiv_id, load_json, source_coverage, title_similarity
+from common import ARXIV_ID_PATTERN, SUCCESS_STATUSES, UTC, atomic_write_bytes, atomic_write_json, atomic_write_text, base_arxiv_id, extract_arxiv_id, load_json, markdown_headings, source_coverage, title_similarity
 from sources import request_bytes
 
 
@@ -595,6 +595,15 @@ def validate_paper_metadata(metadata: Any) -> list[str]:
     return errors
 
 
+# Section headings: a fixed label for navigation, plus an optional short
+# declarative subtitle for this paper's point, e.g. "关键方法｜按查询选择缓存深度".
+SECTION_LABELS = ("问题与洞察", "关键方法", "实验结论", "线上收益", "适用边界")
+REQUIRED_SECTIONS = ("问题与洞察", "关键方法", "线上收益")
+REPEATABLE_SECTIONS = {"关键方法"}
+SUBTITLE_MAX = 24
+SUBHEADING_MAX = 30
+
+
 def validate_review_structure(review: str) -> list[str]:
     errors = []
     if not review.strip():
@@ -603,6 +612,35 @@ def validate_review_structure(review: str) -> list[str]:
         errors.append("title comes from metadata; do not repeat a level-1 heading")
     if re.search(r"(?m)^#{1,6}[ \t]+📄 论文信息", review):
         errors.append("information card comes from metadata; do not handwrite it")
+    headings = markdown_headings(review)
+    top = min((level for _, level, _ in headings), default=0)
+    labels = []
+    pattern = "(" + "|".join(SECTION_LABELS) + ")(?:｜(.+))?"
+    for _, level, text in headings:
+        if level != top:
+            if len(text) > SUBHEADING_MAX:
+                errors.append(f"sub-heading longer than {SUBHEADING_MAX} characters: {text}")
+            continue
+        match = re.fullmatch(pattern, text)
+        if not match:
+            errors.append("section heading must be 「标签」 or 「标签｜小标题」 with 标签 in "
+                          + "/".join(SECTION_LABELS) + f": {text}")
+            continue
+        subtitle = (match.group(2) or "").strip()
+        if match.group(2) is not None and not 2 <= len(subtitle) <= SUBTITLE_MAX:
+            errors.append(f"section subtitle must be 2–{SUBTITLE_MAX} characters: {text}")
+        if re.search(r"[?？!！]", subtitle):
+            errors.append(f"section subtitle states a point; no rhetorical question or exclamation: {text}")
+        labels.append(match.group(1))
+    order = [SECTION_LABELS.index(label) for label in labels]
+    if order != sorted(order):
+        errors.append("sections must follow the order " + " → ".join(SECTION_LABELS))
+    for label in SECTION_LABELS:
+        if label not in REPEATABLE_SECTIONS and labels.count(label) > 1:
+            errors.append(f"section {label} appears more than once")
+    missing = [label for label in REQUIRED_SECTIONS if label not in labels]
+    if missing:
+        errors.append("review needs sections: " + "、".join(missing))
     return errors
 
 

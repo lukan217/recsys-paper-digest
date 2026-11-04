@@ -8,7 +8,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 from state_store import blob_sha, make_publication_manifest, release_identity, repository_path
-from common import SHANGHAI, Paths, UTC, atomic_write_json, atomic_write_text, load_json
+from common import SHANGHAI, Paths, UTC, atomic_write_json, markdown_headings, atomic_write_text, load_json
 from review import lint_markdown_math, read_screening, read_selected, sources_unchanged, validate_figures, validate_paper_metadata, validate_review_structure
 
 
@@ -36,20 +36,7 @@ REVIEW_TOP_LEVEL = 3  # digest H1 > paper H2 > review sections H3
 def shift_headings(markdown: str, top: int = REVIEW_TOP_LEVEL) -> str:
     """Re-level ATX headings outside code/math fences so the shallowest one is `top`."""
     lines = markdown.split("\n")
-    fence, headings = "", []
-    for number, line in enumerate(lines):
-        marker = re.match(r"^ {0,3}(`{3,}|~{3,})", line)
-        if fence:
-            if (marker and marker.group(1)[0] == fence[0] and len(marker.group(1)) >= len(fence)
-                    and not line.strip().lstrip(fence[0])):
-                fence = ""
-            continue
-        if marker:
-            fence = marker.group(1)
-            continue
-        heading = re.match(r"^(#{1,6})[ \t]+", line)
-        if heading:
-            headings.append((number, len(heading.group(1))))
+    headings = [(number, level) for number, level, _ in markdown_headings(markdown)]
     if not headings:
         return markdown
     offset = top - min(level for _, level in headings)

@@ -33,15 +33,12 @@ METADATA = {
 
 def review(method_body: str = "方法以用户序列为输入，并输出用于检索的兴趣向量。") -> str:
     bodies = {
-        "论文推荐理由": "论文来自工业推荐场景，问题和线上证据明确。",
-        "一句话总结": "作者用集合预测减少兴趣表示坍缩，并按置信度调度检索。",
-        "背景痛点": "固定数量的兴趣向量会浪费查询预算，也可能遗漏动态偏好。",
-        "核心洞察": "兴趣是否存在与兴趣表示本身应当联合学习。",
+        "问题与洞察｜兴趣存在与表示联合学习": "固定数量的兴趣向量会浪费查询预算，也可能遗漏动态偏好。",
         "关键方法": method_body,
         "实验结论": "主结果、消融和效率实验分别支持准确率与查询成本主张。",
-        "落地收益": "落地场景：生产推荐流量。\n\n对比基线：现网多兴趣召回模型。\n\n线上实验收益：点击率提升 1.2%。",
+        "线上收益｜替换多兴趣召回，点击率 +1.2%": "落地场景：生产推荐流量。\n\n对比基线：现网多兴趣召回模型。\n\n线上实验收益：点击率提升 1.2%。",
     }
-    return "\n\n".join(f"## {name}\n\n{bodies[name]}" for name in bodies)
+    return "作者用集合预测减少兴趣表示坍缩。\n\n" + "\n\n".join(f"## {name}\n\n{bodies[name]}" for name in bodies)
 
 
 class PaperMetadataTests(unittest.TestCase):
@@ -231,6 +228,23 @@ class MarkdownMathTests(unittest.TestCase):
 class ReviewAssemblyTests(unittest.TestCase):
     def test_nested_method_headings_are_allowed(self):
         self.assertEqual([], digest.validate_review_structure(review("### 训练\n\n训练细节。\n\n### 服务\n\n服务细节。")))
+
+    def test_section_headings_are_labelled_with_optional_point(self):
+        good = ("导读。\n\n## 问题与洞察｜缓存前缀而不是最终名单\n\n正文\n\n"
+                "## 关键方法｜ReuseCut 定深度\n\n正文\n\n### 末层叶子仍要打分\n\n细节\n\n"
+                "## 关键方法｜BudgetCut 选分支\n\n正文\n\n## 线上收益\n\n正文\n\n## 适用边界\n\n正文")
+        self.assertEqual([], digest.validate_review_structure(good))
+        cases = {
+            "free": good.replace("## 问题与洞察｜缓存前缀而不是最终名单", "## 不是缓存结果，而是缓存接下来往哪搜"),
+            "question": good.replace("ReuseCut 定深度", "到底共享几层？"),
+            "long": good.replace("ReuseCut 定深度", "ReuseCut 根据历史覆盖率的置信下界逐层决定每个查询能缓存多深"),
+            "order": good.replace("## 适用边界\n\n正文", "").replace("## 线上收益", "## 适用边界\n\n正文\n\n## 线上收益"),
+            "missing": good.replace("## 线上收益\n\n正文\n\n", ""),
+            "repeat": good + "\n\n## 适用边界\n\n再写一次",
+        }
+        for name, body in cases.items():
+            with self.subTest(name=name):
+                self.assertTrue(digest.validate_review_structure(body))
 
     def test_top_level_heading_is_rejected(self):
         self.assertTrue(digest.validate_review_structure("# 手写标题\n\n" + review()))
