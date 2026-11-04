@@ -101,7 +101,7 @@ class ScreeningTests(unittest.TestCase):
 class RssCoverageTests(unittest.TestCase):
     def coverage(self, start, end, batch, previous="", skipped=None):
         return d.announcement_coverage(
-            [{"announcement_at": batch.isoformat(), "skipped_days": sorted(skipped or set())}],
+            [{"announcement_at": batch.isoformat(), "skipped_days": sorted(skipped or set()), "papers": [{"versioned_id": "2609.00001v1"}]}],
             {"last_rss_batch": previous}, start, end)
 
     def test_stale_feed_does_not_certify_empty_window(self):
@@ -124,6 +124,64 @@ class RssCoverageTests(unittest.TestCase):
     def test_bootstrap_does_not_claim_historical_announcement_coverage(self):
         result = self.coverage(datetime(2026,9,15,5,tzinfo=UTC), datetime(2026,9,18,5,6,tzinfo=UTC), datetime(2026,9,18,5,tzinfo=UTC))
         self.assertEqual("limited", result["status"])
+
+    def empty_batch(self, when):
+        return {"announcement_at": when.isoformat(), "skipped_days": ["saturday", "sunday"], "papers": []}
+
+    def test_dated_feed_without_items_does_not_certify_its_announcement(self):
+        # 2026-10-29: the RSS channel carried the new pubDate but no <item> yet.
+        result = d.announcement_coverage([self.empty_batch(datetime(2026,10,29,4,tzinfo=UTC))],
+            {"last_rss_batch": "2026-10-28T04:00:00+00:00"},
+            datetime(2026,10,28,23,tzinfo=UTC), datetime(2026,10,29,5,1,tzinfo=UTC))
+        self.assertEqual("limited", result["status"])
+        self.assertEqual(["2026-10-29"], result["missing_announcement_dates"])
+        self.assertEqual(["2026-10-29"], result["empty_announcement_dates"])
+        self.assertIn("no items", result["note"])
+        self.assertNotIn("rss_batch", result)  # last_rss_batch must not advance past it
+
+    def test_populated_snapshot_of_same_announcement_certifies_after_empty_one(self):
+        populated = {**self.empty_batch(datetime(2026,11,3,5,tzinfo=UTC)), "papers": [PAPER]}
+        result = d.announcement_coverage([self.empty_batch(datetime(2026,11,3,5,tzinfo=UTC)), populated],
+            {"last_rss_batch": "2026-11-02T05:00:00+00:00"},
+            datetime(2026,11,2,23,tzinfo=UTC), datetime(2026,11,3,11,tzinfo=UTC))
+        self.assertEqual("covered", result["status"])
+        self.assertEqual("2026-11-03T05:00:00+00:00", result["rss_batch"])
+        self.assertNotIn("empty_announcement_dates", result)
+
+    def test_empty_day_stays_missing_when_later_batches_arrive(self):
+        populated = {**self.empty_batch(datetime(2026,11,2,5,tzinfo=UTC)), "papers": [PAPER]}
+        result = d.announcement_coverage([self.empty_batch(datetime(2026,10,30,4,tzinfo=UTC)), populated],
+            {"last_rss_batch": "2026-10-29T04:00:00+00:00"},
+            datetime(2026,10,29,23,tzinfo=UTC), datetime(2026,11,2,6,tzinfo=UTC))
+        self.assertEqual("limited", result["status"])
+        self.assertEqual(["2026-10-30"], result["missing_announcement_dates"])
+        self.assertEqual("2026-11-02T05:00:00+00:00", result["rss_batch"])
+
+    def test_empty_feed_run_records_gap_and_keeps_rss_progress(self):
+        from test_sources import RSS_ITEM
+        import sources
+        item = RSS_ITEM[RSS_ITEM.index(b"    <item>"):RSS_ITEM.index(b"    </item>") + 12]
+        feed = RSS_ITEM.replace(item, b"").replace(b"<channel>", b"<channel><pubDate>Mon, 14 Sep 2026 05:00:00 +0000</pubDate>")
+        now = datetime(2026, 9, 14, 5, 10, tzinfo=UTC)
+        with tempfile.TemporaryDirectory() as td, \
+                patch.object(sources, "release_identity", return_value={"version": "fixture", "fingerprint": "fixture"}):
+            root = Path(td); state = d.new_state()
+            state["last_rss_batch"] = "2026-09-11T05:00:00+00:00"
+            state["last_discovery_at"] = "2026-09-11T05:10:00+00:00"
+            d.atomic_write_json(root / "runtime/state.json", state)
+            with patch.object(sources, "request_bytes", return_value=(feed, d.RSS_URL, "rss")):
+                sources.capture(root, now=now)
+            prepared = d.load_json(sources.prepare(root, now=now), {})
+            self.assertEqual([], prepared["candidates"])
+            self.assertEqual("limited", prepared["coverage"]["status"])
+            self.assertEqual(["2026-09-14"], prepared["coverage"]["empty_announcement_dates"])
+            after, run = d.complete_run(state, prepared, {}, run_id="20260914", digest_path=None,
+                                        manifest_hash="empty-feed", completed_at=now.isoformat())
+            self.assertEqual("limited", run["coverage_status"])
+            self.assertEqual("partial", run["status"])
+            self.assertEqual(1, len(after["coverage_gaps"]))
+            self.assertIn("no items", after["coverage_gaps"][0]["reason"])
+            self.assertEqual("2026-09-11T05:00:00+00:00", after["last_rss_batch"])
 
 
 class AssetTests(unittest.TestCase):

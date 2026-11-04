@@ -91,6 +91,7 @@ def assemble(prepared_path: Path, output: Path | None, selected_path: Path) -> P
 def format_screening(prepared_path: Path, selected_path: Path, prepared: dict, decisions: dict) -> str:
     lines = [f"# {prepared_path.parent.name} 来源覆盖与筛选记录", "",
              f"- 来源覆盖：{prepared.get('coverage', {}).get('status', 'unknown')}",
+             *([f"- 覆盖说明：{prepared['coverage']['note']}"] if prepared.get("coverage", {}).get("note") else []),
              f"- 历史未补齐缺口：{len(prepared.get('open_coverage_gaps', []))}",
              f"- 挂起待核实：{len(prepared.get('deferred_pending', []))}",
              f"- Skill：{prepared.get('skill', {}).get('version', 'unknown')}", ""]

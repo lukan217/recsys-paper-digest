@@ -58,7 +58,7 @@ python "<脚本>" approve-visual-review --manifest "<manifest.json>" --checked-p
 
 ## 来源覆盖与补查
 
-RSS 以 channel/item 的 `pubDate` 接续，统一 UTC；`lastBuildDate` 只表示生成时间。只有保存了请求日期之前全部应有公告日，才能认证 covered；跳过日以 feed 声明为准。首次覆盖窗口默认 72 小时，之后从 `last_discovery_at` 回退 6 小时。
+RSS 以 channel/item 的 `pubDate` 接续，统一 UTC；`lastBuildDate` 只表示生成时间。只有保存了请求日期之前全部应有公告日，才能认证 covered；跳过日以 feed 声明为准。带新 `pubDate` 却没有任何 item 的快照表示 feed 尚未填充，不认证该公告日：本轮记为 limited 并登记缺口，`last_rss_batch` 不前移；同日取得非空快照后用 `prepare --retry-new` 补筛。首次覆盖窗口默认 72 小时，之后从 `last_discovery_at` 回退 6 小时。
 
 状态分别记录发现进度、连续完整覆盖进度、最近完整 RSS 公告批次和历史缺口。本轮完整覆盖可以成功，历史缺口保留，不能随新日报成功而消失。可自动重试的 pending 连同候选元数据进入下一轮，挂起项等待明确重审。
 

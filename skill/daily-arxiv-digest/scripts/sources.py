@@ -246,9 +246,13 @@ def announcement_coverage(batches: list[dict[str, Any]], state: dict[str, Any],
     if not batches:
         return {"basis": "announcement_batch", "status": "limited", "note": "No captured RSS batch."}
     batches = sorted(batches, key=lambda item: item["announcement_at"])
-    latest = parse_time(batches[-1]["announcement_at"])
-    dates = {parse_time(item["announcement_at"]).date() for item in batches}
     skipped = set.intersection(*(set(item["skipped_days"]) for item in batches))
+    # A dated channel without items is a feed that has not been populated yet,
+    # not an announcement with zero papers: it certifies nothing, like repair-coverage.
+    populated = [item for item in batches if item["papers"]]
+    dates = {parse_time(item["announcement_at"]).date() for item in populated}
+    empty = sorted({parse_time(item["announcement_at"]).date().isoformat() for item in batches
+                    if not item["papers"]} - {day.isoformat() for day in dates})
     previous = parse_time(state.get("last_rss_batch", ""))
     day = previous.date() + timedelta(days=1) if previous else start.date()
     missing = []
@@ -256,12 +260,23 @@ def announcement_coverage(batches: list[dict[str, Any]], state: dict[str, Any],
         if day not in dates and day.strftime("%A").lower() not in skipped:
             missing.append(day.isoformat())
         day += timedelta(days=1)
-    coverage = {"basis": "announcement_batch", "status": "limited" if missing else "covered",
-                "rss_batch": latest.isoformat(), "rss_batch_complete": True,
-                "announcement_date": latest.date().isoformat()}
+    coverage = {"basis": "announcement_batch", "status": "limited" if missing else "covered"}
+    if populated:
+        latest = parse_time(populated[-1]["announcement_at"])
+        coverage.update(rss_batch=latest.isoformat(), rss_batch_complete=True,
+                        announcement_date=latest.date().isoformat())
     if missing:
-        coverage.update(missing_announcement_dates=missing,
-                        note="Missing official announcement snapshots: " + ", ".join(missing))
+        notes = []
+        empty_missing = [day for day in missing if day in empty]
+        absent = [day for day in missing if day not in empty]
+        if absent:
+            notes.append("Missing official announcement snapshots: " + ", ".join(absent))
+        if empty_missing:
+            notes.append("Official RSS snapshot had no items (feed not yet populated): "
+                         + ", ".join(empty_missing))
+        coverage.update(missing_announcement_dates=missing, note="; ".join(notes))
+        if empty_missing:
+            coverage["empty_announcement_dates"] = empty_missing
     return coverage
 
 

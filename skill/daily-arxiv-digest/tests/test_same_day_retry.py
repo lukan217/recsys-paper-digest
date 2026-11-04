@@ -68,7 +68,7 @@ class SameDayRetryTests(unittest.TestCase):
         batch = self.capture()
         paper = d.load_json(batch, {})["papers"][0]
         self.state["last_rss_batch"] = d.load_json(batch, {})["announcement_at"]
-        self.prepared["source_paths"] = [str(batch.relative_to(self.root)), str(batch.with_name("rss.xml").relative_to(self.root))]
+        self.prepared["source_paths"] = [batch.relative_to(self.root).as_posix(), batch.with_name("rss.xml").relative_to(self.root).as_posix()]
         self.prepared["coverage"]["rss_batch"] = self.state["last_rss_batch"]
         d.atomic_write_json(self.original, self.prepared)
         self.state["completed_runs"][DAY]["coverage"]["rss_batch"] = self.state["last_rss_batch"]

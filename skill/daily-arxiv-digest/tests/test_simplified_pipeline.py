@@ -38,14 +38,14 @@ class AnnouncementTests(unittest.TestCase):
         newer_build = RSS_ITEM.replace(b"<lastBuildDate>Mon, 14 Sep", b"<lastBuildDate>Tue, 15 Sep")
         self.assertEqual(d.parse_rss(RSS_ITEM), d.parse_rss(newer_build))
         _, date, skipped = d.parse_rss(newer_build)
-        coverage = d.announcement_coverage([{"announcement_at": date.isoformat(), "skipped_days": sorted(skipped)}],
+        coverage = d.announcement_coverage([{"announcement_at": date.isoformat(), "skipped_days": sorted(skipped), "papers": [{"versioned_id": "2609.00001v1"}]}],
             {"last_rss_batch": "2026-09-14T05:00:10Z"}, datetime(2026,9,14,0,tzinfo=UTC), datetime(2026,9,15,6,tzinfo=UTC))
         self.assertEqual("limited", coverage["status"])
         self.assertEqual("2026-09-14T05:00:00+00:00", coverage["rss_batch"])
 
     def test_missing_day_is_not_bridged_by_short_build_interval(self):
         _, date, skipped = d.parse_rss(RSS_ITEM)
-        coverage = d.announcement_coverage([{"announcement_at": date.isoformat(), "skipped_days": sorted(skipped)}],
+        coverage = d.announcement_coverage([{"announcement_at": date.isoformat(), "skipped_days": sorted(skipped), "papers": [{"versioned_id": "2609.00001v1"}]}],
             {"last_rss_batch": "2026-09-10T23:59:00Z"}, datetime(2026,9,10,23,tzinfo=UTC), datetime(2026,9,14,6,tzinfo=UTC))
         self.assertEqual("limited", coverage["status"])
         self.assertIn("2026-09-11", coverage["missing_announcement_dates"])

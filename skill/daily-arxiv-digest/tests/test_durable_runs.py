@@ -315,7 +315,7 @@ class DurableRunTests(unittest.TestCase):
 
     def test_late_same_day_capture_is_offline_at_prepare(self):
         build = datetime(2026, 9, 29, 4, tzinfo=UTC)
-        coverage = d.announcement_coverage([{"announcement_at": build.isoformat(), "skipped_days": []}],
+        coverage = d.announcement_coverage([{"announcement_at": build.isoformat(), "skipped_days": [], "papers": [{"versioned_id": "2609.00001v1"}]}],
             {"last_rss_batch": "2026-09-28T04:00:18+00:00"},
             datetime(2026,9,28,23,tzinfo=UTC), datetime(2026,9,29,16,tzinfo=UTC))
         self.assertEqual("covered", coverage["status"])
