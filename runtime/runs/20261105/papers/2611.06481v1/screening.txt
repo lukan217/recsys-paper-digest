@@ -1,0 +1,1107 @@
+# PDF 第 1 页
+
+                                             ArcRAG: Agentic Compositional Retrieval over Knowledge Graphs
+
+                                                               Jyotin Goel* Abhinav Arun Tejas Prakash Agarwal
+                                                                       Bhaskarjit Sarmah Stefano Pasquali
+                                                                                      Domyn
+                                                                             jyotin.goel@domyn.com
+
+
+
+
+                                                                Abstract                             tained in a single passage, and insufficient when the
+                                                                                                     answer must be composed across several. Consider
+                                             Graph-based retrieval-augmented generation
+arXiv:2611.06481v1 [cs.CL] 4 Nov 2026
+
+
+
+
+                                             (GraphRAG) answers questions by retrieving
+                                                                                                     a question of the form which member of a given
+                                             over a knowledge graph built from a corpus.             film’s cast has two children who attended a partic-
+                                             Yet retrieval strategies are designed around the        ular university: answering it requires enumerating
+                                             structure their own construction pipeline pro-          a set, testing a property of each of its elements,
+                                             duces, and whether they survive a change of             and verifying a constraint that no individual pas-
+                                             construction is rarely tested. We study this            sage asserts. Top-k alone cannot perform these
+                                             cross-construction portability: whether one re-         operations. Graph-based RAG addresses this by re-
+                                             trieval procedure, with no construction-specific
+                                                                                                     trieving over a knowledge graph (KG) rather than a
+                                             schema, relation names, or retuning, stays effec-
+                                             tive when the graph is built differently. We in-        flat collection of passages, so that the relations con-
+                                             troduce ArcRAG, which induces a query-local             necting evidence are part of what retrieval returns.
+                                             graph interface at inference time (the node la-         Composition, though, is only half of what these
+                                             bels, relation descriptors, and property keys           settings demand: in regulated domains — finance,
+                                             reachable from the entities a question names),          law, healthcare, compliance — questions are sel-
+                                             plans multi-hop traversals against it, and exe-         dom one-hop, and an answer must also be traceable
+                                             cutes and repairs them as Cypher. We build              to the specific disclosure, clause, or record it rests
+                                             each of the MuSiQue, HotpotQA, and Trivi-
+                                             aQA corpora as a schema-guided graph (typed
+                                                                                                     on. Success in these settings is evidence returned
+                                             nodes, a closed relation set, source prove-             together with the path that connects it, rather than
+                                             nance) and as an open-information-extraction            the k passages nearest a query.
+                                             graph (untyped nodes, free-text relations), with           Dense embedding retrieval, the workhorse of
+                                             the retriever’s configuration fixed across them.        naive RAG, cannot supply that, and the reason is
+                                             We compare against a construction-agnostic              structural rather than a matter of scale. Each pas-
+                                             Direct-Cypher agent, ablate each stage across           sage is represented independently, while a multi-
+                                             retry and pass budgets on both graph families,
+                                                                                                     hop question depends on the relations among pas-
+                                             and compare with results reported for prior
+                                             GraphRAG systems, most of which design re-              sages. As corpora grow and reasoning chains
+                                             trieval together with their own graph construc-         lengthen, the relevant facts remain individually
+                                             tion. Across the two constructions, we find             retrievable yet become relationally invisible: a
+                                             that retrieval need not be co-designed with the         vector index surfaces the constituent pieces with-
+                                             graph: query-time interface induction keeps a           out representing the path that joins them, leav-
+                                             construction-agnostic retriever effective when          ing the generator to reconstruct those connections
+                                             the construction changes, although construc-            from semantically similar text amid substantial sur-
+                                             tion still shapes absolute accuracy.
+                                                                                                     rounding noise. FinReflectKG–MultiHop demon-
+                                        1    Introduction                                            strates that this is not a deficiency stronger models
+                                                                                                     will absorb: even reasoning-oriented models per-
+                                        Retrieval-augmented generation (RAG) grounds a               form better given precisely KG-linked evidence
+                                        language model in an external corpus by retriev-             than given text-only page windows that contain the
+                                        ing information pieces (passages) most similar to a          same facts in less structured context (Arun et al.,
+                                        query and conditioning generation on them. Simi-             2025b). Knowledge graphs close this representa-
+                                        larity ranking is sufficient when the answer is con-         tional gap directly. Typed edges turn “which entity
+                                            * Corresponding author.                                  connects to which” into a traversable structure, and
+
+                                                                                                 1
+
+
+# PDF 第 2 页
+
+the traversal followed during retrieval can itself             construction: one retrieval procedure, applied un-
+serve as provenance. This is the insight behind                changed to graphs that differ in edge semantics and
+GraphRAG (Edge et al., 2025) and the class of                  connectivity.
+graph-based retrieval systems it inspired, and it re-             ArcRAG separates graph retrieval into explo-
+duces the open problem to a single question: given             ration and exploitation. It reads each graph’s
+a knowledge graph, how should one retrieve over                schema by introspection, which says how the graph
+it?                                                            is stored, and an Explorer queries the graph at in-
+   The difficulty in answering that question is that a         ference time for a query-local graph interface: the
+knowledge graph is not one kind of object. Graphs              relation descriptors and paths reachable from the
+differ in schema commitment, from open informa-                entities the question names. Exploration is also
+tion extraction with free-text relation strings to             prompted to surface aliases and paraphrased rela-
+schema-guided extraction against a closed, typed               tion descriptors near those entities, so later stages
+relation set, and in whether edges carry provenance            work over the variants a noisy graph contains with-
+back to a source chunk. Most GraphRAG systems                  out an offline canonicalization pass. A Planner and
+fix one point in this space and design retrieval for it,       a Generator then exploit what was found, choosing
+and cross-construction portability is rarely tested            paths and executing them as Cypher, and the search
+directly.                                                      returns to exploration when the evidence falls short.
+   Instead, each fixes a point in that space and               No step requires graph-specific prompts, relation
+builds a strategy that presupposes it. Personalized            names, or retuning (§4).
+PageRank presupposes a dense synonymy-linked                      Two questions organize the paper, each paired
+entity graph, and returns a ranked passage list rather         with the contribution that addresses it.
+than a traversal a user can cite (Gutiérrez et al.,
+2025a); GraphRAG’s global search presupposes a                    • RQ1, mechanism. Does inducing a query-
+hierarchical Leiden partition and the community                     local graph interface and planning executable
+summaries precomputed over it (Edge et al., 2025);                  traversals against it improve compositional
+LightRAG’s dual-level retrieval presupposes an                      retrieval over direct Cypher generation, and
+entity-and-relation keyword index and remains a                     how do exploration, planning, and retry and
+one-hop lookup (Guo et al., 2025); and PathRAG                      pass budgets account for the difference?
+selects paths by a heuristic computed once over a                 • RQ2, portability. Can the same retrieval pro-
+precomputed path index, with no mechanism for                       cedure, with one configuration per dataset and
+noticing a wrong turn (Chen et al., 2025). Agen-                    no graph-specific prompts or relation names,
+tic methods loosen the fixed strategy but not the                   operate across knowledge graphs produced
+coupling: LLM-guided traversal over graphs (Sun                     by structurally different construction meth-
+et al., 2024; Luo et al., 2024; Jiang et al., 2023;                 ods, and what accounts for the accuracy that
+Jin et al., 2024) proceeds against node and edge                    changes between them?
+semantics known in advance, and the BYOKG line
+(Mavromatis et al., 2025; Agarwal et al., 2024a)                 Our contributions are the following.
+queries unfamiliar graphs but pairs exploration with
+a per-graph preparation or linking stage rather than              • A formulation of cross-construction portabil-
+deriving the semantics at query time (§2).                          ity for graph retrieval: whether one retrieval
+   What these strategies share is not a common                      procedure can operate when relation seman-
+weakness but a common coupling: because each                        tics, typing, and provenance are not fixed by
+encodes assumptions about the graph it runs on,                     its construction pipeline (§4).
+retrieval and construction cannot be varied inde-                 • A RC RAG, which induces a query-local graph
+pendently. Agentic methods that let a language                      interface from the target graph at inference
+model walk a graph directly (Sun et al., 2024; Luo                  time and plans, executes, and repairs compo-
+et al., 2024; Jiang et al., 2023; Jin et al., 2024)                 sitional traversals against it (§4).
+loosen the fixed-strategy assumption but not the
+coupling: they traverse using node and edge se-                   • A controlled evaluation: a comparison with
+mantics supplied in advance, most often those of                    a Direct-Cypher agent, component ablations
+a curated graph with a fixed ontology (§2). The                     across retry and pass budgets on both graph
+strategy we describe is specified independently of                  families, and a paired transfer design over
+
+                                                           2
+
+
+# PDF 第 3 页
+
+            System                                 Semantics Prep. Interface Programs Cross-constr.
+            GraphRAG (Edge et al., 2025)           own           ✓       ✗         ✗           ✗
+            HippoRAG (Gutiérrez et al., 2025a)     own           ✓       ✗         ✗           ◦
+            HippoRAG 2 (Gutiérrez et al., 2025b)   own           ✓       ✗         ✗           ✗
+            LightRAG (Guo et al., 2025)            own           ✓       ✗         ✗           ✗
+            PathRAG (Chen et al., 2025)            own           ✓       ✗         ✗           ✗
+            StepChain GraphRAG (Ni et al., 2025)   own           ✓       ✗         ✗           ✗
+            Graph-R1 (Luo et al., 2026)            own           ✓       ✗         ✗           ✗
+            KGP (Wang et al., 2023)                own           ✓       ✗         ✗           ◦
+            Think-on-Graph (Sun et al., 2024)      curated       ✗       ◦         ✗           ◦
+            RoG (Luo et al., 2024)                 curated       ✓       ✗         ✗           ✗
+            Graph-CoT (Jin et al., 2024)           prompt        ◦       ✗         ✗           ✗
+            SymKGQA (Agarwal et al., 2024b)     curated          ◦       ✗         ✓           ✗
+            BYOKG (Agarwal et al., 2024a)       explored         ✓       ✗         ✓           ✗
+            BYOKG-RAG (Mavromatis et al., 2025) schema           ◦       ✗         ✓           ✗
+            ArcRAG (ours)                          induced       ◦       ✓         ✓           ✓
+
+Table 1: Positioning along the portability axis, to our reading of each system’s paper and released implementation.
+Semantics: where the retriever’s knowledge of node and relation types comes from (own: fixed by the system’s
+own construction; curated: a curated KG such as Freebase or Wikidata; prompt: a graph description in the prompt;
+explored: offline exploration of the target graph; schema: a global schema read from the graph; induced: induced
+per question at inference time). Prep.: a graph-specific step before questions are answered. Interface: an explicit
+per-query description of relevant structure passed to later stages. Programs: executes a graph query language.
+Cross-constr.: the same method evaluated on more than one construction of the same data. ✓ yes, ✗ no, ◦ partial;
+partial entries are discussed in §2.
+
+
+     schema-guided and open-vocabulary construc-             The hierarchical lexical graph (Ghassel et al., 2025)
+     tions of the same three corpora (§5, §6).               makes this coupling explicit: its retrievers address
+                                                             the statement, fact, topic, and chunk node types of
+   Within the two LLM-extracted, entity-centric
+                                                             its own graph model directly in their graph queries.
+constructions we evaluate, the results support a
+                                                             Some works do vary construction: KGP (Wang
+bounded form of cross-construction portability: re-
+                                                             et al., 2023) compares several passage-similarity
+trieval need not be co-designed with each construc-
+                                                             graphs, HippoRAG ablates its extractor, and Han
+tion when the retriever operates against an interface
+                                                             et al. (2026) find GraphRAG performance stable
+induced from the graph at query time.
+                                                             across the LLMs used for construction. Studies
+2   Related Work                                             that compare constructions directly hold a simple
+                                                             retriever fixed in order to judge the graphs (da Cruz
+GraphRAG over a fixed construction.                          et al., 2025), or recombine fixed retrieval operators
+GraphRAG (Edge et al., 2025) precomputes                     with different graph types to find the best pairing
+community summaries over a hierarchical parti-               (Zhou et al., 2026). In each case the graph is the
+tion; HippoRAG (Gutiérrez et al., 2025a) runs                object of study and the retriever an instrument;
+personalized PageRank over an OpenIE graph,                  whether a system transfers across constructions
+and HippoRAG 2 (Gutiérrez et al., 2025b) adds                that differ in schema commitment, typing, and
+denser phrase and passage indexing; LightRAG                 provenance is not tested. Surveys characterize
+(Guo et al., 2025) maintains entity and relation             when graph structure helps over flat retrieval
+keyword indices; and PathRAG (Chen et al., 2025)             (Xiang et al., 2026). Table 1 summarizes these
+prunes relational paths. A second group varies               differences.
+what is indexed: hyperedges for n-ary facts (Luo
+et al., 2025), hierarchical aggregation (Huang et al.,       Iterative and agentic graph retrieval. IRCoT
+2025), token-efficient construction (Xiao et al.,            (Trivedi et al., 2023) interleaves reasoning with
+2025), separate similarity and relatedness indices           passage retrieval, and KGP traverses its passage
+(Zhang et al., 2025), context-dependent structure            graph with a fine-tuned LLM. Over knowledge
+(Lau et al., 2026), and path tracking (Li et al.,            graphs, StructGPT (Jiang et al., 2023) exposes read-
+2025). In each case retrieval is designed together           ing interfaces for structured data; Think-on-Graph
+with the structure its own indexing step produces.           (Sun et al., 2024) extends reasoning paths by query-
+
+                                                         3
+
+
+# PDF 第 4 页
+
+ing candidate relations and entities step by step;               Graph             Corpus       Nodes     Edges
+RoG (Luo et al., 2024) plans relation paths and                  FinReflectKG      MuSiQue      58,418    80,676
+grounds them in the graph; Graph-CoT (Jin et al.,                                  HotpotQA     33,203    63,493
+                                                                                   TriviaQA     72,266    99,915
+2024) interleaves reasoning with graph function
+calls; StepChain GraphRAG (Ni et al., 2025) de-                  HippoRAG OpenIE   MuSiQue      85,520   142,315
+composes questions and searches a graph built on                                   HotpotQA    101,200   130,053
+the fly from retrieved passages; and Graph-R1 (Luo                                 TriviaQA    162,687   193,470
+et al., 2026) trains an agentic retriever with rein-
+                                                             Table 2: Graphs produced by the two construction
+forcement learning. Several of these explore the             methodologies over the same three corpora.
+graph at query time, so we do not claim novelty for
+LLM-guided traversal. They differ from ArcRAG
+in two respects. Exploration is interleaved step by          MetaQA for BYOKG; encyclopedic, temporal, and
+step with answering rather than summarized into              medical KGs for BYOKG-RAG), where answers
+an interface that a planner commits to. And each             are graph entities; none evaluates multiple construc-
+is developed and evaluated on a single graph, most           tions of the same corpus.They establish that LLMs
+often a curated KG whose relation names are mean-            can synthesize executable programs over graphs
+ingful by design; Think-on-Graph also compares               they were not built for, and ArcRAG builds on
+source KGs on the same questions, but each is a              that; our Direct-Cypher agent (§5) represents this
+curated ontology rather than a construction of the           approach under our setup.
+corpus.
+                                                             3     Knowledge Graph Construction
+Querying unfamiliar graphs. Closest to our set-              We construct graphs over the same corpora us-
+ting is work that answers questions over graphs              ing two extraction methodologies, chosen because
+not seen during development. BYOKG (Agarwal                  they differ along three of the axes identified in §1:
+et al., 2024a) explores an unseen graph once to gen-         schema commitment, relation vocabulary, and con-
+erate query–program exemplars that ground later              nectivity. Both are existing published pipelines
+program synthesis; SymKGQA (Agarwal et al.,                  rather than contributions of this work, applied un-
+2024b) generates step-by-step symbolic programs              modified except where a corpus requires it, and
+from few-shot examples and grounds them with a               neither is presupposed by the retrieval harness. The
+retrieval-based resolver; and text-to-Cypher work            order below is expositional and implies no prece-
+(Ozsoy et al., 2024) translates questions into graph         dence.
+queries given a schema. GRA (Dragic et al., 2026)
+                                                             Schema-guided construction. We apply FinRe-
+navigates a hybrid knowledge graph with generic
+                                                             flectKG’s pipeline (Arun et al., 2025a), in which an
+tools and discovers everything domain-specific at
+                                                             extraction agent proposes triples chunk by chunk
+run time, but is evaluated on a single graph. The
+                                                             and a reflection pass checks each proposal for faith-
+most similar system, BYOKG-RAG (Mavroma-
+                                                             fulness to its source chunk before committing it,
+tis et al., 2025), generates entities, relation paths,
+                                                             to MuSiQue, HotpotQA, and TriviaQA. Two adap-
+and OpenCypher queries over custom graphs and
+                                                             tations are inherently corpus-specific. In place of
+refines them against retrieved context. It makes
+                                                             table-aware chunking we chunk at the passage level,
+no construction assumptions, but its retrievers pre-
+                                                             following each corpus’s existing paragraph segmen-
+suppose the conventions of curated KGs: relation
+                                                             tation so that chunk boundaries align with the units
+semantics carried by edge types listed in a global
+                                                             the hybrid dense and BM25 retriever already in-
+schema, nodes addressed by name, and meaningful
+                                                             dexes. In place of the business-defined disclosure
+edge direction. Graphs whose relations are open-
+                                                             schema — segments, risk factors, related parties
+vocabulary strings stored as edge properties, as in
+                                                             — we extract against an LLM-constructed schema
+our open-information-extraction constructions, vi-
+                                                             suited to encyclopedic text. The extraction-and-
+olate these conventions : their schema exposes a
+                                                             commit reflection loop is otherwise the same loop
+single relationship type, so retrievers that select
+                                                             used for the financial 10-K graph. The resulting
+among types have nothing to select. This is the set-
+                                                             graphs have typed nodes and a closed relation set.
+ting a query-local interface is designed for. These
+systems are also evaluated as KGQA over curated              Open-vocabulary construction. Over the same
+benchmark graphs (Freebase-based GrailQA and                 chunks we build a second set of graphs using Hip-
+
+                                                         4
+
+
+# PDF 第 5 页
+
+Figure 1: ArcRAG at inference (left) and the harness (right): exploration → planning → generation → synthesis.
+
+
+Function      Fixed in code         Decided    by   the        Algorithm 1 ArcRAG retrieval
+                                    LLM                        Require: question q, graph G, accompanying store D
+E XPLORE      read-only queries; which relations and           Ensure: answer a
+              explorer, turn, and paths to follow               1: q ′ ← q, W ← ∅
+              depth budget                                      2: repeat
+P LAN         output format; [vali- subplans, hop order,        3:     R ← R ETRIEVE(D, P HRASES(q ′ ))
+              dation against Ŝq ]    answer type               4:     A ← A NCHORS(R)
+ACCEPTABLE    error, empty result, [none]                       5:     if D is a chunk store then
+              unbound       variable,                           6:         Gq ← G[VR ], Σ ← ∅
+              row cap                                           7:     else
+R EFINE       traversal shape fixed; revised predicates         8:         Gq ← G, Σ ← R {triples as hints}
+              attempt budget          and bindings              9:     end if
+S UFFICIENT   iteration cap           whether evidence         10:     Ŝq , Iq ← E XPLORE(Gq , A, Σ)
+                                      answers q; follow-       11:     P ← P LAN(q ′ , Ŝq , Iq )
+                                      up q ′                   12:     for each subplan π ∈ P do
+                                                               13:         B←A
+                                                               14:         for each hop h ∈ π in order do
+Table 3: What each function of Algorithm 1 fixes in
+                                                               15:             Q ← C OMPILE(h, Ŝq , B); Rh ← E XEC(Q)
+code and what the LLM decides.                                 16:             while ¬ACCEPTABLE(Rh ) within budget do
+                                                               17:                 Q ← R EFINE(Q, Rh ); Rh ← E XEC(Q)
+                                                               18:             end while
+                                                               19:             if ¬ACCEPTABLE(Rh ) then break
+poRAG’s methodology (Gutiérrez et al., 2025a):                 20:             B ← N ODES(Rh ); W ← W ∪ E DGES(Rh )
+open information extraction with no predefined re-             21:         end for
+                                                               22:     end for
+lation vocabulary, entity nodes linked across pas-             23:     Z ← PASSAGES(W ) if chunk store, else ROWS(W )
+sages by embedding-based synonym edges, and the                24:     a ← C OMPOSE(q, Z)
+graph treated as a corpus-wide superposition rather            25:     ok , q ′ ← S UFFICIENT(q, a, Z)
+                                                               26: until ok or q ′ = ⊥ or iteration cap
+than a per-document structure.                                 27: return a
+
+
+What the harness consumes. Both families are                   4   Methodology
+stored as labeled property graphs; OpenIE holds
+its predicates in an edge property under a single re-          Real-world knowledge graphs are incomplete and
+lationship type. The harness reads each graph’s                noisy (Paulheim, 2017): one entity is stored un-
+schema by introspection, with no hand-written                  der several names, one relation as several predicate
+schema or construction-specific names. The one                 strings, and edges a question needs may be missing;
+other difference it observes, whether edges point              open information extraction leaves entity and rela-
+to source chunks, selects the retrieval store and the          tion phrases uncanonicalized altogether (Vashishth
+evidence answers are composed from (§4.5).                     et al., 2018). A retriever written against one con-
+
+                                                           5
+
+
+# PDF 第 6 页
+
+struction’s schema inherits its assumptions about            are retrieved by reciprocal rank fusion (Cormack
+all three. ArcRAG’s stages can instead be read               et al., 2009) of dense and sparse search (line 4) to
+through the exploration exploitation trade-off famil-        obtain anchors (line 5); chunks bound later queries
+iar from search (Kocsis and Szepesvári, 2006), al-           to the subgraph they induce, while retrieved triples
+though no stage implements a bandit or tree-search           only hint where to look (lines 6–10). Two explorers
+policy. The Explorer explores: it establishes what           each issue one batch of read-only Cypher queries
+the graph contains around the entities a question            (line 11), locating relations through SG . Their re-
+names, including their variants, without commit-             port, Ŝq , scales with the exploration budget, not the
+ting to an answer. The Planner and Generator ex-             graph, and is a per-question view, not an ontology.
+ploit: they commit to the most promising explored            Exploration gives the largest gain in our ablations
+paths and execute them as queries. When the ev-              (Appendix D).
+idence does not support an answer, the search re-
+turns to exploration. The budgets reflect the same           4.3   Plan
+trade-off: retries extend exploitation and passes            The Planner is the exploitation heuristic: it decides
+renew exploration, and how much the Planner’s                which explored paths are worth executing, so the
+guidance adds depends on both the budget and the             Generator need not find them by trial and error.
+graph (Appendix D).                                          From SG , Ŝq , and Iq it fixes the answer type and
+                                                             emits a bounded set of subplans, each a traversal
+4.1   Setup                                                  from anchors it attaches (line 12); a bridge ques-
+The target is a labeled property graph G =                   tion needs one, a comparison or aggregation sev-
+(V, E, ℓV , ℓE , pV , pE ) with node and edge labels         eral. One subplan is always an open neighborhood
+and key–value properties. Its schema SG , the node           scan, so some evidence is gathered even if targeted
+labels, relationship types, and property keys, is read       subplans fail. The plan is fixed for its pass. Its
+by introspection before any question (line 1); none          value depends on the graph and the budget: on the
+is written by hand. SG shows where relations are             typed graph it helps most when retries are scarce,
+stored: in relationship types for a schema-guided            while on the open-vocabulary graph it is neutral
+graph, in an edge property for an open-vocabulary            at small budgets and slightly ahead at large ones
+one. We write ρ(e) for the resulting relation de-            (Appendix D).
+scriptor of edge e. For a question q with anchors
+A ⊆ V , the entities it names, exploration yields the        4.4   Generate
+query-local interface Ŝq : the descriptors and sig-         The Generator executes rather than proposes, so
+natures (ti , ρ, tj ) observed near A, with the paths        every result can be checked before it reaches the
+Iq that confirm them. Executed queries return the            answer. It compiles each subplan into one read-
+witness W , the subgraph connecting the anchors to           only Cypher query over the descriptors and variants
+an answer. Only provenance depends on the graph              surfaced in Ŝq (line 14). One query chains the
+family: whether edges point to source chunks se-             subplan’s hops: an open far end enumerates a set,
+lects the store that seeds retrieval and the evidence        the next hop steps across the rows returned, and a
+the answer reads (lines 6–10 and 20). Beyond intro-          filter applies a constraint no single passage states.
+spection, ArcRAG needs only a hybrid text index              On chunk-backed graphs, queries are scoped to
+over that store. Algorithm 1 and Table 3 specify             the retrieved chunks. The first attempt is the least
+the procedure.                                               constrained; an unacceptable result (Table 3) is
+                                                             refined by revising predicates and bindings while
+4.2   Explore                                                the traversal shape stays fixed (lines 15–17). This
+Without exploration, a query generator guesses               limits uncontrolled rewrites but does not guarantee
+which entities and relations exist: SG says how the          that a correct earlier candidate survives. A subplan
+graph is stored, not what lies near a question. Ex-          still unacceptable when its budget runs out is left to
+ploration supplies this, and canonicalizes at query          the outer loop; acceptable results join the witness
+time: explorers are prompted to surface candidate            (line 18).
+aliases and paraphrased relation descriptors near
+the anchors, so later stages reason over the ob-             4.5   Answer Synthesis
+served variants instead of relying on an offline             The witness determines what the answer model
+canonicalization pass. Phrases from the question             reads (lines 20–21). Where its edges point to source
+
+                                                         6
+
+
+# PDF 第 7 页
+
+chunks, the answer is composed from those pas-              schema with no exploration, planning, refinement,
+sages, which keep qualifications a triple drops; oth-       or follow-up pass. Given more retries and passes,
+erwise it is composed from the returned rows, at the        the Generator alone becomes an ablation of Ar-
+coarser grain of an edge. The graph’s provenance,           cRAG, which we compare with Explorer + Gener-
+not a per-experiment choice, decides which applies.         ator and the full pipeline at each budget.
+Each answer can be traced to the evidence it was
+given and the witness re-executed, though we do             5.3    Protocol
+not verify claim-level attribution.                         Within each dataset, the configuration is identical
+                                                            for both graph families; only the graph and its ac-
+4.6    Retrieve–Answer Loop                                 companying store change, as determined by prove-
+The loop is where the search returns to exploration.        nance (§4.1). For the transfer comparison (Table 5),
+Within a pass, an unacceptable result triggers an-          baseline figures come from the common harness
+other attempt; across passes, an answer the evi-            of Bai et al. (2025). The external systems answer
+dence does not support yields a follow-up question          with Llama-3.3-70B-Instruct, GPT-4, or Qwen2.5
+q ′ that seeds a fresh pass (lines 22–23), which can        models depending on the source, whereas ArcRAG
+reach relations or paths the previous one missed.           uses gpt-oss-120b for its agents and Nemotron-3-
+The witness accumulates across passes, and the              Super-120B-A12B for answering (Appendix B.2);
+loop stops when the answer is judged sufficient,            these comparisons share a benchmark convention
+no follow-up can be formed, or the cap is reached.          but not a backbone, and we treat them as context
+More passes raise accuracy in every ablated config-         rather than as controlled retriever comparisons.
+uration (Appendix D).
+                                                            5.4    Metrics
+5     Experimental Setup                                    Exact match (EM) is the primary metric; token-
+                                                            level F1 is reported for comparability with prior
+5.1    Datasets and Samples                                 work, which on TriviaQA reports F1 only. Both use
+We evaluate on three QA benchmarks that dif-                the normalization of prior GraphRAG work (Gutiér-
+fer in how much composition an answer requires.             rez et al., 2025a), taking the maximum over refer-
+MuSiQue (Trivedi et al., 2022) chains up to four            ences and averaging over questions. Ablations re-
+single-hop questions, with the bridging entities ab-        port EM. Token footprints are given in Appendix C.
+sent from the question text. HotpotQA (Yang et al.,
+2018) is predominantly two-hop. TriviaQA (Joshi             5.5    Configuration
+et al., 2017) is predominantly single-hop and serves        Models, budgets, caps, and retrieval settings are
+as a control for whether the harness degrades per-          listed in Appendix B.2. Within each dataset, every
+formance when little traversal is needed. For each          setting is the same for both graph families.
+dataset, both graph families are built and frozen
+before evaluation (Table 2), and questions are an-          6     Results
+swered end to end, with no gold passages, entities,         Studies that vary graph construction hold a simple
+or hop counts supplied. Main results follow the             retriever fixed to judge the graphs, and compare
+validation-sample convention of HippoRAG and                graphs from a single construction family (da Cruz
+IRCoT (Gutiérrez et al., 2025a). The component              et al., 2025). We ask the reverse question: whether
+ablations use a stratified sample of 100 questions          one system, with its configuration fixed, stays ef-
+drawn from all three datasets and run on both graph         fective when a schema-guided construction is re-
+families.                                                   placed by an open-vocabulary one. We report what
+                                                            each stage contributes across retry and pass budgets
+5.2    Baselines
+                                                            (RQ1), how accuracy carries across the two con-
+We compare against two kinds of reference. The              structions (RQ2), and where the results sit among
+first is results reported for prior GraphRAG systems        reported figures.
+(Table 4), most of which design retrieval together
+with their own graph construction (§2). The sec-            6.1    Mechanism
+ond is a Direct-Cypher agent: the Generator alone           For RQ1, query-local exploration improves on di-
+with a single attempt and a single pass, compil-            rect Cypher generation at every budget we test: on
+ing Cypher from the question and the introspected           the stratified ablation sample, adding the Explorer
+
+                                                        7
+
+
+# PDF 第 8 页
+
+                                                               MuSiQue      HotpotQA      TriviaQA
+                   Method                                     EM     F1     EM     F1       F1
+                   GraphRAG (Edge et al., 2025)               27.3   38.5   55.2   68.6     45.1
+                   LightRAG (Guo et al., 2025)                20.0   29.3   33.3   44.9     40.2
+                   PathRAG (Chen et al., 2025)                 8.4   20.8   23.8   41.2     37.4
+                   HippoRAG (Gutiérrez et al., 2025a)         27.8   40.5   58.5   73.1      —
+                   HippoRAG 2 (Gutiérrez et al., 2025b)       37.2   48.6   62.7   75.5     46.9
+                   HyperGraphRAG (Luo et al., 2025)           10.1   23.2   29.5   46.9     45.0
+                   HiRAG (Huang et al., 2025)                  —      —     37.0   52.3      —
+                   TERAG (Xiao et al., 2025)                  18.8   29.6   46.9   59.8      —
+                   CatRAG (Lau et al., 2026)                   —     45.0    —      —        —
+                   NeuroPath (Li et al., 2025)                31.4   44.3   50.5   64.7      —
+                   StepChain GraphRAG (Ni et al., 2025)        —      —     66.7   79.5      —
+                   Graph-R1 (Luo et al., 2026)                 —     46.2    —     62.7     71.9
+                   ArcRAG (w/ FinReflectKG)                   44.0   53.0   74.5   80.8     87.9
+
+Table 4: Best EM and F1 reported for each method on each dataset, taken across all models and configurations
+its authors evaluated. Protocols, answer models, and scoring code differ across sources, so this is a best-reported
+summary rather than a controlled comparison. Prior work reports F1 only on TriviaQA.
+
+
+                          MuSiQue    HotpotQA TriviaQA         ble 5). Their introspected schema is nearly empty,
+ Method                   EM    F1   EM   F1     F1            so the relation semantics the system uses come
+ HippoRAG                 26.2 35.1 52.6 63.5     —            from the query-local interface alone. The schema-
+ HippoRAG 2               37.2 48.6 62.7 75.5    46.9
+                                                               guided graphs score higher by 6.0 EM, 9.0 EM,
+ ArcRAG (w/ OpenIE Graph) 38.0 45.0 65.5 72.2    71.6
+ ArcRAG (w/ FinReflectKG) 44.0 53.0 74.5 80.8    87.9          and 16.3 F1: portability is not invariance, and be-
+                                                               cause the two families differ in both structure and
+Table 5: Transfer across knowledge-graph families. All         provenance, these gaps reflect their combined ef-
+ArcRAG prompts, models, and hyperparameters are                fect. Against HippoRAG and HippoRAG 2 as re-
+fixed within a dataset; only the graph family and its          ported by Bai et al. (2025), the open-vocabulary
+provenance-determined evidence store change. Hip-
+                                                               row is well above HippoRAG and within 4 points of
+poRAG and HippoRAG 2 figures for MuSiQue and
+HotpotQA are as reported by Bai et al. (2025) under a          HippoRAG 2 on MuSiQue and HotpotQA, higher
+common harness; the HippoRAG 2 TriviaQA figure is              on EM and lower on F1. For RQ2, one configura-
+from Luo et al. (2026). As above, prior work reports F1        tion operates across both constructions and remains
+only on TriviaQA.                                              competitive on the one with no relation schema.
+
+                                                               6.3   Position Against Reported Results
+raises accuracy at all 18 retry and pass settings, by
+                                                               Table 4 lists, for each prior system, the best figure
+15–39 points on FinReflectKG and 12–32 on the
+                                                               its authors report on each dataset, taken across all
+open-vocabulary graphs (Appendix D). At five re-
+                                                               models and configurations they evaluated. With the
+tries and five passes, ArcRAG’s best configurations
+                                                               schema-guided graph, ArcRAG obtains 44.0 EM
+reach 88.0% and 74.0%, against 50.0% and 59.0%
+                                                               on MuSiQue, 74.5 EM on HotpotQA, and 87.9 F1
+for the Generator alone and 12.0% and 6.0% for
+                                                               on TriviaQA, above every figure in the table on ev-
+the single-attempt Direct-Cypher agent. Planning
+                                                               ery metric; the narrowest margin is HotpotQA F1,
+is graph-dependent: it gives the best accuracy at
+                                                               80.8 against 79.5 for StepChain GraphRAG. Be-
+budgets up to 9 on FinReflectKG, but not on the
+                                                               cause protocols, answer models, and scoring code
+open-vocabulary graphs. Because exploration and
+                                                               differ across sources, this places ArcRAG at the
+planning add LLM calls, these comparisons control
+                                                               top of the reported range rather than establishing a
+retries and passes, not total inference cost.
+                                                               controlled improvement over any one system.
+6.2   Cross-Construction Transfer
+                                                               Limitations
+The open-vocabulary graphs carry one node la-
+bel, one relationship type, and no chunk prove-                This is an early study of cross-construction porta-
+nance (§3). With the same configuration, ArcRAG                bility, and its scope reflects that. We evaluate two
+obtains 38.0 EM on MuSiQue, 65.5 EM on Hot-                    graph families over the same three corpora, chosen
+potQA, and 71.6 F1 on TriviaQA over them (Ta-                  to differ in kind rather than degree: schema-guided
+
+                                                          8
+
+
+# PDF 第 9 页
+
+extraction with typed nodes, a closed relation set,          the terms of their licenses. Graphs extracted by
+and chunk provenance, against open information               language models inherit their errors and biases, as
+extraction with untyped nodes, free-text relations,          well as those of the source text, and retrieval over
+and no provenance. Two maximally different con-              such a graph can surface them.
+structions test portability more severely than sev-
+eral similar ones would, but they do not establish           Intended use and risks. Our motivation includes
+transfer to curated ontologies or to graphs with             regulated domains where answers must be trace-
+different node granularities.                                able, but our experiments use encyclopedic QA and
+   Because the two families differ in both struc-            do not establish reliability there. An executable wit-
+ture and provenance, the accuracy gap between                ness shows how an answer was reached, not that it
+them reflects both, and we do not separate the two.          is correct, and we do not verify claim-level attribu-
+Canonicalization at query time is a design property          tion. Any deployment in finance, law, healthcare,
+of the harness; we do not measure how much noise             or compliance would require domain-specific vali-
+or variation it absorbs. Comparisons with prior              dation and human oversight.
+GraphRAG systems use their best reported figures,
+whose protocols and answer models differ from
+                                                             References
+ours, rather than reruns under a shared setup. Each
+configuration is run once, and the answer model              Dhruv Agarwal, Rajarshi Das, Sopan Khosla, and
+samples at temperature 1.0 and also judges whether             Rashmi Gangadharaiah. 2024a. Bring your own
+                                                               KG: Self-supervised program synthesis for zero-shot
+its own evidence is sufficient, so the results carry           KGQA. In Findings of the Association for Compu-
+run-to-run variance that we do not quantify.                   tational Linguistics: NAACL 2024, pages 896–919,
+   The benchmarks are public and the answer                    Mexico City, Mexico. Association for Computational
+model is a large pretrained model, so parametric               Linguistics.
+knowledge may contribute to absolute scores; com-            Prerna Agarwal, Nishant Kumar, and Srikanta Bedathur.
+parisons that share the answer model limit but do               2024b. SymKGQA: Few-shot knowledge graph ques-
+not remove this effect. Our experiments use ency-               tion answering via symbolic program generation and
+clopedic QA and do not establish reliability for the            execution. In Proceedings of the 62nd Annual Meet-
+                                                                ing of the Association for Computational Linguis-
+regulated domains that motivate traceable retrieval:
+                                                                tics (Volume 1: Long Papers), pages 10119–10140,
+an executable witness does not guarantee factual                Bangkok, Thailand. Association for Computational
+correctness, and deployment there would require                 Linguistics.
+domain-specific validation and human oversight.
+   Finally, graph construction still affects accuracy,       Abhinav Arun, Fabrizio Dimino, Tejas Prakash Agar-
+                                                               wal, Bhaskarjit Sarmah, and Stefano Pasquali.
+so we do not claim that retrieval and construction             2025a. Finreflectkg: Agentic construction and eval-
+never benefit from co-design.                                  uation of financial knowledge graphs. Preprint,
+                                                               arXiv:2508.17906.
+Ethical Considerations
+                                                             Abhinav Arun, Reetu Raj Harsh, Bhaskarjit Sarmah,
+Data. All experiments use public benchmarks                    and Stefano Pasquali. 2025b. FinReflectKG – Mul-
+built from Wikipedia and web text: MuSiQue (CC                 tiHop: Financial QA benchmark for reasoning
+                                                               with Knowledge Graph evidence. arXiv preprint
+BY 4.0), HotpotQA (CC BY-SA 4.0), and Triv-
+                                                               arXiv:2510.02906.
+iaQA (CC BY 4.0). We use them for research
+evaluation, consistent with their licenses, and the          Jiaxin Bai, Wei Fan, Qi Hu, Qing Zong, Chunyang
+knowledge graphs we build from them are derived                 Li, Hong Ting Tsang, Hongyu Luo, Yauwai Yim,
+artifacts of the same text. These corpora concern               Haoyu Huang, Xiao Zhou, Feng Qin, Tianshi Zheng,
+                                                                Xi Peng, Xin Yao, Huiwen Yang, Leijie Wu, Yi Ji,
+public figures and encyclopedic facts; we collect               Gong Zhang, Renhai Chen, and Yangqiu Song. 2025.
+no new data from people and process no private                  Autoschemakg: Autonomous knowledge graph con-
+information.                                                    struction through dynamic schema induction from
+                                                                web-scale corpora. Preprint, arXiv:2505.23628.
+Models. Agents use gpt-oss-120b (Apache 2.0)
+and answers use Nemotron-3-Super-120B-A12B                   Boyu Chen, Zirui Guo, Zidan Yang, Yuluo Chen, Junze
+                                                               Chen, Zhenghao Liu, Chuan Shi, and Cheng Yang.
+(NVIDIA Nemotron Open Model License); dense                    2025. Pathrag: Pruning graph-based retrieval aug-
+retrieval uses Qwen3-Embedding-0.6B (Apache                    mented generation with relational paths. Preprint,
+2.0). All are openly released models, used within              arXiv:2502.14902.
+
+
+                                                         9
+
+
+# PDF 第 10 页
+
+Gordon V. Cormack, Charles L. A. Clarke, and Stefan           Bowen Jin, Chulin Xie, Jiawei Zhang, Kashob Ku-
+  Büttcher. 2009. Reciprocal rank fusion outperforms            mar Roy, Yu Zhang, Zheng Li, Ruirui Li, Xian-
+  condorcet and individual rank learning methods. In            feng Tang, Suhang Wang, Yu Meng, and Jiawei Han.
+  Proceedings of the 32nd International ACM SIGIR               2024. Graph chain-of-thought: Augmenting large
+  Conference on Research and Development in Infor-              language models by reasoning on graphs. Preprint,
+  mation Retrieval (SIGIR ’09), pages 758–759, New              arXiv:2404.07103.
+  York, NY, USA. Association for Computing Machin-
+  ery.                                                        Mandar Joshi, Eunsol Choi, Daniel S. Weld, and Luke
+                                                               Zettlemoyer. 2017. Triviaqa: A large scale distantly
+Tiago da Cruz, Bernardo Tavares, and Francisco                 supervised challenge dataset for reading comprehen-
+  Belo. 2025. Ontology learning and knowledge                  sion. Preprint, arXiv:1705.03551.
+  graph construction: A comparison of approaches
+  and their impact on rag performance. Preprint,              Levente Kocsis and Csaba Szepesvári. 2006. Bandit
+  arXiv:2511.05991.                                             Based Monte-Carlo Planning. In European Confer-
+                                                                ence on Machine Learning, pages 282–293.
+Marius Dragic, Ruben Ifrah, and Alexandre Rio. 2026.
+ Schema-agnostic graph reasoning agent for hybrid             Kwun Hang Lau, Fangyuan Zhang, Boyu Ruan, Yingli
+ knowledge graphs. Preprint, arXiv:2608.15834.                  Zhou, Qintian Guo, Ruiyuan Zhang, and Xiaofang
+                                                                Zhou. 2026. Breaking the static graph: Context-
+Darren Edge, Ha Trinh, Newman Cheng, Joshua                     aware traversal for robust retrieval-augmented gener-
+  Bradley, Alex Chao, Apurva Mody, Steven Truitt,               ation. Preprint, arXiv:2602.01965.
+  Dasha Metropolitansky, Robert Osazuwa Ness, and
+  Jonathan Larson. 2025. From local to global: A              Junchen Li, Rongzheng Wang, Yihong Huang, Qizhi
+  graph rag approach to query-focused summarization.            Chen, Jiasheng Zhang, and Shuang Liang. 2025.
+  Preprint, arXiv:2404.16130.                                   Neuropath: Neurobiology-inspired path tracking
+                                                                and reflection for semantically coherent retrieval.
+Abdellah Ghassel, Ian Robinson, Gabriel Tanase, Hal             Preprint, arXiv:2511.14096.
+  Cooper, Bryan Thompson, Zhen Han, Vassilis Ioan-
+  nidis, Soji Adeshina, and Huzefa Rangwala. 2025.            Haoran Luo, Haihong E, Guanting Chen, Qika Lin,
+  Hierarchical lexical graph for enhanced multi-hop             Yikai Guo, Fangzhi Xu, Zemin Kuang, Meina Song,
+  retrieval. In Proceedings of the 31st ACM SIGKDD              Xiaobao Wu, Yifan Zhu, and Luu Anh Tuan. 2026.
+  Conference on Knowledge Discovery and Data Min-               Graph-r1: Towards agentic graphrag framework
+  ing V.2, KDD ’25, page 4457–4466. ACM.                        via end-to-end reinforcement learning. Preprint,
+                                                                arXiv:2507.21892.
+Zirui Guo, Lianghao Xia, Yanhua Yu, Tu Ao, and Chao
+   Huang. 2025. Lightrag: Simple and fast retrieval-
+                                                              Haoran Luo, Haihong E, Guanting Chen, Yandan Zheng,
+   augmented generation. Preprint, arXiv:2410.05779.
+                                                                Xiaobao Wu, Yikai Guo, Qika Lin, Yu Feng, Zemin
+Bernal Jiménez Gutiérrez, Yiheng Shu, Yu Gu, Michi-             Kuang, Meina Song, Yifan Zhu, and Luu Anh Tuan.
+  hiro Yasunaga, and Yu Su. 2025a. Hipporag: Neu-               2025. Hypergraphrag: Retrieval-augmented genera-
+  robiologically inspired long-term memory for large            tion via hypergraph-structured knowledge represen-
+  language models. Preprint, arXiv:2405.14831.                  tation. Preprint, arXiv:2503.21322.
+
+Bernal Jiménez Gutiérrez, Yiheng Shu, Weijian Qi,             Linhao Luo, Yuan-Fang Li, Gholamreza Haffari, and
+  Sizhe Zhou, and Yu Su. 2025b. From rag to memory:             Shirui Pan. 2024. Reasoning on graphs: Faithful
+  Non-parametric continual learning for large language          and interpretable large language model reasoning.
+  models. Preprint, arXiv:2502.14802.                           Preprint, arXiv:2310.01061.
+
+Haoyu Han, Li Ma, Yu Wang, Harry Shomer, Yongjia              Costas Mavromatis, Soji Adeshina, Vassilis N. Ioan-
+  Lei, Zhisheng Qi, Kai Guo, Zhigang Hua, Bo Long,              nidis, Zhen Han, Qi Zhu, Ian Robinson, Bryan
+  Hui Liu, Charu C. Aggarwal, and Jiliang Tang. 2026.           Thompson, Huzefa Rangwala, and George Karypis.
+  Rag vs. graphrag: A systematic evaluation and key             2025. Byokg-rag: Multi-strategy graph retrieval
+  insights. Preprint, arXiv:2502.11371.                         for knowledge graph question answering. Preprint,
+                                                                arXiv:2507.04127.
+Haoyu Huang, Yongfeng Huang, Junjie Yang, Zhenyu
+  Pan, Yongqiang Chen, Kaili Ma, Hongzhi Chen,                Tengjun Ni, Xin Yuan, Shenghong Li, Kai Wu,
+  and James Cheng. 2025. Retrieval-augmented gen-               Ren Ping Liu, Wei Ni, and Wenjie Zhang. 2025.
+  eration with hierarchical knowledge. Preprint,                Stepchain graphrag: Reasoning over knowledge
+  arXiv:2503.10150.                                             graphs for multi-hop question answering. Preprint,
+                                                                arXiv:2510.02827.
+Jinhao Jiang, Kun Zhou, Zican Dong, Keming Ye,
+   Wayne Xin Zhao, and Ji-Rong Wen. 2023. Struct-             Makbule Gulcin Ozsoy, Leila Messallem, Jon Besga,
+   gpt: A general framework for large language                 and Gianandrea Minneci. 2024. Text2cypher: Bridg-
+   model to reason over structured data. Preprint,             ing natural language and graph databases. Preprint,
+   arXiv:2305.09645.                                           arXiv:2412.10064.
+
+
+                                                         10
+
+
+# PDF 第 11 页
+
+Heiko Paulheim. 2017. Knowledge graph refinement:
+  A survey of approaches and evaluation methods. Se-
+  mant. Web, 8(3):489–508.
+Jiashuo Sun, Chengjin Xu, Lumingyuan Tang, Saizhuo
+   Wang, Chen Lin, Yeyun Gong, Lionel M. Ni, Heung-
+   Yeung Shum, and Jian Guo. 2024. Think-on-
+   graph: Deep and responsible reasoning of large
+   language model on knowledge graph. Preprint,
+   arXiv:2307.07697.
+Harsh Trivedi, Niranjan Balasubramanian, Tushar Khot,
+  and Ashish Sabharwal. 2022. Musique: Multi-
+  hop questions via single-hop question composition.
+  Preprint, arXiv:2108.00573.
+Harsh Trivedi, Niranjan Balasubramanian, Tushar
+  Khot, and Ashish Sabharwal. 2023. Interleav-
+  ing retrieval with chain-of-thought reasoning for
+  knowledge-intensive multi-step questions. Preprint,
+  arXiv:2212.10509.
+Shikhar Vashishth, Prince Jain, and Partha Talukdar.
+  2018. Cesi: Canonicalizing open knowledge bases
+  using embeddings and side information. In Pro-
+  ceedings of the 2018 World Wide Web Conference
+  on World Wide Web - WWW ’18, WWW ’18, page
+  1317–1327. ACM Press.
+Yu Wang, Nedim Lipka, Ryan A. Rossi, Alexa Siu,
+  Ruiyi Zhang, and Tyler Derr. 2023. Knowledge
+  graph prompting for multi-document question an-
+  swering. Preprint, arXiv:2308.11730.
+Zhishang Xiang, Chuanjie Wu, Qinggang Zhang,
+  Shengyuan Chen, Zijin Hong, Xiao Huang, and Jin-
+  song Su. 2026. When to use graphs in rag: A com-
+  prehensive analysis for graph retrieval-augmented
+  generation. Preprint, arXiv:2506.05690.
+
+Qiao Xiao, Hong Ting Tsang, and Jiaxin Bai.
+  2025. Terag: Token-efficient graph-based retrieval-
+  augmented generation. Preprint, arXiv:2509.18667.
+Zhilin Yang, Peng Qi, Saizheng Zhang, Yoshua Ben-
+  gio, William W. Cohen, Ruslan Salakhutdinov, and
+  Christopher D. Manning. 2018. Hotpotqa: A dataset
+  for diverse, explainable multi-hop question answer-
+  ing. Preprint, arXiv:1809.09600.
+
+Nan Zhang, Prafulla Kumar Choubey, Alexander Fab-
+  bri, Gabriel Bernadett-Shapiro, Rui Zhang, Prasenjit
+  Mitra, Caiming Xiong, and Chien-Sheng Wu. 2025.
+  Sirerag: Indexing similar and related information for
+  multihop reasoning. Preprint, arXiv:2412.06206.
+
+Yingli Zhou, Yaodong Su, Youran Sun, Shu Wang, Tao-
+  tao Wang, Runyuan He, Yongwei Zhang, Sicong
+  Liang, Xilin Liu, Yuchi Ma, and Yixiang Fang. 2026.
+  In-depth analysis of graph-based rag in a unified
+  framework. Preprint, arXiv:2503.04338.
+
+
+
+
+                                                          11
+
+
+# PDF 第 12 页
+
+                                              Appendix
+
+A     Overview                                                       • Execute every subplan’s final Cypher,
+                                                                       render deduplicated chunk context, an-
+These appendices give implementation details and                       swer the original query, and self-judge
+hyperparameters (Appendix B), a token-cost anal-                       sufficiency.
+ysis including a comparison by graph family (Ap-
+                                                                     • Stop once the answer is judged suffi-
+pendix C), full component-ablation results (Ap-
+                                                                       cient, or the proposed follow-up query
+pendix D), a qualitative example (Appendix E),
+                                                                       is empty; otherwise re-run on the follow-
+and reproducibility notes (Appendix F).
+                                                                       up query, accumulating context across
+   The reasoner (gap analysis) makes no LLM call
+                                                                       passes.
+— its output is built deterministically from the re-
+trieved triplets.                                              Terminology note. RootPlanner and PlannerA-
+                                                            gent together implement the Planner stage (P LAN
+A.0.1    Stage Settings                                     in Algorithm 1); GeneratorAgent implements the
+B     Additional Implementation Details                     Generator (C OMPILE and R EFINE); the two explor-
+                                                            ers implement E XPLORE; and the answerer imple-
+All values in this section reflect the pipeline’s
+                                                            ments C OMPOSE and S UFFICIENT. A pass is one
+source and configuration as run. The three cor-
+                                                            iteration of the outer loop; hops refer only to traver-
+pora (MuSiQue, HotpotQA, TriviaQA) are served
+                                                            sal depth within a subplan’s query. Node-creator
+by structurally identical pipelines, each built on a
+                                                            and visualize/report/extractor calls (Table 10) are
+single shared processing loop. The four agents —
+                                                            internal sub-steps of Generation, not separately
+Exploration, RootPlanner, Planner, and Generator
+                                                            named stages.
+— contain no construction-specific names in their
+prompts or code. A corpus differs only in its per-          B.2     Hyperparameters
+corpus constants (Memgraph connection, Qdrant
+                                                            B.2.1 Models
+collection, retrieval depth), its schema, which is
+read from the graph by introspection rather than            LLMs and embeddings are served via an OpenAI-
+written by hand, and its per-corpus context prompt.         compatible gateway.
+                                                               Each graph’s schema is read from Memgraph by
+B.1     System Overview                                     introspection and cached; the same schema is in-
+                                                            jected into every agent call for that graph. Each cor-
+Per query, each endpoint runs an iterative retrieve–
+                                                            pus is queried through a dedicated client instance
+answer loop (Algorithm 1), capped at 6 passes:
+                                                            bound to its own port.
+    1. Introspect the graph’s schema (node labels,             Graph family scope. The following applies to
+       relationship types, and property keys) once          the FinReflectKG (typed, chunk-backed) runs: all
+       per graph, and cache it.                             three are typed chunk-KGs (entities extracted from
+                                                            Wikipedia/web text; every relationship carries a
+    2. Rewrite the query once, before entering the          back-pointer to its source chunk). The OpenIE
+       loop.                                                runs (Table 12) differ: open-vocabulary extraction
+                                                            with no fixed relation vocabulary and no chunk
+    3. Loop, each pass running the shared pipeline:         back-pointers. They are stored as labeled property
+         • Exploration — extract search phrases             graphs with a single node label and relationship
+           → hybrid retrieve → deterministic gap            type, the predicate held in an edge property, so
+           analysis → 2 parallel graph explorers.           their introspected schema is minimal; it is injected
+                                                            in the same way.
+         • Planning — the RootPlanner decom-
+           poses the query into at most 4 ordered           B.2.2   Retrieval: Hybrid Dense + BM25 with
+           subplans; the PlannerAgent attaches                      RRF Fusion
+           each subplan’s binding anchors.                  Per search phrase, a dense leg and a BM25 leg each
+         • Generation — the GeneratorAgent                  prefetch a fixed number of candidates, fused with
+           emits one read-only Cypher query per             weighted Reciprocal Rank Fusion, returning the
+           subplan.                                         top-k hits. No multivector rerank is applied.
+
+                                                       12
+
+
+# PDF 第 13 页
+
+                           Stage                         Temp.      Top-p    Thinking    Max tokens
+                           Query refinement                0.0      0.95        off          8,192
+                           Search-phrase extraction        0.0      0.95        off          8,192
+                           Explorer Cypher generation      0.1      0.95        off          8,192
+                           Explorer report synthesis       0.2      0.95        off          8,192
+                           RootPlanner                     0.0      0.95        off          8,192
+                           Planner subplan expansion       0.2      0.95        off          8,192
+                           Generator (Cypher)              0.2      0.95        off          8,192
+                           Answer + sufficiency            1.0      0.95        on          16,000
+
+                                    Table 6: Sampling parameters by pipeline stage.
+
+       Setting                          Value
+       Parallel explorers               2 (anchored-path, topology-path)
+       Cyphers per explorer             6 (one shot)
+       Explorer turns                   3 (passed; unused on the active subgraph-bound path)
+       Explorer timeouts                LLM 30 s / Cypher 5 s; report retried once
+       RootPlanner                      2 attempts, 30 s timeout each
+       Subplan hard cap                 4 (≥1 is a mandatory open-ended neighborhood scan)
+       Subplan expansion                LLM-based expansion plus deterministic skeleton conversion
+       Generator attempts / subplan     5 base + up to 2 extra retries (≤ 7 total); Cypher timeout 10 s
+       Loop iteration cap               6
+
+                                   Table 7: Stage-level settings shared across corpora.
+
+
+Role                       Model                                       Prompt                                            Tokens
+Agents (explorers, plan-   gpt-oss-120b                                Root planner                                      3,354
+ners, generator)                                                       Generator                                         1,415
+Query rewrite              gpt-oss-120b                                Explorer (anchored / topology)            1,377 / 1,197
+Answer composition and     Nemotron-3-Super-120B-A12B                  Node creator                                        852
+sufficiency judge                                                      Visualize / report / extractor     703 / 536–672 / 449
+Dense embedder             Qwen3-Embedding-0.6B
+Sparse retriever           BM25                                               Injected schema                 Tokens
+                                                                              MuSiQue (FinReflectKG)           2,790
+Table 8: Models by pipeline role. Full model identifiers                      HotpotQA (FinReflectKG)          2,039
+are given in Appendix F; BM25 uses a server-side IDF                          TriviaQA (FinReflectKG)          2,733
+                                                                              OpenIE (each corpus)                [..]
+modifier, and the embedder its native width.
+                                                                              Per-corpus context prompt      444–574
+
+                                                                   Table 10: Fixed per-call costs (exact, tokenized from
+   Knob               MuSiQue HotpotQA TriviaQA                    the prompts).
+   Dense prefetch          30         30           30
+   BM25 prefetch           30         30           30
+   Top-k fused hits        10         10           10              B.2.3    LLM Sampling Parameters
+Table 9: Retrieval knobs by corpus. These are the only             Agent default: temperature = 0.1, top-p = 0.95,
+per-corpus retrieval settings; within a corpus they are            thinking enabled. Per-stage call-site overrides:
+identical for both graph families.                                    Other shared pipeline defaults: triplet enrich-
+                                                                   ment enabled, evidence threading disabled, sub-
+                                                                   plan expansion enabled, 3 explorer turns, and no
+                                                                   adaptive metadata filter. Subgraph scoping con-
+   Shared fusion constants: RRF k = 60, dense
+                                                                   fines every explorer/generator Cypher query to the
+weight = 2.0, sparse weight = 1.0. The adaptive
+                                                                   chunks retrieved for that query, via a shared identi-
+metadata filter is None for all three corpora (chunks
+                                                                   fier list bound at the top of each query.
+carry no metadata, so retrieval is unscoped). Qdrant
+dense-field distance is cosine, with a separate col-               C     Token-Cost Analysis
+lection per corpus. A 256-dimensional multivector
+setting is defined in configuration but not applied                Three views follow: the persisted footprint of the
+on these pipelines — the dense field uses the em-                  stored result files, the fixed per-call prompt costs,
+bedding model’s native width.                                      and a comparison of the footprint by graph fam-
+
+                                                              13
+
+
+# PDF 第 14 页
+
+              Corpus       Graph family     Context tok (mean/p90)     Answer tok (mean)   Total tok/rec
+              MuSiQue      FinReflectKG              3,282 / 5,940                   136        12,085
+              MuSiQue      OpenIE                   5,753 / 15,826                   131         9,723
+              HotpotQA     FinReflectKG               3,637 / 7,618                  117          9,924
+              HotpotQA     OpenIE                     2,449 / 5,815                  143          6,287
+              TriviaQA     FinReflectKG            32,632 / 78,394                   103        38,815
+              TriviaQA     OpenIE                   4,873 / 12,650                   125         8,949
+
+Table 11: Persisted-footprint comparison by graph-construction family (same measurements as Table 12, regrouped
+by family).
+
+
+                          Context tok     Answer   Total        C.3   Footprint by Graph Family
+Corpus     Graph          mean     p90       tok tok/rec        This comparison regroups Table 12 by graph con-
+MuSiQue FinReflectKG      3,282 5,940        136 12,085         struction: schema-guided FinReflectKG versus
+        OpenIE            5,753 15,826       131 9,723          open-vocabulary OpenIE, queried by the same
+HotpotQA FinReflectKG     3,637   7,618      117   9,924        pipeline with the same per-corpus configuration.
+         OpenIE           2,449   5,815      143   6,287
+                                                                It describes cost, not accuracy; accuracy by graph
+TriviaQA FinReflectKG 32,632 78,394          103 38,815         family is reported in the main paper, and compo-
+         OpenIE        4,873 12,650          125 8,949
+                                                                nent ablations in Appendix D.
+Table 12: Persisted footprint per record, by corpus and         Which family retrieves more context? The di-
+graph family. Each run has 1,000 records; the six runs          rection is not consistent across corpora:
+total 85.78M tokens.
+                                                                   • MuSiQue — OpenIE retrieves more context
+                                                                     than FinReflectKG: 5,753 vs. 3,282 mean
+ily. The footprints are measured from stored out-                    tokens (∼ 1.75×). One possible explana-
+puts, and the prompt costs are tokenized from the                    tion is that, without typed anchors to narrow
+prompts themselves.                                                  the search, retrieval over the open-vocabulary
+                                                                     graph returns more candidate rows; we have
+                                                                     not tested this.
+C.1   Persisted Footprint (Result JSONLs)
+                                                                   • HotpotQA — the direction reverses: FinRe-
+Per-record token footprint of the stored artifacts —                 flectKG retrieves more context than OpenIE:
+a well-defined proxy for answer-stage I/O and for                    3,637 vs. 2,449 mean tokens (∼ 1.49×).
+the cost of any re-processing pass:
+   Composition (estimated: field-level propor-                     • TriviaQA — FinReflectKG is the outlier by
+tions from the full runs, rescaled to the 85.78M-                    a wide margin: 32,632 vs. 4,873 mean tokens
+token total). The retrieved graph-row context                        (∼ 6.7×), with an even wider p90 gap (78,394
+fed to the answerer is the dominant footprint at                     vs. 12,650). The mean/p90 ratio within Fin-
+∼60.0M tokens (∼70%). Generated Cyphers and                          ReflectKG itself (∼ 2.4×) is consistent with
+plans account for ∼17.2M (∼20%); explorer and                        a heavy right tail, in which a subset of queries
+planner working notes account for ∼6.9M (∼8%).                       run toward the iteration cap and accumulate
+The actual generated answers total only ∼0.6M to-                    large context.
+kens (∼0.7%) — answer output is negligible; cost                Context is not the same as total footprint. On
+is overwhelmingly input.                                        Total tok/rec, FinReflectKG is consistently the
+                                                                more expensive family across all three corpora —
+C.2   Fixed Per-Call Costs                                      12,085 vs. 9,723 (MuSiQue), 9,924 vs. 6,287 (Hot-
+                                                                potQA), 38,815 vs. 8,949 (TriviaQA) — even for
+Every agent call carries a fixed prompt template                MuSiQue, where FinReflectKG’s own retrieved
+and the graph’s introspected schema, in addition                context is the smaller of the two. That means non-
+to context that varies with the question. Table 10              context fields (subplans, exploration reports) make
+gives the fixed parts, tokenized from the prompts;              up a larger share of the FinReflectKG footprint than
+the variable context is not included.                           the OpenIE footprint for MuSiQue specifically.
+
+                                                           14
+
+
+# PDF 第 15 页
+
+                                                      FinReflectKG: passes     OpenIE: passes
+                           Configuration    Retries    1          3    5       1     3      5
+                           Generator only   1         12.0    19.0    21.0    6.0   17.0   19.0
+                                            3         18.0    35.0    42.0   19.0   39.0   49.0
+                                            5         19.0    42.0    50.0   25.0   51.0   59.0
+                           Explorer +       1         27.0    47.0    56.0   32.0   45.0   51.0
+                             Generator      3         34.0    65.0    76.0   41.0   66.0   68.0
+                                            5         53.0    81.0    88.0   42.0   66.0   71.0
+                           Explorer +       1         30.0    58.0    64.0   21.0   45.0   49.0
+                             Planner +      3         29.0    69.0    74.0   36.0   63.0   73.0
+                             Generator      5         31.0    60.0    66.0   41.0   70.0   74.0
+
+Table 13: Component ablations on both graph families: EM (%) by configuration, Generator retries per query, and
+full pipeline passes, on the same stratified sample. Generator only at 1 retry and 1 pass is the Direct-Cypher agent; at
+larger budgets it is ArcRAG’s Generator without exploration or planning. For each graph family and retry and pass
+budget, the best configuration is in bold and the lowest in red; at 1 retry and 3 passes on OpenIE, two configurations
+tie for best.
+
+
+D    Component Ablations                                          becomes a search over predicate strings; we have
+                                                                  not tested this explanation.
+Table 13 and Figure 2 vary which stages run and
+how much budget they receive, on both graph fam-                  Exploration. Adding the Explorer improves on
+ilies. All runs use the same stratified sample of                 the Generator alone at every budget on both graph
+100 questions: 33 from MuSiQue, 34 from Hot-                      families: by 15–39 points on FinReflectKG and
+potQA, and 33 from TriviaQA. Two budgets are                      by 12–32 on OpenIE. The relative gain is largest
+varied: retries, the number of attempts the Gener-                where the schema says least: at one retry and one
+ator is allowed per query, and passes, the number                 pass on OpenIE, exploration raises accuracy from
+of full iterations of the retrieve–answer loop. The               6.0% to 32.0%. As budgets grow on OpenIE, the
+figure plots accuracy against their product to show               Direct-Cypher agent closes part of the gap, and
+the overall trend; the table separates the two. We                exploration’s advantage narrows to 12 points at 5
+read the results as a search problem. The Explorer                retries and 5 passes.
+expands the frontier, establishing which relations
+and paths actually exist around the anchors; the                  Planning. The Planner’s contribution depends
+Planner acts as a heuristic, ranking candidate paths              on the graph. On FinReflectKG it improves on
+and committing to some of them; each Generator                    Explorer + Generator when the Generator has a
+retry tests a candidate by trial and error; and each              single retry (by 3–11 points) and gives the best
+pass restarts the search from a follow-up question.               accuracy at every retry–pass budget up to 9; at 5 re-
+                                                                  tries Explorer + Generator is ahead by 21–22 points,
+Direct-Cypher baseline and Generator alone.                       which suggests that committing to a plan narrows
+With one retry and one pass, the Generator alone                  the search the Generator would otherwise perform.
+is a Direct-Cypher agent: it compiles Cypher from                 On OpenIE the pattern reverses: the Planner is no
+the question and the introspected schema in a sin-                better than Explorer + Generator at budgets up to
+gle attempt, with no exploration or plan, and an-                 9, and 11 points behind at one retry and one pass,
+swers 12.0% of questions on FinReflectKG and                      while at larger budgets it is ahead by 3–5 points,
+6.0% on OpenIE. With more retries and passes it                   within sampling noise at this sample size. One pos-
+is no longer a plain text-to-Cypher baseline but Ar-              sible reason is that on an open-vocabulary graph
+cRAG’s Generator without exploration or planning:                 a plan commits to specific predicate strings, and a
+its refinement loop loosens or tightens a query in                single retry cannot repair a wrong commitment; we
+response to the result, and further passes restart                have not tested this explanation either.
+retrieval from a follow-up question. This raises
+accuracy to 50.0% and 59.0% at 5 retries and 5                    Summary. Query-local exploration is the com-
+passes. That it does better on OpenIE at high bud-                ponent that transfers: it improves on direct Cypher
+gets suggests that, with a single relationship type,              generation at every budget on both constructions.
+almost any query pattern is valid, so refinement                  The Planner is a graph-dependent heuristic. On a
+
+                                                             15
+
+
+# PDF 第 16 页
+
+                100%
+                           Explore + Gen
+                           Explore + Plan + Gen
+                           Gen only
+                80%
+                           FinReflectKG
+                           OpenIE
+                60%
+Accuracy (EM)
+
+
+
+
+                40%
+
+
+
+
+                20%
+
+
+
+
+                 0%
+                       1                                    3                    5                          9     15             25
+
+                                                          Retry-pass budget (retries × passes, log scale)
+
+
+
+Figure 2: Accuracy (%) of the three configurations as the retry–pass budget (retries × passes, log scale) grows.
+Budgets 3, 5, and 15 can each be reached with two settings (e.g. 1 retry × 5 passes or 5 retries × 1 pass); Table 13
+reports every setting separately.
+
+
+
+
+                                           Figure 3: Iterative search process with adaptive search breadth.
+
+
+typed graph it tells the Generator which explored                                    E     Qualitative Examples and Error
+path to try, which matters most when retries are                                           Analysis
+scarce; on an open-vocabulary graph its guidance
+adds little at small budgets and a few points at large                               E.1    Example: Multi-Hop Self-Correction
+ones.                                                                                       (MuSiQue, 4-hop)
+                                                                                     Question. Find the date when the city that is the
+                                                                                     location of Greenwood Laboratory School became
+                                                                                     the capital of the state in which the screenwriter of
+                                                                                     the film “The Poor Boob” was born.
+
+                                                                              16
+
+
+# PDF 第 17 页
+
+Reasoning trace. Figure 3 visualizes the six                 F   Compute and Reproducibility
+passes. In Pass 1, the system resolves Greenwood
+                                                             All language models and the embedder were ac-
+Laboratory School to Springfield, Missouri, suc-
+                                                             cessed through an OpenAI-compatible inference
+cessfully identifying the city but leaving the film’s
+                                                             API; no models were trained or fine-tuned, and
+screenwriter unknown. Since only part of the rea-
+                                                             no local GPUs were used. The pipeline is im-
+soning chain is resolved, answer synthesis marks
+                                                             plemented in Python using the OpenAI client li-
+the pass as insufficient.
+                                                             brary for model calls, the Neo4j Python driver for
+   In Pass 2, the planner broadens the search from           Cypher queries over Memgraph via the Bolt pro-
+a precise entity lookup to a wider search over film          tocol, and the Qdrant client for hybrid dense and
+credits, retrieving six candidate screenwriters. Al-         BM25 retrieval ([versions]). The six main runs
+though additional evidence is obtained, none can             (three datasets, two graph families, 1,000 questions
+yet be confirmed as the correct writer.                      each) persist 85.78M tokens (Appendix C), and
+   In Pass 3, the search narrows again by investigat-        the component ablations comprise 54 runs over the
+ing the birthplaces of the candidate set. This elim-         same 100-question sample. All settings are listed
+inates several false leads and identifies the actual         in Appendix B.2; agents run near-greedy (tempera-
+credited writers—Margaret Mayo, Z. Wall Coving-              ture 0.0–0.2), the answer model runs at temperature
+ton, and Gardner Hunting—but their birthplaces               1.0, and each configuration was run once.
+remain unresolved.
+   In Pass 4, the planner further narrows the search
+to the birth states of these three writers. Margaret
+Mayo is found to have been born in Illinois, while
+the remaining candidates provide no useful evi-
+dence. This partially resolves the reasoning chain
+but creates a conflict with the earlier Missouri an-
+chor.
+   In Pass 5, the system performs its most targeted
+search, attempting to resolve only Covington’s and
+Hunting’s birthplaces. Neither search succeeds,
+producing no additional evidence.
+   Finally, in Pass 6, the planner broadens the
+search once more, abandoning the exhausted
+candidate-specific searches and instead querying
+whether Springfield served as the capital of any
+state. Combining this with the Illinois evidence
+from Margaret Mayo, the system retrieves that
+Springfield, Illinois became the state capital in
+1839, completing the reasoning chain and produc-
+ing a sufficient answer.
+
+Final answer.    1839 (correct).
+
+Discussion. This example demonstrates the itera-
+tive search strategy illustrated in Figure 3. Rather
+than repeatedly attempting the same retrievals, each
+pass contributes partial progress by either discover-
+ing new entities, eliminating incorrect hypotheses,
+or adapting the search scope from precise entity-
+level retrieval to broader graph exploration. Evi-
+dence accumulates across passes and incrementally
+refines the active reasoning chain until the sixth
+pass has sufficient evidence to answer the question.
+
+                                                        17

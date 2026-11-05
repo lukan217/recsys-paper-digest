@@ -1,0 +1,710 @@
+# PDF 第 1 页
+
+Generative Retrieval under Real-Time Supply Constraints in
+                     Local Commerce
+                             Shaopeng Liang*, Biao Zhang*, Hongzhen Ye*, Zeyang Hou*, Ma Jiang*
+                                   Rajax Network Technology (Taobao Shangou of Alibaba)
+                                                      Shanghai, China
+                              {shaopengliang.lsp, shangxin.zb, houzeyang.hzy, majiang.mj}@alibaba-inc.com
+                                                       yehongzhen1999@163.com
+
+                                Jintao Tu, yunxi.hz, Zhijia Fang, Jianqiang Cao, Junxue Rao, Jia Jia
+                                     Rajax Network Technology (Taobao Shangou of Alibaba)
+                                                          Shanghai, China
+                               {tujintao.tjt, yunxi.hz, jianqiang.caojq, junxue.rao, jj229618}@alibaba-inc.com
+                                                              zhijia.fzj@koubei.com
+                                               * These authors contributed equally to this work.
+
+
+Abstract                                                                   1 Introduction
+Generative retrieval predicts semantic identifiers for candidate           Generative retrieval is a developing direction in information
+entities, offering a learned alternative to conventional candi-            retrieval and recommendation: a model retrieves an entity by
+date lookup. In local retail and food delivery, those candidates           generating its identifier. Work on autoregressive entity
+must also be serviceable for a particular user at a particular             retrieval and semantic identifiers has established alternatives to
+time. Location, weather, and traffic reshape available merchant            conventional candidate lookup [1, 2]. This direction offers a
+and product supply, so a catalog-valid identifier may be infea-            way to learn candidate generation as a sequence prediction
+sible for the current request. Post-generation filtering removes           problem. In our setting, residual quantization produces a short
+such candidates after beam capacity and inference computation              semantic identifier (SID), and the retrieval model generates
+have already been spent. We study generative retrieval over an             SID tokens using beam search. The opportunity is to apply this
+explicitly materialized, request-time supply snapshot. This set-           learned retrieval mechanism to merchant and product discov-
+ting puts constraint preparation on the online serving path,               ery while respecting the supply that is actually available.
+where short output sequences provide little opportunity to                 A local-commerce retrieval system must answer two questions
+amortize compilation and transfer. We present a pipeline inte-             at once: what is relevant to the user, and what can actually be
+grated into RTP-LLM that compiles eligible residual-                       supplied to that user now? The second question is especially
+quantization identifiers into a compressed sparse row prefix               demanding in local retail and food delivery. The user's location
+index, overlaps CPU compilation with model prefill, and                    determines which merchants can serve the request. Weather
+shares the uploaded index across beams. Legal expansions                   and traffic can change delivery feasibility, so the eligible sup-
+retain original-model log probabilities, and constraint states             ply may change even when the user, merchant, and product
+follow selected beam parents. We formalize snapshot-relative               catalog remain unchanged. A retrieval decision that was valid
+identifier validity and distinguish it from entity-level eligibility       for a nearby user or an earlier request may no longer be valid
+and freshness. The examined implementation generates three-                for the current one. A model trained over a global candidate
+token merchant identifiers. We analyze historical evidence                 space does not automatically track these request-time changes.
+from daily catalog constraints and subsequent request-scoped
+serving evaluations. In a matched-beam daily-constraint case,              This mismatch creates two distinct errors. A model may gener-
+merchant filtering falls from 170 of 299 candidates to 29 of               ate an identifier that does not correspond to a catalog entity. It
+299, while residual distance filtering motivates request-specific          may also generate a valid identifier whose merchant or product
+supply constraints. Later records report approximately 3 ms for            cannot serve the current request. We call the latter a supply
+C++ sorting and 1 ms for CSR construction. A different-host                hallucination: the output refers to real supply, but incorrectly
+historical comparison with 30,000 supplied entries reports a 0.6           treats it as available in the request's context. This term con-
+ms service-side latency increment, but broader client measure-             cerns retrieval eligibility, not the factual accuracy of natural-
+ments expose additional request costs. Captured Base64                     language text. Preventing catalog-invalid identifiers alone does
+requests from three geographic settings further characterize               not prevent supply hallucinations.
+behavior across supply sizes and effective output widths. These            Post-generation filtering can remove unavailable candidates
+observations establish a practical implementation and identify             before they reach the user. However, it cannot recover the
+integration bottlenecks; they do not yet establish compute sav-            beam slots already spent exploring them. If many high-scoring
+ings at matched retrieval quality. The resulting framework con-            paths are ineligible, the final candidate set may be too small,
+nects changing supply, constrained search, and the cost of pro-            prompting wider decoding, additional attempts, or fallback
+ducing useful eligible results.                                            retrieval. These mechanisms consume resources without neces-
+                                                                           sarily improving the set of usable results. The objective is
+                                                                           therefore to direct decoding toward currently eligible supply
+
+                                                                       1
+
+
+# PDF 第 2 页
+
+and reduce the computation required to obtain a useful candi-             2 Problem Definition
+date set.
+                                                                          2.1 Supply eligibility at request time
+Request-scoped constraints introduce a systems challenge of
+their own. The eligible set can differ across consecutive                 Let x denote a request, including its user context and location,
+requests and may contain tens of thousands of SIDs. Serializ-             and let τ denote the time of the supply snapshot used to process
+ing this set, compiling it into a prefix structure, transferring it       it. Let Ex,τ be the set of entities that the upstream supply service
+to an accelerator, and consulting it during beam search all add           considers eligible for this request. Weather and traffic affect
+cost. For a short SID, there are only a few decoding steps over           this set through supply and delivery decisions. The decoder
+which to amortize preparation. A fast GPU membership test is              consumes the resulting eligible set; it does not independently
+insufficient if request preparation dominates latency. More-              infer delivery feasibility from weather or traffic inputs.
+over, filtering must preserve the intended ranking objective,             Let φ map an entity to a tokenized SID of length L over vocab-
+and the constraint state must remain aligned with each beam as            ulary V. The request constraint is
+parents are selected, duplicated, or discarded.
+                                                                                          Sx,τ = { φ(e) : e ∈ Ex,τ } ⊆ VL. (1)
+We address these issues with a request-scoped constraint pipe-
+line integrated into RTP-LLM. The upstream supply system                  The desired retrieval objective is to find high-scoring identi-
+materializes the eligible SID set. A background CPU task                  fiers in Sx,τ under the model distribution:
+parses, sorts, and compiles that set while the model processes                            Y* = TopKy ∈ Sx,τ log pθ(y | x). (2)
+the prompt. Before the first constrained sampling step, the
+engine waits for the index and uploads it to the GPU. Beams               Beam search approximates this objective. A finite beam does
+share the immutable index but maintain separate prefix states.            not guarantee the globally highest-scoring K identifiers. The
+Every decoding step masks illegal continuations, compares                 purpose of the constraint mechanism is to restrict the search
+legal candidates using original-model log probabilities, and              frontier to eligible prefixes while preserving the score used to
+propagates the selected parent mapping to both model and con-             compare surviving candidates.
+straint state.                                                            The SID mapping need not be assumed injective. If several
+Our focus is generative retrieval over dynamically changing               entities share an identifier, generating that identifier establishes
+merchant and product supply. Constrained decoding is the                  only that at least one associated entity is eligible. Entity-level
+mechanism that connects this retrieval objective to request-              output must resolve the SID against Ex,τ, or apply an equivalent
+time feasibility. The system treats the changing supply set               exact eligibility check. Model, tokenizer, SID mapping, and
+across request preparation, constrained search, and output reso-          reverse lookup must also use compatible versions. Identifier
+lution, rather than addressing a mask kernel in isolation. CSR            validity is therefore necessary but not sufficient for entity-level
+storage and probability-preserving masking are established                correctness.
+components on which this design builds. This paper makes
+three concrete contributions:                                             2.2 Prefix constraints
+1. A formulation of supply-constrained generative retrieval that          For a prefix h, define its legal next-token set as
+distinguishes catalog validity, request eligibility, and freshness,            Ax,τ(h) = { v ∈ V : h·v is a prefix of some y ∈ Sx,τ }. (3)
+and connects these properties to useful retrieval cost.
+                                                                          Only extensions in Ax,τ(h) enter the valid beam frontier. This
+2. An implementation of request-time constraint compilation               condition removes a branch when no eligible identifier can
+and beam execution, including prefill overlap, shared accelera-           complete it. It does not prove that every remaining branch is
+tor indexes, and parent-aligned constraint states.                        relevant to the user; relevance remains the responsibility of the
+3. An empirical account of daily-constraint retrieval cases,              retrieval model and downstream ranking.
+request-scoped serving measurements, and captured-request                 The index represents one snapshot throughout a request. “Real-
+replay, accompanied by validity and score invariants and a cost           time” refers to constructing constraints from request-time sup-
+decomposition that explains the observed bottlenecks.                     ply, rather than periodically updating a single global catalog
+The business problem includes both merchant and product sup-              tree. It does not imply that the index changes continuously dur-
+ply. The implementation examined here uses three-token SIDs               ing decoding. Supply changes after τ require a freshness pol-
+for merchant retrieval. The same finite-set formulation can               icy, revalidation, or a subsequent request.
+express product eligibility when the corresponding mappings
+and eligible sets are available; the merchant implementation              2.3 Useful retrieval and compute
+does not by itself establish a completed product-level deploy-            Let Ux be the number of distinct eligible entities returned for
+ment.                                                                     request x after resolution and deduplication, and let Gx be its
+                                                                          measured accelerator time. Across a workload, one useful effi-
+                                                                          ciency measure is
+                                                                                              Cuseful = Σx Gx / Σx Ux. (4)
+
+                                                                          This aggregate includes resources spent on requests that return
+                                                                          no useful result. Zero-result frequency must also be reported,
+                                                                          and a workload with no useful outputs has no finite useful-
+
+
+                                                                      2
+
+
+# PDF 第 3 页
+
+output efficiency. CPU preparation, network traffic, and fall-            3.3 Physical CSR representation
+back costs should be reported alongside accelerator time.
+                                                                          The implementation specializes the prefix structure to L=3. A
+A lower Cuseful is meaningful only at comparable retrieval qual-          root mask records valid first tokens. The state reached by first
+ity and latency. At a fixed beam schedule, constraints may                token t has identifier t+1; two-token prefixes receive additional
+increase useful yield without reducing model FLOPs. A reduc-              state identifiers. CSR row offsets identify contiguous arrays of
+tion in total serving cost requires sufficient useful-output gains,       legal token IDs and successor states. All beams share these
+smaller decoding budgets at matched quality, fewer retries, or            arrays, while each active beam stores only its current constraint
+less fallback work to offset constraint overhead. We use these            state.
+distinctions when evaluating the intended compute benefit.
+                                                                          This layout is sparse in its transitions but includes vocabulary-
+                                                                          dependent allocation. The first-level state range is reserved
+3 System Architecture                                                     across the full vocabulary, and the transition arrays include
+3.1 Supply resolution and asset consistency                               padding. Moreover, the GPU still materializes a dense beam-
+                                                                          by-vocabulary mask. Sparse constraint storage therefore does
+The online supply service combines request context with cur-              not imply sparse model output projection or elimination of full-
+rent serviceability to produce Ex,τ. The SID mapping converts             vocabulary mask memory.
+this entity set into Sx,τ. The model prompt and the eligible iden-
+tifiers then enter the inference service. After generation,               3.4 Generation and output lifecycle
+reverse lookup produces business entities, and resolution,                At each step, the engine computes model logits, obtains legal
+deduplication, and any required freshness checks precede                  extensions from the current states, and selects the next beam
+downstream ranking.                                                       frontier. The selected parent indices determine which histories,
+This separation allows an existing retrieval model to react to            model states, and constraint states each child inherits. The
+supply changes without retraining for every weather or traffic            selected token then advances the corresponding constraint
+event. It also defines the guarantee's boundary: an omitted eli-          state.
+gible merchant cannot be recovered by the decoder, and a stale            When fewer legal candidates exist than the configured beam
+or incorrect supply set cannot be made current by a correct               width, only valid candidates should count toward the frontier
+mask kernel. Eligibility completeness, snapshot age, and map-             and final output. The implementation propagates an effective
+ping compatibility are properties of the surrounding system.              beam count through sampling, dispatch, and stream updates.
+An older global constraint tree remains useful for catalog                This count may increase at a later step when a surviving prefix
+validity and daily asset updates. It is not interchangeable with a        has more children. Treating a temporary reduction to one beam
+per-request set. The former describes which identifiers exist in          as permanent greedy decoding would break that lifecycle.
+the deployed catalog; the latter describes which identifiers are
+eligible under a particular supply snapshot.                              4 Constrained Beam Execution
+3.2 Request encoding and asynchronous compilation                         4.1 Preserving the retrieval score
+The engine accepts three representations: a list of SID strings, a        Let si be the accumulated log probability of parent beam i and
+Base64-encoded array of packed 64-bit identifiers, and a                  ziv its logit for token v. Define λi as the log-sum-exp over the
+Base64-encoded array of 16-bit offsets. In the offset represen-           full model vocabulary. A legal expansion receives
+tation, each three-token SID occupies six raw bytes, and the                  score(i,v) = si + ziv − λi, v ∈ Ax,τ(hi); −∞ otherwise. (5)
+decoder adds the appropriate tokenizer base for each layer.
+Encoding width, layer bases, and mapping versions must agree              If softmax is instead applied after masking, each parent's legal
+with the deployed model.                                                  probability mass is renormalized to one. Let mi be the original
+The compact formats reduce the number of separately allocated             probability mass assigned to its legal next tokens. The resulting
+JSON strings, but transport remains part of the request cost.             score is shifted by −log mi. Because mi differs across parents,
+The inference service submits parsing, sorting, and index con-            this operation can change their relative order.
+struction to a CPU worker pool. This work can overlap model               For example, suppose two parent prefixes have probabilities
+prefill once the eligible payload and prompt are available. The           0.6 and 0.4. Each has one legal continuation, with original con-
+implemented overlap does not imply that upstream supply                   ditional probabilities 0.1 and 0.9. Their sequence probabilities
+retrieval also overlaps prefill; that requires a separate cross-          are 0.06 and 0.36, so the second candidate should rank higher.
+service protocol.                                                         Normalizing each singleton legal set produces scores propor-
+After sorting the SIDs, the builder identifies shared prefixes            tional to 0.6 and 0.4, reversing the decision.
+and emits their legal transitions. The request owns the resulting         The implementation saves the full-vocabulary normalizer
+immutable index. On first use, the sampling path waits for                before applying the hard mask, subtracts it before cross-parent
+compilation and transfers the index to the GPU. Subsequent                selection, and skips the beam kernel's internal log-softmax.
+steps reuse that index across all beams belonging to the                  Correcting scores after pruning cannot recover candidates
+request.                                                                  already discarded under the wrong ranking. Each parent uses
+                                                                          its own normalizer; the shared property is the scoring defini-
+                                                                          tion, not the numerical denominator.
+
+
+
+                                                                      3
+
+
+# PDF 第 4 页
+
+Figure 1. Request-time supply defines the feasible retrieval set. Location, weather, and traffic affect external serviceability decisions; the illus-
+trative unavailable merchant M2 is excluded from the request constraint. CPU compilation overlaps model prefill, and beams share the
+uploaded index. Dashed boxes denote external contracts; solid boxes denote the inference implementation. The examined path generates three-
+token merchant SIDs.
+
+
+This is an integration requirement rather than a new probability             chronous CSR initialization, lines 9-15 to the sampler, and
+principle. STATIC also normalizes before masking [3]. The                    lines 16-20 to stream/dispatcher updates. It reuses the GPU
+relevant issue in a serving engine is ensuring that preprocess-              index but still performs the host-device state transfers dis-
+ing, fused sampling kernels, and later score handling collec-                cussed in Section 5.3.
+tively preserve that ordering. If additional processors transform
+logits, the normalizer must correspond to the logits that define             4.3 Validity and score invariants
+the intended model score.                                                    Proposition 1 - Identifier validity. Suppose the index exactly
+                                                                             represents a valid nonempty set S of length-L identifiers; legal
+4.2 Parent-aligned state propagation                                         transitions alone enter the frontier; selected children inherit the
+Let qi be the constraint state of parent i, and let (πj,vj) be a             correct parent states; and generation terminates at L. Every
+selected parent-token pair. The child's state is                             emitted complete identifier belongs to S.
+                          q′j = δ(qπj, vj). (6)                              Proof. The root represents the empty prefix, which prefixes
+                                                                             every identifier in S. If a parent represents a prefix of S, its
+The parent gather must occur before the transition. Applying vj              legal outgoing edges lead only to longer prefixes of S. Gather-
+to the old state at row j is incorrect whenever beam selection               ing the selected parent's state and then following its selected
+reorders parents. Multiple children may share a parent; each                 edge preserves this invariant for each child. Induction over L
+must inherit that parent's state and then apply its own selected             steps yields a complete length-L path in S. Invalid padding is
+token. The model's history and key-value cache must follow                   excluded by assumption. [QED]
+the same parent relation.
+                                                                             Proposition 2 - Score preservation. If each legal extension
+Algorithm 1 brings compilation, inference, selection, and state              uses Equation (5), with the normalizer computed from the log-
+propagation into one request lifecycle. Algorithm 2 in Appen-                its defining the model distribution, every surviving prefix
+dix C expands the constraint compiler used in its first line.                retains its original-model accumulated log probability.
+This algorithm assumes valid nonempty input, compatible                      Proof. The empty prefix has log probability zero. Equation (5)
+mapping assets, and finite model normalizers. Line 14 specifies              adds the model's conditional log probability for the selected
+an empty-frontier exit in the logical contract; it is not a claim            token to the parent's accumulated log probability. Parent-
+that every current runtime error path implements that behavior.              aligned gathering preserves the relevant prefix. Induction
+Supply acquisition and entity resolution are external integra-               establishes the result. [QED]
+tion operations. The implementation maps lines 1-3 to asyn-
+
+
+                                                                         4
+
+
+# PDF 第 5 页
+
+Figure 2. Score preservation and parent-aligned state propagation. Full-vocabulary normalization precedes hard masking and cross-parent
+selection. Colors track a parent's history, KV cache, and constraint state through reordering; each child then advances its selected token. The
+token and state IDs form an illustrative example, not a measured retrieval result.
+
+
+
+ Algorithm 1. Core request-scoped supply-constrained retrieval.
+ Require: prompt x; eligible entity snapshot E; compatible SID mapping φ; vocabulary size V
+ Require: valid nonempty S = {φ(e): e ∈ E}; L = 3; beam widths B[1..L]
+ Ensure: scored complete SIDs Y with identifiers(Y) ⊆ S; resolved entities R ⊆ E
+1    f ← AsyncCPU(CompileRequestCSR(S, V))
+2    (z, K) ← Prefill(x)
+3    I ← UploadToGPU(Await(f))
+4    H ← [empty prefix]; q ← [ROOT]; s ← [0]
+5    for t = 1, ..., L do
+6       if t > 1 then
+7           (z, K) ← DecodeStep(K, LastTokens(H))
+8       end if
+9       λ[i] ← LogSumExp(z[i, :]) for every active parent i
+10      M ← LegalNextTokenMask(I, q)
+11      C ← {(i, v): M[i, v] = true and z[i, v] is finite}
+12      a[i, v] ← s[i] + z[i, v] − λ[i] for (i, v) ∈ C
+13      b ← min(B[t], |C|)
+14      if b = 0 then return (empty, empty) end if
+15      (π, v, s_next) ← TopKPairs(C, a, b)
+16      K ← GatherParents(K, π)
+17      H ← AppendTokens(GatherParents(H, π), v)
+18      q_parent ← GatherParents(q, π)
+19      q ← Transition(I, q_parent, v)
+20      s ← s_next; effective_beams ← b
+21 end for
+22 Y ← {(H[j], s[j]): H[j] has length L and j is a valid beam}
+23 R ← ResolveAndDeduplicate(Y, E, φ)
+24 return (Y, R)
+
+Algorithm 1. End-to-end logical flow. CPU compilation overlaps prefill (lines 1-2); the first-use join and upload precede constrained sampling
+(line 3). Original-model scores are preserved before cross-parent selection (lines 9-15), and the same parent mapping updates model and con-
+straint states (lines 16-20). First-step logits come from prefill; later steps consume the previously selected tokens.
+
+
+
+
+                                                                      5
+
+
+# PDF 第 6 页
+
+Figure 3. Dependencies on the first-sampling path. CPU compilation overlaps GPU prefill once the prompt and eligible SID payload are avail-
+able. Short prefill or long compilation queues expose preparation latency; index upload remains on the critical path. Bar widths are illustrative.
+Later decoding steps still incur masking, selection, and host-device state synchronization.
+
+
+These invariants do not establish exhaustive Top-K recovery,                V=160,000, the vocabulary-dependent term alone is 2.08 MB
+unbiased sampling, entity-level validity under ambiguous map-               in decimal units. For U=40,000, the complete expression is
+pings, or freshness after the supply snapshot. The current phys-            approximately 2.40-2.88 MB over P₂∈[1,40,000]. These are
+ical representation also reuses state zero for terminal transitions         layout-derived values, not measured peak memory; they
+and the root; the fixed-length stopping condition is therefore              exclude beam state, temporary construction buffers, logits,
+essential to the first proposition.                                         allocator overhead, and the dense mask.
+                                                                            For B active beams, the mask occupies B×V bytes. At a non-
+5 Cost and Implementation Analysis                                          root state, the current kernel checks each vocabulary position
+5.1 Exposed compilation latency                                             against the state's outgoing row. If the maximum row degree is
+                                                                            d, its worst-case membership work is O(BVd), followed by
+Let F be prefill time, W the CPU task's queueing delay, C its               O(BV) mask application. The implementation does not yet
+compilation time, and H its upload and associated first-use ini-            eliminate dense vocabulary work or prune the model's output
+tialization time. If compilation and prefill begin from the same            projection.
+request-ready point and run independently, the first-sampling
+delay attributable to index preparation is                                  5.3 Communication and synchronization
+               ΔTfirst = max(0, W + C − F) + H. (7)                         A baseline that constructs and uploads a dense host mask every
+                                                                            step transfers VΣtBt mask bytes for one-byte elements. The
+Under these assumptions, overlap saves min(F,W+C) relative                  request-index approach instead uploads I once and incurs resid-
+to serial preparation. Compilation is hidden when W+C≤F;                    ual state traffic across steps. This reduces transfer volume only
+upload is not. The formula excludes supply lookup, request                  when the index plus residual traffic is smaller than the
+transport, and work completed before submission to the worker               baseline's mask traffic; it is not a general end-to-end speedup
+pool. A late eligible payload or contention can increase                    guarantee.
+exposed cost. This is particularly relevant for short prompts,
+which provide a smaller prefill window.                                     The current implementation retains host involvement in the
+                                                                            decoding loop. Output dispatch copies token data to the host,
+5.2 Index size and GPU work                                                 constraint updates may transfer tokens back to the device,
+                                                                            updated states return to the host, and parent reordering prepares
+For N fixed-length input SIDs, sorting requires O(N log N)
+                                                                            device states again. Immutable index residency should not be
+comparisons and prefix grouping requires O(N) work, with
+                                                                            described as eliminating all host-device synchronization. This
+L=3 treated as constant. Let V denote vocabulary cardinality,
+                                                                            distinction matters for short decoding sequences where small
+P₂ the number of distinct two-token prefixes, and U the number
+                                                                            transfers and synchronization can be a substantial fraction of
+of distinct complete SIDs. The implementation's immutable
+                                                                            added latency.
+GPU arrays occupy
+                 I = 4(V+P₂+3) + 8(P₂+U+V) + V
+                = 13V + 12P₂ + 8U + 12 bytes. (8)
+
+The terms account for 32-bit row offsets, 32-bit token and suc-
+cessor arrays including padding, and a one-byte root mask. At
+
+                                                                        6
+
+
+# PDF 第 7 页
+
+6 Historical Evaluation and Serving Evidence                             6.3 Compilation and beam-execution diagnostics
+6.1 Evaluation scope and stages                                          The engineering record reports a three-run average of 7.70 ms
+                                                                         for NumPy sorting and 8.63 ms for CSR construction on
+We examine three stages of evidence: daily merchant catalog              33,766 triples [10]. A later C++ prototype reports approxi-
+constraints reported on 10 March 2026; incremental compiler              mately 3 ms and 1 ms, respectively (Table 2), with a
+and beam-execution measurements from April-May; and                      Python/C++ sample comparison passing for 27,019 row-
+request-supplied constraints in May serving reports and                  pointer entries and 60,137 packed token/state rows, including
+captured-request replay [9-11]. These records precede the fixed          layout padding. The C++ timing paragraph does not restate all
+June implementation snapshot in Appendix A. They describe                input and hardware conditions, so the arithmetic ratio is not a
+system evolution, not a single version-matched benchmark.                controlled speedup measurement.
+Hardware, deployed revision, and workload metadata are
+incomplete for some records, and we identify those limits                Table 2. Reported preparation costs from separate development
+rather than combining measurements across stages.                        stages. The NumPy row averages three runs; the C++ record does
+Daily constraints answer whether generated identifiers exist in          not provide a matched measurement protocol. Neither row measures
+the refreshed merchant catalog. Request constraints addition-            total request latency.
+ally restrict generation to a supplied serviceable set. In serving        Stage                      Sort (ms)    Build (ms)   Sum (ms)
+tables, "no set" means no request-supplied SID set; it does not
+establish that every other catalog constraint was disabled.               NumPy, 33,766 triples            7.70         8.63       16.33
+Reported entry counts and output beams are not assumed to be              Later C++ prototype               ~3           ~1          ~4
+distinct eligible entities after resolution. We retain each
+source's timing labels; service RT, replay engine latency, and           Two observations explain why compiler and sampler integra-
+Whale-side latency are not assumed to use identical instrumen-           tion matter. First, separate instrumented records report a
+tation.                                                                  12.034 ms first sampling interval and an 11.579 ms first-use
+                                                                         initialization path; these are not nested timings from the same
+6.2 Daily-catalog filtering and surviving merchant yield
+                                                                         request. Subsequent initialization checks in the latter record
+Table 1 reports three daily-constraint cases from the retrieval          take 2 and 1 microseconds. The initialization measurement
+record [9]. In the Laoxiangji/Jintie case, both arms use beam            includes joining the compiler task and does not isolate CPU
+schedule [50,150,300]; the measured initial count is 299,                compilation. Flattened storage and packed-key sorting subse-
+despite the configured maximum of 300. Total filtering                   quently remove the visible wait in the recorded timeline, but
+decreases from 170 to 29, or 56.86% to 9.70% of generated                the image does not quantify a zero residual. These observations
+merchants, a reduction of 47.16 percentage points. Surviving             support measuring the exposed term in Equation (7), rather
+merchants increase from 129 to 270. Counts labeled                       than equating compilation duration with request overhead.
+hallucination-filtered fall from 120 to zero, and merchant-
+                                                                         Second, strong masking creates many equal low logits and can
+invalid counts from 24 to three; distance filtering remains 26 in
+                                                                         make stable Top-K filtering expensive. One captured mask
+both arms. The record does not formally define the first two
+                                                                         kernel takes 53.805 microseconds while a stable filtering ker-
+categories. This is direct matched-beam case evidence for daily
+                                                                         nel takes 3.892 ms. After changes to tie handling and execution
+catalog constraints, not a request-level CSR effect or a
+                                                                         paths, another radix kernel is recorded at 13.934 microseconds.
+population-wide estimate.
+                                                                         These are different kernels, not a valid kernel-to-kernel
+The other cases also reduce the source-labeled hallucination             speedup ratio. An April 24 comparison on a 0.4B model with
+count to zero, while distance filtering persists or increases.           460 supplied entries reports enabled-minus-disabled latency
+This distinction motivates the request-time feasible set in              differences of +0.22, -0.72, and +1.37 ms at beam widths 10,
+Equation (1): a refreshed global catalog cannot encode every             100, and 200. Tie handling and overlap changed together; inde-
+user's local serviceability. It does not, by itself, quantify the        pendent attribution and tie-order validation remain necessary.
+incremental benefit of request-scoped decoding.
+                                                                         Effective-beam bookkeeping also changes the validity of a per-
+Merchant gains do not guarantee product gains. In a separate             formance baseline. A historical update condition failed when
+store-product chain, both arms use merchant beams                        the effective width reached its configured maximum: schedule
+[50,100,200] and product beams [200,200,400]; surviving                  [50,150,300] produced only 150 outputs, and a shrinking
+products in the Laoxiangji case increase from 33 to 44. Across           schedule could fail. The corrected condition allowed the
+the three product cases, survivors change from 33 to 40, 33 to           expected width to propagate. A comparison against the defec-
+44, and 48 to 26, respectively. The last case worsens. Products          tive baseline measures unequal work; it cannot establish the
+did not yet have their own constraint mechanism, and the                 constraint overhead for the corrected system.
+record notes downstream attachment and ranking adaptation
+issues. Online metric screenshots are reported separately in
+Appendix B; their comparison metadata are insufficient for a
+causal business-lift claim.
+
+
+
+
+                                                                     7
+
+
+# PDF 第 8 页
+
+Table 1. Daily merchant-constraint cases, without request-time location constraints. Each pair is disabled / enabled. Hallucination-filtered and
+merchant-invalid are source categories with unspecified predicates; they do not directly measure the supply hallucination defined in Section 1.
+Only the Laoxiangji diagram explicitly identifies the same beam schedule in both arms. These are selected query-location observations, with
+no population sampling uncertainty reported.
+
+ Query / location                        Initial count     Total filtered        Hallucination-      Merchant-invalid       Distance-filtered
+                                                                                    filtered
+ McDonald's / Liaoning                            300               149 / 45                94 / 0                 12 / 0               43 / 45
+ Laoxiangji / Jintie                              299               170 / 29               120 / 0                 24 / 3               26 / 26
+ Ham sausage / Jintie                             298                68 / 26                39 / 0                 19 / 6               10 / 20
+
+
+
+6.4 Service and client latency after integration fixes                      We recomputed these statistics because the archived report's
+                                                                            variability table is inconsistent with its request rows. Values
+The May 18 record reports a 0.6 ms service-side RT increment
+                                                                            labeled as engine standard deviations instead match the client
+for 30,000 supplied entries at each tested QPS (Table 3) [10].
+                                                                            sample standard deviations. Its claimed 47%-50% client vari-
+The accompanying open-loop reports use 30 seconds of
+                                                                            ability is not supported by the displayed observations. Means
+warmup and 180 seconds of steady-state load per level [11].
+                                                                            and interpolated percentiles agree within the precision of the
+The no-set request is approximately 4.5 KB, with 351 input
+                                                                            displayed data. Appendix B documents the evidence and repro-
+tokens, three output tokens, and beam schedule [50,150,300].
+                                                                            ducibility boundary.
+The supplied-set request is approximately 581 KB; its token
+configuration was not successfully parsed by the reporting                  6.6 What the evidence establishes
+script. The two reports were collected on different machines in
+the same service and at different times.                                    The records support increased surviving merchant yield in
+                                                                            selected daily-constraint cases, including one explicitly
+The service-side increment is about 2.3%, but the client incre-             matched-beam comparison, an implemented request-scoped
+ment at QPS 20 is 19.1 ms, or 69.2%; client p99 is 30.7 versus              pipeline, concrete compiler/sampler bottlenecks, and later serv-
+55.9 ms. Thus, the small service RT difference cannot be                    ing behavior on captured supply payloads. They do not yet
+advertised as the end-to-end overhead. The reports record suc-              measure the incremental retrieval benefit of request-time con-
+cessful completion without timeouts at these loads, but do not              straints over daily constraints on a common workload, nor net
+establish saturation throughput or a production tail-latency                compute savings at matched quality.
+guarantee.
+                                                                            A controlled follow-up should compare post-filtering, global
+The later report also corrects a monitoring error: the no-set               catalog constraints, and request-supplied constraints with a
+report averaged utilization across an active and an idle                    common model, SID mapping, and timestamped supply snap-
+machine, while the supplied-set report used a cross-machine                 shots. Fixed beam schedules measure useful-yield gains;
+maximum. For example, the corrected baseline GPU SM figure                  matched useful recall or ranking quality measures resource
+at QPS 20 is 15.82%, not 7.91%; the supplied-set report gives               savings. Both require entity resolution, deduplication, zero-
+17.52%. We omit resource columns from Table 3 because this                  result rates, CPU/GPU time, and end-to-end latency. Snapshot
+correction and the different execution windows prevent direct               age and set change rate should be varied; geographic replay
+causal attribution. Utilization alone would not establish per-              alone does not validate temporal adaptation or weather/traffic
+request compute savings in any case.                                        causality. Separate ablations of request encoding, compilation
+6.5 Replay of captured supply requests                                      overlap, tie handling, and effective-beam propagation would
+                                                                            identify which costs are hidden and which remain on the criti-
+A subsequent report uses Base64 payloads captured from a test               cal path.
+supply-service proxy path, representing a busy Jintie area, a
+Suzhou area, and a lower-supply Kunming area [10, 11]. Table
+4 summarizes the four groups, including a no-set baseline.
+Each group contains 20 displayed request records; all are
+marked PASS, but the report does not define that predicate, so
+it is not an entity-validity measurement.
+For Jintie, the recomputed mean engine difference is approxi-
+mately 0.03 ms, whereas the client difference is 1.52 ms. Kun-
+ming and Suzhou show lower latencies alongside fewer output
+beams. This is evidence that the implementation handles cap-
+tured local-supply requests, but not a comparison at matched
+output quantity or retrieval quality. Client-minus-engine resid-
+uals vary with both input and output; they are not isolated net-
+work measurements. In particular, Jintie's 231-beam residual
+exceeds the 300-beam baseline, so proportionality to output
+count alone is not supported.
+
+                                                                       8
+
+
+# PDF 第 9 页
+
+Table 3. May 18 records at the two reported timing boundaries. Service RT is transcribed from the engineering note; client means are from its
+attached load reports. These are different-host, different-window observations, not a same-host ablation. "No set" denotes no request-supplied
+SID set; the supplied-set arm contains 30,000 entries. Service RT's precise aggregation and instrumentation need confirmation.
+
+  Target QPS        Service RT: no set (ms)           Service RT: supplied set      Client mean: no set (ms)       Client mean: supplied set
+                                                               (ms)                                                          (ms)
+             10                           26.1                              26.7                          28.2                           47.1
+             15                           25.8                              26.4                          28.1                           47.3
+             20                           25.4                              26.0                          27.6                           46.7
+
+
+
+Table 4. May 25 captured-request replay, n=20 per group. Statistics are recomputed from displayed rows rounded to 0.01 ms; SD is sample
+standard deviation and p99 uses type-7 interpolation. Output beams are reported sequence counts, not deduplicated eligible entities. With 20
+observations, p99 is near the sample maximum and is descriptive only. QPS, hardware, and the complete deployed configuration are not speci-
+fied in this report.
+
+ Scenario             Supply          Output           Client mean ± SD (ms)       Engine mean ± SD (ms)         Client p99     Engine p99
+                      entries         beams                                                                         (ms)          (ms)
+ No set                         0             300                33.022 ± 1.958              23.307 ± 1.007            36.90            26.22
+ Kunming                   2,836                 92              26.771 ± 0.372              21.509 ± 0.131            27.63            21.80
+ Suzhou                    9,104                 91              27.645 ± 0.389              21.655 ± 0.146            28.47            21.95
+ Jintie                   26,419              231                34.543 ± 0.810              23.332 ± 0.151            36.58            23.60
+
+
+
+7 Related Work                                                              does not establish universal superiority: SID collisions still
+                                                                            require entity resolution, and supply changes after the snapshot
+Generative retrieval and semantic identifiers. GENRE                        require a freshness policy.
+retrieves entities by autoregressively generating their names
+[1]. TIGER represents items with semantic identifiers and                   Dynamic structure and distributional objectives. DISC
+learns to predict the next item's identifier from interaction his-          combines dynamic importance sampling with GPU prefix veri-
+tory [2]. These approaches establish the retrieval mechanism                fication to target asymptotically unbiased constrained sampling
+on which our system builds. Our focus is the serving contract               [5]. This objective differs from preserving original-model
+between learned relevance and the merchant supply that can                  scores within finite beam search. XGrammar-2 supports chang-
+fulfill an individual request, with model training and SID con-             ing output structures through dynamic dispatch, caching, and
+struction treated as inputs.                                                compilation mechanisms [6]. Dynamic constraints are there-
+                                                                            fore already an active research topic. Our specialization con-
+Catalog-constrained retrieval. STATIC converts a prefix trie                cerns short semantic identifiers and explicit local-supply snap-
+into accelerator-friendly CSR transitions [3]. Its design con-              shots under retrieval latency budgets.
+structs the transition matrix offline, and its future-work discus-
+sion identifies dynamic sparse updates for real-time inventory              Positioning. The systems distinction is between a prebuilt cat-
+changes. STATIC also normalizes logits before masking and                   alog index, a prebuilt rule index evaluated against request
+propagates selected beam states. We therefore treat CSR stor-               attributes, and a feasible set materialized and compiled for each
+age, score-preserving masking, and parent-state propagation as              request. We study the last setting. Its cost depends on supply
+established building blocks. Our system examines the addi-                  freshness, set transmission, online preparation, and useful out-
+tional preparation and synchronization costs incurred when an               put yield as well as constraint execution. This distinction moti-
+explicit supply set is compiled for each request. Comparisons               vates an end-to-end comparison and avoids attributing novelty
+must account for this preparation, rather than equating a per-              to request eligibility in general.
+step kernel measurement with full request latency.
+                                                                            8 Limitations
+Personalized eligibility during generation. GRACE already
+addresses request-dependent eligibility in real-time ads                    The examined implementation supports a fixed three-token
+retrieval [4]. It periodically builds SID-prefix indexes contain-           merchant SID path. Product-level supply introduces additional
+ing targeting matchers, then evaluates request attributes during            entity mappings and potentially larger eligible sets; its cost and
+decoding. Prefix unions and Bloom matching can retain false                 correctness must be evaluated independently. The supply guar-
+positives, followed by exact ad-level filtering. Our design                 antee also depends on the accuracy and age of the upstream
+instead receives an explicit eligible SID set from an external              snapshot and on consistent model, tokenizer, and reverse-
+supply service and compiles that set for the current request.               lookup assets.
+This exchanges online compilation and transport costs for                   The logical validity argument assumes valid nonempty input
+exact prefix membership relative to the supplied snapshot. It               and correct exclusion of invalid slots. The current request
+
+                                                                        9
+
+
+# PDF 第 10 页
+
+boundary does not uniformly enforce this contract: empty con-               5. Haotian Ye et al. Efficient and Asymptotically Unbiased Con-
+straint fields can select the older processing path, and mal-               strained Decoding for Large Language Models. AISTATS, 2025.
+formed payload handling is permissive. Safe empty-supply and                6. Linzhang Li et al. XGrammar-2: Dynamic and Efficient Structured
+error behavior must therefore be validated separately from the              Generation Engine for Agentic LLMs. arXiv:2601.04426, 2026.
+valid-input algorithm.                                                      7. RTP-LLM implementation snapshot. Branch
+Dense masks, full-vocabulary logits, linear row scans, and                  feature/perf_timing_logs, commit
+host-device state transfers remain in the current path. These               7d17804c674cecb9af5d251605afc1d2d6555aac.
+limit claims about accelerator efficiency. The historical evi-              8. Project engineering records. rtp-llm real-time constrained decoding
+dence spans selected daily-constraint cases, different-host load            delivery notes, 0511. Internal record, May 2026.
+tests, and four groups of 20 replay requests. It does not quan-             9. Project retrieval records. RQ-decode model FY27 engineering
+tify compute savings at matched retrieval quality, establish a              requirements and challenges. Internal document, January-April 2026;
+causal online business lift, or isolate weather and traffic effects.        daily-constraint milestone dated 10 March 2026.
+Missing hardware, deployment, workload, and experiment
+                                                                            10. Project engineering records. CSR encoding timing tests, analysis,
+metadata limit reproducibility and cross-stage attribution. The             and implementation. Internal document, March-June 2026.
+system provides a mechanism for avoiding supply-invalid
+search paths; its net production benefit depends on the operat-             11. Project performance records. Open-loop serving reports of 18 May
+                                                                            2026; RTP-LLM captured-request evaluation report of 25 May 2026.
+ing point and requires the controlled evaluation described in
+                                                                            Internal measurement artifacts.
+Section 6.6.
+
+9 Conclusion                                                                Appendix A Implementation Scope
+                                                                            The implementation analysis refers to the fixed snapshot in
+Generative retrieval offers a promising direction for merchant
+                                                                            Reference 7. It covers request processor selection, parsing and
+and product discovery, but its output space must reflect the
+                                                                            CSR construction, asynchronous initialization, mask and tran-
+supply that each user can access. In local retail and food deliv-
+                                                                            sition kernels, score handling, and parent and effective-beam
+ery, location, weather, and traffic change that space on a
+                                                                            propagation. The code evidence index maps these components
+request-by-request basis. This work studies generative retrieval
+                                                                            to source files and line numbers.
+under dynamic supply constraints. Incorporating the eligible
+set into generation makes request-time feasibility part of the              The full-vocabulary scoring integration was revised before
+search process and can prevent beam capacity from being spent               cross-parent pruning in commit e929cb1; the later 6706ce2 change
+on infeasible candidates.                                                   addresses token-history handling when effective beam width
+                                                                            shrinks to one and subsequently expands. These version differ-
+We describe a system that compiles eligible SIDs into a shared
+                                                                            ences matter when matching measurements to behavior. The
+GPU prefix index, overlaps compilation with prefill, and pre-
+                                                                            source snapshot is an implementation artifact, not a substitute
+serves model scores and parent-aligned states during con-
+                                                                            for an executable correctness suite or a version-matched bench-
+strained beam execution. Its correctness and cost depend on the
+                                                                            mark.
+entire request lifecycle, including supply snapshots, transport,
+compilation, state synchronization, and entity resolution. His-
+torical daily-constraint cases show increased surviving mer-
+                                                                            Appendix B Additional Results and
+chant yield, including a substantial gain in one explicitly                 Measurement Provenance
+matched-beam comparison, while leaving location filtering
+                                                                            B.1 Online observations and product outcomes
+unresolved. Subsequent request-scoped engineering records
+show feasible online compilation and low reported service-side              Table 5 transcribes all five metrics in two archived online
+increments, but also expose client costs, effective-beam con-               screenshots [9]. The first shows baseline group 437118 and a
+founding, and measurement pitfalls. These findings motivate a               group without the daily-constraint treatment, 476821. The sec-
+joint evaluation of useful output and end-to-end resource use.              ond shows daily-constraint group 486671 and its relative gap
+Lower compute cost at matched retrieval quality remains an                  to a control, but does not display that control's ID again. Obser-
+objective to establish, not an inference from engine latency                vation windows, sample sizes, traffic allocation, and confi-
+alone.                                                                      dence intervals are absent. The two relative-gap columns there-
+                                                                            fore cannot be subtracted to estimate an incremental treatment
+References                                                                  effect. Displayed values are rounded, and screenshot color is
+                                                                            not a substitute for a documented significance test.
+1. Nicola De Cao, Gautier Izacard, Sebastian Riedel, and Fabio
+Petroni. Autoregressive Entity Retrieval. ICLR, 2021.                       The associated product-case counts retain mixed outcomes:
+                                                                            McDonald's has 210 initial products and 177 versus 170 fil-
+2. Shashank Rajput et al. Recommender Systems with Generative
+                                                                            tered, Laoxiangji has 232 and 199 versus 188 filtered, and ham
+Retrieval. NeurIPS, 2023.
+                                                                            sausage has 229 and 181 versus 203 filtered. These are
+3. Zhengyang Su et al. Vectorizing the Trie: Efficient Constrained          merchant-treatment comparisons with no independent product
+Decoding for LLM-based Generative Retrieval on Accelerators. KDD,           constraint. They reinforce the need to evaluate downstream
+2026. arXiv:2602.22647v3.
+                                                                            attachment and ranking, rather than assuming that more valid
+4. Zhou Fang et al. GRACE: Generative Recommender Acceleration              merchants imply better product or business outcomes.
+Engine for Real-Time Ads Retrieval. arXiv:2608.00938v2, 2026.
+
+
+
+                                                                       10
+
+
+# PDF 第 11 页
+
+Table 5. Archived daily-stage online observations. Each gap is the platform-reported relative difference to that image's control, not a direct
+daily-constraint versus no-treatment comparison. The second image's control identity and observation window remain unconfirmed. Conver-
+sion labels translate the source's visit-to-purchase metrics; their event-denominator definitions require confirmation.
+
+ Metric                                  Control shown in      Without treatment      Reported gap        Daily-constraint      Reported gap
+                                           first image                                                         group
+ Orders per user                                      1.2977                1.3000            +0.18%                  1.2994            +0.13%
+ In-app order conversion                              71.13%               71.23%             +0.14%                 71.24%             +0.15%
+ Recommendation conversion                            22.89%               22.83%              -0.30%                22.81%             -0.38%
+ Search conversion                                    39.99%               40.17%             +0.44%                 40.21%             +0.54%
+ Search orders per user                               0.3909                0.3926            +0.44%                  0.3930            +0.52%
+
+
+
+B.2 Earlier scale sweep                                                    Profiler attachments and original remote load-test logs have not
+                                                                           been fully reanalyzed. A reproducible controlled evaluation
+Table 6 preserves the earlier integration result used in the pre-
+                                                                           still needs these assets, matched deployment configurations,
+ceding manuscript [8]. The configuration is a 417-token
+                                                                           input distributions, and documented validity checks.
+prompt, beam schedule [50,150,300], and QPS 1. Whale-side
+latency excludes serialization and deserialization; the client
+observes a broader boundary. This earlier protocol/deployment              Appendix C Request Constraint Compilation
+should not be used as the cost of the later Base64 path.                   Algorithm 2 exposes the constraint preparation called by Algo-
+                                                                           rithm 1. It describes the physical three-token representation,
+Table 6. Earlier request-size sweep, with no per-request records or        including its vocabulary-dependent state range and padding.
+uncertainty estimates supplied. The zero-entry row denotes no              Sorting and prefix deduplication compile the set; no model
+request-supplied set, not an empty-supply correctness test.                inference or supply feasibility prediction occurs in this proce-
+ Request entries                       Client (ms)     Whale (ms)
+                                                                           dure.
+
+ 0, no supplied set                            26.5            26.0         Algorithm 2. Compile a three-token eligible set into a request CSR
+                                                                            index.
+ 10,000                                        34.0            27.0
+                                                                            Require: valid nonempty token triples S; vocabulary size V
+ 20,000                                        39.6            27.7
+                                                                            Ensure: root mask, row pointers, tokens, and successor states
+ 30,000                                        46.0            29.0        1    T ← LexicographicSort(S); collapse duplicate triples
+ 40,000                                        54.0            29.8        2    root_mask ← false[V]; edge_buckets ← empty
+                                                                           3    P ← sorted distinct two-token prefixes in T
+ 50,000                                        61.0            31.5        4    Assign q(a, b) = V + 1 + rank_P(a, b), starting rank at 0
+                                                                           5    for each (a, b) ∈ P do
+At 50,000 entries, client and Whale increments are 34.5 and                6        root_mask[a] ← true
+5.5 ms. This motivates compact request handling but does not               7        AddEdge(edge_buckets[a + 1], token=b, next=q(a, b))
+isolate an encoding speedup. The three geographic groups in                8    end for
+Table 4 use different workloads and cannot be treated as a con-            9    for each distinct (a, b, c) ∈ T do
+trolled before/after comparison with this sweep.                           10       AddEdge(edge_buckets[q(a, b)], token=c, next=0)
+                                                                           11 end for
+B.3 Evidence and reproducibility boundary                                  12 Flatten buckets in state-ID order into tokens and next_states
+                                                                           13 Build indptr with V + |P| + 3 entries, including the padding row
+The manuscript's historical tables are drawn from archived
+                                                                           14 Append V padding edges (token=V, next=0); close the padding
+internal notes, figures, and HTML reports [8-11]. The two
+                                                                                row
+source documents and three detailed reports were archived on 4             15 return (root_mask, indptr, tokens, next_states)
+November 2026. The May 25 artifact contains 80 request rows
+with 0.01 ms display precision. We recompute means, sample                 Algorithm 2. Root transitions are represented by root_mask and the
+standard deviations (denominator n-1), and quantiles using lin-            implicit transition a → a+1. Non-root transitions occupy CSR rows.
+ear interpolation at (n-1)p. These are calculations on displayed           The terminal successor 0 is reused as the root representation, so
+measurements, not new inference runs or access to unrounded                Algorithm 1 must stop after exactly three SID tokens. Padding token
+logs.                                                                      V is outside the legal vocabulary [0,V), and is never an eligible con-
+                                                                           tinuation.
+A companion author audit preserves source hashes, row-level
+CSV, recomputed statistics, and a standard-library parsing                 The physical implementation derives the same sorted prefix
+script. The internal reports and captured supply requests are not          groups through adjacent comparisons; the named set P makes
+supplied as a public benchmark in this version. The public code            the representation explicit in pseudocode. Input decoding,
+reference identifies implementation scope but does not fix the             token bounds, and mapping-version checks are preconditions
+hardware, model assets, or binary used in every historical test.           rather than hidden operations in the CSR builder.
+
+                                                                      11
