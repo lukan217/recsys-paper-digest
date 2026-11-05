@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 from state_store import blob_sha, make_publication_manifest, release_identity, repository_path
 from common import SHANGHAI, Paths, UTC, atomic_write_json, markdown_headings, atomic_write_text, load_json
-from review import lint_markdown_math, read_screening, read_selected, sources_unchanged, validate_figures, validate_paper_metadata, validate_review_structure
+from review import lint_markdown_math, read_screening, read_selected, sources_unchanged, validate_figures, validate_paper_metadata, validate_review_depth, validate_review_structure
 
 
 def render_paper_card(paper: dict[str, Any], metadata: dict[str, Any]) -> str:
@@ -75,7 +75,7 @@ def validated_inputs(prepared_path: Path, selected_path: Path, digest_dir: Path)
     prepared = load_json(prepared_path, {})
     selected = read_selected(prepared, selected_path, require_evidence=True)
     decisions = read_screening(prepared, selected_path)
-    rows, reviews, order = [], [], []
+    rows, reviews, order, figures = [], [], [], []
     for paper in selected:
         key = paper["versioned_id"]
         manifest = load_json(prepared_path.parent / "papers" / key / "manifest.json", {})
@@ -90,6 +90,7 @@ def validated_inputs(prepared_path: Path, selected_path: Path, digest_dir: Path)
         metadata = load_json(prepared_path.parent / "reviews" / f"{key}.json", None)
         review = review_path.read_text(encoding="utf-8") if review_path.is_file() else ""
         errors = (validate_paper_metadata(metadata) + validate_review_structure(review)
+                  + validate_review_depth(review)
                   + lint_markdown_math(review) + validate_figures(review, manifest, digest_dir))
         if errors:
             raise ValueError(f"{key}: {'; '.join(errors)}")
@@ -99,9 +100,29 @@ def validated_inputs(prepared_path: Path, selected_path: Path, digest_dir: Path)
         rows.append(render_overview_row(paper, metadata))
         reviews.append(render_review(paper, metadata, review))
         order.append(metadata["reading_guide"]["priority"])
+        figures.append(len(manifest.get("selected_figures", [])))
+    if errors := validate_edition(order, figures):
+        raise ValueError("; ".join(errors))
     ranked = priority_order(order)
     rows, reviews = [rows[i] for i in ranked], [reviews[i] for i in ranked]
     return prepared, selected, decisions, rows, reviews
+
+
+def edition_cap(papers: int) -> int:
+    """At most half of an edition, but a single paper may always take the exception."""
+    return max(1, papers // 2)
+
+
+def validate_edition(priorities: list[int], figures: list[int]) -> list[str]:
+    errors, cap = [], edition_cap(len(priorities))
+    if (first := priorities.count(1)) > cap:
+        errors.append(f"{first} of {len(priorities)} papers have priority 1; at most {cap} — "
+                      "1 marks the few to read first, rate the rest 2 or 3")
+    if (omitted := figures.count(0)) > cap:
+        errors.append(f"{omitted} of {len(figures)} papers have no figure; at most {cap} — "
+                      "embed one method or architecture figure per paper, cropping a sub-panel "
+                      "when the full figure is dense")
+    return errors
 
 
 def priority_order(priorities: list[int]) -> list[int]:

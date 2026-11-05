@@ -61,7 +61,8 @@ def fixture_run(root, coverage="covered"):
         "keywords": ["测试", "机制", "证据"], "abstract_translation": "这是一份离线合成测试，不是实际论文。",
         "reading_guide": {"priority": 1, "problem": "合成测试问题", "increment": "合成测试方法",
                           "production_change": "没有真实生产实验"}})
-    d.atomic_write_text(run / "reviews" / f"{key}.md", "合成测试内容。\n\n## 问题与洞察\n\n合成问题。\n\n## 关键方法\n\n合成方法。\n\n## 线上收益\n\n无真实实验。\n")
+    d.atomic_write_text(run / "reviews" / f"{key}.md", "合成测试内容。\n\n## 问题与洞察\n\n合成问题。\n\n## 关键方法\n\n" + "合成方法说明。" * 80
+                        + "\n\n## 线上收益\n\n无真实实验。\n")
     digest = d.assemble(run / "prepared.json", None, run / "selected.json")
     manifest_path = d.publication_manifest(root, run / "prepared.json", run / "selected.json", digest)
     manifest = d.load_json(manifest_path, {})

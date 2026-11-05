@@ -246,6 +246,27 @@ class ReviewAssemblyTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertTrue(digest.validate_review_structure(body))
 
+    def test_method_depth_counts_every_method_section_but_not_headings_or_images(self):
+        from review import METHOD_MIN_CHARS, method_characters, validate_review_depth
+        body = ("## 问题与洞察\n\n" + "问" * 900 + "\n\n## 关键方法｜第一步\n\n" + "甲" * 200
+                + "\n\n### 很长很长的细分标题\n\n![图](assets/a.png)\n\n" + "乙" * 100
+                + "\n\n```math\nx + y\n```\n\n## 关键方法｜第二步\n\n" + "丙" * 150 + "\n\n## 线上收益\n\n" + "丁" * 900)
+        self.assertEqual(200 + 100 + len("```mathx+y```") + 150, method_characters(body))
+        self.assertTrue(validate_review_depth(body))
+        self.assertEqual([], validate_review_depth(body.replace("丙" * 150, "丙" * METHOD_MIN_CHARS)))
+        self.assertTrue(validate_review_depth(review()))
+
+    def test_edition_caps_priority_one_and_missing_figures_at_half(self):
+        from edition import validate_edition
+        self.assertEqual([], validate_edition([1, 1, 1, 2, 2, 2, 3], [1, 0, 0, 0, 1, 1, 1]))
+        self.assertEqual([], validate_edition([1], [0]))
+        self.assertEqual([], validate_edition([1, 2], [1, 0]))
+        errors = validate_edition([1, 1, 1, 1, 1, 2, 2], [0] * 7)
+        self.assertEqual(2, len(errors))
+        self.assertIn("5 of 7 papers have priority 1; at most 3", errors[0])
+        self.assertIn("7 of 7 papers have no figure; at most 3", errors[1])
+        self.assertTrue(validate_edition([1, 1, 2], [1, 1, 1]))
+
     def test_top_level_heading_is_rejected(self):
         self.assertTrue(digest.validate_review_structure("# 手写标题\n\n" + review()))
 

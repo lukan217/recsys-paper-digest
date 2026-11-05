@@ -602,6 +602,33 @@ REQUIRED_SECTIONS = ("问题与洞察", "关键方法", "线上收益")
 REPEATABLE_SECTIONS = {"关键方法"}
 SUBTITLE_MAX = 24
 SUBHEADING_MAX = 30
+# 关键方法 must explain input, new computation and output; 11-05 reviews that
+# collapsed each method to one paragraph ran 190–340 characters.
+METHOD_MIN_CHARS = 500
+
+
+def method_characters(review: str) -> int:
+    """Non-whitespace characters under every 关键方法 section, excluding headings and images."""
+    lines = review.split("\n")
+    headings = markdown_headings(review)
+    top = min((level for _, level, _ in headings), default=0)
+    total = 0
+    for index, (start, level, text) in enumerate(headings):
+        if level != top or text.split("｜", 1)[0] != "关键方法":
+            continue
+        end = next((line for line, lvl, _ in headings[index + 1:] if lvl <= top), len(lines))
+        sub = {line for line, _, _ in headings if start < line < end}
+        total += sum(len(re.sub(r"\s", "", lines[i])) for i in range(start + 1, end)
+                     if i not in sub and not re.match(r"\s*!\[", lines[i]))
+    return total
+
+
+def validate_review_depth(review: str) -> list[str]:
+    count = method_characters(review)
+    if count < METHOD_MIN_CHARS:
+        return [f"关键方法 has {count} characters; explain input, new computation and output "
+                f"(with the core formula when the paper has one) in at least {METHOD_MIN_CHARS}"]
+    return []
 
 
 def validate_review_structure(review: str) -> list[str]:
