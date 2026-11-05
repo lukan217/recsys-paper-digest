@@ -256,16 +256,19 @@ class ReviewAssemblyTests(unittest.TestCase):
         self.assertEqual([], validate_review_depth(body.replace("丙" * 150, "丙" * METHOD_MIN_CHARS)))
         self.assertTrue(validate_review_depth(review()))
 
-    def test_edition_caps_priority_one_and_missing_figures_at_half(self):
+    def test_edition_caps_priority_one_at_half(self):
         from edition import validate_edition
-        self.assertEqual([], validate_edition([1, 1, 1, 2, 2, 2, 3], [1, 0, 0, 0, 1, 1, 1]))
-        self.assertEqual([], validate_edition([1], [0]))
-        self.assertEqual([], validate_edition([1, 2], [1, 0]))
-        errors = validate_edition([1, 1, 1, 1, 1, 2, 2], [0] * 7)
-        self.assertEqual(2, len(errors))
+        self.assertEqual([], validate_edition([1, 1, 1, 2, 2, 2, 3]))
+        self.assertEqual([], validate_edition([1]))
+        self.assertEqual([], validate_edition([1, 2]))
+        errors = validate_edition([1, 1, 1, 1, 1, 2, 2])
         self.assertIn("5 of 7 papers have priority 1; at most 3", errors[0])
-        self.assertIn("7 of 7 papers have no figure; at most 3", errors[1])
-        self.assertTrue(validate_edition([1, 1, 2], [1, 1, 1]))
+        self.assertTrue(validate_edition([1, 1, 2]))
+
+    def test_every_review_needs_a_figure_even_with_an_omission_reason(self):
+        errors = digest.validate_figures(review(), {"selected_figures": [],
+                                                    "figure_omission_reason": "图太密，缩放后看不清"}, Path("."))
+        self.assertTrue(any("at least one original PDF figure" in error for error in errors))
 
     def test_top_level_heading_is_rejected(self):
         self.assertTrue(digest.validate_review_structure("# 手写标题\n\n" + review()))

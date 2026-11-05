@@ -764,8 +764,9 @@ def validate_figures(review: str, manifest: dict[str, Any], digest_dir: Path) ->
         return ["manifest selected_figures must contain asset paths"]
     if len(figures) > 2:
         errors.append("review supports at most 2 useful figures")
-    if not figures and not str(manifest.get("figure_omission_reason", "")).strip():
-        errors.append("no figure: record figure_omission_reason in manifest")
+    if not figures:
+        errors.append("every review needs at least one original PDF figure (method, system or flow); "
+                      "crop a sub-panel when the full figure is dense")
     registered = {Path(x["path"]).resolve() for x in selected}
     referenced = []
     for alt, target in figures:

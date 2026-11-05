@@ -8,6 +8,8 @@ import unittest
 from datetime import datetime, timezone
 from unittest.mock import patch
 
+from PIL import Image
+
 from test_reliability import d, PAPER
 from test_sources import RSS_ITEM
 
@@ -53,15 +55,20 @@ def fixture_run(root, coverage="covered"):
     source = {"pdf_path": str(directory / "source.pdf"), "markdown_path": str(directory / "source.txt"),
               "industry_signals": {"first_page_path": str(directory / "first-page.txt")}}
     hashes = d.source_hashes(source)
+    figure = d.Paths(root, run.name).digest.parent / "assets" / f"{key}-overview.png"
+    figure.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (8, 8), "white").save(figure)
     d.atomic_write_json(directory / "manifest.json",
                         {**source, "status": "visual_review_passed", "source_hashes": hashes,
                          "visual_review": {"source_hashes": hashes},
-                         "selected_figures": [], "figure_omission_reason": "Fixture has no image"})
+                         "selected_figures": [{"path": str(figure.resolve()), "page": 1, "clip": [0, 0, 8, 8],
+                                               "caption": "合成架构图", "source": "PDF Figure on page 1"}]})
     d.atomic_write_json(run / "reviews" / f"{key}.json", {"affiliations": ["Fixture"], "direction": "推荐精排",
         "keywords": ["测试", "机制", "证据"], "abstract_translation": "这是一份离线合成测试，不是实际论文。",
         "reading_guide": {"priority": 1, "problem": "合成测试问题", "increment": "合成测试方法",
                           "production_change": "没有真实生产实验"}})
-    d.atomic_write_text(run / "reviews" / f"{key}.md", "合成测试内容。\n\n## 问题与洞察\n\n合成问题。\n\n## 关键方法\n\n" + "合成方法说明。" * 80
+    d.atomic_write_text(run / "reviews" / f"{key}.md", "合成测试内容。\n\n## 问题与洞察\n\n合成问题。\n\n## 关键方法\n\n" + f"![合成架构图](assets/{key}-overview.png)\n\n"
+                        + "合成方法说明。" * 80
                         + "\n\n## 线上收益\n\n无真实实验。\n")
     digest = d.assemble(run / "prepared.json", None, run / "selected.json")
     manifest_path = d.publication_manifest(root, run / "prepared.json", run / "selected.json", digest)
@@ -345,6 +352,14 @@ class DurableRunTests(unittest.TestCase):
             shutil.copyfile(run / "selected.json", copied.parent / "selected.json")
             shutil.copytree(run / "reviews", copied.parent / "reviews")
             shutil.copytree(run / "papers", copied.parent / "papers")
+            # A replay extracts its figures into its own workspace.
+            assets = d.Paths(dest, "20260929").digest.parent / "assets"
+            shutil.copytree(d.Paths(root, "20260929").digest.parent / "assets", assets)
+            manifest_path = copied.parent / "papers/2609.00001v1/manifest.json"
+            manifest = d.load_json(manifest_path, {})
+            for figure in manifest["selected_figures"]:
+                figure["path"] = str((assets / Path(figure["path"]).name).resolve())
+            d.atomic_write_json(manifest_path, manifest)
             digest = d.assemble(copied, None, copied.parent / "selected.json")
             with self.assertRaisesRegex(ValueError, "preview-only"):
                 d.publication_manifest(dest, copied, copied.parent / "selected.json", digest)

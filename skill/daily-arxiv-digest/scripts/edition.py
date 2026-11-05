@@ -75,7 +75,7 @@ def validated_inputs(prepared_path: Path, selected_path: Path, digest_dir: Path)
     prepared = load_json(prepared_path, {})
     selected = read_selected(prepared, selected_path, require_evidence=True)
     decisions = read_screening(prepared, selected_path)
-    rows, reviews, order, figures = [], [], [], []
+    rows, reviews, order = [], [], []
     for paper in selected:
         key = paper["versioned_id"]
         manifest = load_json(prepared_path.parent / "papers" / key / "manifest.json", {})
@@ -100,29 +100,20 @@ def validated_inputs(prepared_path: Path, selected_path: Path, digest_dir: Path)
         rows.append(render_overview_row(paper, metadata))
         reviews.append(render_review(paper, metadata, review))
         order.append(metadata["reading_guide"]["priority"])
-        figures.append(len(manifest.get("selected_figures", [])))
-    if errors := validate_edition(order, figures):
+    if errors := validate_edition(order):
         raise ValueError("; ".join(errors))
     ranked = priority_order(order)
     rows, reviews = [rows[i] for i in ranked], [reviews[i] for i in ranked]
     return prepared, selected, decisions, rows, reviews
 
 
-def edition_cap(papers: int) -> int:
-    """At most half of an edition, but a single paper may always take the exception."""
-    return max(1, papers // 2)
-
-
-def validate_edition(priorities: list[int], figures: list[int]) -> list[str]:
-    errors, cap = [], edition_cap(len(priorities))
+def validate_edition(priorities: list[int]) -> list[str]:
+    """Priority 1 marks the few to read first: at most half an edition, at least one allowed."""
+    cap = max(1, len(priorities) // 2)
     if (first := priorities.count(1)) > cap:
-        errors.append(f"{first} of {len(priorities)} papers have priority 1; at most {cap} — "
-                      "1 marks the few to read first, rate the rest 2 or 3")
-    if (omitted := figures.count(0)) > cap:
-        errors.append(f"{omitted} of {len(figures)} papers have no figure; at most {cap} — "
-                      "embed one method or architecture figure per paper, cropping a sub-panel "
-                      "when the full figure is dense")
-    return errors
+        return [f"{first} of {len(priorities)} papers have priority 1; at most {cap} — "
+                "1 marks the few to read first, rate the rest 2 or 3"]
+    return []
 
 
 def priority_order(priorities: list[int]) -> list[int]:
