@@ -599,7 +599,8 @@ def validate_paper_metadata(metadata: Any) -> list[str]:
 # declarative subtitle for this paper's point, e.g. "关键方法｜按查询选择缓存深度".
 SECTION_LABELS = ("问题与洞察", "关键方法", "实验结论", "线上收益", "适用边界")
 REQUIRED_SECTIONS = ("问题与洞察", "关键方法", "线上收益")
-REPEATABLE_SECTIONS = {"关键方法"}
+# Every label appears once; a multi-component method splits into free sub-headings
+# under its single 关键方法 section instead of repeating the label.
 SUBTITLE_MAX = 24
 SUBHEADING_MAX = 30
 # 关键方法 must explain input, new computation and output; 11-05 reviews that
@@ -608,7 +609,7 @@ METHOD_MIN_CHARS = 500
 
 
 def method_characters(review: str) -> int:
-    """Non-whitespace characters under every 关键方法 section, excluding headings and images."""
+    """Non-whitespace characters under 关键方法, excluding headings and images."""
     lines = review.split("\n")
     headings = markdown_headings(review)
     top = min((level for _, level, _ in headings), default=0)
@@ -663,8 +664,10 @@ def validate_review_structure(review: str) -> list[str]:
     if order != sorted(order):
         errors.append("sections must follow the order " + " → ".join(SECTION_LABELS))
     for label in SECTION_LABELS:
-        if label not in REPEATABLE_SECTIONS and labels.count(label) > 1:
-            errors.append(f"section {label} appears more than once")
+        if labels.count(label) > 1:
+            hint = ("; put each component under one 关键方法 as a sub-heading"
+                    if label == "关键方法" else "")
+            errors.append(f"section {label} appears more than once{hint}")
     missing = [label for label in REQUIRED_SECTIONS if label not in labels]
     if missing:
         errors.append("review needs sections: " + "、".join(missing))

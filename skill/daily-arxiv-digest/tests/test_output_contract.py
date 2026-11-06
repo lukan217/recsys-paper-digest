@@ -231,13 +231,14 @@ class ReviewAssemblyTests(unittest.TestCase):
 
     def test_section_headings_are_labelled_with_optional_point(self):
         good = ("导读。\n\n## 问题与洞察｜缓存前缀而不是最终名单\n\n正文\n\n"
-                "## 关键方法｜ReuseCut 定深度\n\n正文\n\n### 末层叶子仍要打分\n\n细节\n\n"
-                "## 关键方法｜BudgetCut 选分支\n\n正文\n\n## 线上收益\n\n正文\n\n## 适用边界\n\n正文")
+                "## 关键方法｜按查询定缓存深度，再按预算选分支\n\n正文\n\n### ReuseCut：按覆盖决定缓存深度\n\n细节\n\n"
+                "### BudgetCut：在预算内选分支\n\n细节\n\n## 线上收益\n\n正文\n\n## 适用边界\n\n正文")
         self.assertEqual([], digest.validate_review_structure(good))
         cases = {
+            "repeated method": good.replace("### BudgetCut：在预算内选分支", "## 关键方法｜BudgetCut 选分支"),
             "free": good.replace("## 问题与洞察｜缓存前缀而不是最终名单", "## 不是缓存结果，而是缓存接下来往哪搜"),
-            "question": good.replace("ReuseCut 定深度", "到底共享几层？"),
-            "long": good.replace("ReuseCut 定深度", "ReuseCut 根据历史覆盖率的置信下界逐层决定每个查询能缓存多深"),
+            "question": good.replace("按查询定缓存深度，再按预算选分支", "到底共享几层？"),
+            "long": good.replace("按查询定缓存深度，再按预算选分支", "ReuseCut 根据历史覆盖率的置信下界逐层决定每个查询能缓存多深"),
             "order": good.replace("## 适用边界\n\n正文", "").replace("## 线上收益", "## 适用边界\n\n正文\n\n## 线上收益"),
             "missing": good.replace("## 线上收益\n\n正文\n\n", ""),
             "repeat": good + "\n\n## 适用边界\n\n再写一次",
@@ -246,11 +247,12 @@ class ReviewAssemblyTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertTrue(digest.validate_review_structure(body))
 
-    def test_method_depth_counts_every_method_section_but_not_headings_or_images(self):
+    def test_method_depth_counts_sub_sections_but_not_headings_or_images(self):
         from review import METHOD_MIN_CHARS, method_characters, validate_review_depth
-        body = ("## 问题与洞察\n\n" + "问" * 900 + "\n\n## 关键方法｜第一步\n\n" + "甲" * 200
+        body = ("## 问题与洞察\n\n" + "问" * 900 + "\n\n## 关键方法｜两步\n\n" + "甲" * 200
                 + "\n\n### 很长很长的细分标题\n\n![图](assets/a.png)\n\n" + "乙" * 100
-                + "\n\n```math\nx + y\n```\n\n## 关键方法｜第二步\n\n" + "丙" * 150 + "\n\n## 线上收益\n\n" + "丁" * 900)
+                + "\n\n```math\nx + y\n```\n\n### 第二步\n\n" + "丙" * 150 + "\n\n## 线上收益\n\n" + "丁" * 900)
+        self.assertEqual([], digest.validate_review_structure(body))
         self.assertEqual(200 + 100 + len("```mathx+y```") + 150, method_characters(body))
         self.assertTrue(validate_review_depth(body))
         self.assertEqual([], validate_review_depth(body.replace("丙" * 150, "丙" * METHOD_MIN_CHARS)))
