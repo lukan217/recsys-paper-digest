@@ -1,0 +1,1983 @@
+# PDF 第 1 页
+
+                                             MCGI: Manifold-Consistent Graph Indexing for
+                                               Billion-Scale Disk-Resident Vector Search
+
+
+                                                                                  Dongfang Zhao
+                                                      University of Washington, Tacoma School of Engineering and Technology
+                                                                                  dzhao@uw.edu
+arXiv:2601.01930v4 [cs.IR] 6 Nov 2026
+
+
+
+
+                                                                                           Abstract
+
+                                                  Graph-based Approximate Nearest Neighbor (ANN) search often suffers from per-
+                                                  formance degradation in high-dimensional spaces due to the Euclidean-Geodesic
+                                                  mismatch, where greedy routing diverges from the underlying data manifold. To
+                                                  address this challenge, this paper presents Manifold-Consistent Graph Indexing
+                                                  (MCGI), a geometry-aware and disk-resident indexing method that leverages Lo-
+                                                  cal Intrinsic Dimensionality (LID) to allocate the search effort of a graph index
+                                                  according to the intrinsic geometry of data. Specifically, MCGI estimates the LID
+                                                  around each query from the distances that its own search has already computed
+                                                  and resizes the candidate list of the query once, so that queries in high-LID regions
+                                                  receive longer lists while queries in low-LID regions terminate earlier; the estimate
+                                                  itself costs no additional disk reads. Theoretical analysis shows that the success
+                                                  probability of any fixed search list decays exponentially with the LID of the query.
+                                                  At matched high recall, MCGI raises the query throughput of DiskANN on the
+                                                  same standard Vamana index by up to 1.43× on three million-scale benchmarks
+                                                  and by up to 1.24× on the billion-scale SIFT1B and Deep1B.
+
+
+                                        1    Introduction
+
+                                        The advent of Large Language Models [5, 37] has fundamentally transformed the landscape of
+                                        information retrieval and knowledge management. To address the inherent limitations of LLMs, such
+                                        as hallucinations [20] and knowledge cutoff dates, Retrieval-Augmented Generation (RAG) [27] has
+                                        emerged as a critical architectural paradigm. RAG relies heavily on the ability to retrieve semantically
+                                        relevant context from massive corpora in real-time, typically via dense vector representations [25].
+                                        This dependency has placed Approximate Nearest Neighbor Search (ANNS) at the core of modern
+                                        data infrastructure, demanding vector indices that can scale to billion-point datasets [33] while
+                                        maintaining low latency and high recall under strict production constraints.
+                                        For extreme-scale embedding vector applications, many ANNS techniques have noticeably converged
+                                        on graph-based indices, with DiskANN (Vamana) and its variants [34, 12, 13] being representative
+                                        solutions for large-scale, SSD-resident workloads. These algorithms typically employ greedy routing
+                                        on a proximity graph to navigate from an entry point to the query target. While such methods exhibit
+                                        exceptional performance on popular benchmarks like SIFT1M [22] (128 dimensions), their efficiency
+                                        degrades significantly on data of high intrinsic dimensionality. For example, GloVe-100 and GIST1M
+                                        have mean estimated local intrinsic dimensionalities of 35.3 and 48.9 against 16.1 for SIFT1M
+                                        (Table 5), and DiskANN serves three to four times fewer queries per second on them than on SIFT1M
+                                        at 90% recall (Figure 1). This degradation is often attributed to the curse of dimensionality [3],
+                                        where the distance contrast diminishes, and the Euclidean shortest path on the graph diverges from
+                                        the geodesic path on the underlying data manifold [35, 19]. We refer to this phenomenon as the
+                                        Euclidean-Geodesic Mismatch, or EGM. When the routing algorithm ignores the intrinsic geometry
+                                        of the data, it performs excessive backtracking and disk I/O, rendering the search inefficient, which is
+
+                                        40th Conference on Neural Information Processing Systems (NeurIPS 2026).
+
+
+# PDF 第 2 页
+
+particularly problematic in high-recall scenarios where production systems often expect Recall@10
+higher than 95%.
+Our observation on this EGM problem is that high-dimensional real-world data is rarely uniformly
+distributed; Instead, it typically adheres to the Manifold Hypothesis [35, 32], residing on lower-
+dimensional structures embedded within the ambient space. Consequently, the search difficulty is not
+uniform across the dataset but depends on the Local Intrinsic Dimensionality (LID) [26]. That is, in
+regions where the data manifold is flat (low LID), greedy routing is effective; however, in regions
+with high curvature or complex topology (high LID), standard greedy strategies may fail to identify
+the descent direction. We thus argue that an optimal indexing strategy must be manifold-aware,
+dynamically allocating computational resources based on the local geometric complexity.
+To demonstrate the above hypothesis, we design Manifold-Consistent Graph Indexing (MCGI), a
+geometry-aware disk-based indexing method that allocates the resources of a graph index according
+to the LID of the data. During search, MCGI estimates the LID around each query from the distances
+that its search has computed after a few tens of expansions, and it resizes the candidate list of the query
+once, so that queries in high-LID regions receive longer lists and the other queries stop earlier. This
+search-time adaptation changes neither the index format nor the I/O path of the search; consequently,
+it applies to any Vamana index and removes disk reads that a fixed list would spend on easy queries.
+The same rule can also set the pruning parameter of each node during construction, where a higher
+LID relaxes the pruning test of the node.
+The remainder of this paper will present the following contributions: (1) We establish a theoretical
+framework that relates the local intrinsic dimensionality to graph navigability, with a formal guarantee
+on fixed-beam suboptimality; (2) We design geometry-aware algorithms that apply one LID-driven
+allocation rule at both stages of a disk-resident graph index, namely a query-adaptive candidate list that
+sizes the search of each query by the LID around it and, as an optional construction-time component,
+a pruning parameter that relaxes the pruning test of high-LID nodes; and (3) We evaluate MCGI
+on five benchmarks and show up to 1.33×, 1.43×, and 1.20× higher throughput than DiskANN at
+matched high recall on SIFT1M, GloVe-100, and GIST1M, respectively, up to 1.22× and 1.24× on
+one billion vectors of SIFT1B and Deep1B, respectively, and 13–18% fewer disk reads per query
+than DiskANN and PipeANN on GIST1M.
+
+2   Related Work
+Vector Indexing Paradigms While traditional sparse retrieval methods rely on lexical match-
+ing [31], memory-resident graph indices like HNSW [29] establish state-of-the-art dense retrieval but
+face billion-scale memory bottlenecks. Disk-based approaches, such as DiskANN [34], SPANN [6],
+PipeANN [12], and OdinANN [13], along with predecessors like NSG [10], adapt topologies or
+inverted structures for SSDs. Recent advancements such as CSPG [39] further optimize sparse
+proximity graphs to reduce unpromising explorations, yet these methods predominantly rely on static
+routing parameters evaluated on moderate dimensionality. In contrast, MCGI adjusts the search of
+each query to the local topology to align graph traversal with the underlying manifold.
+
+High-Dimensional Indexing Early space-partitioning trees like the KD-tree [4] and R-tree [15]
+severely degrade to linear-scan performance in dimensions higher than 20 due to the curse of
+dimensionality. Approximate methods address this through sub-linear hashing like LSH [18, 8],
+which incurs excessive storage overhead, or subspace quantization like PQ [22] and OPQ [11], and
+randomized structures like RP-Trees [7], which sacrifice accuracy through compression. Furthermore,
+recent literature extensively studies the theoretical limits of navigable graphs [9] and the efficiency of
+index construction [41] in strictly high-dimensional scenarios. MCGI keeps the graph traversal of a
+disk-resident index, which uses compressed codes only to order candidates and full-precision vectors
+from disk for the final distances, and adapts the length of this traversal to the local topology of each
+query.
+
+Intrinsic Dimensionality Theoretical metrics such as the doubling dimension [14] and expansion
+dimension [24] provide asymptotic bounds on search complexity, and recent analyses establish
+worst-case performance limits for popular implementations like DiskANN and HNSW based on
+intrinsic dimensionality [19]. Maximum likelihood estimators [26] for Local Intrinsic Dimensionality
+(LID) enable robust practical estimations. Existing works typically utilize LID passively for query
+
+
+                                                    2
+
+
+# PDF 第 3 页
+
+hardness prediction [16, 38] or detecting adversarial examples [28] without altering the underlying
+index structure. Diverging from passive descriptive applications, MCGI uses the LID of each node
+and of each query as a control quantity, which sets the pruning parameter during construction and the
+candidate-list size during search.
+
+3     Methodology
+Greedy routing needs more steps to find a descent direction where the local intrinsic dimensionality
+(LID) around the target is high. MCGI therefore spends more of the resources of a disk-resident
+graph index where the LID is high and fewer where it is low. During search, MCGI gives a query
+with a high LID a longer candidate list and a query with a low LID a shorter one, because a fixed list
+fails on the first kind of query and wastes disk reads on the second. During construction, MCGI can
+apply the same rule to the pruning parameter of each node: a node with a high LID receives a larger
+pruning parameter, which relaxes the pruning test for its candidate edges. Under the degree bound
+of the index, nodes typically fill their neighbor lists with either parameter; this construction-time
+rule thus mainly changes the choice of edges of a node. The search-time rule applies to any Vamana
+index, regardless of how the index was built.
+
+3.1   Mapping Function from LID to Pruning Parameter
+
+We start by briefly reviewing the notions of Local Intrinsic Dimensionality (LID) in the words of
+analysis. A full treatment can be found, for example, in Houle [17].
+Definition 3.1 (Local Intrinsic Dimensionality). Let X be a domain equipped with a distance measure
+d : X × X → R+ . For a reference point x ∈ X , let Fx (r) = P(d(x, Y ) ≤ r) denote the cumulative
+distribution function (CDF) of the distance between x and a random variable Y drawn from the
+underlying data distribution, where P denotes the probability function and r denotes the radius. The
+Local Intrinsic Dimensionality (LID) of x, denoted as LID(x), is defined as the intrinsic growth rate
+of the probability measure within the neighborhood of x:
+                                           r · Fx′ (r)       d ln Fx (r)
+                            LID(x) ≜ lim               = lim             ,                           (1)
+                                        r→0 Fx (r)       r→0    d ln r
+provided that the limit exists and Fx (r) is continuously differentiable for r > 0.
+While Definition 3.1 is elegant, it is often impractical to compute directly. According to [1], LID can
+be estimated as follows.
+Definition 3.2 (LID Maximum Likelihood Estimator). Consider a reference point x and its k nearest
+neighbors under the distance measure d, and denote by ri = d(x, vi ) the distance to the i-th nearest
+neighbor, sorted such that r1 ≤ · · · ≤ rk . Following the formulation in [1], which adapts the Hill
+estimator for intrinsic dimensionality, the LID at x can be estimated as:
+                                                       k
+                                                                 !−1
+                                                    1 X       ri
+                                    LID(x)
+                                    d        =−            ln        .                               (2)
+                                                    k i=1 rk
+
+The primary hypothesis of the proposed Manifold-Consistent Graph Indexing (MCGI) is that the
+graph topology should adapt to the local geometric complexity, rather than being a static vertex-edge
+structure. To preserve topological fidelity in complex regions, the indexing algorithm must adopt a
+conservative pruning strategy there (larger α in [34]), which relaxes the pruning test for the candidate
+edges of each node. The question then becomes how to quantitatively map the estimated LID to the
+pruning parameter α that controls the edge selection during graph construction. We refer to such a
+function as the mapping function Φ : R+ → [αmin , αmax ], which translates the geometric complexity
+of the local neighborhood into a corresponding pruning constraint.
+Formally, consider a node u ∈ V , where V denotes the vertex set of the graph, i.e., the indexed data
+points, and denote by LID(u)
+                      d      its estimated LID. We define the pruning parameter α(u) as:
+                                         α(u) ≜ Φ(LID(u)),
+                                                  d                                                  (3)
+where Φ will be constructed to satisfy the following geometric requirements: in regions with high
+LID, the graph should prune conservatively (larger α) to retain the navigational edges that greedy
+
+
+                                                   3
+
+
+# PDF 第 4 页
+
+routing needs; conversely, in low-LID regions, where greedy routing finds descent directions easily,
+the pruning can be aggressive (smaller α) and keep the graph sparse.
+To ensure the mapping is robust across datasets with varying complexity scales, we employ Z-
+score normalization based on the empirical distribution of the LID estimates. We first compute the
+normalized score z(u):
+                                             LID(u)
+                                             d        − µLID
+                                    z(u) =                   ,                                  (4)
+                                                         d
+                                                  σLID
+                                                    d
+where µLID
+        d and σLIDd denote the mean and standard deviation of the set of estimated LID values
+{LID(v)
+  d      | v ∈ V } computed across the entire graph. We then formulate Φ using a logistic function
+to smoothly map the Z-score to the operational range [αmin , αmax ]:
+                                                         αmax − αmin
+                              Φ(LID(u))
+                                d       = αmin +                      .                                 (5)
+                                                       1 + exp(−z(u))
+
+The mapping function Φ satisfies the following geometric properties that are essential for stable
+graph construction: Monotonicity and Boundedness. We state these properties in the following as
+propositions with proof sketches and provide full proofs in the Appendix.
+Proposition 3.3 (Monotonicity). The mapping function Φ is strictly increasing with respect to the
+estimated local intrinsic dimensionality. Formally, given that the standard deviation of the LID
+estimates σLID
+           c > 0 and the pruning range αmax > αmin , the derivative satisfies:
+
+                                              dΦ
+                                                    > 0.                                                (6)
+                                            dLID(u)
+                                             d
+
+                                   dΦ
+Proof Sketch. By the chain rule, dLID(u) = dΦ     dz
+                                           dz · dLID(u)
+                                                                                        dz
+                                                        , where the Z-score satisfies dLID(u)    1
+                                                                                              = σd >
+                                                                                                  LID
+                                  d              d                                     d
+                                                                                       −z
+0. The derivative of the logistic component evaluates to dΦ                        e
+                                                           dz = (αmax − αmin ) · (1+e−z )2 , which is
+                                           −z
+strictly positive since αmax > αmin and e > 0 for all z ∈ R. Combining these two terms yields a
+strictly positive derivative: α(u) increases monotonically with the geometric complexity.
+Proposition 3.4 (Boundedness). The pruning parameter α(u) derived from the mapping function is
+strictly bounded within the prescribed operational interval. That is, for any node u with a finite LID
+estimate, the following holds:
+                                       αmin < α(u) < αmax .                                         (7)
+
+Proof Sketch. For any finite LID(u),
+                             d       the Z-score z(u) is finite; consequently, the logistic function
+satisfies S(u) = 1+e−z(u) ∈ (0, 1) strictly, since e−z(u) ∈ (0, ∞). Substituting into α(u) =
+                     1
+
+αmin + (αmax − αmin ) · S(u) and applying the strict bounds on S(u) directly yields αmin < α(u) <
+αmax .
+
+3.2   Indexing Algorithms
+
+The Manifold-Consistent Graph Indexing (MCGI) algorithm introduces a geometric calibration phase
+to a graph indexing procedure. Unlike static methods that apply a uniform connectivity rule, MCGI
+executes in two distinct stages to ensure that the topology respects the manifold structure, as follows.
+The full pseudo-code of the algorithm is in Appendix A.4, Algorithm 1.
+
+Phase 1: Geometric Calibration. Before modifying the graph topology, the system first performs
+a global analysis of the dataset geometry. We estimate the LID for every point and aggregate the
+population statistics (µ, σ) defined in Section 3.1 once before the construction starts, so that the
+mapping function Φ stays fixed and cheap to evaluate during the edge-selection process.
+
+Phase 2: Manifold-Consistent Refinement. The index construction then refines the neighbor set
+N (u) of each node u in the graph G over several iterations, where each iteration updates N (u) from
+a candidate pool C that a greedy search on the current graph returns:
+
+      1. Queries the pre-computed geometric profile to determine the node-specific constraint α(u).
+
+
+                                                   4
+
+
+# PDF 第 5 页
+
+        2. Explores the graph to identify a candidate pool C.
+        3. Filters connections using the dynamic pruning criterion.
+
+Remark The calibration phase estimates the LID of each point from its approximate k nearest
+neighbors in O(N log N ) time, which the construction phase dominates, on par with the complexity of
+DiskANN [34]. In practice, calculating the exact LID for the entire dataset may cause a computational
+bottleneck on billion-scale data. To address this, we also design an online algorithm called Online-
+MCGI, whose pseudo-code can be found in Appendix A.4, Algorithm 2.
+
+3.3     Theoretical Analysis
+
+3.3.1    Geometric Complexity and Adaptive Routing
+The efficiency of greedy routing on a proximity graph is intrinsically tied to the local topological
+properties of the underlying manifold M. Under the Manifold Hypothesis, the search space is locally
+characterized by the Local Intrinsic Dimensionality (LID) at query q. We formalize the relationship
+between LID and the computational cost required to identify the nearest neighbor, as follows.
+Lemma 3.5 (Local Complexity Lower Bound). Consistent with the complexity bounds established for
+growth-restricted metrics [24], consider a query q on a manifold M of local intrinsic dimensionality
+d = LID(q) under the assumptions that the neighbor directions at a node are independent and
+uniform on the unit sphere, that the step length is proportional to the distance to q, and that each
+greedy step must reduce this distance by a fixed factor 1 − ϵ with ϵ independent of d. Then the
+expected number of distance evaluations Ndist per improving step scales exponentially with d:
+                                               √                
+                                 E[Ndist ] ≥ Ω     d · exp(λ · d) ,                               (8)
+
+where λ > 0 depends on ϵ and the ratio of the step length to the distance.
+
+Proof Sketch. At a node u with distance r to query q, a greedy step succeeds only if a neighbor
+v falls within a cone of half-angle θmax around the direction of q; the probability of this event
+corresponds to the ratio of a spherical cap to the full hypersphere S d−1 . Bounding the numerator
+of this ratio from above by integration by parts and its denominator from below near the equator
+yields Psuccess ≤ κ0 d−1/2 exp(−λ · d) for a constant κ0 , where the exponential decay arises from
+the concentration of measure on high-dimensional spheres and λ = − ln(sin θmax ) > 0. Since
+E[Ndist ] = 1/Psuccess , the lower bound follows directly.
+
+Lemma 3.5 reveals a fundamental geometric barrier: the probability of a successful greedy step
+decays exponentially with the LID, so that a fixed budget L fails more often in high-LID regions. To
+address this, MCGI adopts an Iso-Recall strategy, aiming to homogenize the search reliability across
+the heterogeneous manifold.
+Proposition 3.6 (Optimal Budget Allocation). To maintain a uniform bound on the routing failure
+probability δ across the manifold (i.e., P(fail | q) ≤ δ for all q ∈ M), the search beam width L(q)
+must grow exponentially with the local intrinsic dimensionality:
+                                    L(q) = Ω (exp (λ · LID(q))) .                                  (9)
+
+Proof Sketch. For a beam of width L, the condition (1 − Psuccess )L ≤ δ holds exactly when
+L ≥ ln(1/δ)/(− ln(1 − Psuccess )), which approaches ln(1/δ)/Psuccess for small Psuccess . Be-
+cause one expansion evaluates at most√ R neighbors, Lemma 3.5 and the union bound give
+Psuccess = O(R d−1/2 exp(−λ · d)), and d ≥ 1 yields L(q) = Ω(exp(λ · LID(q))/R).
+
+Proposition 3.6 implies that the search budget of each query should grow with the LID of its
+neighborhood. A change of L at every expansion step would disrupt memory alignment and the
+vectorized distance computation of the search loop; in contrast, a single resize of the candidate list
+per query leaves both intact. MCGI therefore realizes the budget of Proposition 3.6 at query time
+through the query-adaptive search list of Section 3.4; in addition, the pruning parameter α(u) can
+complement this budget at construction time.
+
+
+                                                   5
+
+
+# PDF 第 6 页
+
+3.3.2   Topological Fidelity and Connectivity
+A primary theoretical concern with aggressive edge pruning is the potential fracture of the connectivity
+backbone [40]. We show that, when the pruning test runs over all points and no degree bound applies,
+the pruning of MCGI preserves every edge of the Euclidean minimum spanning tree and therefore
+global reachability.
+Formally, the edge selection in MCGI is governed by the adaptive pruning parameter α(u). Specif-
+ically, with the candidates of u processed in increasing order of their distance to u, an edge
+(u, v) is pruned if a previously selected neighbor n of u satisfies α(u) · d(n, v) ≤ d(u, v). Be-
+cause such a witness also satisfies d(u, n) < d(u, v), this condition defines an exclusion region
+{n : d(u, n) < d(u, v), d(n, v) ≤ d(u, v)/α(u)}. As α(u) increases, this region shrinks, making
+pruning more conservative. We formulate this in the following proposition.
+Proposition 3.7 (Connectivity Preservation). Let GEM ST and GRN G denote the Euclidean Mini-
+mum Spanning Tree (EMST) and the Relative Neighborhood Graph (RNG), respectively. For any
+configuration of points with distinct pairwise distances, provided that α(u) ≥ 1.0 for all u ∈ V ,
+that the pruning test of each node runs over all other points, and that no degree bound truncates the
+neighbor lists, the graph GM CGI satisfies the inclusion hierarchy:
+                                    EEM ST ⊆ ERN G ⊆ EM CGI .                                        (10)
+Consequently, GM CGI is connected.
+
+Proof Sketch. The first inclusion EEM ST ⊆ ERN G follows from the classical result of Tou-
+ssaint [36], which holds for any finite point set in a metric space. For the second inclusion
+ERN G ⊆ EM CGI , note that MCGI prunes an edge (u, v) only with a witness n that satisfies
+d(u, n) < d(u, v) and d(n, v) ≤ d(u, v)/α(u) ≤ d(u, v) since α(u) ≥ 1.0; such a witness lies in
+the RNG exclusion region, so any edge surviving the RNG pruning condition survives MCGI pruning
+at both of its endpoints. Connectivity of GM CGI follows immediately from the inclusion hierarchy,
+since GEM ST spans all vertices by definition.
+
+Proposition 3.7 ensures that there are no structural dead ends. While Lemma 3.5 dictates the cost
+of routing, Proposition 3.7 ensures the viability of routing. Even in the worst-case scenario where
+heuristics fail, a path exists from the entry point to any target via the edges of the underlying EMST,
+provided the graph traversal algorithm has sufficient width to discover these backbone links.
+
+3.3.3   Fixed-Beam Suboptimality and Adaptation
+Proposition 3.6 shows that a common recall target requires a beam width that grows exponentially
+with the LID of the query. Queries with different LIDs therefore need different list sizes. The
+following definition makes this need precise by assigning each query the list size that keeps its failure
+probability within a common bound; all queries then reach the same recall. A fixed list size is then
+too short for the queries that need a longer list and wastes disk reads on the queries that need a shorter
+one. Proposition 3.9 bounds the success probability of a query under a fixed list size by the ratio of
+this size to the list size of the definition.
+Definition 3.8 (Iso-Recall Beam Schedule). Consider a query q and a beam search toward q, and
+model each expansion of the search as an independent trial that finds a descent step with probability
+Psuccess (q) ∈ (0, 1). A candidate list of size L then fails to find a descent step with probability
+(1 − Psuccess (q))L , which we require to be at most a target δ ∈ (0, 1). Since 1 − x ≤ e−x for every
+real x, the failure probability satisfies (1 − Psuccess (q))L ≤ exp(−L · Psuccess (q)). The requirement
+therefore holds whenever exp(−L · Psuccess (q)) ≤ δ. Taking the logarithm of both sides, this
+condition reads −L · Psuccess (q) ≤ ln δ, i.e., L ≥ ln(1/δ)/Psuccess (q). The iso-recall beam schedule
+assigns the query q the smallest list size that satisfies this condition:
+                                                     ln(1/δ)
+                                         L∗ (q) =                .                                   (11)
+                                                    Psuccess (q)
+A search algorithm is recall-optimal if it uses the list size L∗ (q) for every query q.
+
+The list size L∗ (q) grows exponentially with the LID of q, because the success probability Psuccess (q)
+in its denominator, which counts one expansion rather than one neighbor, decays exponentially
+
+
+                                                    6
+
+
+# PDF 第 7 页
+
+with the LID. Specifically, one expansion evaluates at most R neighbors, where R is the maximum
+out-degree of the index. Lemma 3.5 bounds the probability that one neighbor yields a descent step
+by κ0 LID(q)−1/2 exp(−λ · LID(q)), where λ > 0 and κ0 > 0 are the constants of the lemma. The
+union bound over these at most R neighbors, together with LID(q) ≥ 3, then gives
+                                                                      ln(1/δ)
+                        L∗ (q) ≥ Cδ · exp(λ · LID(q)) ,        Cδ =           .                     (12)
+                                                                        R κ0
+Proposition 3.9 (Suboptimality of Fixed Beam). For any fixed beam width L̄, the probability that
+the search succeeds at a query q is at most ln(1/δ) L̄/L∗ (q), where L∗ (q) is the iso-recall list
+size of Definition 3.8. Since L∗ (q) grows exponentially with the LID of q, this probability decays
+exponentially with the LID.
+
+Proof Sketch. Since the search succeeds only if at least one of its L̄ expansions succeeds, the union
+bound gives a success probability of at most L̄ Psuccess (q). Substituting Psuccess (q) = ln(1/δ)/L∗ (q)
+from Definition 3.8 yields the bound, whose exponential decay follows from Eq. (12).
+
+Proposition 3.9 explains why static-parameter methods degrade on high-dimensional data: the success
+probability of a fixed beam decays exponentially with the LID of the query. A list long enough for a
+typical query therefore fails on the queries in high-LID regions. The query-adaptive search list of
+Section 3.4 reduces this gap directly by approximating L∗ (q) for each query.
+
+3.4   Query-Adaptive Search List
+
+MCGI applies the iso-recall schedule of Definition 3.8 at query time by resizing the candidate list of
+each query according to the local geometry around the query. The schedule requires LID(q) before
+the search starts, although the neighborhood of q is unknown at that point. The beam search of a
+disk-resident Vamana index, however, keeps two structures that reveal this neighborhood during the
+search: the candidate list holds up to L̄ nodes ordered by their compressed distances to q, whereas the
+expanded set holds the exact distances of all nodes read from disk so far. MCGI therefore inspects
+these two structures once after n0 expansions, with n0 a small constant of a few tens, and resizes the
+candidate list at this checkpoint.
+At the checkpoint, MCGI forms a feature vector f (q) of five quantities that describe the local geometry
+around q. The first feature is ln LID(q)
+                                    d     from Definition 3.2 over the exact distances r1 ≤ · · · ≤ rk
+of the k nearest expanded nodes, with k equal to the result size, typically 10. Because k distances
+yield a noisy estimate, the second feature applies the same estimator to the compressed distances of
+the m best candidates in the list, with m a few tens. The next two features record the scale of the
+neighborhood through ln r1 and ln rk , since the LID estimator removes this scale by construction.
+The last feature is the logarithm of one plus the number of candidates whose squared distance lies
+within (1 + ϵ) rk2 for a small constant ϵ such as 0.2. A large count means that many points compete
+for the last result positions, as happens when a high LID concentrates the distances.
+MCGI maps the features to a list size through a log-linear score that mirrors the exponential form
+of Eq. (12). The score of a query q is w⊤ f (q) + b, whose weights w and offset b result from a
+least-squares fit with a small ridge penalty on a set of calibration queries disjoint from the evaluation
+queries; the regression target of each calibration query is the logarithm of the smallest list size at
+which the query reaches its best recall. The constant s̄ denotes the mean score of the calibration
+queries. Given the list size L̄ that the application requests, MCGI scales L̄ by the exponential of the
+centered score times a strength γ and clips the result to the range from the result size k to cL̄:
+                                   n                                             o
+                     L(q) = min cL̄, max k, L̄ exp γ (w⊤ f (q) + b − s̄)
+                                              
+                                                                                    .                (13)
+Table 1 lists the meaning, the source, and the typical value of every quantity in Eq. (13) and in the
+features; only the strength γ is chosen, on the calibration queries.
+A query of average geometry has a centered score of zero and therefore keeps the requested list size
+L̄. A query whose features indicate a high LID receives a longer list, whereas a query in a low-LID
+region terminates earlier and saves the disk reads that a fixed list would spend on it.
+The adaptation adds no disk reads, because every feature reuses distances that the search has already
+computed. Computing f (q) takes O(n0 + L̄) time once per query, which is small compared with the
+
+
+                                                   7
+
+
+# PDF 第 8 页
+
+                        Table 1: Quantities of the query-adaptive search list.
+       Symbol   Meaning                                          Source                Typical value
+       L̄       List size that the application requests          Application           –
+       k        Result size; lower bound of the list size        Application           10
+       n0       Expansions before the checkpoint                 Fixed                 24
+       m        Candidates in the candidate-list LID estimate    Fixed                 64
+       ϵ        Margin of the competition count                  Fixed                 0.2
+       f (q)    Five geometric features at the checkpoint        Search                –
+       w, b     Weights and offset of the score                  Calibration fit       –
+       s̄       Mean score of the calibration queries            Calibration queries   –
+       γ        Strength; γ = 0 gives the fixed list size L̄     Calibration choice    0.5–1.3
+       c        Cap factor; bounds the disk reads of one query   Fixed                 8
+
+
+
+O(L̄R) compressed-distance evaluations of the search itself. Resizing the list either truncates its tail
+or raises its capacity, after which the beam search continues from its current state without a restart.
+The vectorized distance computation therefore remains unchanged, since the adaptation only moves
+the termination point of each query. Because the index format is also unchanged, the query-adaptive
+search list applies to any Vamana index, including an index built with the construction-time adaptation
+of Section 3.2.
+
+4     Evaluation
+All experiments run on a cloud virtual machine with 192 virtual cores of Intel Xeon Platinum 8468
+and 960 GiB of RAM, where the disk-resident indexes reside on a 17.6 TB virtual block device
+(virtio). Each search reads graph nodes from this device with direct I/O, with a measured I/O time of
+about 0.34 ms per read at 32 search threads; consequently, the throughput of DiskANN and MCGI,
+which share one I/O engine, follows their number of disk reads per query. We evaluate MCGI on
+three million-scale benchmarks with dimensionality from 100 to 960, namely SIFT1M [22], GloVe-
+100 [30], and GIST1M [22], and on the billion-scale SIFT1B [23] and Deep1B [2]. The baselines
+are the fixed-list search of DiskANN (Vamana) [34] on the same index, the pipelined disk-resident
+search of PipeANN [12], and the in-memory indexes HNSW [29], IVF-Flat [21], and CSPG [39]; the
+latter four run on GIST1M. More setup details are in Appendix A.2.
+
+4.1   Million-scale Effectiveness
+
+On each million-scale dataset, MCGI and the fixed-list search of DiskANN run on one shared index,
+so that the two differ only in the candidate list of each query. Both methods search an index built with
+the standard Vamana pruning rule, using the same compressed vectors and the same requested list
+sizes L̄ from 10 to 400. The weights of Eq. (13) come from 10,000 calibration queries per dataset,
+which are disjoint from the official evaluation queries. Each method runs once per list size on an
+otherwise idle machine, with the page cache dropped before each run.
+Figure 1 plots the query throughput against Recall@10 for the two methods. MCGI raises the
+throughput of DiskANN on all three million-scale datasets, with an improvement that grows with the
+target recall. On SIFT1M, the gain rises from 1.15× at 95% recall to 1.33× at 99%. GloVe-100 and
+GIST1M follow the same trend, with gains from 1.12× at 80% to 1.43× at 90% and from 1.12× at
+85% to 1.20× at 95%, respectively. The growth with recall agrees with Proposition 3.9, because a
+high target recall forces a fixed search to use a long list for every query, including the many queries
+in low-LID regions that converge early. MCGI shortens the lists of these queries and lengthens the
+lists of queries in high-LID regions, which removes disk reads that do not improve the result.
+
+4.2   Billion-scale Scalability
+
+We build one DiskANN index for each of SIFT1B and Deep1B with the standard sharded construction
+under a memory budget of 300 GiB. The construction splits the 8-bit vectors of SIFT1B into three
+overlapping shards and completes in 4.8 hours on the CPU cores of the platform, while the 32-bit
+vectors of Deep1B need seven shards and 5.4 hours. Both methods again search the same index,
+
+
+                                                    8
+
+
+# PDF 第 9 页
+
+                                                              DiskANN                  MCGI
+                         SIFT1M (128-dim)                            GloVe-100 (100-dim)             GIST1M (960-dim)
+QPS (queries/s)   2000                                                                        1000
+                                                            2000
+                     0                                           0                                 0
+                      90     93                 96     99             72   78     84    90          80    85   90   95
+                           Recall@10 (%)                               Recall@10 (%)                     Recall@10 (%)
+                    Figure 1: Recall-QPS trade-off of MCGI and DiskANN on the million-scale datasets.
+
+
+                                                              DiskANN                  MCGI
+                                                     SIFT1B (128-dim)                  Deep1B (96-dim)
+                            QPS (queries/s)
+
+
+
+
+                                                                                400
+                                              400
+                                              200                               200
+
+                                                0                                 0
+                                                       88   92        96                88    92     96
+                                                      Recall@10 (%)                     Recall@10 (%)
+                     Figure 2: Recall-QPS trade-off of MCGI and DiskANN on SIFT1B and Deep1B.
+
+
+  which uses R = 32, Lbuild = 50, and 31-byte PQ codes. The calibration queries of each dataset
+  are the even-indexed half of its 10,000 official queries, whereas the evaluation uses the odd-indexed
+  half. The requested list sizes extend to L̄ = 1,000 on SIFT1B and to L̄ = 2,000 on Deep1B, since
+  DiskANN needs a list longer than 400 on SIFT1B and longer than 800 on Deep1B to reach 95%
+  recall.
+ Figure 2 shows that the gain of MCGI persists at one billion vectors on both datasets and again grows
+ with the target recall. On SIFT1B, MCGI raises the throughput of DiskANN from 1.07× at 85%
+ recall to 1.17× at 95% and to 1.22× at 97%, where the throughput rises from 115 to 141 queries
+ per second. Deep1B follows the same trend with gains from 1.08× at 85% to 1.18× at 95% and to
+ 1.24× at 97%, where the throughput rises from 58 to 72 queries per second. At the longest list that
+ we evaluate, DiskANN stays below 98% recall on both datasets, whereas MCGI reaches 98.2% on
+ each of them, at 89 queries per second on SIFT1B and 42 on Deep1B.
+
+  4.3              Comparison with Pipelined and In-memory Search
+
+ On GIST1M, two groups of baselines complement the fixed-list search of DiskANN, and both are
+ compared at 95% Recall@10. The first group is the pipelined disk-resident search of PipeANN [12,
+ 13], which overlaps the disk reads of each query; PipeANN searches the same DiskANN index files as
+ MCGI with 32 threads, an in-memory entry-point index built from a 1% sample, and the better of the
+ I/O widths 4 and 32. The second group consists of the in-memory indexes HNSW [29], IVF-Flat [21],
+ and CSPG [39], which keep every full-precision vector in RAM and therefore show the speed that a
+ disk-resident index gives up for its small memory footprint. Table 2 covers the first group, whereas
+ Table 3 covers the second.
+  Against pipelined search, MCGI issues the fewest disk reads per query, whereas PipeANN gains its
+  speed by overlapping the reads that it issues. Table 2 shows that MCGI reads 13–18% fewer nodes
+  per query than DiskANN and PipeANN, whose reads differ by at most 2%. By overlapping its reads,
+  PipeANN reaches a higher throughput with R = 32, while MCGI matches it with R = 48. Because
+  the two techniques act on different costs, the query-adaptive list can also size the candidate list of a
+  pipelined search.
+
+
+                                                                           9
+
+
+# PDF 第 10 页
+
+ Table 2: QPS and disk reads per query at 95% recall. Table 3: QPS and vector RAM at 95% recall.
+                          R = 32          R = 48                         Method               QPS        Vectors in RAM
+             Method     QPS     Reads   QPS   Reads                      IVF-Flat             1,292         3.84 GB
+                                                                         CSPG (R = 32)        5,742         3.84 GB
+             DiskANN    351     272.7   659   146.7
+                                                                         HNSW (M = 16)        6,678         3.84 GB
+             PipeANN    545     268.3   780   143.8
+                                                                         CSPG (R = 48)        9,107         3.84 GB
+             MCGI       420     223.7   785   125.5
+                                                                         MCGI (R = 48)         785          0.32 GB
+
+
+                  MCGI             No LID                                SIFT1M         GloVe-100         GIST1M
+                  No distance      Random
+           1.5
+
+
+
+
+                                                      QPS gain
+                                                                 1.4                          1.4
+QPS gain
+
+
+
+
+           1.0                                                   1.2                          1.2
+
+                                                                 1.0                          1.0
+                                                                       0.5 0.7    1.0   1.3         12     24         48
+                 SIFT1M GloVe-100 GIST1M                                 Strength γ                 Checkpoint n0
+
+ Figure 3: Removing LID or distance features.                           Figure 4: Sensitivity to γ and n0 .
+
+
+ The in-memory indexes exceed every disk-resident method in throughput, at the price of a memory
+ footprint that grows with the full-precision vectors. Table 3 shows that they serve 1,292 to 9,107
+ queries per second, whereas MCGI serves 785. In exchange, the in-memory indexes hold the 3.84 GB
+ of full-precision vectors in RAM, whereas MCGI holds mainly the 0.32 GB of PQ codes; this
+ trade-off motivates disk-resident indexes at billion scale.
+
+ 4.4        Ablation and Sensitivity
+
+ Figure 3 attributes the gain of MCGI at the highest target recall of each million-scale dataset, namely
+ 99% on SIFT1M, 90% on GloVe-100, and 95% on GIST1M. Each variant is fitted on the same
+ calibration queries and searched once on the same index as DiskANN. The random variant keeps
+ the fitted list sizes of MCGI in distribution but assigns them to queries at random, which lowers
+ the throughput to 0.72×–0.84× that of DiskANN. The gain therefore comes from matching each
+ list to the geometry of its query, not from varying the list size. Removing a single feature group, in
+ contrast, changes the gain of MCGI by only a few percent. Without the three distance features, which
+ are the first and tenth expanded distances and the candidate count, the gain falls by 1–7%, with the
+ largest drop on GloVe-100 from 1.43× to 1.33×. Without the two LID features, it falls by 4% on
+ SIFT1M and GloVe-100 and rises by 5% on GIST1M. The two groups therefore carry largely the
+ same information, because the LID estimate is a function of these distances.
+ Figure 4 varies the strength γ of Eq. (13) from 0.5 to 1.3 and the checkpoint n0 from 12 to 48
+ expansions around the setting of Figure 1. Every setting keeps a gain of at least 1.17×, and the setting
+ of Figure 1 lies within 0.08× of the best setting on each dataset. Neither parameter therefore needs
+ careful tuning, and the default n0 = 24 serves all datasets.
+
+
+ 5         Conclusion
+
+ This paper presents MCGI, a geometry-aware disk-resident indexing method for high-dimensional
+ data of varying intrinsic dimensionality. MCGI addresses the Euclidean-Geodesic mismatch by
+ adapting the candidate list of each query, and optionally the pruning parameter of each node, to local
+ intrinsic dimensionality. Our theoretical analysis shows that the success probability of any fixed
+ beam width decays exponentially with the LID of the query, which motivates a query-adaptive list
+ that approximates the iso-recall schedule from distances that the search has already computed. At
+ matched high recall, MCGI raises the throughput of DiskANN by up to 1.43× on three million-scale
+ benchmarks and by up to 1.24× at one billion vectors.
+
+
+                                                      10
+
+
+# PDF 第 11 页
+
+Acknowledgments and Disclosure of Funding
+Results presented in this paper were obtained using the Chameleon testbed supported by the National
+Science Foundation. Copilot and Claude assisted with the system implementation, the experiments,
+and the writing of this paper; the author verified all results and takes full responsibility for the content.
+The source code of MCGI is available at https://github.com/hpdic/mcgi.
+
+References
+ [1] Laurent Amsaleg, Oussama Chelly, Teddy Furon, Stéphane Girard, Michael E. Houle, Ken-ichi
+     Kawarabayashi, and Michael Nett. Estimating Local Intrinsic Dimensionality. In Proceedings
+     of the 21th ACM SIGKDD International Conference on Knowledge Discovery and Data Mining,
+     KDD ’15, page 29–38, New York, NY, USA, 2015. Association for Computing Machinery.
+ [2] Artem Babenko and Victor Lempitsky. Efficient Indexing of Billion-Scale Datasets of Deep
+     Descriptors. In 2016 IEEE Conference on Computer Vision and Pattern Recognition (CVPR),
+     pages 2055–2063, 2016.
+ [3] RICHARD BELLMAN and Stuart Dreyfus. Dynamic Programming, volume 33. Princeton
+     University Press, 2010.
+ [4] Jon Louis Bentley. Multidimensional binary search trees used for associative searching. Com-
+     mun. ACM, 18(9):509–517, September 1975.
+ [5] Tom B. Brown, Benjamin Mann, Nick Ryder, Melanie Subbiah, Jared Kaplan, Prafulla Dhariwal,
+     Arvind Neelakantan, Pranav Shyam, Girish Sastry, Amanda Askell, Sandhini Agarwal, Ariel
+     Herbert-Voss, Gretchen Krueger, Tom Henighan, Rewon Child, Aditya Ramesh, Daniel M.
+     Ziegler, Jeffrey Wu, Clemens Winter, Christopher Hesse, Mark Chen, Eric Sigler, Mateusz
+     Litwin, Scott Gray, Benjamin Chess, Jack Clark, Christopher Berner, Sam McCandlish, Alec
+     Radford, Ilya Sutskever, and Dario Amodei. Language models are few-shot learners. In
+     Proceedings of the 34th International Conference on Neural Information Processing Systems,
+     NIPS ’20, Red Hook, NY, USA, 2020. Curran Associates Inc.
+ [6] Qi Chen, Bing Zhao, Haidong Wang, Mingqin Li, Chuanjie Liu, Zengzhong Li, Mao Yang, and
+     Jingdong Wang. SPANN: highly-efficient billion-scale approximate nearest neighbor search. In
+     Proceedings of the 35th International Conference on Neural Information Processing Systems,
+     NIPS ’21, Red Hook, NY, USA, 2021. Curran Associates Inc.
+ [7] Sanjoy Dasgupta and Yoav Freund. Random projection trees and low dimensional manifolds.
+     In Proceedings of the Fortieth Annual ACM Symposium on Theory of Computing, STOC ’08,
+     page 537–546, New York, NY, USA, 2008. Association for Computing Machinery.
+ [8] Mayur Datar, Nicole Immorlica, Piotr Indyk, and Vahab S. Mirrokni. Locality-sensitive hashing
+     scheme based on p-stable distributions. In Proceedings of the Twentieth Annual Symposium on
+     Computational Geometry, SCG ’04, page 253–262, New York, NY, USA, 2004. Association for
+     Computing Machinery.
+ [9] Haya Diwan, Jinrui Gou, Cameron Musco, Christopher Musco, and Torsten Suel. Naviga-
+     ble Graphs for High-Dimensional Nearest Neighbor Search: Constructions and Limits. In
+     A. Globerson, L. Mackey, D. Belgrave, A. Fan, U. Paquet, J. Tomczak, and C. Zhang, editors,
+     Advances in Neural Information Processing Systems, volume 37, pages 59513–59531. Curran
+     Associates, Inc., 2024.
+[10] Cong Fu, Chao Xiang, Changxu Wang, and Deng Cai. Fast approximate nearest neighbor search
+     with the navigating spreading-out graph. Proc. VLDB Endow., 12(5):461–474, January 2019.
+[11] Tiezheng Ge, Kaiming He, Qifa Ke, and Jian Sun. Optimized Product Quantization. IEEE
+     Trans. Pattern Anal. Mach. Intell., 36(4):744–755, April 2014.
+[12] Hao Guo and Youyou Lu. Achieving Low-Latency Graph-Based Vector Search via Aligning
+     Best-First Search Algorithm with SSD. In 19th USENIX Symposium on Operating Systems De-
+     sign and Implementation (OSDI 25), pages 171–186, Boston, MA, 2025. USENIX Association.
+
+
+                                                    11
+
+
+# PDF 第 12 页
+
+[13] Hao Guo and Youyou Lu. OdinANN: Direct Insert for Consistently Stable Performance in
+     Billion-Scale Graph-Based Vector Search. In 24th USENIX Conference on File and Storage
+     Technologies (FAST 26), Santa Clara, CA, 2026. USENIX Association.
+[14] A. Gupta, R. Krauthgamer, and J.R. Lee. Bounded geometries, fractals, and low-distortion
+     embeddings. In 44th Annual IEEE Symposium on Foundations of Computer Science, 2003.
+     Proceedings., pages 534–543, 2003.
+[15] Antonin Guttman. R-trees: a dynamic index structure for spatial searching. In Proceedings
+     of the 1984 ACM SIGMOD International Conference on Management of Data, SIGMOD ’84,
+     page 47–57, New York, NY, USA, 1984. Association for Computing Machinery.
+[16] Junfeng He, Sanjiv Kumar, and Shih-Fu Chang. On the difficulty of nearest neighbor search.
+     In Proceedings of the 29th International Coference on International Conference on Machine
+     Learning, ICML’12, page 41–48, Madison, WI, USA, 2012. Omnipress.
+[17] Michael E. Houle. Local Intrinsic Dimensionality I: An Extreme-Value-Theoretic Foundation
+     for Similarity Applications. In Christian Beecks, Felix Borutta, Peer Kröger, and Thomas
+     Seidl, editors, Similarity Search and Applications - 10th International Conference, SISAP
+     2017, Munich, Germany, October 4-6, 2017, Proceedings, volume 10609 of Lecture Notes in
+     Computer Science, pages 64–79. Springer, 2017.
+[18] Piotr Indyk and Rajeev Motwani. Approximate nearest neighbors: towards removing the curse
+     of dimensionality. In Proceedings of the Thirtieth Annual ACM Symposium on Theory of
+     Computing, STOC ’98, page 604–613, New York, NY, USA, 1998. Association for Computing
+     Machinery.
+[19] Piotr Indyk and Haike Xu. Worst-case Performance of Popular Approximate Nearest Neighbor
+     Search Implementations: Guarantees and Limitations. In A. Oh, T. Naumann, A. Globerson,
+     K. Saenko, M. Hardt, and S. Levine, editors, Advances in Neural Information Processing
+     Systems, volume 36, pages 66239–66256. Curran Associates, Inc., 2023.
+[20] Ziwei Ji, Nayeon Lee, Rita Frieske, Tiezheng Yu, Dan Su, Yan Xu, Etsuko Ishii, Ye Jin Bang,
+     Andrea Madotto, and Pascale Fung. Survey of Hallucination in Natural Language Generation.
+     ACM Comput. Surv., 55(12), March 2023.
+[21] Jeff Johnson, Matthijs Douze, and Hervé Jégou. Billion-Scale Similarity Search with GPUs.
+     IEEE Transactions on Big Data, 7(3):535–547, 2021.
+[22] Herve Jégou, Matthijs Douze, and Cordelia Schmid. Product Quantization for Nearest Neighbor
+     Search. IEEE Transactions on Pattern Analysis and Machine Intelligence, 33(1):117–128, 2011.
+[23] Hervé Jégou, Romain Tavenard, Matthijs Douze, and Laurent Amsaleg. Searching in one billion
+     vectors: Re-rank with source coding. In 2011 IEEE International Conference on Acoustics,
+     Speech and Signal Processing (ICASSP), pages 861–864, 2011.
+[24] David R. Karger and Matthias Ruhl. Finding nearest neighbors in growth-restricted metrics. In
+     Proceedings of the Thiry-Fourth Annual ACM Symposium on Theory of Computing, STOC ’02,
+     page 741–750, New York, NY, USA, 2002. Association for Computing Machinery.
+[25] Vladimir Karpukhin, Barlas Oguz, Sewon Min, Patrick Lewis, Ledell Wu, Sergey Edunov,
+     Danqi Chen, and Wen-tau Yih. Dense Passage Retrieval for Open-Domain Question Answering.
+     In Bonnie Webber, Trevor Cohn, Yulan He, and Yang Liu, editors, Proceedings of the 2020
+     Conference on Empirical Methods in Natural Language Processing (EMNLP), pages 6769–6781,
+     Online, November 2020. Association for Computational Linguistics.
+[26] Elizaveta Levina and Peter Bickel. Maximum Likelihood Estimation of Intrinsic Dimension. In
+     L. Saul, Y. Weiss, and L. Bottou, editors, Advances in Neural Information Processing Systems,
+     volume 17. MIT Press, 2004.
+[27] Patrick Lewis, Ethan Perez, Aleksandra Piktus, Fabio Petroni, Vladimir Karpukhin, Naman
+     Goyal, Heinrich Küttler, Mike Lewis, Wen-tau Yih, Tim Rocktäschel, Sebastian Riedel, and
+     Douwe Kiela. Retrieval-augmented generation for knowledge-intensive NLP tasks. In Proceed-
+     ings of the 34th International Conference on Neural Information Processing Systems, NIPS ’20,
+     Red Hook, NY, USA, 2020. Curran Associates Inc.
+
+
+                                               12
+
+
+# PDF 第 13 页
+
+[28] Xingjun Ma, Bo Li, Yisen Wang, Sarah M. Erfani, Sudanthi N. R. Wijewickrema, Michael E.
+     Houle, Grant Schoenebeck, Dawn Song, and James Bailey. Characterizing Adversarial Sub-
+     spaces Using Local Intrinsic Dimensionality. In International Conference on Learning Repre-
+     sentations, 2018.
+[29] Yu A. Malkov and D. A. Yashunin. Efficient and Robust Approximate Nearest Neighbor Search
+     Using Hierarchical Navigable Small World Graphs. IEEE Trans. Pattern Anal. Mach. Intell.,
+     42(4):824–836, April 2020.
+[30] Jeffrey Pennington, Richard Socher, and Christopher D. Manning. Glove: Global Vectors
+     for Word Representation. In Alessandro Moschitti, Bo Pang, and Walter Daelemans, editors,
+     Proceedings of the 2014 Conference on Empirical Methods in Natural Language Processing,
+     EMNLP 2014, October 25-29, 2014, Doha, Qatar, A meeting of SIGDAT, a Special Interest
+     Group of the ACL, pages 1532–1543. ACL, 2014.
+[31] Stephen Robertson and Hugo Zaragoza. The probabilistic relevance framework: BM25 and
+     beyond. In Foundations and Trends in Information Retrieval, volume 3, pages 333–389. Now
+     Publishers, Inc., 2009.
+[32] Sam T. Roweis and Lawrence K. Saul. Nonlinear Dimensionality Reduction by Locally Linear
+     Embedding. Science, 290(5500):2323–2326, 2000.
+[33] Harsha Vardhan Simhadri, George Williams, Martin Aumüller, Matthijs Douze, Artem Babenko,
+     Dmitry Baranchuk, Qi Chen, Lucas Hosseini, Ravishankar Krishnaswamy, Gopal Srinivasa,
+     Suhas Jayaram Subramanya, and Jingdong Wang. Results of the NeurIPS’21 Challenge on
+     Billion-Scale Approximate Nearest Neighbor Search. In NeurIPS 2021 Competitions and
+     Demonstrations Track, pages 177–189. PMLR, 2022.
+[34] Suhas Jayaram Subramanya, Devvrit, Rohan Kadekodi, Ravishankar Krishaswamy, and Har-
+     sha Vardhan Simhadri. DiskANN: fast accurate billion-point nearest neighbor search on a single
+     node. In Proceedings of the 33rd International Conference on Neural Information Processing
+     Systems, 2019.
+[35] Joshua B. Tenenbaum, Vin de Silva, and John C. Langford. A Global Geometric Framework for
+     Nonlinear Dimensionality Reduction. Science, 290(5500):2319–2323, 2000.
+[36] Godfried T. Toussaint. The relative neighbourhood graph of a finite planar set. Pattern
+     Recognition, 12(4):261–268, 1980.
+[37] Hugo Touvron, Thibaut Lavril, Gautier Izacard, Xavier Martinet, Marie-Anne Lachaux, Timo-
+     thée Lacroix, Baptiste Rozière, Naman Goyal, Eric Hambro, Faisal Azhar, Aurelien Rodriguez,
+     Armand Joulin, Edouard Grave, and Guillaume Lample. LLaMA: Open and Efficient Foundation
+     Language Models. arXiv preprint arXiv:2302.13971, 2023.
+[38] Zeyu Wang, Qitong Wang, Xiaoxing Cheng, Peng Wang, Themis Palpanas, and Wei Wang.
+     Steiner-Hardness: A Query Hardness Measure for Graph-Based ANN Indexes. Proc. VLDB
+     Endow., 17(13):4668–4682, September 2024.
+[39] Ming Yang, Yuzheng Cai, and Weiguo Zheng. CSPG: Crossing Sparse Proximity Graphs for
+     Approximate Nearest Neighbor Search. In A. Globerson, L. Mackey, D. Belgrave, A. Fan,
+     U. Paquet, J. Tomczak, and C. Zhang, editors, Advances in Neural Information Processing
+     Systems, volume 37, pages 103076–103100. Curran Associates, Inc., 2024.
+[40] Dongfang Zhao and Li Yang. Incremental Isometric Embedding of High-Dimensional Data
+     Using Connected Neighborhood Graphs. IEEE Transactions on Pattern Analysis and Machine
+     Intelligence, 31(1):86–98, 2009.
+[41] Xi Zhao, Yao Tian, Kai Huang, Bolong Zheng, and Xiaofang Zhou. Towards Efficient Index
+     Construction and Approximate Nearest Neighbor Search in High-Dimensional Spaces. Proc.
+     VLDB Endow., 16(8):1979–1991, April 2023.
+
+
+
+
+                                                13
+
+
+# PDF 第 14 页
+
+NeurIPS Paper Checklist
+    1. Claims
+       Question: Do the main claims made in the abstract and introduction accurately reflect the
+       paper’s contributions and scope?
+       Answer: [Yes]
+       Justification: The paper presents both theoretical and experimental evidence to support its
+       claims.
+       Guidelines:
+          • The answer [N/A] means that the abstract and introduction do not include the claims
+             made in the paper.
+          • The abstract and/or introduction should clearly state the claims made, including the
+             contributions made in the paper and important assumptions and limitations. A [No] or
+             [N/A] answer to this question will not be perceived well by the reviewers.
+          • The claims made should match theoretical and experimental results, and reflect how
+             much the results can be expected to generalize to other settings.
+          • It is fine to include aspirational goals as motivation as long as it is clear that these goals
+             are not attained by the paper.
+    2. Limitations
+       Question: Does the paper discuss the limitations of the work performed by the authors?
+       Answer: [Yes]
+       Justification: Appendix A.3 discusses the scope of the evaluated mechanism, the effect
+       of the degree bound on the construction-time rule, the tail latency of the adaptive list, the
+       calibration requirements, and the modeling assumptions of the theory.
+       Guidelines:
+          • The answer [N/A] means that the paper has no limitation while the answer [No] means
+             that the paper has limitations, but those are not discussed in the paper.
+          • The authors are encouraged to create a separate “Limitations” section in their paper.
+          • The paper should point out any strong assumptions and how robust the results are to
+             violations of these assumptions (e.g., independence assumptions, noiseless settings,
+             model well-specification, asymptotic approximations only holding locally). The authors
+             should reflect on how these assumptions might be violated in practice and what the
+             implications would be.
+          • The authors should reflect on the scope of the claims made, e.g., if the approach was
+             only tested on a few datasets or with a few runs. In general, empirical results often
+             depend on implicit assumptions, which should be articulated.
+          • The authors should reflect on the factors that influence the performance of the approach.
+             For example, a facial recognition algorithm may perform poorly when image resolution
+             is low or images are taken in low lighting. Or a speech-to-text system might not be
+             used reliably to provide closed captions for online lectures because it fails to handle
+             technical jargon.
+          • The authors should discuss the computational efficiency of the proposed algorithms
+             and how they scale with dataset size.
+          • If applicable, the authors should discuss possible limitations of their approach to
+             address problems of privacy and fairness.
+          • While the authors might fear that complete honesty about limitations might be used by
+             reviewers as grounds for rejection, a worse outcome might be that reviewers discover
+             limitations that aren’t acknowledged in the paper. The authors should use their best
+             judgment and recognize that individual actions in favor of transparency play an impor-
+             tant role in developing norms that preserve the integrity of the community. Reviewers
+            will be specifically instructed to not penalize honesty concerning limitations.
+    3. Theory assumptions and proofs
+       Question: For each theoretical result, does the paper provide the full set of assumptions and
+       a complete (and correct) proof?
+
+
+                                                  14
+
+
+# PDF 第 15 页
+
+   Answer: [Yes]
+   Justification: Every proposition states its assumptions, including the absence of a degree
+   bound where it matters, and Appendix A.1 gives the full proofs; Appendix A.3 lists the
+   modeling assumptions of the analysis.
+   Guidelines:
+      • The answer [N/A] means that the paper does not include theoretical results.
+      • All the theorems, formulas, and proofs in the paper should be numbered and cross-
+         referenced.
+      • All assumptions should be clearly stated or referenced in the statement of any theorems.
+      • The proofs can either appear in the main paper or the supplemental material, but if
+         they appear in the supplemental material, the authors are encouraged to provide a short
+         proof sketch to provide intuition.
+      • Inversely, any informal proof provided in the core of the paper should be complemented
+         by formal proofs provided in appendix or supplemental material.
+      • Theorems and Lemmas that the proof relies upon should be properly referenced.
+4. Experimental result reproducibility
+   Question: Does the paper fully disclose all the information needed to reproduce the main ex-
+   perimental results of the paper to the extent that it affects the main claims and/or conclusions
+   of the paper (regardless of whether the code and data are provided or not)?
+   Answer: [Yes]
+   Justification: The code, the experiment scripts, and the data behind every figure are avail-
+   able in the public repository https://github.com/hpdic/mcgi, and Section 4 and Ap-
+   pendix A.2 describe the setup.
+   Guidelines:
+      • The answer [N/A] means that the paper does not include experiments.
+      • If the paper includes experiments, a [No] answer to this question will not be perceived
+        well by the reviewers: Making the paper reproducible is important, regardless of
+        whether the code and data are provided or not.
+      • If the contribution is a dataset and/or model, the authors should describe the steps taken
+         to make their results reproducible or verifiable.
+      • Depending on the contribution, reproducibility can be accomplished in various ways.
+         For example, if the contribution is a novel architecture, describing the architecture fully
+         might suffice, or if the contribution is a specific model and empirical evaluation, it may
+         be necessary to either make it possible for others to replicate the model with the same
+         dataset, or provide access to the model. In general. releasing code and data is often
+         one good way to accomplish this, but reproducibility can also be provided via detailed
+         instructions for how to replicate the results, access to a hosted model (e.g., in the case
+         of a large language model), releasing of a model checkpoint, or other means that are
+         appropriate to the research performed.
+      • While NeurIPS does not require releasing code, the conference does require all submis-
+         sions to provide some reasonable avenue for reproducibility, which may depend on the
+         nature of the contribution. For example
+        (a) If the contribution is primarily a new algorithm, the paper should make it clear how
+             to reproduce that algorithm.
+        (b) If the contribution is primarily a new model architecture, the paper should describe
+             the architecture clearly and fully.
+        (c) If the contribution is a new model (e.g., a large language model), then there should
+             either be a way to access this model for reproducing the results or a way to reproduce
+             the model (e.g., with an open-source dataset or instructions for how to construct
+             the dataset).
+        (d) We recognize that reproducibility may be tricky in some cases, in which case
+             authors are welcome to describe the particular way they provide for reproducibility.
+             In the case of closed-source models, it may be that access to the model is limited in
+             some way (e.g., to registered users), but it should be possible for other researchers
+             to have some path to reproducing or verifying the results.
+
+                                             15
+
+
+# PDF 第 16 页
+
+5. Open access to data and code
+   Question: Does the paper provide open access to the data and code, with sufficient instruc-
+   tions to faithfully reproduce the main experimental results, as described in supplemental
+   material?
+  Answer: [Yes]
+  Justification: The public repository https://github.com/hpdic/mcgi contains the code,
+  the experiment scripts, and the exported results; all datasets are public benchmarks.
+   Guidelines:
+      • The answer [N/A] means that paper does not include experiments requiring code.
+      • Please see the NeurIPS code and data submission guidelines (https://neurips.cc/
+        public/guides/CodeSubmissionPolicy) for more details.
+      • While we encourage the release of code and data, we understand that this might not
+        be possible, so [No] is an acceptable answer. Papers cannot be rejected simply for not
+        including code, unless this is central to the contribution (e.g., for a new open-source
+        benchmark).
+      • The instructions should contain the exact command and environment needed to run to
+        reproduce the results. See the NeurIPS code and data submission guidelines (https:
+        //neurips.cc/public/guides/CodeSubmissionPolicy) for more details.
+      • The authors should provide instructions on data access and preparation, including how
+        to access the raw data, preprocessed data, intermediate data, and generated data, etc.
+      • The authors should provide scripts to reproduce all experimental results for the new
+        proposed method and baselines. If only a subset of experiments are reproducible, they
+        should state which ones are omitted from the script and why.
+      • At submission time, to preserve anonymity, the authors should release anonymized
+        versions (if applicable).
+      • Providing as much information as possible in supplemental material (appended to the
+        paper) is recommended, but including URLs to data and code is permitted.
+6. Experimental setting/details
+   Question: Does the paper specify all the training and test details (e.g., data splits, hyperpa-
+   rameters, how they were chosen, type of optimizer) necessary to understand the results?
+  Answer: [Yes]
+  Justification: Section 4 and Appendix A.2 give the datasets, the index and search parameters,
+  the calibration protocol, and the baseline configurations.
+   Guidelines:
+      • The answer [N/A] means that the paper does not include experiments.
+      • The experimental setting should be presented in the core of the paper to a level of detail
+        that is necessary to appreciate the results and make sense of them.
+      • The full details can be provided either with the code, in appendix, or as supplemental
+        material.
+7. Experiment statistical significance
+   Question: Does the paper report error bars suitably and correctly defined or other appropriate
+   information about the statistical significance of the experiments?
+  Answer: [No]
+  Justification: Each configuration runs once on an otherwise idle machine with the page
+  cache dropped, and both methods search the same index with the same queries; the paper
+  does not report error bars.
+   Guidelines:
+      • The answer [N/A] means that the paper does not include experiments.
+      • The authors should answer [Yes] if the results are accompanied by error bars, confidence
+        intervals, or statistical significance tests, at least for the experiments that support the
+        main claims of the paper.
+
+
+                                            16
+
+
+# PDF 第 17 页
+
+      • The factors of variability that the error bars are capturing should be clearly stated (for
+        example, train/test split, initialization, random drawing of some parameter, or overall
+        run with given experimental conditions).
+      • The method for calculating the error bars should be explained (closed form formula,
+        call to a library function, bootstrap, etc.)
+      • The assumptions made should be given (e.g., Normally distributed errors).
+      • It should be clear whether the error bar is the standard deviation or the standard error
+        of the mean.
+      • It is OK to report 1-sigma error bars, but one should state it. The authors should
+        preferably report a 2-sigma error bar than state that they have a 96% CI, if the hypothesis
+        of Normality of errors is not verified.
+      • For asymmetric distributions, the authors should be careful not to show in tables or
+        figures symmetric error bars that would yield results that are out of range (e.g., negative
+        error rates).
+      • If error bars are reported in tables or plots, the authors should explain in the text how
+        they were calculated and reference the corresponding figures or tables in the text.
+ 8. Experiments compute resources
+   Question: For each experiment, does the paper provide sufficient information on the com-
+   puter resources (type of compute workers, memory, time of execution) needed to reproduce
+   the experiments?
+   Answer: [Yes]
+   Justification: Section 4 and Appendix A.2 describe the platform (192 virtual cores, 960 GiB
+   of RAM, and a virtual block device), and Table 6 reports the build and calibration times.
+   Guidelines:
+      • The answer [N/A] means that the paper does not include experiments.
+      • The paper should indicate the type of compute workers CPU or GPU, internal cluster,
+        or cloud provider, including relevant memory and storage.
+      • The paper should provide the amount of compute required for each of the individual
+        experimental runs as well as estimate the total compute.
+      • The paper should disclose whether the full research project required more compute
+        than the experiments reported in the paper (e.g., preliminary or failed experiments that
+        didn’t make it into the paper).
+ 9. Code of ethics
+   Question: Does the research conducted in the paper conform, in every respect, with the
+   NeurIPS Code of Ethics https://neurips.cc/public/EthicsGuidelines?
+   Answer: [Yes]
+   Justification: We believe we have followed the NeurIPS Code of Ethics in all aspects of our
+   research.
+   Guidelines:
+      • The answer [N/A] means that the authors have not reviewed the NeurIPS Code of
+        Ethics.
+      • If the authors answer [No], they should explain the special circumstances that require a
+        deviation from the Code of Ethics.
+      • The authors should make sure to preserve anonymity (e.g., if there is a special consid-
+        eration due to laws or regulations in their jurisdiction).
+10. Broader impacts
+   Question: Does the paper discuss both potential positive societal impacts and negative
+   societal impacts of the work performed?
+   Answer: [N/A]
+   Justification: The paper studies the efficiency of nearest-neighbor search over public bench-
+   marks and has no direct societal impact beyond faster retrieval.
+
+
+                                            17
+
+
+# PDF 第 18 页
+
+    Guidelines:
+       • The answer [N/A] means that there is no societal impact of the work performed.
+       • If the authors answer [N/A] or [No], they should explain why their work has no societal
+         impact or why the paper does not address societal impact.
+       • Examples of negative societal impacts include potential malicious or unintended uses
+         (e.g., disinformation, generating fake profiles, surveillance), fairness considerations
+         (e.g., deployment of technologies that could make decisions that unfairly impact specific
+         groups), privacy considerations, and security considerations.
+       • The conference expects that many papers will be foundational research and not tied
+         to particular applications, let alone deployments. However, if there is a direct path to
+         any negative applications, the authors should point it out. For example, it is legitimate
+         to point out that an improvement in the quality of generative models could be used to
+         generate Deepfakes for disinformation. On the other hand, it is not needed to point out
+         that a generic algorithm for optimizing neural networks could enable people to train
+         models that generate Deepfakes faster.
+       • The authors should consider possible harms that could arise when the technology is
+         being used as intended and functioning correctly, harms that could arise when the
+         technology is being used as intended but gives incorrect results, and harms following
+         from (intentional or unintentional) misuse of the technology.
+       • If there are negative societal impacts, the authors could also discuss possible mitigation
+         strategies (e.g., gated release of models, providing defenses in addition to attacks,
+         mechanisms for monitoring misuse, mechanisms to monitor how a system learns from
+         feedback over time, improving the efficiency and accessibility of ML).
+11. Safeguards
+    Question: Does the paper describe safeguards that have been put in place for responsible
+    release of data or models that have a high risk for misuse (e.g., pre-trained language models,
+    image generators, or scraped datasets)?
+    Answer: [N/A]
+    Justification: The paper releases no data or model with a risk of misuse.
+    Guidelines:
+       • The answer [N/A] means that the paper poses no such risks.
+       • Released models that have a high risk for misuse or dual-use should be released with
+         necessary safeguards to allow for controlled use of the model, for example by requiring
+         that users adhere to usage guidelines or restrictions to access the model or implementing
+         safety filters.
+       • Datasets that have been scraped from the Internet could pose safety risks. The authors
+         should describe how they avoided releasing unsafe images.
+       • We recognize that providing effective safeguards is challenging, and many papers do
+         not require this, but we encourage authors to take this into account and make a best
+         faith effort.
+12. Licenses for existing assets
+    Question: Are the creators or original owners of assets (e.g., code, data, models), used in
+    the paper, properly credited and are the license and terms of use explicitly mentioned and
+    properly respected?
+    Answer: [Yes]
+    Justification: The paper cites the creators of every dataset (SIFT1M, GIST1M, SIFT1B,
+    GloVe-100, and Deep1B) and every baseline. DiskANN and Faiss are released under the
+    MIT license, PipeANN and hnswlib under the Apache License 2.0, and CSPG is used
+    from the public repository of its authors for research comparison; the datasets are public
+    benchmarks used under the terms of their original releases.
+    Guidelines:
+       • The answer [N/A] means that the paper does not use existing assets.
+       • The authors should cite the original paper that produced the code package or dataset.
+
+
+                                             18
+
+
+# PDF 第 19 页
+
+       • The authors should state which version of the asset is used and, if possible, include a
+          URL.
+       • The name of the license (e.g., CC-BY 4.0) should be included for each asset.
+       • For scraped data from a particular source (e.g., website), the copyright and terms of
+          service of that source should be provided.
+       • If assets are released, the license, copyright information, and terms of use in the
+          package should be provided. For popular datasets, paperswithcode.com/datasets
+          has curated licenses for some datasets. Their licensing guide can help determine the
+          license of a dataset.
+       • For existing datasets that are re-packaged, both the original license and the license of
+          the derived asset (if it has changed) should be provided.
+       • If this information is not available online, the authors are encouraged to reach out to
+          the asset’s creators.
+13. New assets
+    Question: Are new assets introduced in the paper well documented and is the documentation
+    provided alongside the assets?
+    Answer: [Yes]
+    Justification: The code of MCGI is released at https://github.com/hpdic/mcgi under
+    the MIT license of its DiskANN code base, with a README that maps every figure and
+    table to its script.
+    Guidelines:
+       • The answer [N/A] means that the paper does not release new assets.
+       • Researchers should communicate the details of the dataset/code/model as part of their
+          submissions via structured templates. This includes details about training, license,
+          limitations, etc.
+       • The paper should discuss whether and how consent was obtained from people whose
+          asset is used.
+       • At submission time, remember to anonymize your assets (if applicable). You can either
+          create an anonymized URL or include an anonymized zip file.
+14. Crowdsourcing and research with human subjects
+    Question: For crowdsourcing experiments and research with human subjects, does the paper
+    include the full text of instructions given to participants and screenshots, if applicable, as
+    well as details about compensation (if any)?
+    Answer: [N/A]
+    Justification: The paper involves no crowdsourcing or human subjects.
+    Guidelines:
+       • The answer [N/A] means that the paper does not involve crowdsourcing nor research
+          with human subjects.
+       • Including this information in the supplemental material is fine, but if the main contribu-
+          tion of the paper involves human subjects, then as much detail as possible should be
+          included in the main paper.
+       • According to the NeurIPS Code of Ethics, workers involved in data collection, curation,
+          or other labor should be paid at least the minimum wage in the country of the data
+          collector.
+15. Institutional review board (IRB) approvals or equivalent for research with human
+    subjects
+    Question: Does the paper describe potential risks incurred by study participants, whether
+    such risks were disclosed to the subjects, and whether Institutional Review Board (IRB)
+    approvals (or an equivalent approval/review based on the requirements of your country or
+    institution) were obtained?
+    Answer: [N/A]
+    Justification: The paper involves no human subjects.
+
+
+                                             19
+
+
+# PDF 第 20 页
+
+    Guidelines:
+       • The answer [N/A] means that the paper does not involve crowdsourcing nor research
+          with human subjects.
+       • Depending on the country in which research is conducted, IRB approval (or equivalent)
+          may be required for any human subjects research. If you obtained IRB approval, you
+          should clearly state this in the paper.
+       • We recognize that the procedures for this may vary significantly between institutions
+          and locations, and we expect authors to adhere to the NeurIPS Code of Ethics and the
+          guidelines for their institution.
+       • For initial submissions, do not include any information that would break anonymity (if
+          applicable), such as the institution conducting the review.
+16. Declaration of LLM usage
+    Question: Does the paper describe the usage of LLMs if it is an important, original, or
+    non-standard component of the core methods in this research? Note that if the LLM is used
+    only for writing, editing, or formatting purposes and does not impact the core methodology,
+    scientific rigor, or originality of the research, declaration is not required.
+    Answer: [N/A]
+    Justification: LLMs assisted with the implementation, the experiments, and the writing, as
+    stated in the acknowledgments, but they are not a component of the method.
+    Guidelines:
+       • The answer [N/A] means that the core method development in this research does not
+          involve LLMs as any important, original, or non-standard components.
+       • Please refer to our LLM policy in the NeurIPS handbook for what should or should not
+          be described.
+
+
+
+
+                                           20
+
+
+# PDF 第 21 页
+
+A     Technical appendices and supplementary material
+A.1   Complete Proofs
+
+Proposition A.1 (Monotonicity). The mapping function Φ is strictly increasing with respect to the
+estimated local intrinsic dimensionality. Formally, given that the standard deviation of the LID
+estimates σLID
+           c > 0 and the pruning range αmax > αmin , the derivative satisfies:
+
+                                                dΦ
+                                                        > 0.                                          (14)
+                                              dLID(u)
+                                               d
+
+Proof. Let L = LID(u)
+                d        be the independent variable. We define the normalized Z-score z as a
+function of L:
+                                              L − µLID
+                                      z(L) =           .                                 (15)
+                                                     d
+                                                 σLID
+                                                  d
+The mapping function is defined as:
+                                                            C
+                                  Φ(L) = αmin +                     ,                                 (16)
+                                                     1 + exp(−z(L))
+where C = αmax − αmin . Since we strictly require αmax > αmin , it follows that C > 0. To
+determine the sign of the gradient, we apply the chain rule:
+                                           dΦ     dΦ dz
+                                               =       ·    .                                         (17)
+                                           dL     dz dL
+First, we differentiate the Z-score term with respect to L:
+                                              dz    1
+                                                 =      .                                             (18)
+                                              dL   σLID
+                                                    d
+
+Next, we differentiate the logistic component Φ with respect to z:
+                             dΦ    d
+                                       αmin + C(1 + e−z )−1
+                                                             
+                                =                                                                     (19)
+                             dz   dz
+                                                           d
+                                = C · (−1) · (1 + e−z )−2 · (1 + e−z )                                (20)
+                                                           dz
+                                         e−z
+                                =C·               .                                                   (21)
+                                      (1 + e−z )2
+Combining these terms yields the full derivative:
+                                       dΦ    C     e−z
+                                          =      ·    −z )2
+                                                            .                                         (22)
+                                       dL   σLID
+                                             d (1 + e
+
+We analyze the sign of each component:
+
+       • The operational range constant C > 0.
+       • The standard deviation σLID
+                                 d > 0, assuming the dataset exhibits non-zero geometric variance.
+
+       • The exponential function e−z > 0 for all z ∈ R.
+       • The denominator (1 + e−z )2 > 0.
+                                         −z
+Therefore, the derivative dΦ      C
+                          dL = σLID
+                                  d (1+e
+                                        e
+                                          −z )2 is strictly positive. This confirms that the pruning param-
+
+eter α strictly increases with the local geometric complexity, thereby enforcing a more conservative
+pruning that retains more navigational edges in high-LID regions.
+Proposition A.2 (Boundedness). The pruning parameter α(u) derived from the mapping function is
+strictly bounded within the prescribed operational interval. For any node u with a finite LID estimate:
+                                         αmin < α(u) < αmax .                                         (23)
+
+
+                                                   21
+
+
+# PDF 第 22 页
+
+Proof. Let S(u) denote the logistic component of the mapping function:
+                                                       1
+                                       S(u) =                  .                                     (24)
+                                                1 + exp(−z(u))
+
+For any finite input LID(u),
+                      d         the Z-score z(u) is finite. The exponential function maps the real line to
+the positive real line, i.e., exp(−z(u)) ∈ (0, ∞). Consequently, the denominator lies in the interval
+(1, ∞). Taking the reciprocal yields the bounds for the logistic component:
+
+                                             0 < S(u) < 1.                                           (25)
+
+Substituting S(u) back into the definition of Φ:
+
+                                α(u) = αmin + (αmax − αmin ) · S(u).                                 (26)
+
+Since (αmax − αmin ) > 0, we can apply the inequality boundaries:
+
+                             α(u) > αmin + (αmax − αmin ) · 0 = αmin ,                               (27)
+                             α(u) < αmin + (αmax − αmin ) · 1 = αmax .                               (28)
+
+This proves that the topology is strictly confined. The pruning behavior never exceeds the relaxation
+upper limit (αmax ) and never becomes stricter than the lower limit (αmin ).
+
+Lemma A.3 (Local Complexity Lower Bound). Consistent with the complexity bounds established for
+growth-restricted metrics [24], consider a query q on a manifold M of local intrinsic dimensionality
+d = LID(q) under the assumptions that the neighbor directions at a node are independent and
+uniform on the unit sphere, that the step length is proportional to the distance to q, and that each
+greedy step must reduce this distance by a fixed factor 1 − ϵ with ϵ independent of d. Then the
+expected number of distance evaluations Ndist per improving step scales exponentially with d:
+                                               √                
+                                 E[Ndist ] ≥ Ω     d · exp(λ · d) ,                              (29)
+
+where λ > 0 depends on ϵ and the ratio of the step length to the distance.
+
+
+Proof. Let the local dataset around a query q be modeled as a uniform distribution on a manifold of
+intrinsic dimension d. Consider a greedy routing step where the algorithm is currently at a node u
+with distance r = ∥u − q∥.
+
+1. Geometric Condition for Improvement. To make progress, the algorithm must identify a
+neighbor v such that the distance to the query is reduced by a factor ϵ (where 0 < ϵ < 1), i.e.,
+∥v − q∥ ≤ (1 − ϵ)r. Let s = ∥u − v∥ be the distance between the current node and the candidate
+neighbor (the step size). Applying the Law of Cosines to triangle △uvq, we have:
+
+                                   ∥v − q∥2 = r2 + s2 − 2rs cos θ,                                   (30)
+
+where θ is the angle between the vector uq    ⃗ The improvement condition ∥v −q∥2 ≤ (1−ϵ)2 r2
+                                        ⃗ and uv.
+implies:
+
+                            r2 + s2 − 2rs cos θ ≤ (1 − ϵ)2 r2 ,
+                                        2rs cos θ ≥ r2 + s2 − r2 (1 − ϵ)2 ,
+                                                      r2 + s2 − r2 (1 − ϵ)2
+                                            cos θ ≥                         .                        (31)
+                                                              2rs
+For a step size proportional to the distance, i.e., s = βr with a constant β > 0, the right-hand side
+                 2
+                   +β 2
+equals 1−(1−ϵ)2β        , a constant that does not depend on d. Whenever this constant is below 1, it
+defines a critical angle θmax such that any successful neighbor must fall within the cone defined by
+0 ≤ θ ≤ θmax .
+
+
+                                                   22
+
+
+# PDF 第 23 页
+
+2. Volume Concentration of the Improving Region. In the tangent space at u, the directions
+of neighbors are uniformly distributed on the unit hypersphere Sd−1 . The probability Psuccess of
+finding a neighbor in the improving cone corresponds to the ratio of the surface area of the spherical
+cap C(θmax ) to the total surface area of Sd−1 . Both areas follow from integrating over the polar
+angle ϕ, measured from the direction of q. The points of Sd−1 at polar angle ϕ form a sphere of
+dimension d − 2 and radius sin ϕ, whose area equals sind−2 ϕ times the area Ad−2 of the unit sphere
+Sd−2 ; consequently, the area element at angle ϕ is Ad−2 sind−2 ϕ dϕ. Integrating this element over
+[0, θmax ] for the cap and over [0, π] for the whole sphere, the constant Ad−2 cancels in the ratio:
+                                                          R θmax d−2
+                                       Area(C(θmax ))             sin    ϕ dϕ
+                          Psuccess =                   = 0R π d−2             .                    (32)
+                                         Area(Sd−1 )          0
+                                                                sin    ϕ dϕ
+
+3. Upper Bound on the Success Probability. We show that Psuccess ≤ κ0 d−1/2 γ d for every
+d ≥ 3, where γ = sin θmax < 1 and the constant κ0 does not depend on d; this upper bound suffices
+for the lemma, because E[Ndist ] = 1/Psuccess . Since Psuccess is the ratio of the two integrals in
+Eq. (32), we bound the numerator from above in Step 3a and the denominator from below in Step 3b
+before dividing the two bounds in Step 3c.
+                                                                        Rθ
+Step 3a: numerator. The numerator of Eq. (32) is the cap integral J = 0 max sind−2 ϕ dϕ, which
+                                                                          d−1
+                                                             sin    θmax
+measures the improving directions; this step shows that J ≤ (d−1) cos θmax . Because the integrand
+sind−2 ϕ has no elementary antiderivative, we bound the integral by integration by parts, which needs
+a factor of the integrand whose antiderivative is known. We construct such a factor as follows. Since
+θmax < π/2, the function cos ϕ is positive on [0, θmax ], which allows us to multiply and divide the
+integrand by (d − 1) cos ϕ:
+                                              1
+                           sind−2 ϕ =                 · (d − 1) sind−2 ϕ cos ϕ.                   (33)
+                                        (d − 1) cos ϕ
+The second factor is the derivative of sind−1 ϕ, because the chain rule gives dϕ d
+                                                                                   (sind−1 ϕ) = (d −
+      d−2
+1) sin    ϕ · cos ϕ. We choose the exponent d − 1 because differentiation lowers it by one to the
+exponent d − 2 of the integrand; moreover, the factor d − 1 that the chain rule produces is the one we
+multiplied in. The integral therefore becomes
+                   Z θmax                 Z θmax
+                                                        1         d
+                           sind−2 ϕ dϕ =                            (sind−1 ϕ) dϕ.                 (34)
+                     0                     0      (d − 1) cos ϕ dϕ
+Integration by parts states that
+                      Z b                  h          ib Z b
+                                  ′
+                           f (ϕ) g (ϕ) dϕ = f (ϕ) g(ϕ) −     f ′ (ϕ) g(ϕ) dϕ,                     (35)
+                       a                                  a       a
+
+and J has exactly the form of the left-hand side with f (ϕ) = (d−1)1 cos ϕ and g(ϕ) = sind−1 ϕ on
+[a, b] = [0, θmax ]. The right-hand side needs three quantities:
+                                         d−1
+                                   sin    ϕ
+       • the product f (ϕ) g(ϕ) = (d−1) cos ϕ , which equals 0 at ϕ = 0 because sin 0 = 0, and equals
+          sind−1 θmax
+         (d−1) cos θmax at ϕ = θmax ;
+
+                                     sin ϕ
+       • the derivative f ′ (ϕ) = (d−1) cos2 ϕ , because the chain rule applied to (cos ϕ)
+                                                                                          −1
+                                                                                             gives
+                   −1                                                     sin ϕ
+          d
+         dϕ (cos ϕ)   = −(cos ϕ)−2 · dϕ
+                                      d
+                                        cos ϕ = −(cos ϕ)−2 · (− sin ϕ) = cos 2 ϕ;
+
+
+                                               d−1            d
+       • the product f ′ (ϕ) g(ϕ) = sin ϕ·sin   ϕ      sin ϕ                                d
+                                     (d−1) cos2 ϕ = (d−1) cos2 ϕ , which we rewrite with sin ϕ =
+                                                                      2
+                                                             sin ϕ
+         sin2 ϕ · sind−2 ϕ and tan ϕ = sin ϕ/ cos ϕ as d−1
+                                                        1
+                                                           · cos 2 ϕ · sin
+                                                                           d−2      1
+                                                                               ϕ = d−1 tan2 ϕ sind−2 ϕ.
+
+Substituting the three quantities into the right-hand side gives
+                        "               #θmax           Z θmax
+                            sind−1 ϕ                1
+                   J=                          −                 tan2 ϕ sind−2 ϕ dϕ.              (36)
+                          (d − 1) cos ϕ           d−1 0
+                                          0
+
+
+                                                     23
+
+
+# PDF 第 24 页
+
+The last integral is nonnegative, because tan2 ϕ ≥ 0 and sind−2 ϕ ≥ 0 on [0, θmax ]. Since it enters
+with a minus sign, dropping it can only increase the right-hand side, which yields the upper bound
+                                                   sind−1 θmax
+                                            J≤                    .                                (37)
+                                                 (d − 1) cos θmax
+                                                                                       √
+Step 3b: denominator. This step shows that the denominator of Eq. (32) is at least 1/ d. The idea
+is that, because sin ϕ equals 1 at the equator ϕ = π/2, the integrand sind−2 ϕ stays close to 1 on a
+narrow band around the equator. We show that the integrand is at least 12 on the band of half-width
+   √                                            √
+1/ d; the integral is then at least the width 2/ d of the band times 12 . The argument has four parts.
+(i) Restriction to the band. Because the integrand sind−2 √ ϕ is nonnegative
+                                                                        √     on [0, π], the integral
+            √at least the integral over the band [π/2 − 1/ d, π/2 + 1/ d], which lies inside [0, π]
+over [0, π] is
+because 1/ d ≤ 1 < π/2.
+                                                                                         √       √
+(ii) Centering the band at zero. The substitution ϕ = π/2 + x maps the band to x ∈ [−1/ d, 1/ d],
+with dϕ = dx and sin(π/2 + x) = sin(π/2) cos x + cos(π/2) sin x = cos x. Parts (i) and (ii) give
+                              Z π                     Z 1/√d
+                                       d−2                         d−2
+                                     sin     ϕ dϕ ≥        √ cos         x dx.                     (38)
+                                0                       −1/ d
+
+                                              √
+(iii) Lower bound 21 on the band. For |x| ≤ 1/ d, we show
+                                            d−2
+                                       x2                  (d − 2) x2
+                              
+                                                                          d−2  1
+                 cosd−2 x ≥       1−               ≥1−                ≥1−     ≥ .                  (39)
+                                       2                       2           2d  2
+The first inequality follows from cos x ≥ 1 − x2 /2, which holds because 1 − cos x = 2 sin2 (x/2) ≤
+2 (x/2)2 = x2 /2 by | sin y| ≤ |y|; since both sides are positive for |x| ≤ 1, raising them to the power
+d − 2 keeps the inequality. The second inequality is Bernoulli’s inequality (1 − y)n ≥ 1 − ny, which
+holds for every y ∈ [0, 1] and every real n ≥ 1; here y = x2 /2 lies in [0, 1] because x2 ≤ 1/d, and
+n = d − 2 ≥ 1 because d ≥ 3, without d being an integer. The third and the fourth inequality use
+x2 ≤ 1/d and d−2         1
+                2d ≤ 2 , respectively.
+
+(iv) Integration over the band. Integrating the lower bound 12 from part (iii) over the band of width
+   √
+2/ d gives
+                         Z π                 Z 1/√d
+                                d−2                  1        2 1        1
+                             sin    ϕ dϕ ≥        √    dx = √ · = √ .                            (40)
+                          0                   −1/ d 2          d 2        d
+
+Step 3c: ratio. A fraction with a positive numerator grows when the numerator grows and when the
+positive denominator shrinks. Replacing the√numerator of Eq. (32) by its upper bound from Step 3a
+and the denominator by its lower bound 1/ d from Step 3b therefore gives
+                                                               √
+                            sind−1 θmax       √         1         d
+              Psuccess ≤                     · d=            ·       · (sin θmax )d−1 .      (41)
+                          (d − 1) cos θmax          cos θmax d − 1
+                                                               √
+To bring this bound into the form κ0 d−1/2 γ d , we use d−1d
+                                                              ≤ √2d , which holds for d ≥ 2 because
+                                               √
+multiplying both sides by the positive number d (d − 1) turns it into d ≤ 2(d − 1). We also write
+(sin θmax )d−1 = γ d /γ with γ = sin θmax , which satisfies 0 < γ < 1 because 0 < θmax < π/2.
+Finally, we set κ0 = 2/(γ cos θmax ) for the factors that do not depend on d:
+                               1      2 γd
+              Psuccess ≤            ·√ ·   = κ0 d−1/2 γ d = κ0 d−1/2 exp(d ln γ),                  (42)
+                           cos θmax    d γ
+where the last step writes γ d = exp(d ln γ). Defining the decay rate λ = − ln γ, which is positive
+because 0 < γ < 1 implies ln γ < 0, we obtain:
+
+                                    Psuccess ≤ κ0 d−1/2 exp(−λ · d).                               (43)
+
+
+                                                      24
+
+
+# PDF 第 25 页
+
+4. Complexity Bound. Under the model of the lemma, each distance evaluation independently
+finds an improving neighbor with probability Psuccess . The number of evaluations until the first
+                    −1
+                       √ a geometric distribution with mean E[Ndist ] = 1/Psuccess . Step 3 therefore
+success therefore follows
+gives E[Ndist ] ≥ κ0    d exp(λ · d) for every d ≥ 3, i.e.,
+                                                √               
+                                E[Ndist ] ≥ Ω      d · exp(λ · d) .                              (44)
+
+This confirms that the routing cost is dominated by the exponential term exp(λ·LID(q)), necessitating
+the adaptive beam width design in MCGI.
+Proposition A.4 (Optimal Budget Allocation). To maintain a uniform bound on the routing failure
+probability δ across the manifold (i.e., P(fail | q) ≤ δ for all q ∈ M), the search beam width L(q)
+must grow exponentially with the local intrinsic dimensionality:
+                                    L(q) = Ω (exp (λ · LID(q))) .                                   (45)
+
+Proof. Consider a beam search with width L, and model each of its L expansions as an independent
+trial that finds a descent step with probability Psuccess , as in Definition 3.8. The search fails if all
+L trials fail, which happens with probability (1 − Psuccess )L . A uniform bound δ on the failure
+probability therefore requires
+                                         (1 − Psuccess )L ≤ δ.                                      (46)
+We solve this condition for L in three steps.
+(i) Because both sides are positive and the natural logarithm is increasing, the condition is equivalent
+to
+                                     L · ln(1 − Psuccess ) ≤ ln δ.                                  (47)
+
+(ii) Since 0 < Psuccess < 1, the factor ln(1 − Psuccess ) is negative, and dividing both sides by it
+reverses the inequality:
+                                       ln δ               ln(1/δ)
+                            L≥                     =                     .                          (48)
+                                 ln(1 − Psuccess )   − ln(1 − Psuccess )
+
+(iii) To compare this threshold with 1/Psuccess , we bound − ln(1 − Psuccess ) from above. For
+0 ≤ x < 1, the Taylor series of the logarithm gives
+                                             ∞              ∞
+                                             X xk           X             x
+                             − ln(1 − x) =              ≤         xk =       ,                      (49)
+                                                   k                     1−x
+                                             k=1            k=1
+
+hence − ln(1−Psuccess ) ≤ Psuccess /(1−Psuccess ). Inserting this upper bound into the denominator
+of step (ii) can only lower the threshold; hence every L that meets the bound δ satisfies
+                                                             ln(1/δ)
+                                   L ≥ (1 − Psuccess ) ·              .                             (50)
+                                                             Psuccess
+
+It remains to bound Psuccess from above. One expansion evaluates at most R neighbors. Step 3 of
+Proof A.3 bounds the probability that one neighbor yields a descent step by κ0 d−1/2 exp(−λ · d),
+where d = LID(q) ≥ 3. The union bound over the at most R neighbors therefore gives
+
+                                 Psuccess ≤ R κ0 d−1/2 exp(−λ · d).                                 (51)
+Since (1 − Psuccess )/Psuccess = 1/Psuccess − 1, the result of step (iii) reads L ≥
+ln(1/δ)
+√       (1/Psuccess − 1). The upper bound on Psuccess gives the lower bound 1/Psuccess ≥
+  d exp(λ · d)/(R κ0 ). Substituting this lower bound yields, for every d ≥ 3,
+                                               √                   !
+                                                 d exp(λ · d)
+                               L ≥ ln(1/δ)                    −1 .                   (52)
+                                                    R κ0
+
+The first term inside the parentheses grows exponentially with d, whereas the second term is the
+constant 1; consequently, L(q) = Ω(exp(λ · LID(q))), which is the claim.
+
+
+                                                   25
+
+
+# PDF 第 26 页
+
+Proposition A.5 (Connectivity Preservation). Let GEM ST and GRN G denote the Euclidean Mini-
+mum Spanning Tree and the Relative Neighborhood Graph, respectively. For any configuration of
+points with distinct pairwise distances, provided that α(u) ≥ 1.0 for all u ∈ V , that the pruning test
+of each node runs over all other points, and that no degree bound truncates the neighbor lists, the
+graph GM CGI satisfies the inclusion hierarchy:
+                                    EEM ST ⊆ ERN G ⊆ EM CGI .                                        (53)
+Consequently, GM CGI is connected.
+
+Proof. The proof proceeds in two steps. First, we invoke the classical result established by Tou-
+ssaint [36], which proves that the Relative Neighborhood Graph (RNG) is a supergraph of the
+Euclidean Minimum Spanning Tree (EMST) for any finite set of points in a metric space:
+                                          EEM ST ⊆ ERN G .                                           (54)
+Since the EMST connects all vertices in a single component, GRN G is necessarily connected.
+Second, we show that ERN G ⊆ EM CGI . In the RNG, an edge between u and v is pruned if and only
+if a witness node falls within the intersection of two spheres centered at u and v with radius d(u, v).
+We denote this geometric intersection as the exclusion region RRN G . Therefore, an edge exists in
+the RNG if and only if RRN G contains no data points. In MCGI, the candidates of u are processed
+in increasing order of their distance to u, with a previously selected neighbor as the witness; hence,
+                                                          1
+the witness satisfies d(u, n) < d(u, v) and d(n, v) ≤ α(u)   d(u, v). Because the algorithm enforces
+α(u) ≥ 1.0, the second distance is at most d(u, v). Consequently, the exclusion region of MCGI is a
+geometric subset of the RNG exclusion region:
+                                          RM CGI ⊆ RRN G .                                           (55)
+This subset relationship of exclusion regions creates an inverse superset relationship for the preserved
+edges. If an edge survives the RNG condition, its RRN G is empty. Since RM CGI is contained
+entirely within RRN G , it must also be empty. Thus, any edge present in the RNG is guaranteed to be
+preserved in MCGI, yielding the inclusion hierarchy of edge sets:
+                                          ERN G ⊆ EM CGI .                                           (56)
+By combining this with the classical result that EEM ST ⊆ ERN G derived in [36], we establish the
+complete global connectivity chain.
+Proposition A.6 (Suboptimality of Fixed Beam). For any fixed beam width L̄, the probability that
+the search succeeds at a query q is at most ln(1/δ) L̄/L∗ (q), where L∗ (q) is the iso-recall list size of
+Definition 3.8. Consequently, this probability decays exponentially with LID(q).
+
+Proof. Consider a beam search with fixed width L̄. Under the model of Definition 3.8, each of its L̄
+expansions succeeds independently with probability Psuccess (q). The failure probability at query q is
+therefore
+                                                                 L̄
+                                P (fail | q) = (1 − Psuccess (q)) .                              (57)
+                              n
+Bernoulli’s inequality (1 − x) ≥ 1 − nx for x ∈ [0, 1] and integer n ≥ 1 gives the first claim:
+                                   1 − P (fail | q) ≤ L̄ Psuccess (q).                               (58)
+                       ∗
+Definition 3.8 sets L (q) = ln(1/δ)/Psuccess (q). Substituting the resulting value Psuccess (q) =
+ln(1/δ)/L∗ (q) into the bound above gives the claim:
+                                                                  L̄
+                                   1 − P (fail | q) ≤ ln(1/δ)            .                           (59)
+                                                                L∗ (q)
+For the exponential decay, Eq. (12) gives L∗ (q) ≥ Cδ exp(λ · LID(q)) with Cδ = ln(1/δ)/(R κ0 ).
+Inserting this lower bound into the denominator cancels the factor ln(1/δ):
+                                                L̄
+           1 − P (fail | q) ≤ ln(1/δ)                      = L̄ R κ0 exp(−λ · LID(q)) ,              (60)
+                                        Cδ exp(λ · LID(q))
+which decays exponentially with LID(q).
+
+
+                                                   26
+
+
+# PDF 第 27 页
+
+A.2   Additional Experimental Details
+
+Experiment Platform All experiments run on a cloud virtual machine with 192 virtual cores of
+Intel Xeon Platinum 8468 and 960 GiB of RAM. The operating system is Ubuntu 24.04 LTS, with all
+code compiled by GCC 13.3 at optimization level -O3. The disk-resident indexes reside on a 17.6 TB
+virtual block device (virtio) of the virtual machine, which the DiskANN search engine reads through
+Linux asynchronous I/O with direct I/O, so that the operating system page cache does not serve graph
+nodes. Every search uses 32 threads and a beam width of 2, with the page cache dropped before
+each search run. All indexes are built on the CPU cores with the DiskANN builder; the SIFT1B and
+Deep1B builds use a memory budget of 300 GiB and 192 threads.
+
+Datasets We evaluate our method on three standard million-scale benchmarks whose dimensionality
+ranges from 100 to 960 and on two billion-scale benchmarks, so that the datasets cover both high
+ambient dimensionality and large scale. In the following descriptions, N denotes the number of base
+vectors and D represents the vector dimensionality:
+
+       • SIFT1M [22] (N = 106 , D = 128): Local image descriptors with 10,000 queries, searched
+         with Euclidean distance (L2 ).
+       • GloVe-100 [30] (N = 1.18 × 106 , D = 100): Word embedding vectors with 10,000 queries.
+         Following standard practice, we normalize the vectors to unit length and use Euclidean
+         distance as a proxy for cosine similarity.
+       • GIST1M [22] (N = 106 , D = 960): Global image descriptors with 1,000 queries, which
+         have the highest ambient dimensionality and the widest spread of LID values among the
+         million-scale datasets.
+       • SIFT1B [23] (N = 109 , D = 128): One billion local image descriptors stored as 8-bit
+         unsigned integers, with 10,000 queries and the official ground truth over the full billion
+         vectors.
+       • Deep1B [2] (N = 109 , D = 96): One billion image descriptors from a convolutional neural
+         network, reduced to 96 dimensions by PCA, normalized to unit length, and stored as 32-bit
+         floats, with 10,000 queries. The official ground truth over the full billion vectors is wrong
+         for three queries (indices 449, 2382, and 2809)1 , which we exclude.
+
+The calibration queries of the query-adaptive search list are disjoint from the evaluation queries. For
+SIFT1M and GIST1M, they are the first 10,000 vectors of the learning set of each dataset. GloVe-100
+has no learning set; its calibration queries are 10,000 base vectors drawn with a fixed seed, each
+excluded from its own ground truth. The ground truth of every calibration query consists of its exact
+100 nearest neighbors. For SIFT1B and Deep1B, the calibration queries are the even-indexed half of
+the official queries, whereas the evaluation uses the odd-indexed half, which leaves 5,000 evaluation
+queries on SIFT1B and 4,998 on Deep1B.
+
+Baselines We compare MCGI against DiskANN (Vamana) [34] on every dataset and, on GIST1M,
+additionally against PipeANN [12, 13], CSPG [39], HNSW [29], and IVF-Flat [21]. DiskANN is the
+standard disk-resident graph index; MCGI and DiskANN search the same index file with the same
+compressed vectors, the same beam width, and the same requested list sizes. The comparison with
+DiskANN therefore isolates the query-adaptive search list of MCGI, since the index, the I/O path,
+and the distance computation are identical. Each of the four GIST1M baselines searches the 1,000
+official queries with 32 threads once per setting, with the following configurations.
+
+       • PipeANN [12, 13] (pipelined search with io_uring) searches the DiskANN index files of
+         MCGI with requested list sizes from 10 to 400 and I/O widths 4 and 32, of which width
+         4 gives the higher throughput and enters Table 2. Its entry-point index is built from a 1%
+         sample of the base vectors; in addition, its per-vector PQ limit is raised from 256 to 512
+         bytes so that it loads the 322-byte codes of the GIST1M indexes.
+       • CSPG [39] uses the official implementation with the settings of its authors for GIST1M,
+         namely two partitions of Vamana subgraphs, a construction list of 128, α = 1.2, and a
+         duplication ratio of 0.5, with R = 32 and R = 48. Its parallel search assigns queries to
+   1 https://github.com/harsha-simhadri/big-ann-benchmarks/issues/353
+
+
+
+
+                                                  27
+
+
+# PDF 第 28 页
+
+                       Table 4: Dataset specifications and indexing parameters.
+       Dataset            N          D     Queries R Lbuild mP Q (Byte)                    Data Type
+                             6
+       SIFT1M            10           128      10,000     32     50           107             float32
+       GloVe-100      1.18 × 106      100      10,000     64    100           90              float32
+       GIST1M            106          960       1,000     32    100           322             float32
+       SIFT1B            109          128       5,000     32    50            31               uint8
+       Deep1B            109           96       4,998     32     50            31             float32
+
+
+                             Table 5: LID statistics and search parameters.
+                 Dataset         µLID (Mean)    σLID (Std)     List size L̄   γ     Threads
+                 SIFT1M             16.1            9.2         10 → 400      0.7     32
+                 GloVe-100          35.3           18.1         10 → 400      1.0     32
+                 GIST1M             48.9           25.9         10 → 400      0.7     32
+                 SIFT1B              –               –         10 → 1000      0.7     32
+                 Deep1B              –               –         10 → 2000      0.7     32
+
+
+
+         threads in blocks of 64; the 1,000 GIST1M queries therefore occupy at most 16 of the 32
+         threads.
+       • HNSW [29] uses hnswlib with M = 16, which bounds the degree of the base layer by 32,
+         and a construction list of 200.
+       • IVF-Flat [21] uses Faiss with 4,096 lists and full-precision vectors.
+
+Evaluation Metrics We adhere to the standard evaluation protocol for ANN search and measure
+Recall@10 against QPS (queries per second). Each method yields one Recall@10 and QPS point per
+requested list size. The throughput gain at a target recall is the ratio of the QPS of the two methods,
+where each QPS value is linearly interpolated along the recall axis of its curve.
+
+Build Configuration Table 4 summarizes the dataset specifications and the indexing parameters of
+the index that MCGI and DiskANN search on each dataset, where the query count is the number of
+evaluation queries. R denotes the maximum outdegree of each node in the graph, and Lbuild is the
+size of the candidate list during index construction. Every index uses the standard pruning parameter
+α = 1.2 of DiskANN. mP Q specifies the number of bytes of the Product Quantization (PQ) code of
+each vector, which follows from the PQ memory budget of the build.
+
+Search Configuration Table 5 lists the LID statistics of each dataset and the parameters of
+the query-adaptive search list. µLID and σLID denote the mean and standard deviation of the
+maximum-likelihood LID estimates of the base vectors with 20 neighbors, which we compute for the
+million-scale datasets only. The column for the list size L̄ gives the range of requested list sizes over
+which the curves of MCGI and DiskANN are measured on each dataset. On the million-scale datasets,
+the range 10 → 400 consists of the 14 values 10, 15, 20, 25, 30, 40, 50, 60, 80, 100, 150, 200, 300,
+and 400; SIFT1B adds the four values 500, 600, 800, and 1,000. Deep1B adds these four values
+together with 1,200, 1,500, and 2,000. The billion-scale datasets need these longer lists because
+DiskANN reaches high recall on them only with long lists. The checkpoint of Eq. (13) follows
+n0 = 24 expansions; the candidate-list estimator uses the m = 64 best candidates; the competition
+count uses ϵ = 0.2. The list size is bounded from below by the result size k = 10 and from above by
+cL̄ with c = 8. The strength γ is chosen from {0.5, 0.7, 1.0, 1.3} on the calibration queries of each
+dataset.
+
+Latency Figure 5 plots the recall of MCGI and DiskANN against the requested list size L̄ on
+GIST1M and the mean query latency against recall on GIST1M, SIFT1B, and Deep1B. The recall of
+MCGI closely follows that of DiskANN at every requested list size, so L̄ remains the single knob of
+the search. At matched recall, MCGI lowers the mean latency, at 95% recall from 93 to 75 ms on
+GIST1M and from 290 to 245 ms on Deep1B, and at 90% recall from 86 to 74 ms on SIFT1B.
+
+
+                                                    28
+
+
+# PDF 第 29 页
+
+                                                                                  DiskANN           MCGI
+                             GIST1M                                      GIST1M                           SIFT1B                       Deep1B
+
+
+
+
+                                           Mean latency (ms)
+                100
+Recall@10 (%)    80                                            100                                                         500
+                                                                                              200
+                 60
+                                                                 0                              0                            0
+                      101         102                                   88   92     96               88     92     96             88     92     96
+                            List size L̄                             Recall@10 (%)                   Recall@10 (%)                Recall@10 (%)
+                            Figure 5: Recall against the requested list size, and mean latency against recall.
+
+
+ Table 6: Offline cost in seconds: index build stages and calibration of the query-adaptive search list.
+                               Dataset                PQ training            Graph       Disk layout       Total build   Calibration
+                               SIFT1M                            195            6              1             203            174
+                               GloVe-100                         400           15              1             416            168
+                               GIST1M                           1,678          82              4            1,764           174
+                               SIFT1B                           2,775        14,117           290           17,225           94
+                               Deep1B                           3,373        15,029           836           19,317          289
+
+
+
+ Offline Cost Table 6 lists the offline cost of each index, where every build runs alone on the
+ platform with 192 threads and the calibration runs alone with 32 search threads. For the million-scale
+ datasets, the table reports a separate rebuild with the same parameters, because the evaluated indexes
+ were built while other jobs shared the machine. The training of the PQ codebooks dominates the
+ build of the million-scale indexes, whereas the graph construction over the shards and their merge
+ dominates at one billion vectors. The only offline step that the query-adaptive search list adds is the
+ calibration of Eq. (13), which searches the calibration queries once at each list size of a fixed grid
+ and then fits the weights by ridge regression within seconds. The grid has 14 list sizes from 10 to 400
+ for the million-scale datasets and SIFT1B, and 18 list sizes from 10 to 1,000 for Deep1B. Calibration
+ takes about 3 minutes on each million-scale dataset, and 1.6 and 4.8 minutes on SIFT1B and Deep1B,
+ which is at most 1.5% of the build time of a billion-scale index.
+
+  A.3                 Limitations
+
+ All throughput gains in Section 4 come from the query-adaptive search list on indexes built with the
+ standard Vamana pruning rule. The construction-time rule of Section 3.1 relaxes the pruning test of
+ high-LID nodes; however, under the degree bound of a disk-resident index, nodes typically fill their
+ neighbor lists with either rule. The construction-time rule therefore changes mainly the choice of
+ edges of a node rather than their number, which is why the evaluation attributes no gain to it. The
+ connectivity guarantee of Proposition 3.7 likewise holds only without the degree bound. Similarly,
+ because the analysis of Section 3.3 models each beam step as an independent trial under a uniform
+ local model of the data, its bounds describe trends rather than exact recall values.
+ The query-adaptive list also carries two costs that its mean throughput hides. First, because hard
+ queries receive lists up to eight times longer than the requested list, the 99.9th-percentile latency at
+ matched recall rises while the mean latency falls; on GIST1M at 95% recall, for example, the tail
+ latency grows from 119 to 181 ms. Second, every index needs its own calibration with a few thousand
+ queries from the query distribution and their exact nearest neighbors, since the fitted weights hold
+ only for the index on which they were fitted.
+
+  A.4                 Algorithm Pseudo-Code
+
+ Algorithm 1 outlines the offline construction process of the indexing structure. The procedure is
+ divided into two sequential phases.
+
+                      • The first phase focuses on geometric calibration by calculating the Local Intrinsic Dimension-
+                        ality for all vectors in the dataset in parallel. After obtaining the global mean and standard
+                        deviation of these estimates, the algorithm assigns a personalized pruning parameter αu to
+
+
+                                                                                         29
+
+
+# PDF 第 30 页
+
+        each node. This parameter is derived using a logistic function that maps the standardized
+        geometric complexity of the local neighborhood into a bounded operational range.
+      • The second phase handles topology refinement. Starting from a random graph, the algorithm
+        iteratively optimizes the connections. For each node, it executes a greedy search to identify a
+        pool of candidate neighbors. It then evaluates these candidates alongside existing neighbors
+        using a dynamic pruning criterion. A candidate is pruned if a previously accepted neighbor
+        falls within a restricted exclusion region defined by the precomputed αu . Survivors are
+        added to the updated neighbor list until the degree limit is reached.
+
+Algorithm 1 Manifold-Consistent Graph Indexing (MCGI)
+  Input: Dataset X, Max Degree R, Beam Width L
+  Output: Optimized Graph G
+
+  // Phase 1: Geometric Calibration
+  L ← ParallelEstimateLID(X)
+  µ ← Mean(L)
+  σ ← StdDev(L)
+  for each node u ∈ V in parallel do
+     zu ← (L[u] − µ)/σ
+     αu ← αmin + (αmax − αmin )/(1 + exp(−zu ))
+  end for
+
+  // Phase 2: Topology Refinement
+  G ← RandomGraph(X, R)
+  for iter ← 1 to M axIter do
+     for each node u ∈ G in parallel do
+       C ← GreedySearch(u, G, L)
+       Nnew ← ∅
+       for v ∈ SortByDistance(C ∪ N (u)) do
+          pruned ← False
+          for n ∈ Nnew do
+             if αu · d(n, v) ≤ d(u, v) then
+                pruned ← True; break
+             end if
+          end for
+          if not pruned and |Nnew | < R then
+             Nnew .add(v)
+          end if
+       end for
+       N (u) ← Nnew
+     end for
+  end for
+
+Algorithm 2 presents an optimized online variant designed to handle massive datasets where exhaus-
+tive geometric profiling is computationally prohibitive.
+
+      • It begins with a fast approximation phase that samples a small subset of the data. By
+        evaluating this subset, the algorithm quickly bootstraps the global mean and standard
+        deviation of the underlying probability distribution. This step provides a coarse but efficient
+        estimate of the overall geometric complexity, enabling the algorithm to initialize the pruning
+        parameters without incurring the cost of a full-dataset pass.
+      • The second phase merges the geometric estimation directly into the iterative topology-
+        refinement loop. Instead of computing all complexities beforehand, the algorithm dynami-
+        cally estimates the node-specific dimensionality on the fly using the candidate set discovered
+        during the greedy-search step. This real-time estimate is immediately used to calculate the
+        specific pruning parameter αu . The algorithm then applies this dynamic parameter to the
+        pruning criterion, determining which edges to preserve and which to discard. This approach
+
+
+                                                 30
+
+
+# PDF 第 31 页
+
+        ensures the graph connectivity adapts to the manifold geometry progressively as the quality
+        of the candidate neighbors improves with each iteration.
+
+Algorithm 2 Online Manifold-Consistent Graph Indexing
+  Input: Dataset X, Max Degree R, Beam Width L, Sample Rate S
+  Output: Optimized Graph G
+
+  // Phase 1: Bootstrap Statistics (Fast Approximation)
+  Xsample ← RandomSample(X, S)
+  Lsample ← EstimateLID(Xsample )                                       // Compute LID on subset
+  µ ← Mean(Lsample ), σ ← StdDev(Lsample )
+
+  // Phase 2: Online Topology Refinement
+  G ← RandomGraph(X, R)
+  for iter ← 1 to M axIter do
+     for each node u ∈ G in parallel do
+       C ← GreedySearch(u, G, L)
+       // Online LID Estimation & Parameter Adaptation
+       ℓ̂u ← ComputeLID(u, C)                                          // Estimate from neighbors
+       zu ← (ℓ̂u − µ)/σ
+       αu ← αmin + (αmax − αmin )/(1 + exp(−zu ))
+       Nnew ← ∅
+       for v ∈ SortByDistance(C ∪ N (u)) do
+          pruned ← False
+          for n ∈ Nnew do
+             // Pruning with dynamic αu
+             if αu · d(n, v) ≤ d(u, v) then
+                pruned ← True; break
+             end if
+          end for
+          if not pruned and |Nnew | < R then
+             Nnew .add(v)
+          end if
+       end for
+       N (u) ← Nnew
+     end for
+  end for
+
+
+
+
+                                                31

@@ -1,0 +1,1331 @@
+# PDF 第 1 页
+
+                                            Beyond Overlap: Hierarchical Graph Abstraction for
+                                                       Out-of-Core Vector Search
+                                                Lizheng Chen1,† , Pinhuan Wang1,† , Shaonan Ma2,† , Jie Zhang3 , Qing Wang1 , Zhengyi Yang4 ,
+                                                Heng Zhang5 , Mingxing Zhang6 , Fan Yang7 , Guihai Chen1 , Chen Tian1 , Chengying Huan1,∗
+                                                     1 Nanjing University    2 Qiyuan Lab 3 Peking University      4 University of Sydney
+                                                 5 Institute of Software, Chinese Academy of Sciences     6 Tsinghua University     7 Huawei
+
+                                        Abstract                                                              As vector collections grow to billion scale, raw vectors and
+                                        At billion scale, approximate nearest neighbor search (ANNS)       high-quality indexes can exceed available DRAM capacity,
+                                        often becomes an out-of-core problem: the full vector collec-      making ANNS an out-of-core problem. Out-of-core ANNS
+arXiv:2512.22838v3 [cs.DB] 6 Nov 2026
+
+
+
+
+                                        tion and index structures exceed memory capacity, making           therefore places vectors and most index structures on SSDs,
+                                        query performance dominated by SSD accesses and DRAM-              while keeping only compact routing or filtering metadata
+                                        SSD data movement. Existing systems struggle to strike a           in memory [4, 6, 17, 20, 27, 48]. This setting is especially
+                                        balance between accuracy and efficiency: physical-overlap          relevant to LLM services, where vector search has become
+                                        methods replicate vectors or index entries across partitions,      a critical component for retrieval and context management;
+                                        enlarging the SSD-resident index and incurring extra I/O;          production-style systems such as OpenAI Vector Store [37]
+                                        quantization-based methods reduce memory usage, but their          expose vector storage as a first-class service for large docu-
+                                        approximate distances are less reliable and often require          ment collections. At the same time, GPU HBM in these ser-
+                                        costly raw-vector reranking from SSD to preserve recall.           vices is primarily consumed by model-side resources such as
+                                           We present GANNS (Graph-Abstraction ANNS), a hierar-            LLM weights, KV cache, and activation buffers. Some recent
+                                        chical out-of-core ANNS engine that improves accuracy and          systems explore CPU–GPU–SSD collaboration for billion-
+                                        I/O efficiency simultaneously. GANNS stores each cluster           scale ANNS [22, 44]. However, they assume that GPU HBM
+                                        as a disjoint SSD partition with scale-aware indexes, while        can be provisioned for vector search, which may be difficult
+                                        a memory-resident graph abstraction provides logical over-         in RAG and agentic-AI serving [24, 28, 51, 56]. This paper
+                                        lap before SSD access. During serving, GANNS uses query            therefore targets the widely deployable CPU–SSD out-of-
+                                        hotness and cluster priorities from the graph abstraction to       core setting, where DRAM is reserved for compact guidance
+                                        prune low-value clusters and improve access locality. Across       and runtime metadata, while large vectors and local indexes
+                                        five datasets under strict memory constraints, GANNS de-           remain SSD-resident.
+                                        livers representative QPS improvements of 2.0–4.7× over               Existing CPU–SSD out-of-core ANNS systems are mainly
+                                        state-of-the-art baselines, while preserving accuracy.             organized as graph-based or partition-based indexes. Graph-
+                                                                                                           based systems such as DiskANN [20], Starling [48], and Pi-
+                                        CCS Concepts: • Information systems → Nearest-neighbor             peANN [17] store most graph records on SSD and reduce
+                                        search; Hierarchical storage management.                           random I/O through memory-resident metadata, graph re-
+                                        Keywords: Approximate nearest neighbor search, Vector              ordering, or pipelined traversal. Partition-based systems such
+                                        search, Graph-based indexing, SSD-based storage                    as SPANN [4] divide vectors into Inverted File (IVF) post-
+                                                                                                           ing lists or clusters [21], search only a subset of promising
+                                        1    Introduction                                                  partitions, and often rely on an in-memory routing layer
+                                                                                                           to select them. Both approaches make billion-scale search
+                                        Approximate nearest neighbor search (ANNS) is a core prim-         feasible under limited DRAM, but high-recall searches still
+                                        itive in modern AI and data-intensive systems, including           require boundary reachability: the ability to reach neighbors
+                                        vector databases [39, 46], recommendation engines [9, 35,          separated by graph, shard, or partition boundaries.
+                                        38], web search [59], and large language model (LLM) in-              Existing designs commonly support boundary reachability
+                                        ference [30, 58]. In particular, LLM services such as Chat-        through either physical overlap in the SSD index or quan-
+                                        GPT [40] and Claude [1] rely on vector search for retrieval-       tized search with raw-vector reranking. For graph-based
+                                        augmented generation (RAG) [10, 28, 42], context reuse [2,         indexes, physical overlap is realized through graph con-
+                                        55], agentic or knowledge-intensive retrieval [18], and sparse-    nectivity: DiskANN builds local graphs from overlapping
+                                        attention serving [8, 11]. In all these settings, ANNS retrieves   build partitions and merges their edges into a global SSD-
+                                        a small set of vectors relevant to a query embedding, enabling     resident graph; at query time, reachability is provided by
+                                        downstream systems to operate on query-relevant data with-         SSD-resident edges rather than vector replicas. For partition-
+                                        out exhaustive scans over massive vector collections.              based indexes, physical overlap is realized through replica-
+                                        * Corresponding author.   † Equal contribution.                    tion: SPANN places boundary vectors in multiple posting
+
+
+# PDF 第 2 页
+
+                                                                                                                                             L. Chen, P. Wang et al.
+                           1.0                           SIFT: min=1453, max=8972, std=1247.5
+    Normalized occupancy                              HotpotQA: min=4, max=18369, std=3546.5
+                                                  TriviaQA: min=8592, max=72048, std=10443.7      TriviaQA (8,592–72,048 vectors, std. 10,443.7). Such skew-
+                           0.8
+
+                                                                                                  ness makes a fixed local index inefficient: tiny partitions may
+                           0.6
+                                                                                                  be cheaper to scan than to index, while large partitions can
+                           0.4
+                                                                                                  impose high metadata and memory pressure, as quantified
+                           0.2       SIFT                                                         in Section 4.3. This calls for stable SSD partitions with local
+                                     HotpotQA
+                                     TriviaQA                                                     access paths adapted to partition scale and memory pressure.
+                           0.0
+
+                                 0        20          40           60           80          100   Challenge II: utility-aware out-of-core execution. Be-
+                                                Normalized cluster rank (%)
+                                                                                                  yond choosing how to search each selected partition, an
+  Figure 1. Skewness on SIFT, HotpotQA, and TriviaQA.                                             out-of-core engine must also decide which partition accesses
+                                                                                                  are worth issuing. The memory-resident graph abstraction
+                                                                                                  exposes partition-level signals before SSD access, and serv-
+lists so that a query can reach them with only a few probes.                                      ing workloads repeatedly visit a small subset of partitions,
+These mechanisms improve reachability but often increase                                          as shown in Figure 6a. However, frequently visited parti-
+out-of-core overhead through random graph page accesses,                                          tions are not necessarily useful for every query, and blindly
+replicated entries, or larger posting lists. Another approach                                     searching them can still waste SSD I/O. Coarse partition-level
+is quantized search with raw-vector reranking: systems use                                        signals must therefore be translated into fewer unnecessary
+Product Quantization (PQ) [21] or Inverted File with Product                                      out-of-core accesses without sacrificing recall. The challenge
+Quantization (IVFPQ) [21] to maintain compact representa-                                         is to distinguish useful partition accesses from redundant
+tions in memory, score candidates approximately, and then                                         ones before local search and to organize the remaining ac-
+fetch full vectors from SSD for exact reranking [20, 44]. This                                    cesses for better page reuse.
+reduces resident memory, but high-recall search still depends                                        We present GANNS (Graph-Abstraction ANNS), a hier-
+on costly raw-vector reranking, turning quantization error                                        archical out-of-core ANNS engine that decouples physical
+into additional SSD traffic.                                                                      locality from logical connectivity. To preserve locality while
+Design Principle: locality-preserving reachability. The                                           maintaining reachability, GANNS stores vectors in disjoint
+limitation above exposes a framework question: high recall                                        SSD partitions and maintains a graph abstraction composed
+needs boundary reachability, yet placing this reachability in                                     of centroid anchors and representative vectors. To handle
+the SSD layout or relying on raw-vector reranking introduces                                      skewed partitions, the SSD layer searches partitions with
+extra SSD work. The system must preserve reachability to                                          local indexes adapted to partition scale and memory pres-
+neighbors across partition or storage boundaries without                                          sure. To reduce redundant out-of-core work, GANNS uses
+sacrificing local and bounded SSD accesses.                                                       per-query partition signals to refresh the graph abstraction,
+   Our measurements suggest that disjoint SSD partitions                                          prioritize useful partitions, prune low-value accesses, and
+with partition-local indexes provide a better out-of-core sub-                                    schedule queries with similar partition visits close together.
+strate. This substrate preserves physical locality: each vector                                   Together, these mechanisms improve routing precision, re-
+remains in one SSD partition, and SSD search touches only                                         duce redundant SSD searches, and increase temporal locality.
+selected partition-local data. As described in Section 3.1, one                                      This paper makes the following contributions:
+instantiation with graph-style local indexes preserves coarse                                     • A decoupled out-of-core ANNS architecture. We iden-
+I/O locality while avoiding exhaustive scans.                                                        tify that existing high-recall mechanisms incur extra SSD
+Our design. The architectural insight behind our design                                              cost: physical overlap enlarges the SSD-resident index or
+is to decouple physical locality from logical connectivity. A                                        increases random graph accesses, while quantized search
+compact memory-resident graph abstraction represents each                                            requires full-vector SSD reads for reranking. We decouple
+partition with a stable centroid and selected representative                                         physical locality from logical connectivity: vectors remain
+vectors, exposing partition-level evidence before SSD access.                                        in non-replicated SSD partitions, while a memory-resident
+Rather than serving only as a routing layer, this partition-                                         graph abstraction provides boundary reachability and ex-
+level evidence is reused to rank and prune candidate par-                                            poses reusable partition-level evidence before SSD access.
+titions and to organize query execution for better locality.                                      • Shape- and scale-aware partition search. We design
+The SSD layer then preserves physical locality by search-                                            GANNS’s hierarchical search structure, where a compact
+ing only selected non-replicated partitions with scale-aware                                         graph abstraction with representative vectors exposes
+local search structures.                                                                             partition-level evidence before SSD access. The SSD layer
+Challenge I: scale-aware partition search. Once bound-                                               then searches selected partitions using local indexes adapted
+ary recovery is moved to memory, the remaining question                                              to partition scale and memory pressure.
+is how to search selected SSD partitions efficiently under                                        • Access-hotness-aware execution. We design runtime
+skewed cluster sizes. As shown in Figure 1, IVF partition-                                           optimizations that turn partition-level access hotness into
+ing produces long-tailed clusters even on SIFT (1,453–8,972                                          out-of-core gains. GANNS refreshes the graph abstraction
+vectors, std. 1,247.5) and becomes much more skewed on                                               toward frequently useful regions, prioritizes and prunes
+
+
+# PDF 第 3 页
+
+Beyond Overlap: Hierarchical Graph Abstraction for Out-of-Core Vector Search
+
+                        Entry               Centroids   Vectors
+                                                                               overlap among disjoint physical partitions. Existing rout-
+            1           top-k     6            4 1 2 3 4
+                    3                                                          ing nodes are often centroids [44] or sampled vectors [48].
+                             5         7       8 5 6 7 8 9
+       2        4                                                              However, centroids are weak at describing off-center regions
+                                  8
+                                       9      11 10 11                         in high-dimensional partitions, while sampled vectors may
+       10               13                                                     provide closer graph entries but are noisy for partition-level
+            11 12                15           12 12 13 14
+                        14                                                     decisions and can mislead the system toward less useful SSD
+                                  16          15 15 16                         regions (Section 6.2).
+        (a) Graph-based index.             (b) Partition-based index.
+                                                                               2.2   Physical Overlap and Quantized Search
+Figure 2. Two basic out-of-core ANNS organizations. A
+                                                                               A central challenge in out-of-core ANNS is how to preserve
+graph index searches by traversing a proximity graph from
+                                                                               accuracy when true neighbors are separated by graph, shard,
+an entry point toward the query region, while a partition
+                                                                               or partition boundaries. Existing systems usually address
+index first selects promising partitions and then searches
+                                                                               this problem through the following two mechanisms.
+only the corresponding posting lists or clusters.
+                                                                                  The first direction is physical overlap. In graph-based sys-
+                                                                               tems, physical overlap may appear during construction. For
+                                                                               example, DiskANN [20] builds a large SSD-resident graph
+  candidate partitions using per-query graph evidence, and                     from overlapping partitions: a vector can participate in mul-
+  schedules queries with similar partition visits to improve                   tiple build partitions, local graphs are constructed under
+  reuse among remaining SSD accesses.                                          memory limits, and their edges are then merged into a global
+• Implementation and evaluation. We implement GANNS                            graph. At search time, cross-boundary reachability is pre-
+  as a CPU–SSD ANNS engine and evaluate it against rep-                        served by SSD-resident graph edges, as illustrated in Fig-
+  resentative graph-based, partition-based baselines. Under                    ure 3a. This helps recover neighbors across storage regions,
+  memory constraints, GANNS achieves representative QPS                        but may also lead to random accesses across distant SSD
+  improvements of 2.0–4.7× while preserving recall.                            pages. Thus, DiskANN encodes cross-region reachability in
+                                                                               SSD-resident graph edges, which queries must traverse at
+2     Background                                                               search time. In partition-based systems, overlap is more ex-
+2.1   Out-of-Core ANNS Architectures                                           plicit in the index layout. As shown in Figure 3b, SPANN [4]
+                                                                               replicates boundary vectors into multiple posting lists, so
+ANNS systems reduce the search space mainly through graph-
+                                                                               that a query can find neighbors across partition boundaries
+based or partition-based indexing. In a graph-based index [6,
+                                                                               even when it probes only a few lists. Such replication im-
+17, 20, 27, 48], vectors are organized as a proximity graph,
+                                                                               proves boundary robustness, but it also enlarges posting lists
+and search starts from one or more entry points and greedily
+                                                                               and increases the amount of SSD-resident data that must be
+traverses graph edges toward the query-relevant region, as
+                                                                               stored. Thus, SPANN encodes cross-partition reachability by
+illustrated in Figure 2a. DiskANN [20] is a representative
+                                                                               duplicating boundary vectors across SSD posting lists.
+out-of-core graph system: it keeps PQ-compressed vector
+                                                                                  The second direction is quantized search with reranking.
+representations in DRAM for distance estimation, while stor-
+                                                                               As shown in Figure 3c, compact PQ codes are kept in mem-
+ing the graph and full-precision vectors on SSD. This design
+                                                                               ory for approximate scoring, while selected full vectors are
+preserves high recall, but SSD-resident graph traversal may
+                                                                               fetched from SSD for exact reranking. This approach re-
+still introduce many random page accesses.
+                                                                               duces resident memory, but quantized distances are lossy.
+   A partition-based index [4, 21, 44, 61] instead divides the
+                                                                               Therefore, high-recall search often still requires raw-vector
+dataset into clusters or posting lists, typically using IVF or 𝑘-
+                                                                               reranking, which introduces additional SSD reads.
+means, and searches only a subset of partitions per query. As
+shown in Figure 2b, the system scans compact partition sum-
+maries, ranks partitions by their distance to the query, and                   2.3   Limitations of Prior Works
+searches the nearest vector lists. Systems such as SPANN [4]                   The mechanisms in Figure 3 support high recall, but they
+and RUMMY [61] follow this direction. This design naturally                    add work to the out-of-core layer. Physical overlap places
+bounds the out-of-core search footprint, but partitioning                      boundary reachability in the SSD-resident index, which leads
+also weakens connectivity across partition boundaries: true                    to replicated entries, larger posting lists, or random graph
+neighbors of a query may be split across multiple partitions.                  accesses. Quantized search keeps the resident index compact,
+   Some graph-based out-of-core systems also use a small                       but approximate quantized scores still require many raw-
+memory-resident graph routing layer above SSD-resident                         vector reads from SSD for exact reranking at high recall.
+data [17, 48]. Such in-memory routing layers primarily pro-                       We quantify this tradeoff on DEEP100M under Recall@10
+vide query-near entry points for subsequent SSD-resident                       metric. The two mechanisms show different failure modes.
+graph traversal, rather than explicitly representing logical                   For SPANN, higher recall incurs costs along two dimensions.
+
+
+# PDF 第 4 页
+
+                                                                                                                                     L. Chen, P. Wang et al.
+
+      Shard           Overlap
+                                Centroids   Vectors         Quantization    Memory
+                                                            4 1 2 3 4      Full Vector
+                                                                                            To understand this tradeoff, we examine three architec-
+      1           6               4 1 2 3 4 5 13 …          8 5 6 7 8 9
+          3                                                                3 4           tures under out-of-core memory limits: partition-only IVF
+              5         7         8 5 6 7 8 9 15 …
+                                                           11 10 11
+    2 4           8                                        12 12 13 14     12 13
+                       9         11 10 11 2 4 5 13 …       15 15 16   Rerank I/O
+                                                                                         search, a monolithic graph-based layout [31], and a disjoint-
+ 10      13                                              SSD
+   11 12    15                   12 12 13 14 10 11 5 …   1 2 3 4 5 6 7 8
+                                                                                         partition layout with local graph indices inside each partition.
+         14
+             16                  15 15 16 8 9 13 14 …    9 10 11 12 13 14 15 16          The detailed I/O breakdown is reported later in Section 6.2.
+                                                                                         On SIFT, the disjoint-partition local-index layout reduces
+(a)    Graph-based (b) Partition-based (c) Quantized search
+physical overlap.  physical overlap.   with reranking.
+                                                                                         page misses to 38.4/query under a 90% memory limit, com-
+                                                                                         pared with 1009.4 for IVF and 498.4 for the monolithic graph.
+Figure 3. Existing mechanisms for supporting high recall                                 Under a tighter 50% limit, it still lowers misses to 132.0/query,
+in out-of-core ANNS. Figures 3a and 3b encode boundary                                   compared with 1865.6 and 1392.1, respectively. These re-
+reachability in the SSD-resident index through graph con-                                sults suggest that partition locality should be combined with
+nectivity or boundary-vector replication, while Figure 3c                                partition-local indexing, but not through a monolithic disk-
+stores quantized representations in memory and fetches full                              resident graph or physical replication across partitions.
+vectors from SSD for reranking.                                                             Instead, the physical layout should remain partitioned and
+                                                                                         non-replicated, while cross-partition connectivity is repre-
+                                                                                         sented logically in memory. This separates two roles: the
+With a fixed replication factor of 4, increasing the search bud-                         memory-resident layer identifies promising partitions, and
+get raises Recall@10 from 0.928 to 0.982, while page accesses                            the SSD-resident layer performs local search within them.
+increase from 584 to 1,905 per query, or 3.2×. With search                               Implication 1: logical overlap over non-replicated par-
+parameters fixed, increasing the replication factor from 4 to                            titions. High recall should not require duplication or full-
+8 grows the posting file from 148.78 GB to 262.97 GB (76.8%)                             vector reranking. Boundary reachability should be provided
+and increases page accesses by 47.7%, while Recall@10 im-                                through memory-resident logical overlap over non-replicated
+proves from 0.9280 to 0.9665, or 3.85 percentage points. Thus,                           partitions, with local search adapted inside each partition.
+physical overlap increases both index footprint and the SSD
+work needed to exploit additional boundary replicas. For                                 3.2   Shape- and Scale-Aware Search
+IVFPQ, quantized search has the opposite limitation: increas-                            Once cross-partition connectivity is represented in memory,
+ing nprobe from 8 to 128 brings a small Recall@10 improve-                               the next question is how this separation remains effective
+ment, from 0.411 to 0.436, while reducing QPS by 10.4×. To                               under skewed data. The memory-resident layer must provide
+reach high recall, IVFPQ must fetch raw vectors for rerank-                              reliable partition-level guidance before SSD access, while the
+ing; reranking 1,000 vectors/query reaches 0.982–0.991 Re-                               SSD-resident layer must search partitions with very different
+call@10, but introduces hundreds to more than one thousand                               sizes and access costs without repartitioning.
+page-level reads for reranking per query.                                                Shape-aware guidance. A compact memory-resident rout-
+   These observations point to a different design direction:                             ing layer cannot rely only on centroids, as in prior designs [44].
+preserving high recall without enlarging SSD partitions or                               Although centroids are small and stable, they provide only
+issuing large amounts of full-vector reads for reranking.                                a coarse summary of each partition. In our measurement
+                                                                                         on the largest TriviaQA cluster, most vectors are not close
+3     Motivation and Design Rationale                                                    to the centroid: their distances to the centroid are mainly
+The discussion in Section 2.3 shows that existing designs                                concentrated between 0.43 and 0.48, with the peak around
+maintain high recall in two costly ways: physical overlap                                0.45, and only a small fraction of vectors appear below 0.40.
+encodes boundary reachability in the SSD-resident index,                                 This indicates that dense semantic partitions can have large
+while quantized search relies on raw-vector reranking. This                              regions far from the centroid, where relevant query results
+raises two questions: how can boundary reachability be rep-                              may still appear. Random samples [48] can cover more such
+resented efficiently, and how should partition-local search                              regions, but they are query agnostic and may spend routing
+be organized under skewed workloads? Once the SSD layer                                  capacity on areas that rarely help future queries. We use the
+is partitioned, we refer to boundary reachability as cross-                              additional representative budget to capture diverse off-center
+partition connectivity: reaching relevant partitions even                                regions that complement the centroid.
+when true neighbors are split across partition boundaries.                               Implication 2: shape-aware partition guidance. The
+                                                                                         memory-resident routing layer should keep centroid anchors
+3.1       Placement of Cross-Partition Connectivity                                      while adding representative vectors that capture off-center
+We begin with the placement of cross-partition connectivity.                             partition shape before SSD access.
+In an out-of-core setting, encoding such connectivity directly                           Scale-aware local search. After the memory-resident layer
+in the SSD-resident layout can weaken partition locality,                                identifies candidate partitions, the system must decide how
+while relying only on partition-local search makes boundary-                             to search each partition efficiently. Figure 1 shows that IVF
+crossing neighbors difficult to recover.                                                 partitioning produces long-tailed cluster sizes across feature
+
+
+# PDF 第 5 页
+
+Beyond Overlap: Hierarchical Graph Abstraction for Out-of-Core Vector Search
+
+
+
+                 Active Graph Abstraction                      Shadow Graph Abstraction                          Representative Pool                       Cluster Hotness           Workflow
+                                                        11                                                                                                                            8
+                                                             §5.1                                          10                                       9
+ §4.2
+
+                                                     1                                                                                                                                    Top-k
+
+                                                                 Q1   Q2   Q3   Q4   Q5   Q6   Q7   Q8      Q1    Q3   Q6   Q2   Q5   Q7   Q4       Q8
+                                                         Query                                                                                                                        7
+                                                                                                                            4                             §5.2
+                                                    2                                                                                           6
+          Logical Connectivity                                                                                         §5.3                              Prune
+                                                                       Cluster Evidence                                                                                  Searched Cluster
+                                                                    1. Cluster 3   2. Cluster 1             3            Query                                       1. Cluster 3    2. Cluster 1
+                                                                  1.3.Cluster
+                                                                       Cluster38 2.4.Cluster
+                                                                                      Cluster15                                                                     1.3.Cluster
+                                                                                                                                                                         Cluster3   2. Cluster
+                                                                                                                                                                                         Cluster15
+                                                                 1.3.Cluster
+                                                                      Cluster38 2.4.Cluster
+                                                                                     Cluster15                          Scheduler                                1. Cluster 3 ✓88 2.4.4.
+                                                                                                                                                                    3. Cluster          Cluster1 5✓
+                                                                                                                                                                                     Cluster
+  §4.3                                                           3. Cluster 8    4. Cluster 5                                                                    3. Cluster 8 × 4. Cluster 5 ×
+            P1:IVF view    P2:Graph     P3:Flat
+  Hybrid
+                                                                                                    I/O Request             5
+ Indexing
+
+
+              Figure 4. Overview of GANNS, showing its hierarchical structure and query-processing workflow.
+
+and semantic workloads. Even on SIFT [21], cluster sizes                                  4         GANNS: Hierarchical Out-of-Core ANNS
+range from 1,453 to 8,972 vectors (std. = 1,247.5). The skew-
+ness becomes more pronounced on semantic QA workloads:
+with BGE embeddings [52], HotpotQA [54] contains clusters
+ranging from a few vectors to more than 18K vectors, while
+TriviaQA [26] contains clusters ranging from thousands to
+                                                                                          4.1            GANNS Overview
+more than 70K vectors. This long-tailed distribution means
+that out-of-core ANNS must serve partitions with different                                To improve the accuracy-memory tradeoff, we introduce
+search costs, metadata footprints, and page-cache behavior.                               GANNS, a hierarchical out-of-core ANNS engine that de-
+   A natural alternative is to adapt the physical partitioning                            couples physical locality from logical connectivity. Figure 4
+to evolving query skew, as explored by Quake [33]. In an                                  illustrates the overall workflow. GANNS first partitions the
+SSD-resident setting, repartitioning requires moving vectors,                             vector set into disjoint clusters with 𝑘-means, assigning
+rewriting local index files, and rebuilding affected structures,                          each vector to exactly one physical partition. It then builds
+causing large write amplification and disrupting serving. For                             a compact memory-resident graph abstraction GA using
+example, rebalancing only 1% of a billion-scale dataset al-                               cluster centroids and selected data proxies, which charac-
+ready requires rewriting millions of vectors and can take                                 terize each cluster from multiple directions and radii (Sec-
+more than five hours in our storage setup. In the host–GPU                                tion 4.2). Finally, GANNS constructs an independent local
+setting, RUMMY [61] instead addresses uneven cluster exe-                                 search structure for each out-of-core cluster. This design
+cution through cluster balancing and reordered pipelining                                 keeps raw vectors and local indices non-replicated on SSD,
+to improve GPU utilization and overlap PCIe transfers with                                while representing cross-partition connectivity logically in
+computation.                                                                              memory (Section 4.3). GANNS also supports incremental
+Implication 3: stable partitions with adaptive local                                      updates through partition-local mutable deltas and graph-
+search. Partition boundaries should remain stable on SSD,                                 abstraction refreshes; local compaction periodically incorpo-
+while the local search structure for each partition adapts to                             rates delta data into the corresponding SSD partition without
+its scale and memory pressure.                                                            rebuilding or repartitioning unrelated partitions (Section 4.4).
+                                                                                          Workflow. Given a query batch, GANNS first traverses
+                                                                                          the active memory-resident graph abstraction GA for each
+3.3     Design Implications                                                               query and maps the reached probe nodes to clusters, produc-
+The observations above lead to the hierarchical design of                                 ing a cluster-evidence list before SSD access. The execution
+GANNS. First, GANNS preserves physical locality by keep-                                  layer then schedules queries with similar predicted clus-
+ing SSD partitions non-replicated, and provides logical con-                              ter visits, prunes low-value candidate clusters, and issues
+nectivity through the memory-resident graph abstraction.                                  I/O requests only to the remaining selected partitions. For
+Second, its routing layer combines centroid anchors with rep-                             each selected partition, GANNS invokes its scale-aware lo-
+resentative vectors to capture partition shape. Third, its SSD-                           cal search structure, such as Flat, graph, or auxiliary IVF,
+resident layer keeps partition boundaries fixed but adapts                                and merges local results into the global top-𝑘 queue. During
+local access paths to partition scale. These requirements mo-                             serving, lightweight cluster-access statistics are recorded
+tivate the architecture in Section 4, while the cluster evidence                          to update cluster hotness, refresh representative vectors on
+exposed by this architecture further enables the execution-                               a shadow graph abstraction, and periodically publish the
+layer optimizations in Section 5.                                                         refreshed abstraction for future queries.
+
+
+# PDF 第 6 页
+
+                                                                                                                        L. Chen, P. Wang et al.
+
+
+  Algorithm 1: Representative Vector Selection for                     Algorithm 1 selects representative vectors that comple-
+  Graph Abstraction                                                 ment the centroid of each cluster. It first samples a bounded
+   Input: cluster 𝐶𝑖 , centroid 𝑐𝑖 , representative-vector          candidate pool and computes each candidate’s radius and
+          budget 𝑏, candidate cap 𝑀, radius quantile 𝜌,             normalized direction relative to the centroid. Since the cen-
+          score weights 𝛼, 𝛽                                        troid already represents the central tendency of the cluster,
+   Output: representative vector set 𝑅𝑖                             the algorithm uses the radius quantile 𝜌 to focus on off-center
+ 1 𝑃 ← DeterministicSample(𝐶𝑖 , 𝑀);
+                                                                    candidates that better capture cluster shape. It initializes 𝑅𝑖
+                                                                    with the farthest candidate and then greedily selects up to
+ 2 foreach 𝑥 ∈ 𝑃 do
+                                                                    𝑏 vectors using a score that combines two signals. The ra-
+ 3    𝑟 𝑥 ← ∥𝑥 − 𝑐𝑖 ∥ 2 ;
+                                                                    dius term favors candidates that extend coverage beyond the
+ 4    𝑢𝑥 ← (𝑥 − 𝑐𝑖 )/max(𝑟 𝑥 , 𝜖);
+                                                                    centroid, while the directional-diversity term prevents the
+ 5 end
+                                                                    selected vectors from collapsing into the same direction. The
+ 6 𝑄 ← {𝑥 ∈ 𝑃 | 𝑟 𝑥 ≥ Quantile({𝑟 𝑦 : 𝑦 ∈ 𝑃 }, 𝜌)};
+                                                                    resulting set gives GA a compact, shape-aware summary of
+ 7 𝑅𝑖 ← {arg max𝑥 ∈𝑄 𝑟 𝑥 };                                         each physical partition.
+ 8 while |𝑅𝑖 | < 𝑏 and 𝑄 \ 𝑅𝑖 ≠ ∅ do
+ 9    foreach 𝑥 ∈ 𝑄 \ 𝑅𝑖 do
+10        𝐷 (𝑥, 𝑅𝑖 ) ← 1 − max𝑦 ∈𝑅𝑖 ⟨𝑢𝑥 , 𝑢 𝑦 ⟩;                    4.3    Out-of-Core Local Search Structures
+11        score(𝑥) ← 𝛼 · Norm(𝑟 𝑥 ) + 𝛽 · 𝐷 (𝑥, 𝑅𝑖 );               After the graph abstraction identifies the out-of-core parti-
+12    end                                                           tions, GANNS has the flexibility to choose the local search
+13    𝑅𝑖 ← 𝑅𝑖 ∪ {arg max𝑥 ∈𝑄\𝑅𝑖 score(𝑥)};                          structure for each partition independently. As shown in Fig-
+                                                                    ure 5, the best structure changes with cluster scale under the
+14 end
+                                                                    same accuracy target: Flat scan is preferable for tiny clus-
+15 return 𝑅𝑖 ;
+                                                                    ters because it avoids index metadata and random traversal;
+                                                                    graph search serves as the primary high-accuracy structure
+                                                                    for most clusters; and a compact intra-cluster IVF view be-
+4.2   The Memory-Resident Graph Abstraction                         comes useful for very large clusters when graph metadata
+                                                                    creates page-cache pressure. Therefore, GANNS assigns each
+GANNS maintains a compact memory-resident graph ab-
+                                                                    cluster a scale-aware primary local structure and, for selected
+straction GA to provide logical connectivity across disjoint
+                                                                    clusters, optionally builds a memory-efficient IVF view.
+SSD partitions before local search. GA employs a navigable
+                                                                    Scale-aware primary local structure. GANNS first assigns
+search graph over partition representatives: the graph en-
+                                                                    a primary local structure to every cluster. If the cluster size
+ables efficient in-memory traversal, while the representatives
+                                                                    is below a threshold 𝜃 flat , GANNS uses a Flat structure that
+determine which partition evidence is exposed before SSD ac-
+                                                                    only stores the vector range and ID mapping. Query process-
+cess. GANNS, therefore, represents each cluster with a stable
+                                                                    ing then performs a short sequential scan inside the cluster,
+centroid anchor and selected representative vectors, which
+                                                                    avoiding unnecessary graph metadata for the long tail of
+are connected by proximity edges and traversed entirely in
+                                                                    tiny partitions. For all remaining clusters, GANNS uses a
+memory before out-of-core local search. Given the disjoint
+                                                                    graph index by default. Graph search avoids exhaustive scans
+cluster set C = {𝐶𝑖 }𝑛𝑖=1 with centroids {𝑐𝑖 }𝑛𝑖=1 , the node set
+                                                                    while preserving high recall, and the active graph working
+of GA consists of all centroids and selected representative
+                                                                    set remains small enough to benefit from page-cache reuse.
+vectors:
+                                                                    Budget-aware auxiliary IVF view. For very large clus-
+                                  𝑛
+                                  Ø                                 ters, the graph index can become inefficient under a tight
+             VG A = {𝑐𝑖 }𝑛𝑖=1 ∪         𝑅𝑖 ,   𝑅𝑖 ⊆ 𝐶𝑖 .            memory budget: even if graph search reduces distance com-
+                                  𝑖=1                               putations, its metadata and neighbor traversal may touch
+Here, each 𝑐𝑖 provides stable global coverage, while 𝑅𝑖 con-        many random pages and evict useful structures from the
+tains representative vectors selected from cluster 𝐶𝑖 by Algo-      page cache. To handle this case, GANNS builds an additional
+rithm 1 to capture off-center partition structure from diverse      memory-efficient auxiliary IVF view for the largest clusters.
+directions and radii. During initialization, GANNS inserts             Specifically, GANNS sorts clusters by size as |𝐶 (1) | ≥
+all centroids into GA and selects the initial representative        |𝐶 (2) | ≥ · · · ≥ |𝐶 (𝑛) | and reserves a fraction 𝜌 auxiliary of the
+set 𝑅𝑖 for each cluster using Algorithm 1. Each node stores         serving memory budget 𝐵 serv for auxiliary-IVF directories.
+the vector representation needed for in-memory distance             It then selects the largest prefix that fits this budget:
+computation, together with a lightweight reference to its
+cluster ID and local vector ID. Thus, GA can be traversed                           (     𝑡
+                                                                                         ∑︁
+                                                                                                                                         )
+entirely in memory, while raw vectors and local indices re-               𝑚 = max 𝑡 :          𝑀auxiliary (𝐶 ( 𝑗 ) ) ≤ 𝜌 auxiliary 𝐵 serv .
+                                                                                               b
+main non-replicated on SSD.                                                              𝑗=1
+
+
+# PDF 第 7 页
+
+Beyond Overlap: Hierarchical Graph Abstraction for Out-of-Core Vector Search
+                                                                                                                                                                                         100                                                                                            100
+
+
+
+
+                                                                                                                                                                                                                                                            GT Cluster Percentage (%)
+                                                                                                                                                                                                   Access                                                                                                SIFT (mean = 75.91%)
+
+
+
+
+                                                                                                                                                                  Cumulative share (%)
+                                                         Flat           Graph                         IVFPQ                                                                                        GT contribution                                                                                       TriviaQA (mean = 17.97%)
+                                                                                                                                                                                          80                                                                                             80
+                                                                                               0.8
+                 Flat-favored region        Graph-favored region                                          Flat-favored region    Graph-favored region
+
+
+
+
+                                                                           Memory Cost (GiB)
+                                                                                                                                                                                                                          Top-5% hottest clusters:
+      106                                                                                                                                                                                 60                              10.1% of GT
+                                                                                                                                                                                                                                                                                         60
+                                                                                                                                      IVFPQ-favored region                                                                (2.02x uniform)
+                                                                                                                                                                                                                          Top-30% hottest clusters:
+                                                                                                                                                                                                                          50.8% of GT
+      105                                                                                      0.6                                                                                                                        (1.69x uniform)
+                                                                                                                                                                                          40                                                                                             40
+QPS
+
+
+
+
+                                                                                                                                                                                                           Top-1 hottest cluster:
+      104                                                                                      0.4
+                                                                                                                                                                                                           75.0% of queries
+                                                                                                                                                                                          20               Top-10% hottest clusters:
+                                                                                                                                                                                                           21.2% of accesses
+                                                                                                                                                                                                                                                                                         20
+                                                                                                                                                                                                           (2.12x uniform)
+
+      103
+                                                                                                                                                                                           0                                                                                              0
+                                                                                               0.2                                                                                             0    20             50                                 100                                     0   2000   4000    6000    8000   10000
+      102                                                                                                                                                                                      Clusters sorted by hotness rank (%)                                                                        Query ID
+
+
+            10         100             1K   10K        100K        1M                                10        100              1K     10K         100K      1M   (a) Access and GT concentration.                                                                                      (b) GT clusters Percentage.
+                   Cluster Size (#vectors)                                                                 Cluster Size (#vectors)
+                                                                                                                                                                  Figure 6. Runtime access hotness and cluster utility. A small
+Figure 5. QPS and memory cost across index types vs. cluster                                                                                                      set of clusters receives a large fraction of accesses and con-
+size at Recall@100 ≥ 95%.                                                                                                                                         tributes disproportionately to ground-truth results, while
+                                                                                                                                                                  many probed clusters, especially on semantic workloads, do
+                                                                                                                                                                  not contribute to the final top-𝑘 results.
+GANNS then builds auxiliary IVF views for 𝐶 (1) , . . . , 𝐶 (𝑚) .
+Here, 𝑀bauxiliary (𝐶𝑖 ) estimates the resident memory cost of the
+auxiliary IVF view for cluster 𝐶𝑖 . This rule uses one tunable                                                                                                    entries before merging the results. This makes recent up-
+parameter, 𝜌 auxiliary , while the actual number of auxiliary-                                                                                                    dates immediately searchable while keeping logical routing
+indexed clusters is determined by the memory budget and                                                                                                           consistent with the evolving data distribution.
+the cluster-size distribution.                                                                                                                                    Localized compaction. When a partition’s delta reaches a
+   The auxiliary IVF view does not replicate raw vectors. In-                                                                                                     maintenance threshold, GANNS compacts only that parti-
+stead, it stores a compact intra-cluster IVF directory whose                                                                                                      tion by merging its active delta with the persistent data and
+posting lists reference the same raw-vector range. During                                                                                                         rebuilding the corresponding local index on SSD. Deleted
+query execution, the graph index remains the default local                                                                                                        and replaced records are removed during this process, and
+structure. Under high memory pressure, or when a cluster is                                                                                                       only the routing metadata of the affected partition needs
+reached as a lower-priority candidate from the graph abstrac-                                                                                                     to be refreshed. The new local index and routing state are
+tion, the execution layer can switch to the auxiliary IVF view                                                                                                    published together after construction completes, allowing
+to reduce resident metadata and make the access pattern                                                                                                           the compacted delta to be retired without repartitioning
+closer to sequential list scans. Thus, the auxiliary IVF view                                                                                                     or rebuilding the global index. Thus, compaction remains
+complements graph search, providing a memory-efficient                                                                                                            confined to the affected partition and does not require main-
+alternative when graph traversal would incur excessive out-                                                                                                       tenance of unrelated partitions.
+of-core page misses under constrained memory.
+                                                                                                                                                                  5                            System Optimization
+4.4         Incremental Updates and Local Maintenance                                                                                                             The previous section described GANNS’s structure. We now
+Partition-local updates. Each SSD partition maintains a                                                                                                           show how this structure enables query-time optimizations by
+persistent local index together with a mutable delta for recent                                                                                                   exploiting a workload property: cluster accesses are highly
+updates. For an insertion, GANNS first traverses the graph                                                                                                        skewed, and their utility varies across clusters.
+abstraction to identify a small set of relevant partitions and                                                                                                    Key observation: workload skewness. Figure 6a shows
+assigns the new vector to the closest candidate partition,                                                                                                        that query accesses are highly concentrated across clusters.
+preserving single-partition ownership. The vector is then                                                                                                         On HotpotQA, the hottest cluster appears in 75.0% of queries,
+added to that partition’s delta. Deletions are handled lazily                                                                                                     and the top-10% hottest clusters receive 21.2% of all accesses,
+through deletion marks for delta vectors and tombstones for                                                                                                       which is 2.12× higher than a uniform distribution. More
+persistent vectors, while vector updates are implemented as                                                                                                       importantly, hotness is correlated with search utility rather
+delete-plus-insert. Thus, routine updates remain local to the                                                                                                     than being only a cache-locality signal: the top-5% hottest
+affected partition and do not require immediate SSD index                                                                                                         clusters contribute 10.1% of ground-truth results, and the
+reconstruction.                                                                                                                                                   top-30% hottest clusters contribute 50.8% of ground-truth
+Update-aware logical routing. Recent updates can shift                                                                                                            results. Thus, hot clusters are not merely frequently accessed;
+a partition’s data distribution before they are incorporated                                                                                                      they are also more likely to contain useful neighbors.
+into its persistent index. GANNS therefore represents active                                                                                                         Figure 6b further shows that routing alone is insufficient.
+delta data with lightweight routing proxies in the memory-                                                                                                        Even after the routing stage produces candidate clusters,
+resident graph abstraction. GANNS uses the graph-abstraction                                                                                                      many probed clusters contain no ground-truth neighbors. On
+refresh mechanism in Section 5.1 to update this routing state                                                                                                     SIFT, about 24% of probed clusters do not contribute ground-
+as the data distribution evolves. Queries use the refreshed                                                                                                       truth results. On TriviaQA, the average ground-truth-cluster
+graph evidence to select relevant partitions and search both                                                                                                      percentage drops to 17.97%, meaning that more than 80% of
+the persistent local index and its active delta, filtering deleted                                                                                                probed clusters do not contribute final top-𝑘 results. If these
+
+
+# PDF 第 8 页
+
+                                                                                                                                   L. Chen, P. Wang et al.
+
+
+clusters are searched blindly, they still trigger out-of-core           Improve top-k      No improve       Cold   Hot Cluster Region          Skipped clusters
+local-index accesses and SSD reads.
+   Together, these observations show that query hotness is          High Priority              Medium Priority                                           Skipped
+                                                                                                                                   Low Priority (no further top-k gain)
+
+both skewed and utility-aware. GANNS therefore exploits
+                                                                                                                                         …
+cluster-level runtime signals in three ways. First, it incre-                                              λ no-improve clusters
+                                                                     Marginal Top-k Gain
+mentally adapts the graph abstraction with representative
+                                                                                                                                                   Ranked Clusters
+vectors from frequently useful clusters (Section 5.1). Second,
+it prioritizes promising clusters and prunes low-value ac-
+cesses during online search (Section 5.2). Third, it schedules          Figure 7. Graph abstraction guided cluster pruning.
+batched queries with similar cluster-access patterns close to
+each other to improve temporal locality in the page cache
+and local index state (Section 5.3). These optimizations re-      distance by the closest probe in this set:
+duce redundant SSD accesses and improve locality without
+changing the partition layout.                                                                𝐷𝑖 (𝑞) = min dist(𝑞, 𝑥).
+                                                                                                          𝑥 ∈ P𝑖 (𝑞)
+
+5.1   Query-Aware Graph Abstraction Adaptation                    Clusters are then visited in ascending order of 𝐷𝑖 (𝑞) (Figure 4,
+GANNS allocates additional representatives according to           step 3), so a cluster is searched earlier when at least one of its
+cluster-level query hotness, since frequently accessed clus-      graph-abstraction representatives is close to the query. This
+ters are also more likely to contain useful neighbors, while      avoids ranking clusters by |P𝑖 (𝑞)|, which can bias the search
+every cluster retains its centroid anchor and remains routable.   toward clusters with more probes but weaker geometric
+During serving, each worker records how often a cluster is        relevance. The pruning policy is independent of the local
+selected by graph routing or searched by the local index in       index choice, and therefore applies uniformly to Flat, graph,
+the current batch. At the end of batch 𝑡, GANNS aggregates        and auxiliary-IVF structures.
+these counters and updates the hotness of cluster 𝐶𝑖 as              After reordering, GANNS applies an early stopping rule to
+                                                                  the low priority tail, using consecutive top-𝑘 non-improvement
+               ℎ𝑖(𝑡 +1) = 𝜆ℎ𝑖(𝑡 ) + (1 − 𝜆) · 𝑎𝑖(𝑡 ) ,            as a signal of diminishing utility among the remaining can-
+                                                                  didates. Let 𝑀 be the number of candidate clusters and let
+where 𝑎𝑖(𝑡 ) is the batch-level access count and 𝜆 controls       𝑛 = 𝑓 (𝑀), for example 𝑛 = ⌈𝜌𝑀⌉ for a fixed 𝜌. During cluster
+history decay. Every Δ𝐵 batches, GANNS incrementally real-        processing, GANNS maintains the global top-𝑘 queue. If the
+locates representative vectors based on cluster hotness: hot      next 𝑛 consecutively processed clusters do not improve the
+clusters receive new representatives, while representatives       global top-𝑘 queue, GANNS terminates cluster processing
+from cold clusters are retired. This update is lightweight be-    and skips the remaining candidates, as illustrated in Figure 7.
+cause each insertion is performed entirely in memory and is          As shown in Section 6.2, detailed ablation experiments
+comparable to an HNSW search over GA; retired vectors are         confirm the effectiveness of this pruning strategy: many
+removed lazily by marking them inactive. To avoid blocking        clusters with large proxy distances are never loaded from
+serving queries, the update is performed by a background          SSD, reducing unnecessary out-of-core searches.
+thread on a shadow copy of GA and published through an
+atomic pointer swap; queries therefore traverse immutable         5.3     Query-Locality Scheduling
+snapshots. Since only a small fraction of vectors are adjusted    Query access skewness causes many queries to repeatedly
+in each round, the maintenance cost is amortized under con-       visit a small set of hot clusters. If queries are processed
+current serving. Figure 4 illustrates this process: compared      strictly in arrival order, visits to the same cluster may be
+with a static graph abstraction, the query-aware design re-       separated by unrelated queries, forcing the system to reload
+allocates representatives from cold clusters to hot clusters.     similar local-index metadata and vector pages from SSD.
+This replacement policy keeps GA bounded while shifting           GANNS therefore applies batch-level query-locality sched-
+representative capacity toward frequently accessed clusters.      uling, which reorders nearby queries so that queries likely
+                                                                  to access the same cluster are executed close together. This
+5.2   Cluster Pruning Guided by Graph Abstraction                 improves temporal locality in the page cache and local index
+During query processing, GANNS traverses the in-memory            state without changing any per-query search procedure.
+graph abstraction and obtains a set of probe vectors (Figure 4,      Given a scheduling window of 𝑊 queries, GANNS first
+step 2). Since each probe vector is mapped to a physical clus-    obtains a lightweight cluster visit plan for each query using
+ter, these probes provide lightweight cluster-level distance      the memory-resident graph abstraction GA. This planning
+proxies before any out-of-core local search is invoked. For a     step runs in parallel and reuses the routing information al-
+cluster 𝐶𝑖 , let P𝑖 (𝑞) denote the set of probe vectors reached   ready needed by normal query execution. For each query 𝑞,
+by query 𝑞 and mapped to 𝐶𝑖 . GANNS defines the cluster           GANNS extracts the first cluster in its ordered cluster list,
+
+
+# PDF 第 9 页
+
+Beyond Overlap: Hierarchical Graph Abstraction for Out-of-Core Vector Search
+
+
+denoted as top1(𝑞). The cluster ranked first serves as a light-                            Table 1. Characteristics of datasets.
+weight locality signature, as it is already exposed by routing
+and indicates the SSD region most likely to be accessed first.                   Dataset      Vector    Dimension       Size    Data Type
+GANNS then stably sorts queries within the window by
+                                                                                 HotpotQA      1.3M         384        2 GB        Float
+top1(𝑞). Queries with the same key preserve their original                       SIFT          100M         128        12 GB       Uint8
+arrival order. The window size 𝑊 bounds scheduling delay                         TriviaQA      8.6M         768        25 GB       Float
+and prevents global reordering, making the optimization                          DEEP          100M         96         36 GB       Float
+suitable for high-throughput serving.                                            SPACEV         1B          100       372 GB       Float
+   After scheduling, GANNS executes each query normally
+with the same search parameters, pruning rule, and local
+index procedure. The scheduler only changes the order of                       and after each measurement run, and report per-query deltas.
+independent queries. By placing queries with similar cluster                   By default, query serving uses 48 worker threads.
+visits closer together, GANNS improves reuse of recently                       Datasets. We evaluate GANNS on five public datasets rang-
+accessed local-index metadata and vector pages, thereby                        ing from millions to billions of vectors, each with 10K queries:
+reducing redundant SSD traffic. This optimization is com-                      HotpotQA [54], SIFT [21], TriviaQA [26], DEEP [9], and
+plementary to cluster pruning: pruning removes low-value                       SpaceV1B (SPACEV) [3] (Table 1). Across all datasets, IVF
+cluster accesses, while query-locality scheduling improves                     partitioning exhibits clear cluster-size skewness, while QA
+locality among the clusters that are still searched.                           corpora such as HotpotQA and TriviaQA show particularly
+                                                                               strong semantic skewness in addition to a pronounced long-
+                                                                               tail distribution. We use a tighter 1 GB memory limit for
+6    Evaluation                                                                HotpotQA. For SPACEV, we convert the original int8 vec-
+Implementation details. We implement GANNS as a C++17                          tors to float to align with common graph-based indexing
+CPU–SSD out-of-core search engine built with CMake. The                        libraries and ensure a fair comparison.
+codebase contains roughly 12K lines of project code, exclud-                   ANNS Baselines. We compare GANNS against state-of-the-
+ing third-party and generated code. GANNS uses FAISS [25]                      art out-of-core ANNS systems:
+for 𝑘-means clustering and auxiliary IVF-view indexes, HN-                     • DiskANN [20]: A foundational SSD-based ANNS system
+SWLib [31] for the graph abstraction, and NSG [12] for local                      and one of the first to support billion-scale vector search.
+graph indexes inside clusters. HNSWLib is a natural fit for                    • Starling [48]: An enhanced variant of DiskANN with
+the graph abstraction because it provides efficient in-memory                     improved indexing and navigation strategies.
+graph search and supports incremental insertion; stale ab-                     • SPANN [4]: An IVF-based ANNS system that trades disk
+straction nodes are invalidated lazily during refresh. Cluster                    space for performance by storing multiple replicas of the
+vectors, id mappings, and local index artifacts are stored as                     dataset to improve accuracy and latency.
+disk files and accessed through memory mapping at query                           For all baselines, we use the best or default configurations
+time. Unless otherwise stated, we use 𝛼 = 2.0, 𝛽 = 1.0, and                    recommended by their open-source implementations, and
+𝜌 = 0.7 in Algorithm 1. For auxiliary-IVF construction, we                     sweep only the standard search-strength parameter to obtain
+tune the memory-budget fraction 𝜌 aux empirically; under                       different recall points [20, 48]. For DiskANN and Starling,
+the default setting this typically builds auxiliary IVF views                  we fix the graph-search beam width to 4 and sweep the
+for about 5%–10% of clusters. For cluster pruning, we use an                   candidate-pool length 𝐿. We enable the default in-memory
+early-stop window 𝑛 = ⌈𝜌 prune 𝑀⌉ with 𝜌 prune = 0.2, where                    PQ representation for DiskANN and Starling, but disable
+𝑀 is the number of candidate clusters.                                         disk-side PQ compression because it substantially degrades
+Settings. All experiments are conducted on a server with                       recall in our experiments. All methods are run on the same
+two 64-core Intel Xeon Gold CPUs (2.5 GHz), 512 GB of                          machine as GANNS. We also include PipeANN [17], an out-
+DRAM, and a 1.92 TB SATA SSD, running Ubuntu 20.04 LTS.                        of-core ANNS engine that overlaps SSD I/O and computation
+Unless otherwise stated, all SSD-resident datasets and in-                     through pipelined execution.
+dex artifacts are placed on this SSD for all methods. Fol-
+lowing the cgroup-based memory-constrained methodology                         6.1   Comparison With SOTA
+used in Starling [48], we run each method inside a Linux                       As shown in Figures 8 and 9, we compare GANNS against
+cgroup v2 memory controller with memory.high=4 GB and                          Starling [48], DiskANN [20], and SPANN [4] on five datasets:
+memory.max=10 GB by default. This setting applies to both                      SIFT, DEEP, SPACEV, TriviaQA, and HotpotQA. GANNS con-
+anonymous memory and resident file-backed pages, so mem-                       sistently achieves higher QPS and lower latency across recall
+ory mapped vector and index pages are charged to the same                      targets. On feature datasets such as SIFT and DEEP, GANNS
+budget after being faulted in. We monitor cgroup mem-                          delivers 2.0×–4.7× higher QPS than Starling/DiskANN and
+ory usage. For major-page-fault measurements, we read the                      reduces latency by up to 12.3× compared with SPANN. The
+pgmajfault field from the cgroup’s memory.stat before                          gains are larger on semantic workloads: on TriviaQA and
+
+
+# PDF 第 10 页
+
+                                                                                                                                                                                                                                                                                   L. Chen, P. Wang et al.
+
+
+                                          QPS vs Recall@1                                                               QPS vs Recall@1                                                           QPS vs Recall@100                                                                QPS vs Recall@100
+                                                                                                                                                                            15000
+                                                                                                    15000                                   GANNS                                                                        GANNS                              6000                                        GANNS
+                     4000
+                                                                                                                                            Starling                        12500                                        Starling                                                                       Starling
+                                                                                                    12500                                                                                                                                                   5000
+                                                                                                                                            DiskANN                                                                      DiskANN                                                                        DiskANN
+                     3000                                                                                                                                                   10000
+                                                                                                    10000                                   SPANN                                                                        SPANN                              4000                                        SPANN
+ QPS
+
+
+
+
+                                                                                QPS
+
+
+
+
+                                                                                                                                                        QPS
+
+
+
+
+                                                                                                                                                                                                                                        QPS
+                                                                                                                                                                             7500
+                                                                                                     7500                                                                                                                                                   3000
+                     2000
+                                   GANNS                                                                                                                                     5000
+                                                                                                     5000                                                                                                                                                   2000
+                                   Starling
+                     1000          DiskANN                                                           2500                                                                    2500                                                                           1000
+                                   SPANN
+                                                                                                          0                                                                       0                                                                               0
+                                     85           90         95     100                                       80.0 82.5 85.0 87.5 90.0 92.5 95.0 97.5                              80.0    82.5    85.0 87.5 90.0 92.5       95.0                                     75      80       85      90       95
+                                              Recall@1 (%)                                                                  Recall@1 (%)                                                             Recall@100 (%)                                                                  Recall@100 (%)
+
+
+
+
+                            (a) SIFT: QPS-Recall.                                                         (b) DEEP: QPS-Recall.                                               (c) TriviaQA: QPS-Recall.                                                      (d) HotpotQA: QPS-Recall.
+
+                                                             Figure 8. QPS overall evaluation on SIFT, DEEP, TriviaQA and HotpotQA datasets.
+
+                                  Mean Latency vs Recall@1                                                        Mean Latency vs Recall@1                                                Mean Latency vs Recall@100                                                       Mean Latency vs Recall@100
+                                                                                                                                                                            500                                                                             500
+                     200          GANNS                                                                          GANNS                                                                    GANNS
+                                  Starling                                                          200          Starling                                                                 Starling
+ Mean Latency (ms)
+
+
+
+
+                                                                                Mean Latency (ms)
+
+
+
+
+                                                                                                                                                        Mean Latency (ms)
+
+
+
+
+                                                                                                                                                                                                                                        Mean Latency (ms)
+                                                                                                                                                                            400                                                                             400
+                                  DiskANN                                                                        DiskANN                                                                  DiskANN
+                     150
+                                  SPANN                                                             150          SPANN                                                                    SPANN                                                                                           GANNS
+                                                                                                                                                                            300                                                                             300
+                                                                                                                                                                                                                                                                                          Starling
+                     100                                                                            100                                                                                                                                                                                   DiskANN
+                                                                                                                                                                            200                                                                             200
+                                                                                                                                                                                                                                                                                          SPANN
+
+                      50                                                                             50                                                                     100                                                                             100
+
+                                                                                                      0                                                                       0                                                                               0
+                                     85          90          95     100                                   80.0 82.5 85.0 87.5 90.0 92.5 95.0 97.5                              80.0       82.5    85.0 87.5 90.0      92.5   95.0                                 75         80        85       90      95
+                                             Recall@1 (%)                                                               Recall@1 (%)                                                                 Recall@100 (%)                                                                  Recall@100 (%)
+
+
+
+
+                       (a) SIFT: Latency-Recall.                                                     (b) DEEP: Latency-Recall.                                       (c) TriviaQA: Latency-Recall.                                        (d) HotpotQA: Latency-Recall.
+
+                                                       Figure 9. Latency overall evaluation on SIFT, DEEP, TriviaQA and HotpotQA datasets.
+                            1e4    QPS vs Recall@100 SIFT
+                                                                                      1e3 QPS vs Recall@100 HotpotQA
+                      1.5                                     GANNS
+                                                              PipeANN           4
+                                                                                                                                      GANNS             Table 2. I/O behavior of architecture skeletons. P, G, and O
+                                                                                                                                      PipeANN
+
+                      1.0                                                       3
+                                                                                                                                                        denote Partition, Graph, and our partition-local index sub-
+              QPS
+
+
+
+
+                                                                          QPS
+
+
+
+
+                                                                                2                                                                       strate, respectively; O is not the full GANNS pipeline.
+                      0.5
+                                                                                1
+
+
+                            80         85          90         95                                    80            85       90          95                                         Dataset            Mem.                    Miss/q                                                      Miss rate
+                                            Recall@100 (%)                                                         Recall@100 (%)
+                                                                                                                                                                                                                         P          G                                  O             P         G             O
+                            (a) SIFT: QPS-Recall.                               (b) HotpotQA: QPS-Recall.                                                                         SIFT     90%                  1009.40 498.42 38.41 45.23% 18.47%                                                     3.15%
+                                                                                                                                                                                  SIFT     50%                  1865.57 1392.12 131.99 83.59% 51.58%                                                  10.84%
+                                                                                                                                                                                  TriviaQA 90%                  6204.83   60.10 21.85 2.74% 2.79%                                                      1.58%
+                     Figure 10. QPS evaluation comparing with PipeANN.                                                                                                            TriviaQA 50%                 31502.00 145.39 36.68 13.89% 6.76%                                                      2.66%
+
+
+
+HotpotQA, GANNS achieves up to 17.2× higher QPS and
+25.0× lower latency than SPANN at Recall@100 = 0.85.                                                                                                       We also compare GANNS with PipeANN [17] on SIFT and
+   These improvements come from reducing unnecessary                                                                                                    HotpotQA, as shown in Figure 10. On SIFT, GANNS achieves
+SSD work at multiple levels. Compared with SPANN, GANNS                                                                                                 up to 5.2× higher QPS at Recall@100 = 0.9. On HotpotQA,
+avoids replicated posting-list accesses by keeping raw vec-                                                                                             it consistently delivers around 2× higher QPS across the
+tors in non-replicated SSD partitions and providing boundary                                                                                            evaluated recall range.
+reachability through memory-resident logical overlap. Com-
+pared with DiskANN and Starling, GANNS avoids relying                                                                                                   6.2                           Ablation Study
+only on SSD-resident graph traversal or static routing: its                                                                                             We first isolate the I/O behavior of the architectural substrate
+representative-vector graph abstraction produces stronger                                                                                               motivated in Section 3.1, and then decompose GANNS into
+partition evidence, and the execution layer uses this evidence                                                                                          three parts that correspond to its hierarchical design: (1)
+to prioritize partitions and prune low-utility accesses. Finally,                                                                                       the memory-resident graph abstraction and its cluster-level
+scale-aware local indexes avoid using one fixed structure for                                                                                           pruning support, (2) the out-of-core partition layer with
+clusters with different sizes and memory footprints.                                                                                                    hybrid local access paths, and (3) query-locality scheduling
+   The benefit is most pronounced on HotpotQA and Trivi-                                                                                                in the execution layer. Unless otherwise stated, component-
+aQA, where dense semantic regions and skewed partitions                                                                                                 level ablations are conducted on TriviaQA [26].
+amplify the I/O cost of coarse routing and replication. The                                                                                             Architectural substrate: out-of-core I/O pattern. Table 2
+advantage also extends to regular feature datasets: on SIFT,                                                                                            compares three pure architecture skeletons under differ-
+GANNS achieves up to 2.7× QPS gain, showing that the ar-                                                                                                ent memory limits. Partition uses IVF-style partition search,
+chitecture improves robustness across both skewed semantic                                                                                              Graph uses a monolithic HNSW-style graph layout, and Ours
+workloads and traditional feature benchmarks.                                                                                                           uses disjoint SSD partitions with local graph indexes inside
+
+
+# PDF 第 11 页
+
+Beyond Overlap: Hierarchical Graph Abstraction for Out-of-Core Vector Search
+
+                                            (a) Throughput                                                                                            (b) Latency (lower is better)                                                                        (a) Throughput                                                     (b) Latency (lower is better)
+                                                                                                                                                                                            Mean         P95        +P                                                                                                                       Mean       P95    +P
+                                                                                                 1.00                                                                                                                                                                           1.00
+                 1.0                                                                                                              1.0                                                                                                     1.0                                                                  1.0
+
+
+
+
+                                                                                                                                                                                                                                                                                          Normalized Latency
+                                                                                                             Normalized Latency
+                                                                            0.90
+
+
+
+
+                                                                                                                                                                                                                         Normalized QPS
+Normalized QPS
+
+
+
+
+                                                                                                                                                                                                                                                           0.82
+                 0.8                                                                                                              0.8                                                                                                     0.8                                                                  0.8
+
+                                   0.60                                                   0.59                                                                                                                                                                       0.62
+                 0.6                                                                                                              0.6                                                                                                     0.6                                                                  0.6
+                                                                                                                                                                                                                                                0.49
+                                                         0.43
+                 0.4        0.36                                                                                                  0.4                                                                                                     0.4                                                                  0.4
+                                                  0.26
+                                          0.21
+                 0.2                                                                                                              0.2                                                                                                     0.2                                                                  0.2
+
+
+                 0.0                                                                                                              0.0                                                                                                     0.0                                                                  0.0
+                             C     C+P     R      R+P    CR            CR+P                O     O+P                                         C    C+P                        R        R+P   CR    CR+P    O     O+P                             Static   Static+P   Dynamic   Dynamic+P                              Static       Static+P    Dynamic    Dynamic+P
+
+
+
+                                                         (a) GA strategy and pruning.                                                                                                                                                                               (b) Static vs. dynamic GA.
+
+Figure 11. Ablation of graph abstraction and pruning. C, R, CR, and O denote centroid-only, random-sample, centroid+random,
+and GANNS’s representative-vector graph abstraction, respectively; +P enables pruning.
+
+                                                                                          HI        AG                            AI         AF
+                                     90% Mem.                                                       75% Mem.                                                                            50% Mem.
+                                                                                                                                                                                                                                          random graph traversal. Therefore, disjoint SSD partitions
+                                                                                                                                                                                                                                          with local indexes provide a suitable substrate for GANNS.
+                  1K
+                                                                                                                                                                                                                                          Upper layer: graph abstraction and cluster pruning.
+QPS
+
+
+
+
+                                                                                                                                                                                                                                             Figure 11a compares GA strategies with and without prun-
+                 100                                                                                                                                                                                                                      ing. Centroid+random improves over both centroid-only
+                                    92           94         96                                    92                              94             96                                    92          94          96                         and random sampling alone, showing that the two signals
+                                      Recall (%)                                                    Recall (%)                                                                          Recall (%)
+                                                                                                                                                                                                                                          are complementary; our radius-and-diversity selection im-
+Figure 12. Ablation of the out-of-core partition layer under                                                                                                                                                                              proves further, indicating that representative choice matters
+different memory budgets. HI denotes GANNS’s hybrid in-                                                                                                                                                                                   beyond simply adding routing nodes. All variants are evalu-
+dexing, while AG, AI, and AF denote all-graph, all-IVF, and                                                                                                                                                                               ated around the same 0.90 recall target. Enabling pruning is
+all-Flat variants.                                                                                                                                                                                                                        nearly lossless: the recall drop is below 0.001, and the pruned
+                                                                                                                                                                                                                                          variants still remain above 0.90 recall. More generally, clus-
+                                                 90% Mem. w/ QS                                75% Mem. w/ QS                                50% Mem. w/ QS
+                                                                                                                                                                                                                                          ter pruning exposes an accuracy–efficiency tradeoff: even
+                                                 90% Mem. w/o QS                               75% Mem. w/o QS                               50% Mem. w/o QS
+                                                                                                                                                                                                                                          when a more aggressive policy becomes mildly lossy, the
+                                 QPS vs Recall                                        Mean Latency vs Recall                                                                     Page Faults vs Recall
+                                                                                                                                                      Page Faults / Query
+                                                                Mean Latency (ms)
+
+
+
+
+                                                                                                                                                                                                                                          saved SSD budget can be reallocated to deeper local search
+                 1K                                                                                                                                                         1K
+                                                                                                                                                                                                                                          or more candidate vectors in high-priority clusters instead
+QPS
+
+
+
+
+                                                                                    100
+                                                                                                                                                                                                                                          of low-value partitions. At this recall level, GANNS with-
+                                                                                                                                                                                                                                          out pruning searches 16.0 clusters/query, 2.2× fewer than
+                       85           90            95                                      85            90                              95                                       85          90           95
+                                   Recall (%)                                                      Recall (%)                                                                               Recall (%)
+                                                                                                                                                                                                                                          random-sample routing; with pruning enabled, this drops to
+                                                                                                                                                                                                                                          8.1 clusters/query, 3.4× fewer than random-sample routing
+Figure 13. Ablation of query-locality scheduling under dif-                                                                                                                                                                               with pruning. These results show that better cluster evidence
+ferent memory budgets. QS reorders nearby queries with                                                                                                                                                                                    improves QPS and latency, and also makes pruning more
+similar cluster visits to improve temporal locality without                                                                                                                                                                               effective by ranking useful clusters earlier before SSD access.
+changing per-query search parameters.                                                                                                                                                                                                     At Recall@100 near 90%, representative routing, cluster or-
+                                                                                                                                                                                                                                          dering, and pruning together improve QPS by 49.9% over
+                                                                                                                                                                                                                                          centroid routing, reducing index reloads from 3,934 to 2,440.
+selected partitions. This experiment isolates the physical                                                                                                                                                                                   Figure 11b separates the effect of dynamic updates. Dy-
+substrate rather than the full GANNS pipeline. Also, with                                                                                                                                                                                 namic GA alone improves over the static abstraction, and
+pruning, scheduling, and other optimizations disabled, the                                                                                                                                                                                Dynamic+P performs best. This is because query-hot clusters
+partition-local graph substrate achieves 934.8 QPS on Trivi-                                                                                                                                                                              are frequently visited and more likely to contribute useful
+aQA at around 90% Recall@100, comparable to DiskANN’s                                                                                                                                                                                     results, so refreshing their representative vectors improves
+1,020.6 QPS and 1.36× higher than SPANN’s 689.5 QPS.                                                                                                                                                                                      the ranking of candidate clusters before SSD access. We
+   The partition-local graph substrate consistently reduces                                                                                                                                                                               also measure cluster-selection precision and F1 score during
+unnecessary out-of-core accesses. On SIFT, Ours reduces                                                                                                                                                                                   query processing. Initial precision and F1 are about 0.16 and
+misses/query from 1009.4 for Partition and 498.4 for Graph                                                                                                                                                                                0.24; after query-aware updates, they rise to about 0.20 and
+to 38.4 under the 90% memory limit; under the 50% memory                                                                                                                                                                                  0.30. This indicates that the graph abstraction becomes more
+limit, it reduces misses/query from 1865.6 and 1392.1 to 132.0.                                                                                                                                                                           accurate over time, reducing unnecessary cluster probes and
+On TriviaQA, Ours also achieves the lowest miss rate under                                                                                                                                                                                strengthening the pruning signal without sacrificing recall.
+both memory limits, reducing misses/query to 21.9 and 36.7
+under 90% and 50% memory, respectively. These results show
+that partition-local graph search preserves coarse partition
+locality while avoiding exhaustive partition scans and global
+
+
+# PDF 第 12 页
+
+                                                                                                                                                                                                                                   L. Chen, P. Wang et al.
+
+                           Mean IOs vs Recall@10                                            Mean IOs vs Recall@10
+                                                                                                                                                                               GANNS                          7000          GANNS
+            800                                                             400                                                            1000
+                          GANNS                                                         GANNS                                                                                  DiskANN                                      DiskANN
+                                                                                                                                                                                                              6000
+
+
+
+
+                                                                                                                                                                                          Mean Latency (ms)
+                          DiskANN                                                       DiskANN                                             800
+            600           Starling                                                      Starling                                                                                                              5000
+                                                                            300
+ Mean IOs
+
+
+
+
+                                                                 Mean IOs
+                                                                                                                                            600                                                               4000
+
+
+
+
+                                                                                                                                     QPS
+            400                                                                                                                                                                                               3000
+                                                                            200                                                             400
+                                                                                                                                                                                                              2000
+            200                                                                                                                             200
+                                                                            100                                                                                                                               1000
+
+                   82.5    85.0   87.5 90.0 92.5   95.0   97.5                80.0   82.5   85.0    87.5 90.0 92.5   95.0   97.5              0                                                                  0
+                                  Recall@10 (%)                                                    Recall@10 (%)                                   78   80   82     84    86   88    90                                78     80      82     84    86   88   90
+                                                                                                                                                             Recall@1 (%)                                                             Recall@1 (%)
+
+                  (a) SIFT: IO-Recall.                                            (b) DEEP: IO-Recall.
+                                                                                                                                                   (a) QPS vs Recall.                                                (b) Latency vs Recall.
+
+ Figure 14. Page-access comparison on different datasets.
+                                                                                                                                    Figure 15. Performance evaluation on billion-scale data.
+Out-of-core layer: hybrid local access paths. Figure 12
+compares GANNS’s hybrid indexing against uniform local-
+index choices under 90%, 75%, and 50% memory budgets. Hy-                                                                          and Figure 14b compare GANNS with DiskANN [20] and
+brid indexing consistently achieves the highest QPS across                                                                         Starling [48]. We omit SPANN [4] from the plotted curves
+recall targets, and the advantage becomes more important                                                                           because its page-access counts are much larger and would ob-
+as memory becomes tighter. All-Graph performs well when                                                                            scure the other systems. On DEEP, SPANN already accesses
+its working set can be reused, but it suffers under memory                                                                         584 pages/query at Recall@10 = 0.928, and this number
+pressure because graph metadata and neighbor traversal                                                                             grows to 964 and 1,905 pages/query at Recall@10 = 0.958
+touch many random pages. All-Flat avoids metadata but                                                                              and 0.982, respectively; these values exceed the plotted range
+becomes inefficient once clusters grow beyond the tiny-                                                                            needed to compare the remaining systems.
+partition regime. All-IVF provides a more compact access pat-                                                                         At Recall@10 = 97%, GANNS achieves the same accuracy
+tern, but using it uniformly sacrifices the accuracy-oriented                                                                      with fewer page accesses, requiring 3.5× fewer accesses than
+behavior of graph search on medium clusters. GANNS avoids                                                                          Starling and 7× fewer than DiskANN. The reduction comes
+these extremes by using Flat for tiny clusters, Graph as the                                                                       from the hierarchical design: the memory-resident routing
+primary high-accuracy path, and memory-efficient auxiliary                                                                         layer provides more accurate cluster hints before SSD access,
+IVF views only for large clusters whose graph working set                                                                          while the out-of-core partition layer avoids a one-size-fits-all
+is likely to cause page-cache pressure. In the repeated near                                                                       local index and lowers the cost of searching each cluster.
+matched recall comparison, converting the largest 5% of clus-                                                                         GANNS also keeps page accesses stable as recall increases.
+ters, which cover 8.59% of the vectors, to auxiliary IVF views                                                                     From Recall@10 = 90% to 98%, its I/O grows by less than 10%.
+raises QPS by 27.0%, cuts mean latency by 21.3%, and reduces                                                                       This stability indicates that higher recall does not require
+working set reloads from 2,598 to 1,714. The other 95% retain                                                                      blindly probing many more disk-resident regions. Instead,
+graph search, targeting auxiliary indexing at clusters that                                                                        logical cross-partition connectivity guides queries to relevant
+dominate memory pressure.                                                                                                          partitions, and cluster-level pruning skips low-utility can-
+Execution layer: query-locality scheduling. Figure 13                                                                              didates before issuing local searches. In contrast, DiskANN
+shows the effect of query-locality scheduling under mul-                                                                           and Starling must touch increasingly more pages as recall
+tiple memory budgets. Enabling QS consistently improves                                                                            targets rise, because their disk search paths or static rout-
+QPS and reduces mean latency compared with processing                                                                              ing signals provide weaker control over which out-of-core
+queries in arrival order. The improvement is more visible un-                                                                      regions are actually useful.
+der tighter memory budgets, where reusing recently touched
+local-index pages is more important. Since QS does not                                                                             6.4            Evaluation on Billion-Scale Data
+change per-query search parameters, the gain comes from                                                                            Most existing ANNS systems, such as SPANN [4], require
+better temporal locality among cluster accesses rather than                                                                        substantial memory during index construction, making them
+from changing the search space. This optimization is comple-                                                                       impractical for billion-scale datasets under limited hardware.
+mentary to cluster pruning: pruning reduces which clusters                                                                         For example, Starling [48] failed to finish index construc-
+are accessed, while scheduling improves the order in which                                                                         tion on the SPACEV dataset within 120 hours. In contrast,
+the remaining cluster accesses are issued. Across three runs,                                                                      GANNS is designed for resource-constrained environments
+a window of 1,024 queries raises QPS by 17.9%, cuts mean                                                                           and operates under a strict 10 GB memory cap.
+execution latency by 20.2%, and lowers working set reloads                                                                            Figure 15a and Figure 15b report QPS and latency under
+from 2,598 to 2,030, while searched clusters remain at 10.38                                                                       these constraints. At Recall@1 = 0.8, GANNS achieves a
+per query. Unchanged search work links the gain to reuse.                                                                          24.1× higher QPS than DiskANN, and even at Recall@1
+                                                                                                                                   = 0.9 it sustains a 5× advantage. Latency shows a similar
+6.3               I/O Analysis                                                                                                     trend: at comparable recall targets, GANNS delivers up to
+We evaluate I/O efficiency by measuring the average num-                                                                           3.5× lower mean latency. These results demonstrate that
+ber of page accesses per query for all systems. Figure 14a                                                                         GANNS remains effective at a billion scale and under tight
+
+
+# PDF 第 13 页
+
+Beyond Overlap: Hierarchical Graph Abstraction for Out-of-Core Vector Search
+
+                                                                                                    (a) Pruning threshold                                               (b) Scheduling                       (c) Auxiliary IVF
+ Metric                SPANN      Starling    DiskANN        GANNS                                                                                                                                 1.4
+                                                                                                                                                          1.3
+                                                                                                2
+                                                                                                                                 90
+
+
+
+
+                                                                                                                                      Recall@100 (%)
+ Build time (s)          12,113      11,432         5,095       3,199
+
+
+
+
+                                                                               Relative QPS
+                                                                                                                                                          1.2                                      1.2
+ Disk storage (GB)        230.3        77.9          64.6        44.9
+                                                                                                1                                                         1.1
+Table 3. Index construction time and disk storage overhead                                                                                                                                         1.0
+                                                                                                                                 88
+on DEEP.                                                                                                                                                  1.0
+                                                                                                0                                                                                                  0.8
+                                                                                                     Off   12     8    6    4                                     Off       256   1K         10K         5     25       50       100
+                                                                                                           ρpruneM                                                      Window size w                               m/n (%)
+DRAM limits, allowing GANNS to maintain high efficiency
+where existing systems degrade sharply.                                        Figure 16. Parameter sensitivity on TriviaQA. Blue circles
+                                                                               show relative QPS; orange diamonds show recall on the right
+6.5   Index Cost                                                               axis in (a). Pruning settings are equally spaced and labeled
+Index construction cost. Table 3 compares construction                         by 𝜌 prune 𝑀; Off disables pruning. QPS is normalized to the
+time on DEEP [9]. The optimized GANNS pipeline overlaps                        disabled configurations in (a,b) and to the lowest plotted
+independent local index builds while retaining parallelism                     auxiliary-IVF coverage in (c).
+within each build, allowing better use of compute resources
+                                                                                                           (a) Insertion                                                    (b) Churn                               (c) Drift
+even with uneven cluster sizes. Each local Íindex contains                                      97
+only 𝑁 /𝑛 vectors on average, where 𝑁 = 𝑛𝑖=1 |𝐶𝑖 | and 𝑛 is                                                                                                                                        94
+
+
+
+
+                                                                               Recall@100 (%)
+                                                                                                                                                       90.0
+the number of disjoint clusters, reducing the scale of each                                                                                            87.5                                        92
+construction task. Together with a lightweight graph abstrac-                                   96
+                                                                                                                                                       85.0                                        90
+tion, this enables GANNS to complete indexing in 3,199 s,
+1.59× faster than DiskANN [20].                                                                 95
+                                                                                                     0     1      2   3    4     5
+                                                                                                                                                       82.5
+                                                                                                                                                              0         1     2   3     4    5           2          3        4    5
+   Starling [48] and SPANN [4] incur higher build overhead                                                 Update batch                                                 Update batch                           Update batch
+
+from their more complex data layouts. SPANN takes 12,113 s,                                                     Global delta                                                No maintenance                     Fixed base GA
+                                                                                                                Local + shadow                                              Compaction                         Base + shadow GA
+as replicated vectors require redundant posting-list construc-
+tion. By keeping partitions independent and avoiding vector
+replication, GANNS builds 3.79× faster than SPANN.                             Figure 17. Recall across update batches (medians and run
+Disk storage overhead. Table 3 also compares disk usage                        ranges, three runs). Churn repeatedly inserts and deletes
+on DEEP. GANNS has the smallest footprint at 44.9 GB,                          equal-sized update batches. Drift omits the identical batches
+including vectors and indices. SPANN requires 230.3 GB,                        0–1 and uses a truncated recall axis.
+more than 5× larger, because vector replication substantially
+increases storage. DiskANN uses quantized representations                         In (c), 𝑚/𝑛 denotes the fraction of clusters assigned auxil-
+and graph metadata to reduce memory pressure, but still                        iary IVF views, selecting the 𝑚 largest of 𝑛 clusters. Across
+needs additional index structures for high recall. Starling                    the evaluated settings, QPS decreases as auxiliary-IVF cov-
+is more compact than SPANN, yet its block-aligned layout                       erage expands from 15% to 100%, indicating that broader
+adds redundancy for locality.                                                  coverage introduces additional list-scanning work that out-
+   In contrast, GANNS stores each vector once and adds only                    weighs its benefit for large clusters. Auxiliary IVF should
+a compact GA. Even at large scale, the GA occupies only                        therefore remain targeted at the clusters that dominate mem-
+about 100 MB, negligible compared with the vector store.                       ory pressure rather than being applied broadly.
+This duplication-free design keeps storage overhead low                           We also vary the recall target (Recall@1 versus Recall@10)
+while preserving accuracy and out-of-core efficiency.                          and the number of query threads on DEEP [9]. When moving
+                                                                               from Recall@1 to Recall@10, all systems experience a QPS
+6.6   Parameter Sensitivity                                                    drop of roughly 20%. Despite this, GANNS achieves the high-
+Figure 16 evaluates pruning, scheduling, and auxiliary IVF                     est QPS and lowest latency across the evaluated recall range
+coverage on TriviaQA. In (a), pruning stops after ⌈𝜌 prune 𝑀⌉                  from 80% to 98%. At Recall@10 = 90%, GANNS delivers 3.5×
+consecutive non-improving clusters (𝑀 = 18). At 𝜌 prune 𝑀 =                    higher QPS than Starling [48], and at Recall@1 = 90%, it
+12, QPS rises 13.7% while recall changes from 90.354% to                       achieves 3.2× higher QPS than Starling. In multi-threaded
+90.349%. Smaller thresholds trade modest recall for fewer                      settings, GANNS also scales effectively: with 64 threads, it
+visits: 𝜌 prune 𝑀 = 4 yields 2.09× QPS at 89.709% recall.                      outperforms Starling by 2.2× and SPANN [4] by 5.4× in QPS
+   In (b), scheduling groups queries with similar cluster ac-                  at Recall@10.
+cesses to improve locality. A window of 1,024 raises QPS by
+28.3% without changing median recall; increasing it to 10,000                  6.7                       Incremental Update Evaluation
+adds only 0.4% QPS. Larger windows can increase sorting                        Figure 17 evaluates incremental insertion, balanced churn,
+costs and online queueing delays.                                              and routing drift, using exact Recall@100 at every stage. For
+
+
+# PDF 第 14 页
+
+                                                                                                                      L. Chen, P. Wang et al.
+
+
+cumulative insertion at the same 𝑒 𝑓 𝑆𝑒𝑎𝑟𝑐ℎ = 100, partition-       Accelerator-based ANNS solutions. Recent systems ex-
+local deltas with graph-abstraction-guided placement and            ploit GPU-based [16, 36, 57, 62], PIM-based [5, 29, 50], FPGA-
+shadow refresh process the 4.26 million insertions at 19.4K         based [23], and CXL-based [19] designs. GPUs accelerate
+vectors/s, 19.7% faster than a global delta. The global-delta       graph search and IVF+PQ filtering, but limited device mem-
+baseline instead places all new vectors in one shared delta         ory constrains dataset size, and CPU–GPU communication
+independent of cluster ownership, yielding higher final query       can become a bottleneck even with overlapping techniques
+throughput (796.7 versus 439.7 QPS). However, this shared           such as RUMMY [61]. Tree-based designs such as GTS [62]
+organization makes compaction difficult to localize and is less     improve GPU utilization but still assume that the working set
+suitable for sustained maintenance; it also finishes at 96.14%      stays largely in memory. PIM-based approaches reduce data
+recall, compared with 96.97% for partition-local deltas.            movement but remain restricted by hardware availability
+   The synthetic churn workload first inserts 100K vectors          and limited support for complex index structures.
+generated by perturbing the query embeddings. Each of the              Together, these methods are effective with sufficient DRAM,
+next four batches inserts 100K new vectors and deletes the          GPU HBM, or specialized hardware, but do not directly ad-
+preceding batch, creating sustained update turnover while           dress CPU–SSD search under tight memory budgets, where
+keeping the amount of live data bounded. Without com-               most vectors and index structures remain SSD-resident.
+paction, final recall falls to 83.33% and QPS to 174.4. Localized
+compaction incorporates accumulated updates into the per-           8    Conclusion
+sistent partition, removes deleted and replaced records, and        We presented GANNS, a hierarchical out-of-core ANNS en-
+rebuilds only that partition’s local index on SSD. It maintains     gine that decouples physical locality from logical connec-
+91.00% recall and 532.6 QPS after 400K deletions, a 3.05×           tivity. By keeping vectors in non-replicated SSD partitions,
+throughput improvement over no maintenance. In the drift            providing boundary reachability through a compact memory-
+microbenchmark, allowing the shadow graph abstraction to            resident graph abstraction, and combining scale-aware local
+follow the evolving data distribution raises final recall from
+                                                                    indexes with utility-aware execution, GANNS reduces re-
+93.64% to 94.49% with a 2.6% QPS cost.                              dundant SSD work without sacrificing recall. Across five
+   Together, the results show that updates can be absorbed          datasets under strict memory constraints, GANNS achieves
+through partition-local deltas while maintenance remains            representative QPS improvements of 2.0–4.7× while preserv-
+confined to the affected partitions. Localized compaction           ing recall.
+incorporates accumulated updates into SSD-resident indexes
+without rebuilding or repartitioning unrelated partitions,
+while graph-abstraction refresh keeps logical routing aligned
+                                                                    References
+with the evolving data distribution.                                 [1] Adebowale Jeremy Adetayo, Mariam Oyinda Aborisade, and
+                                                                         Basheer Abiodun Sanni. 2024. Microsoft Copilot and Anthropic Claude
+                                                                         AI in education and library service. Library Hi Tech News (2024).
+                                                                     [2] Shubham Agarwal, Sai Sundaresan, Subrata Mitra, Debabrata Mahapa-
+                                                                         tra, Archit Gupta, Rounak Sharma, Nirmal Joshua Kapu, Tong Yu, and
+                                                                         Shiv Saini. 2025. Cache-Craft: Managing Chunk-Caches for Efficient
+7   Related Work                                                         Retrieval-Augmented Generation. Proc. ACM Manag. Data 3, 3, Article
+                                                                         136 (June 2025), 28 pages. doi:10.1145/3725273
+While out-of-core ANNS systems are discussed separately              [3] Qi Chen, Haidong Wang, Mingqin Li, Gang Ren, Scarlett Li, Jeffery
+in Section 2, prior work mainly includes: (1) algorithmic in-            Zhu, Jason Li, Chuanjie Liu, Lintao Zhang, and Jingdong Wang. 2018.
+dexing optimized for low-latency search when the index fits              SPTAG: A library for fast approximate nearest neighbor search.
+in RAM, and (2) accelerator-based systems that leverage spe-         [4] Qi Chen, Bing Zhao, Haidong Wang, Mingqin Li, Chuanjie Liu,
+cialized hardware such as GPUs and PIM to improve through-               Zengzhong Li, Mao Yang, and Jingdong Wang. 2021. Spann: Highly-
+                                                                         efficient billion-scale approximate nearest neighborhood search. Ad-
+put. For billion-scale settings where vectors exceed memory,             vances in Neural Information Processing Systems 34 (2021), 5199–5212.
+existing out-of-core designs typically rely on IVF-based in-         [5] Sitian Chen, Amelie Chi Zhou, Yucheng Shi, Yusen Li, and Xin Yao.
+dices [4, 7, 53, 61], disk-resident graph indices [12, 32], or           2024. MemANNS: Enhancing Billion-Scale ANNS Efficiency with
+hierarchical structures with a small in-memory navigator                 Practical PIM Hardware. arXiv preprint arXiv:2410.23805 (2024).
+over SSD-resident data [4, 20, 43].                                  [6] Weijian Chen, Haotian Liu, Yangshen Deng, Long Xiang, Liang Huang,
+                                                                         Gezi Li, and Bo Tang. 2026. AlayaLaser: Efficient Index Layout and
+Algorithmic ANNS solutions. A large body of work stud-                   Search Strategy for Large-scale High-dimensional Vector Similarity
+ies indexing strategies for in-memory ANNS [13–15, 32, 34,               Search. CoRR abs/2602.23342 (2026). arXiv:2602.23342 doi:10.48550/
+41, 45, 47, 49, 60, 62]. HNSW [31] is widely adopted for its             ARXIV.2602.23342
+multi-layer graph structure, and methods such as SPTAG [3]           [7] Yaoqi Chen, Ruicheng Zheng, Qi Chen, Shuotao Xu, Qianxi Zhang,
+combine space partitioning with graph traversal to reduce                Xue Wu, Weihao Han, Hua Yuan, Mingqin Li, Yujing Wang, et al.
+                                                                         2024. Onesparse: A unified system for multi-index vector search. In
+distance computations. These systems achieve excellent la-               Companion Proceedings of the ACM Web Conference 2024. 393–402.
+tency and recall, but they assume that both vectors and index        [8] Zhuoming Chen, Ranajoy Sadhukhan, Zihao Ye, Yang Zhou, Jianyu
+metadata fit in RAM, which limits scalability.                           Zhang, Niklas Nolte, Yuandong Tian, Matthijs Douze, Leon Bottou,
+
+
+# PDF 第 15 页
+
+Beyond Overlap: Hierarchical Graph Abstraction for Out-of-Core Vector Search
+
+
+     Zhihao Jia, et al. 2024. Magicpig: Lsh sampling for efficient llm gener-        Torsten Hoefler, and Gustavo Alonso. 2023. Co-design Hardware and
+     ation. arXiv preprint arXiv:2410.16179 (2024).                                  Algorithm for Vector Search. In Proceedings of the International Confer-
+ [9] Paul Covington, Jay Adams, and Emre Sargin. 2016. Deep neural                   ence for High Performance Computing, Networking, Storage and Analysis
+     networks for youtube recommendations. In Proceedings of the 10th                (Denver, CO, USA) (SC ’23). Association for Computing Machinery,
+     ACM conference on recommender systems. 191–198.                                 New York, NY, USA, Article 87, 15 pages. doi:10.1145/3581784.3607045
+[10] Florin Cuconasu, Giovanni Trappolini, Federico Siciliano, Simone           [24] Chao Jin, Zili Zhang, Xuanlin Jiang, Fangyue Liu, Xin Liu, Xuanzhe
+     Filice, Cesare Campagnano, Yoelle Maarek, Nicola Tonellotto, and                Liu, and Xin Jin. 2024. RAGCache: Efficient Knowledge Caching for
+     Fabrizio Silvestri. 2024. The power of noise: Redefining retrieval              Retrieval-Augmented Generation. arXiv:2404.12457 [cs.DC] https:
+     for rag systems. In Proceedings of the 47th International ACM SIGIR             //arxiv.org/abs/2404.12457
+     Conference on Research and Development in Information Retrieval. 719–      [25] Jeff Johnson, Matthijs Douze, and Hervé Jégou. 2019. Billion-scale
+     729.                                                                            similarity search with GPUs. IEEE Transactions on Big Data 7, 3 (2019),
+[11] Yangshen Deng, Zhengxin You, Long Xiang, Qilong Li, Peiqi Yuan,                 535–547.
+     Zhaoyang Hong, Yitao Zheng, Wanting Li, Runzhong Li, Haotian Liu,          [26] Mandar Joshi, Eunsol Choi, Daniel S. Weld, and Luke Zettlemoyer.
+     et al. 2025. AlayaDB: The Data Foundation for Efficient and Effective           2017. TriviaQA: A Large Scale Distantly Supervised Challenge Dataset
+     Long-context LLM Inference. arXiv preprint arXiv:2504.10326 (2025).             for Reading Comprehension. arXiv preprint arXiv:1705.03551 (2017).
+[12] Cong Fu, Chao Xiang, Changxu Wang, and Deng Cai. 2019. Fast Ap-                 arXiv:1705.03551 [cs.CL] https://arxiv.org/abs/1705.03551v2
+     proximate Nearest Neighbor Search With The Navigating Spreading-           [27] Dingyi Kang, Dongming Jiang, Hanshen Yang, Hang Liu, and
+     out Graph. Proc. VLDB Endow. 12, 5 (2019), 461–474. doi:10.14778/               Bingzhe Li. 2025. Scalable Disk-Based Approximate Nearest Neigh-
+     3303753.3303754                                                                 bor Search with Page-Aligned Graph. CoRR abs/2509.25487 (2025).
+[13] Jianyang Gao, Yutong Gou, Yuexuan Xu, Yongyi Yang, Cheng Long,                  arXiv:2509.25487 doi:10.48550/ARXIV.2509.25487
+     and Raymond Chi-Wing Wong. 2025. Practical and asymptotically              [28] Patrick Lewis, Ethan Perez, Aleksandra Piktus, Fabio Petroni, and
+     optimal quantization of high-dimensional vectors in euclidean space             Karpukhin. 2020. Retrieval-augmented generation for knowledge-
+     for approximate nearest neighbor search. Proceedings of the ACM on              intensive nlp tasks. Advances in neural information processing systems
+     Management of Data 3, 3 (2025), 1–26.                                           33 (2020), 9459–9474.
+[14] Jianyang Gao and Cheng Long. 2024. RaBitQ: quantizing high-                [29] Yiwei Li, Yuxin Jin, Boyu Tian, Huanchen Zhang, and Mingyu Gao.
+     dimensional vectors with a theoretical error bound for approximate              2025. ANSMET: Approximate Nearest Neighbor Search with Near-
+     nearest neighbor search. Proceedings of the ACM on Management of                Memory Processing and Hybrid Early Termination. In Proceedings of
+     Data 2, 3 (2024), 1–27.                                                         the 52nd Annual International Symposium on Computer Architecture.
+[15] Yutong Gou, Jianyang Gao, Yuexuan Xu, and Cheng Long. 2025. Sym-                1093–1107.
+     phonyQG: Towards Symphonious Integration of Quantization and               [30] Di Liu, Meng Chen, Baotong Lu, Huiqiang Jiang, Zhenhua Han, Qianxi
+     Graph for Approximate Nearest Neighbor Search. Proceedings of the               Zhang, Qi Chen, Chengruidong Zhang, Bailu Ding, Kai Zhang, et al.
+     ACM on Management of Data 3, 1 (2025), 1–26.                                    2024. Retrievalattention: Accelerating long-context llm inference via
+[16] Fabian Groh, Lukas Ruppert, Patrick Wieschollek, and Hendrik PA                 vector retrieval. arXiv preprint arXiv:2409.10516 (2024).
+     Lensch. 2022. Ggnn: Graph-based gpu nearest neighbor search. IEEE          [31] Yu A. Malkov and D. A. Yashunin. 2020. Efficient and Robust Approx-
+     Transactions on Big Data 9, 1 (2022), 267–279.                                  imate Nearest Neighbor Search Using Hierarchical Navigable Small
+[17] Hao Guo and Youyou Lu. 2025. Achieving {Low-Latency} {Graph-                    World Graphs. IEEE Transactions on Pattern Analysis and Machine
+     Based} Vector Search via Aligning {Best-First} Search Algorithm                 Intelligence 42, 4 (2020), 824–836. doi:10.1109/TPAMI.2018.2889473
+     with {SSD}. In 19th USENIX Symposium on Operating Systems Design           [32] Magdalen Dobson Manohar, Zheqi Shen, Guy Blelloch, Laxman Dhuli-
+     and Implementation (OSDI 25). 171–186.                                          pala, Yan Gu, Harsha Vardhan Simhadri, and Yihan Sun. 2024. Par-
+[18] Zhengding Hu, Vibha Murthy, Zaifeng Pan, Wanlu Li, Xiaoyi Fang,                 layann: Scalable and deterministic parallel graph-based approximate
+     Yufei Ding, and Yuke Wang. 2025. HedraRAG: Co-Optimizing Genera-                nearest neighbor search algorithms. In Proceedings of the 29th ACM
+     tion and Retrieval for Heterogeneous RAG Workflows. In Proceedings              SIGPLAN Annual Symposium on Principles and Practice of Parallel
+     of the ACM SIGOPS 31st Symposium on Operating Systems Principles.               Programming. 270–285.
+     623–638.                                                                   [33] Jason Mohoney, Devesh Sarda, Mengze Tang, Shihabur Rahman
+[19] Junhyeok Jang, Hanjin Choi, Hanyeoreum Bae, Seungjun                            Chowdhury, Anil Pacaci, Ihab F. Ilyas, Theodoros Rekatsinas, and
+     Lee, Miryeong Kwon, and Myoungsoo Jung. 2023.                     {CXL-         Shivaram Venkataraman. 2025. Quake: Adaptive Indexing for Vec-
+     ANNS}:{Software-Hardware} collaborative memory disaggregation                   tor Search. In 19th USENIX Symposium on Operating Systems Design
+     and computation for {Billion-Scale} approximate nearest neighbor                and Implementation, OSDI 2025, Boston, MA, USA, July 7-9, 2025, Li-
+     search. In 2023 USENIX Annual Technical Conference (USENIX ATC 23).             dong Zhou and Yuanyuan Zhou (Eds.). USENIX Association, 153–169.
+     585–600.                                                                        https://www.usenix.org/conference/osdi25/presentation/mohoney
+[20] Suhas Jayaram Subramanya, Fnu Devvrit, Harsha Vardhan Simhadri,            [34] Seth Ockerman, Amal Gueroudji, Song Young Oh, Robert Underwood,
+     Ravishankar Krishnawamy, and Rohan Kadekodi. 2019. Diskann:                     Nicholas Chia, Kyle Chard, Robert Ross, and Shivaram Venkataraman.
+     Fast accurate billion-point nearest neighbor search on a single node.           2025. Exploring Distributed Vector Databases Performance on HPC
+     Advances in neural information processing Systems 32 (2019).                    Platforms: A Study with Qdrant. In Proceedings of the SC’25 Work-
+[21] Hervé Jégou, Matthijs Douze, and Cordelia Schmid. 2011. Prod-                   shops of the International Conference for High Performance Computing,
+     uct Quantization for Nearest Neighbor Search. IEEE Transactions                 Networking, Storage and Analysis. 575–581.
+     on Pattern Analysis and Machine Intelligence 33, 1 (2011), 117–128.        [35] Shumpei Okura, Yukihiro Tagami, Shingo Ono, and Akira Tajima.
+     doi:10.1109/TPAMI.2010.57 The ANN_SIFT1M dataset was introduced                 2017. Embedding-based news recommendation for millions of users.
+     in this paper. Dataset available at http://corpus-texmex.irisa.fr/..            In Proceedings of the 23rd ACM SIGKDD international conference on
+[22] Haodi Jiang, Hao Guo, Minhui Xie, Jiwu Shu, and Youyou Lu. 2025.                knowledge discovery and data mining. 1933–1942.
+     High-Throughput, Cost-Effective Billion-Scale Vector Search with a         [36] Hiroyuki Ootomo, Akira Naruse, Corey Nolet, Ray Wang, Tamas Feher,
+     Single GPU. Proceedings of the ACM on Management of Data 3, 6 (2025),           and Yong Wang. 2024. Cagra: Highly parallel graph construction
+     1–27.                                                                           and approximate nearest neighbor search for gpus. In 2024 IEEE 40th
+[23] Wenqi Jiang, Shigang Li, Yu Zhu, Johannes De Fine Licht, Zhenhao                International Conference on Data Engineering (ICDE). IEEE, 4236–4247.
+     He, Runbin Shi, Cedric Renggli, Shuai Zhang, Theodoros Rekatsinas,
+
+
+# PDF 第 16 页
+
+                                                                                                                                   L. Chen, P. Wang et al.
+
+
+[37] OpenAI. 2025. OpenAI developer platform. https://platform.openai.              on Real {Processing-in-Memory} by Enabling {Fine-Grained} {Per-
+     com/docs/overview                                                              PIM-Core} Scheduling. In 2025 USENIX Annual Technical Conference
+[38] Aditya Pal, Chantat Eksombatchai, Yitong Zhou, Bo Zhao, Charles                (USENIX ATC 25). 1223–1241.
+     Rosenberg, and Jure Leskovec. 2020. PinnerSage: Multi-Modal User          [51] Qingyun Wu, Gagan Bansal, Jieyu Zhang, Yiran Wu, Beibin Li, Erkang
+     Embedding Framework for Recommendations at Pinterest. In Proceed-              Zhu, Li Jiang, Xiaoyun Zhang, Shaokun Zhang, Jiale Liu, Ahmed Has-
+     ings of the 26th ACM SIGKDD International Conference on Knowledge              san Awadallah, Ryen W White, Doug Burger, and Chi Wang. 2023.
+     Discovery & Data Mining (Virtual Event, CA, USA) (KDD ’20). Asso-              AutoGen: Enabling Next-Gen LLM Applications via Multi-Agent Con-
+     ciation for Computing Machinery, New York, NY, USA, 2311–2320.                 versation. arXiv:2308.08155 [cs.AI] https://arxiv.org/abs/2308.08155
+     doi:10.1145/3394486.3403280                                               [52] Shitao Xiao, Zheng Liu, Peitian Zhang, Niklas Muennighoff, Defu
+[39] James Jie Pan, Jianguo Wang, and Guoliang Li. 2024. Vector data-               Lian, and Jian-Yun Nie. 2024. C-pack: Packed resources for general
+     base management techniques and systems. In Companion of the 2024               chinese embeddings. In Proceedings of the 47th international ACM
+     International Conference on Management of Data. 597–604.                       SIGIR conference on research and development in information retrieval.
+[40] Konstantinos I Roumeliotis and Nikolaos D Tselikas. 2023. Chatgpt              641–649.
+     and open-ai models: A preliminary review. Future Internet 15, 6 (2023),   [53] Yuming Xu, Hengyu Liang, Jin Li, Shuotao Xu, Qi Chen, Qianxi Zhang,
+     192.                                                                           Cheng Li, Ziyue Yang, Fan Yang, Yuqing Yang, et al. 2023. Spfresh:
+[41] Tobias Rubel, Richard Wen, Laxman Dhulipala, Lars Gottesbüren,                 Incremental in-place update for billion-scale vector search. In Proceed-
+     Rajesh Jayaram, and Jakub Lacki. 2026. PiPNN: Ultra-Scalable Graph-            ings of the 29th Symposium on Operating Systems Principles. 545–561.
+     Based Nearest Neighbor Indexing. CoRR abs/2602.21247 (2026).              [54] Zhilin Yang, Peng Qi, Saizheng Zhang, Yoshua Bengio, William W.
+     arXiv:2602.21247 doi:10.48550/ARXIV.2602.21247                                 Cohen, Ruslan Salakhutdinov, and Christopher D. Manning. 2018.
+[42] Korakit Seemakhupt, Sihang Liu, and Samira Khan. 2024. EdgeRAG:                HotpotQA: A Dataset for Diverse, Explainable Multi-hop Question
+     Online-Indexed RAG for Edge Devices. ArXiv abs/2412.21023 (2024).              Answering. In Conference on Empirical Methods in Natural Language
+     https://api.semanticscholar.org/CorpusID:275134434                             Processing (EMNLP).
+[43] Bing Tian, Haikun Liu, Zhuohui Duan, Xiaofei Liao, Hai Jin, and Yu        [55] Jiayi Yao, Hanchen Li, Yuhan Liu, Siddhant Ray, Yihua Cheng, Qizheng
+     Zhang. 2024. Scalable Billion-point Approximate Nearest Neighbor               Zhang, Kuntai Du, Shan Lu, and Junchen Jiang. 2025. CacheBlend:
+     Search Using {SmartSSDs}. In 2024 USENIX Annual Technical Confer-              Fast large language model serving for RAG with cached knowledge fu-
+     ence (USENIX ATC 24). 1135–1150.                                               sion. In Proceedings of the Twentieth European Conference on Computer
+[44] Bing Tian, Haikun Liu, Yuhang Tang, Shihai Xiao, Zhuohui Duan,                 Systems. 94–109.
+     Xiaofei Liao, Hai Jin, Xuecang Zhang, Junhua Zhu, and Yu Zhang.           [56] Shunyu Yao, Jeffrey Zhao, Dian Yu, Nan Du, Izhak Shafran, Karthik
+     2025. Towards High-throughput and Low-latency Billion-scale Vector             Narasimhan, and Yuan Cao. 2022. React: Synergizing reasoning and
+     Search via {CPU/GPU} Collaborative Filtering and Re-ranking. In                acting in language models. arXiv preprint arXiv:2210.03629 (2022).
+     23rd USENIX Conference on File and Storage Technologies (FAST 25).        [57] Yuanhang Yu, Dong Wen, Ying Zhang, Lu Qin, Wenjie Zhang, and
+     171–185.                                                                       Xuemin Lin. 2022. GPU-accelerated proximity graph approximate
+[45] Sairaj Voruganti and M Tamer Özsu. 2025. MIRAGE-ANNS: Mixed                    nearest Neighbor search and construction. In 2022 IEEE 38th Interna-
+     Approach Graph-based Indexing for Approximate Nearest Neighbor                 tional Conference on Data Engineering (ICDE). IEEE, 552–564.
+     Search. Proceedings of the ACM on Management of Data 3, 3 (2025),         [58] Hailin Zhang, Xiaodong Ji, Yilin Chen, Fangcheng Fu, Xupeng Miao,
+     1–27.                                                                          Xiaonan Nie, Weipeng Chen, and Bin Cui. 2025. Pqcache: Product
+[46] Jianguo Wang, Xiaomeng Yi, Rentong Guo, Hai Jin, Peng Xu, Shengjun             quantization-based kvcache for long context llm inference. Proceedings
+     Li, Xiangyu Wang, Xiangzhou Guo, Chengming Li, Xiaohai Xu, et al.              of the ACM on Management of Data 3, 3 (2025), 1–30.
+     2021. Milvus: A purpose-built vector data management system. In           [59] Jianjin Zhang, Zheng Liu, Weihao Han, Shitao Xiao, Ruicheng Zheng,
+     Proceedings of the 2021 International Conference on Management of              Yingxia Shao, Hao Sun, Hanqing Zhu, Premkumar Srinivasan, Wei-
+     Data. 2614–2627.                                                               wei Deng, et al. 2022. Uni-retriever: Towards learning the unified
+[47] Mengzhao Wang, Haotian Wu, Xiangyu Ke, Yunjun Gao, Yifan Zhu,                  embedding based retriever in bing sponsored search. In Proceedings of
+     and Wenchao Zhou. 2025. Accelerating Graph Indexing for ANNS on                the 28th ACM SIGKDD Conference on Knowledge Discovery and Data
+     Modern CPUs. Proceedings of the ACM on Management of Data 3, 3                 Mining. 4493–4501.
+     (2025), 1–29.                                                             [60] Qianxi Zhang, Shuotao Xu, Qi Chen, Guoxin Sui, Jiadong Xie, Zhizhen
+[48] Mengzhao Wang, Weizhi Xu, Xiaomeng Yi, Songlin Wu, Zhangyang                   Cai, Yaoqi Chen, Yinxuan He, Yuqing Yang, Fan Yang, et al. 2023.
+     Peng, Xiangyu Ke, Yunjun Gao, Xiaoliang Xu, Rentong Guo, and                   {VBASE}: Unifying online vector similarity search and relational
+     Charles Xie. 2024. Starling: An i/o-efficient disk-resident graph index        queries via relaxed monotonicity. In 17th USENIX Symposium on Op-
+     framework for high-dimensional vector similarity search on data                erating Systems Design and Implementation (OSDI 23). 377–395.
+     segment. Proceedings of the ACM on Management of Data 2, 1 (2024),        [61] Zili Zhang, Fangyue Liu, Gang Huang, Xuanzhe Liu, and Xin Jin.
+     1–27.                                                                          2024. Fast Vector Query Processing for Large Datasets Beyond {GPU}
+[49] Jiuqi Wei, Botao Peng, Xiaodong Lee, and Themis Palpanas. 2024.                Memory with Reordered Pipelining. In 21st USENIX Symposium on
+     Det-lsh: a locality-sensitive hashing scheme with dynamic encod-               Networked Systems Design and Implementation (NSDI 24). 23–40.
+     ing tree for approximate nearest neighbor search. arXiv preprint          [62] Yifan Zhu, Ruiyao Ma, Baihua Zheng, Xiangyu Ke, Lu Chen, and
+     arXiv:2406.10938 (2024).                                                       Yunjun Gao. 2024. GTS: GPU-based tree index for fast similarity
+[50] Puqing Wu, Minhui Xie, Enrui Zhao, Dafang Zhang, Jing Wang, Xiao               search. Proceedings of the ACM on Management of Data 2, 3 (2024),
+     Liang, Kai Ren, and Yunpeng Chai. 2025. Turbocharge {ANNS}                     1–27.

@@ -1,0 +1,1260 @@
+# PDF 第 1 页
+
+                                        R ETHINKING L ATENT R EASONING FOR
+                                        G ENERATIVE R ECOMMENDATION :
+                                        B EYOND T EACHER -G ENERATED C OT AND
+                                        R ECURRENT H IDDEN -S TATE F EEDBACK
+                                         Yiwen Chen1,2         Fuwei Zhang1     Zehao Chen1       Deqing Wang1      Hehan Li2      Peizhi Xu2
+                                               Hanmeng Liu2         Shuanglong Li2     Xin Pei2    Fuzhen Zhuang1,†       Zhao Zhang1
+                                                      1
+                                                          School of Artificial Intelligence, Beihang University, Beijing, China
+                                                                                 2
+                                                                                   Baidu, Beijing, China
+                                                                           zhuangfuzhen@buaa.edu.cn
+arXiv:2611.09006v1 [cs.IR] 6 Nov 2026
+
+
+
+
+                                                                                     A BSTRACT
+                                                 Latent reasoning in generative recommendation faces two practical barriers: con-
+                                                 structing teacher-generated chain-of-thought (CoT) supervision is costly, and re-
+                                                 current hidden-state feedback requires a specialized execution loop. We revisit
+                                                 both the supervision source and the computation interface. A step-level diagno-
+                                                 sis measures how recommendation CoT supports next-item prediction and trace
+                                                 coherence. In the analyzed traces, history analysis is the only step with positive
+                                                 mean contributions on both dimensions, while later preference and intent steps
+                                                 have negative mean answer contributions. Guided by this finding, we propose
+                                                 PHiT (Prefilled, History-Informed Thought Tokens), which learns intermediate
+                                                 states from semantic targets extracted directly from observed item histories. PHiT
+                                                 aggregates cached sparse item encodings to construct these targets and supervises
+                                                 the contextual states of distinct vocabulary thought tokens. All thought tokens are
+                                                 supplied together as ordinary input IDs during a single causal prefill, removing the
+                                                 need for recurrent final-state feedback. With supervised fine-tuning alone, PHiT
+                                                 outperforms the compared baselines across four recommendation benchmarks. Con-
+                                                 trolled ablations support the value of input-matched semantic supervision, while
+                                                 cost measurements show fast target construction with training time comparable to
+                                                 the recommendation-only thought-token baseline.
+
+
+                                        1    I NTRODUCTION
+                                        Generative recommendation formulates next-item prediction as autoregressive sequence generation,
+                                        mapping a user’s interaction history to the target item’s semantic identifier (SID) (Rajput et al., 2023;
+                                        Hua et al., 2023; Zheng et al., 2024). Reasoning-enhanced recommenders introduce intermediate
+                                        computation to infer user preferences and purchase intent before predicting the next item (Hong et al.,
+                                        2025; Tsai et al., 2024; Fang et al., 2025; You et al., 2025). Latent reasoning methods internalize this
+                                        intermediate process within hidden representations rather than decoding explicit text tokens; LASAR,
+                                        for instance, aligns recurrent latent states with teacher Chain-of-Thought (CoT) representations and
+                                        applies reinforcement learning (RL) to determine the reasoning depth (Chen et al., 2026).
+                                        Avoiding rationale generation at test time leaves two practical costs: constructing training supervision
+                                        and executing recurrent latent states. First, latent alignment remains tied to explicit teacher supervi-
+                                        sion: a large language model must still generate a reasoning trace for every training instance before
+                                        the student can compress that trace into hidden states (Hao et al., 2024; Shen et al., 2025b; Chen et al.,
+                                        2026). Second, Coconut-style recurrent execution feeds a final-layer hidden state back as the next
+                                        step’s input embedding (Hao et al., 2024), requiring a feedback loop beyond the ordinary token-input
+                                        prefill and decoding path used by serving engines such as vLLM (Kwon et al., 2023). We therefore
+                                        examine the supervision source and the inference procedure (Figure 1).
+                                        Which parts of a recommendation CoT trace are useful for supervision? A typical teacher trace
+                                        interleaves factual evidence from observed interactions with extrapolated interpretations of user
+
+
+                                                                                            1
+
+
+# PDF 第 2 页
+
+ (a) Supervision content                                                               (b) Computation interface
+                         Historical items           Item descriptions                                               State feedback
+                                                                                       LASAR
+                                                                                                     h1             h2       ⋯
+                                                                                                                                        hN
+                                                …
+
+                              Time t                                                                             LM
+             LASAR                                                   PHiT
+                                                                                                                                                       SID
+                                                                         Extract               H     ⟨s⟩                    ⋯                   ⟨ e⟩   s1 s2 s3
+           Teacher LLM
+                            Shared historical
+                               evidence
+  History                                           nail       shellac      gel        PHiT          h1             h2                  hN
+                                                                                                                                                Contextual
+                                                    cnd       remover      coat                                                                 states
+  Preference             CoT alignment
+                                                                         Pooled                                  LM
+  Intent                                                                 states                                                                        SID
+                                h1 h2 h3
+                                                                                               H     t1             t2       …          tN             s1 s2 s3
+                                                            h1      h2     hN
+                                                           Semantic supervision                              One prefill             Token ID     Hidden state
+
+
+
+Figure 1: Rethinking the supervision source and computation interface. (a) LASAR transfers a
+teacher-generated trace into latent states. We instead extract historical semantic targets directly from
+item text; the historical target example is detailed in Appendix D. (b) LASAR feeds final-layer states
+into subsequent model evaluations. Our fixed token IDs are supplied together in prefill and develop
+history-dependent states before SID decoding. Here H abbreviates the history-conditioned input xu .
+Figure 2 gives the step-level evidence.
+
+
+preferences and future intent, yet full-trace distillation treats all of this content as supervision. We
+develop a recommendation-specific diagnosis that measures each step’s contribution to target-SID
+prediction and local trace coherence, then tests the resulting supervision choices through student
+retraining. Inspired by the step-utility perspective of SGP-CoT (Ma et al., 2026), this analysis connects
+trace-level evidence to downstream recommendation quality. On Beauty, we observe that history
+analysis is the only reasoning step with positive mean contributions on both axes, whereas subsequent
+preference construction and intent inference yield negative mean answer contributions (Figure 2).
+Consistently, retaining only the history-analysis step on Instruments reduces supervision text by over
+61% while improving all six recommendation metrics over full-CoT supervision (Figure 3). These
+findings motivate supervision grounded in observed historical evidence.
+We introduce PHiT (Prefilled, History-Informed Thought Tokens) to supervise latent computation
+directly from observed item histories without teacher generation. PHiT encodes item descriptions
+once using a frozen sparse encoder, caches the resulting lexical representations, and aggregates them
+across each user’s interaction history into a multi-hot semantic target. During training, a lightweight
+linear head predicts this historical target from intermediate thought-token states jointly with the
+next-item SID objective. Because item representations are cached and reused across all user histories,
+PHiT replaces per-example autoregressive teacher generation with offline item encoding and fast
+history aggregation, relying exclusively on observed historical items without accessing the target
+next-item label.
+PHiT also changes how intermediate states are computed. We expand the model vocabulary with N
+distinct thought tokens and insert them as a contiguous block between the interaction history and the
+target SID. Fixed thought-token IDs acquire user-specific contextual hidden states through causal
+self-attention over the preceding interaction history, retaining historical semantic evidence. Because
+both the sparse encoder and the auxiliary prediction head are discarded after training, inference
+simply appends the fixed thought-token IDs to the history prompt, computes their contextual states
+in a single causal prefill pass, and decodes the target SID through unmodified token and KV-cache
+interfaces.
+Evaluated across Beauty, Instruments, Sports, and Steam using supervised fine-tuning (SFT) alone,
+PHiT achieves the best reported results on all 24 main-table metrics, with 22 statistically significant
+improvements over the strongest baselines. Controlled five-seed ablations on Beauty verify that
+supervising thought tokens with input-matched historical targets yields consistent gains beyond adding
+extra token positions or an unaligned auxiliary objective, while the complete target-construction
+
+
+
+                                                                                   2
+
+
+# PDF 第 3 页
+
+pipeline processes 131,413 training examples in approximately 113 seconds on one GPU. Our
+contributions are:
+
+       • Diagnosing recommendation CoT supervision. To our knowledge, we present the first
+         step-level CoT supervision diagnosis for generative recommendation that combines target-
+         SID likelihood, local trace coherence, and downstream student retraining. This analysis
+         identifies historical evidence as an effective supervision source and motivates direct target
+         construction from observed items.
+       • Learning thought tokens from history. We propose PHiT, which constructs reusable se-
+         mantic targets from observed items to supervise vocabulary-based thought tokens, supporting
+         teacher-free supervision and standard causal-prefill execution.
+       • Validating recommendation quality and efficiency. Through experiments across four
+         benchmarks and five-seed controlled ablations, we demonstrate state-of-the-art recommen-
+         dation accuracy under SFT alone while quantifying the substantial reduction in supervision
+         construction cost.
+
+2    R ELATED W ORK
+Generative and Reasoning-Aware Recommendation Sequential recommendation uses recurrent
+and self-attentive sequence encoders (Kang & McAuley, 2018; Sun et al., 2019; Hidasi et al., 2016)
+and language models that cast item prediction as conditional text generation (Geng et al., 2022;
+Cui et al., 2022; Bao et al., 2023). Within generative recommendation, discrete semantic indexing
+and collaborative-semantic alignment map items into hierarchical token sequences (SIDs) suitable
+for autoregressive decoding (Rajput et al., 2023; Hua et al., 2023; Zheng et al., 2024; Wang et al.,
+2024), complemented by streamlined training and inference architectures (Kong et al., 2025; Li
+et al., 2023). Building on these generative backbones, reasoning-aware recommenders incorporate
+explicit rationale generation, preference modeling, and reinforcement learning (RL) to refine next-
+item predictions (Hong et al., 2025; Tsai et al., 2024; Fang et al., 2025; Lin et al., 2025; You et al.,
+2025), while latent and slow-thinking models allocate extra hidden computation prior to scoring
+or decoding (Tang et al., 2025; Liu et al., 2025; Zhang et al., 2025a). Among the most closely
+related generative methods, LatentR3 avoids explicit CoT annotations by combining SFT with
+RL (Zhang et al., 2025b), S2 GR interleaves thinking tokens with SID generation under codebook-
+cluster supervision (Guo et al., 2026), and LASAR aligns recurrent latent states with teacher CoT
+representations before optimizing reasoning depth via RL (Chen et al., 2026). In contrast, PHiT
+eliminates both teacher-generated traces and RL post-training, supervising fixed input thought tokens
+with history-derived semantic targets through SFT alone.
+
+From Explicit Reasoning to Latent Computation Knowledge distillation and progressive inter-
+nalization compress explicit verbal reasoning into hidden states (Deng et al., 2023; 2024; Shen et al.,
+2025b). Continuous latent reasoning methods such as Coconut feed final-layer hidden states back as
+subsequent input embeddings (Hao et al., 2024), inspiring extensions based on compressed traces,
+distilled multi-step computation, and continuous thinking representations (Cheng & Van Durme, 2024;
+Yu et al., 2024; Shen et al., 2025a), as well as soft token projections, latent-state optimization, and
+adaptive iteration depth (Xu et al., 2025; Chen et al., 2024; Fu et al., 2025). Concurrently, architectural
+studies show that intermediate computation need not mirror natural-language traces: pause and filler
+tokens allocate extra forward positions (Goyal et al., 2024; Pfau et al., 2024), looped transformers
+and expressivity analyses characterize the representational gains of intermediate depth (Merrill &
+Sabharwal, 2024; Saunshi et al., 2025; Geiping et al., 2025), and discrete latent tokens learned from
+reasoning traces can be interleaved with text (Su et al., 2025). PHiT uses discrete vocabulary posi-
+tions for intermediate computation and supervises their hidden states with semantic targets extracted
+directly from observed interaction histories.
+
+Reasoning Utility and Efficient Supervision The benefits of CoT prompting and test-time search
+depend on step quality and compute allocation (Wei et al., 2022; Kojima et al., 2022; Wang et al.,
+2023; Yao et al., 2023; Snell et al., 2025). Recent work therefore examines whether every generated
+reasoning step contributes positively to the final prediction. Specifically, SGP-CoT quantifies the
+answer and coherence contributions of individual reasoning steps to prune redundant segments from
+
+
+                                                    3
+
+
+# PDF 第 4 页
+
+generated traces (Ma et al., 2026). Inspired by step-utility analysis, our recommendation-specific
+protocol evaluates target-SID prediction and local trace coherence, and connects these measurements
+to student retraining. This analysis guides the selection of supervision content and leads to history-
+derived targets that bypass teacher-trace generation during target construction.
+
+Sparse Evidence and Token-Based Execution Sparse lexical encoders such as SPLADE project
+text into high-dimensional vocabulary weight vectors that capture salient semantic terms (Formal
+et al., 2021b;a). UEmbed extends sparse lexical representations to a decoder-only multimodal model,
+using learnable special tokens assigned to disjoint vocabulary subsets to produce sparse and dense
+embeddings in a single causal forward pass (Song et al., 2026). PHiT instead uses a pooled thought-
+token representation to predict history-derived semantic targets for next-item recommendation. PHiT
+uses these lexical weights offline to construct reusable, history-grounded auxiliary targets from item
+metadata. At inference time, modern serving engines such as vLLM rely on standard token-level
+causal prefill and paged KV-cache management for throughput efficiency (Kwon et al., 2023). Because
+PHiT confines sparse encoding and keyword prediction to offline target construction and training, its
+test-time execution reduces to supplying fixed thought-token IDs within the recommendation model’s
+native causal prefill path.
+
+3     D IAGNOSING THE VALUE OF R ECOMMENDATION C OT
+3.1     D IAGNOSING THE S UPPORTING C ONTENT
+
+We first examine which steps in a teacher trace support predicting the target item SID and which
+support continuing the verbal narrative (Figure 2).
+
+    (a) Recommendation CoT                       (b) Step-level diagnosis                                                    (c) Measured utility
+
+                                                 Full trace
+                  User history H                                                                                              Unit           ΔA               ΔC
+                                                  H           U1       U2         U3                                     y
+                U1 History analysis                                                                Same                        U1         +0.0183         +0.0344
+                                                 Remove U2                                        student
+                                                                                                                               U2         −0.0627         −0.0766
+                  U2 Preference                   H           U1                  U3                                     y
+                    construction
+                                                                                                                               U3         −0.0307            N/A
+                U3 Intent inference
+                                                     Answer contribution                    Next-step coherence                 History analysis contributes
+                                                          ΔA: score y                            ΔC: score U3                     positively on both axes
+                   Target SID y
+
+       Which steps support the recommendation?
+                                                      Answer: full vs. removed trace; coherence: with vs. without   U2              Beauty · training set · means
+
+
+
+
+Figure 2: Diagnosing the contribution of each CoT step. (a) History analysis (U1 ), preference
+construction (U2 ), and intent inference (U3 ). (b) The shown traces compare target-SID likelihood
+before and after removing U2 . Coherence rescoring predicts U3 from the prefix with versus without
+U2 , using the same Stage 1 student. (c) Mean contributions over CoT traces on the Beauty training
+set; ∆C3 is undefined because U3 has no successor.
+
+
+Step-level measurements. Given a user’s interaction history Hu = (i1 , . . . , iT ), the recommen-
+dation model predicts the next item’s SID yu = (s1 , . . . , sL ) from the history-conditioned prompt
+xu . In explicit-CoT supervision, the teacher provides a structured reasoning trace Cu = (U1 , U2 , U3 )
+segmented by explicit Step N markers into three multi-sentence functional units: history analysis
+(U1 ), preference construction (U2 ), and intent inference (U3 ). This three-step template follows
+the explicit teacher-CoT protocol established by GREAM and LASAR, in which an LLM teacher
+analyzes the observed history, constructs plausible user preferences, and infers purchase intent before
+the target SID is generated (Hong et al., 2025; Chen et al., 2026). Both Explicit CoTGREAM and
+LASAR in Table 2 use this form of supervision.
+Our diagnosis evaluates two forms of support in recommendation traces: support for the target
+item SID and support for the next reasoning unit. Inspired by the step-deletion perspective of SGP-
+CoT (Ma et al., 2026), we instantiate answer contribution with length-normalized SID likelihood and
+coherence contribution with next-unit likelihood. We then evaluate the supervision design through
+
+
+                                                                              4
+
+
+# PDF 第 5 页
+
+student retraining. For a target SID y and context z, we define
+                                                             L
+                                                     1X
+                                        ℓA (y | z) =       log pθ (sj | z, s<j ).                                         (1)
+                                                     L j=1
+
+We measure the answer contribution of Ui as the difference in target-SID log-likelihood between the
+full trace and the trace with Ui removed:
+                                       ∆Ai = ℓA (y | x, C) − ℓA (y | x, C \ Ui ).                                         (2)
+For any non-terminal unit (i < 3), we similarly measure its coherence contribution as the change
+in length-normalized log-likelihood of the immediately following reasoning unit Ui+1 when Ui is
+included versus omitted from the prefix:
+                                ∆Ci = ℓ(Ui+1 | x, U1:i ) − ℓ(Ui+1 | x, U1:i−1 ),                                          (3)
+where ℓ is normalized by the token length of Ui+1 , and ∆C3 is undefined because the terminal unit
+U3 has no successor. Positive values of ∆Ai and ∆Ci indicate that Ui facilitates predicting the
+recommendation answer and continuing the subsequent reasoning step, respectively. We evaluate
+both metrics using the recommendation-trained Stage 1 student model with a no-CoT reference check
+to separate genuine support for next-item prediction from internal narrative continuity.
+
+Historical evidence supports both predictions. On the Beauty training set, history analysis (U1 ) is
+the only step that achieves positive mean contributions on both dimensions, yielding ∆A1 = +0.0183
+and ∆C1 = +0.0344 (Figure 2; full means and medians in Appendix E). By contrast, preference
+construction (U2 ) exhibits negative mean contributions to both answer prediction (∆A2 = −0.0627)
+and trace coherence (∆C2 = −0.0766), and intent inference (U3 ) similarly reduces target-answer
+likelihood (∆A3 = −0.0307). These measurements motivate supervising intermediate states with
+observed historical evidence.
+
+3.2     D OES U1-O NLY S UPERVISION I MPROVE R ECOMMENDATION ON I NSTRUMENTS ?
+
+We conduct SFT-only experiments within the LASAR framework on Amazon Instruments, comparing
+full-CoT supervision with supervision using only the history-analysis step (U1 ). As shown in Figure 3,
+U1-only supervision reduces the average teacher trace length by over 61% while improving all six
+recommendation metrics over full-CoT supervision (settings in Appendix C). This comparison
+supports retaining historical evidence as intermediate supervision.
+
+                                               Pure SFT              Full CoT       U1-only
+
+                              0.0569                                       0.0632                                    0.0699
+0.057              0.0566                                                             0.070
+                                            0.063
+0.056                                                            0.0620               0.069               0.0686
+                                            0.062
+        0.0549                                      0.0609                            0.068   0.0674
+0.055                                       0.061
+                                                                                      0.067
+0.054                                       0.060
+                 (a) NDCG@5                                  (b) NDCG@10                               (c) NDCG@20
+
+                              0.0727                                       0.0922     0.120                          0.1191
+0.073
+                                            0.092
+0.072              0.0718                                                             0.118
+                                            0.090   0.0896
+        0.0710                                                                        0.116   0.1153
+0.071                                                            0.0885                                   0.1147
+                                            0.088                                     0.114
+0.070
+                  (d) HR@5                                    (e) HR@10                                 (f) HR@20
+
+Figure 3: U1-only improves all six metrics with over 61% less supervision text on Instruments.
+The comparison uses the LASAR framework with SFT alone. Labels report absolute scores; double
+slashes mark truncated axes. U1-only retains the history-analysis step.
+
+
+
+
+                                                                 5
+
+
+# PDF 第 6 页
+
+3.3         F ROM H ISTORICAL C ONTENT TO D IRECT S UPERVISION
+
+The diagnosis identifies grounded historical evidence as useful supervisory content, and the down-
+stream comparison shows that retaining this content can improve recommendation with shorter
+teacher traces. This motivates a further step: construct semantic targets directly from observed item
+descriptions, bypassing teacher generation altogether. Section 4 develops this approach, and the
+fixed-N ablations in Section 5 compare history-derived targets with alternative supervision sources
+under a shared thought-token interface.
+
+4         PH I T
+Guided by our diagnostic findings, PHiT (Prefilled, History-Informed Thought Tokens) supervises
+intermediate latent states using semantic targets extracted directly from observed item histories,
+while executing those states through discrete vocabulary tokens within a standard causal prefill pass.
+Figure 4 illustrates the complete workflow across offline target construction, joint supervised training,
+and standard-prefill inference. Following established generative recommendation protocols (Rajput
+et al., 2023; Ju et al., 2025), we instantiate PHiT on a Qwen3 backbone (Yang et al., 2025) for
+autoregressive SID prediction.
+
+    (a) Reusable semantic targets                                (b) Supervised thought-token learning                                                       (c) Standard inference
+    Offline item encoding and aggregation                        Semantic supervision + next-item prediction                                                 One prefill, then SID decoding
+
+                                                                                                L = Lrec + λ Lhist                                                       Recommended items
+                                                                                    Semantic loss                       Recommendation loss                                     Item A
+         Item text
+            title            Frozen                                                     Lhist                                         Lrec                                      Item B
+                                                Item
+           brand            SPLADE                                                                                                                                              Item C
+         category
+                                               cache                                Keyword head                                         Gold SID
+        description
+
+                                                                                    Mean pooling                                Answer SID                                      SID decoding
+
+                        Aggregation + top-K                                h1         h2        …     hN           Contextual
+                                                                                                               thought-token states                                     One standard prefill
+
+                                                                                                Causal transformer
+                 w1         w2      …          wK                                                                                                                        t1         t2                 tN
+                                                                                                                                                                H                            …
+                      Semantic keyword targets
+                                                                            H              t1             t2            …                tN                            Supplied thought-token IDs
+                                                                            Input                     Fixed thought-token IDs                                                 Auxiliary head removed
+
+
+    Continuous feedback                                                                                        PHiT
+    Repeated model evaluations          [   H, t1]     Forward        h1        Forward          h2            Single prefill                   [   H, t1, …, tN]                Prefill               SID
+
+
+
+
+Figure 4: PHiT: semantic target construction, training, and inference. (a) Cached item encodings
+supply keyword targets. (b) A training-only head predicts these targets from mean-pooled thought-
+token states, jointly with next-item prediction. (c) Supplied thought-token IDs use standard prefill
+and SID decoding. Here H abbreviates xu ; user subscripts and boundary tokens are omitted.
+
+4.1         C ONSTRUCTING TARGETS FROM H ISTORICAL E VIDENCE
+
+We supervise thought-token states through multi-label keyword prediction using cached sparse item
+encodings. For each item i in the catalog, we concatenate its title, brand, categories, and text
+description into a unified document di and pass it through a frozen SPLADE encoder to obtain
+vocabulary-level lexical weights ai (w) (Formal et al., 2021b;a). We then merge subword WordPiece
+fragments into whole words, normalize casing, strip formatting artifacts, and filter the output to retain
+only words that appear verbatim in di . We compute each item representation once and cache it offline.
+Given a user’s observed interaction history Hu , we aggregate the cached lexical weights of its
+constituent items and select the top-K highest-scoring words as the user’s historical semantic
+summary:                          X
+                        qu (w) =      ai (w),     Ku = TopKw qu (w).                        (4)
+                                                                       i∈Hu
+We represent Ku as a multi-hot target vector zu ∈ {0, 1}|Vk | over the training keyword vocabulary Vk ,
+setting zu,w = 1 if w ∈ Ku and 0 otherwise, with K = 16 throughout our experiments. Constructing
+zu from the observed historical items in Hu replaces S conditional text generations with M reusable
+item encodings and lightweight summation over user histories.
+
+
+                                                                                                      6
+
+
+# PDF 第 7 页
+
+4.2   L EARNING H ISTORY-S UPERVISED T HOUGHT T OKENS
+
+To allocate intermediate computation while preserving a standard token-level interface, we expand
+the model vocabulary with N distinct thought tokens t1 , . . . , tN equipped with trainable input
+embeddings, and insert them between the history prompt xu and the target SID yu delimited by
+boundary markers:
+                                  [xu , ⟨start⟩, t1 , . . . , tN , ⟨end⟩, yu ].                      (5)
+Here N is treated as a hyperparameter selected on validation data (see Figure 6 for a sensitivity study
+on Beauty). Although the token IDs t1:N are identical across all examples, causal self-attention over
+the preceding prompt xu produces user-specific final-layer hidden states hu,1 , . . . , hu,N . During
+training, we mean-pool these thought-token states and apply a lightweight linear classification head
+to predict the historical semantic target zu :
+                                         N
+                                     1 X
+                             h̄u =         hu,n ,           ẑu = σ(Wk h̄u + bk ).                         (6)
+                                     N n=1
+Because the positive keyword set Pu = Ku is much smaller than the negative vocabulary set
+Nu = Vk \ Ku , we supervise ẑu using a class-balanced binary cross-entropy loss so that negative
+terms do not dominate the gradient because of their greater number:
+                                 1 X                     1 X
+                 Lhist (u) = −            log ẑu,w −            log(1 − ẑu,w ).             (7)
+                               |Pu |                   |Nu |
+                                         w∈Pu                        w∈Nu
+We optimize the model end to end via supervised fine-tuning by combining this auxiliary historical
+objective with standard autoregressive SID prediction:
+                                              L
+                                              X
+                               Lrec (u) = −         log pθ (sj | xu , t1:N , s<j ),                        (8)
+                                              j=1
+
+                                  L = Eu [Lrec (u) + λLhist (u)],                               (9)
+where the conditioning context in Lrec (u) includes the boundary markers in Equation 5, next-token
+language-modeling labels are masked on xu and the thought-token block, and λ = 1.0. Through this
+joint objective, gradients from both historical keyword reconstruction and next-item SID decoding
+shape the intermediate thought-token states without requiring reinforcement learning.
+
+4.3   E XECUTING THE T HOUGHT T OKENS IN A S TANDARD P REFILL
+
+At inference time, both the frozen sparse encoder and the auxiliary keyword prediction head
+are discarded. For each user request, we append the fixed sequence of thought-token IDs
+[⟨start⟩, t1 , . . . , tN , ⟨end⟩] to the history prompt xu , execute a single standard causal prefill over the
+combined sequence, and autoregressively decode the target SID yu .
+
+Fixed identities, input-dependent states. Within each transformer layer ℓ, the hidden state of
+thought token n is updated via causal self-attention over the history prompt, boundary tokens, and
+preceding thought tokens from layer ℓ − 1:
+                                                                
+                                            (ℓ)            (ℓ−1)
+                                 h(ℓ)
+                                  u,n = Fθ       h(ℓ−1)
+                                                  u,n , Hu,≤n .                               (10)
+                                                                       (ℓ)
+The same token IDs t1:N therefore produce contextual states hu,1:N that depend on the user’s prompt
+xu . During training, Lhist encourages these contextual states to distill salient historical item semantics,
+while Lrec organizes that information to directly support subsequent SID decoding.
+
+Execution and construction complexity. Whereas Coconut-style recurrent latent reasoning (Hao
+et al., 2024) must extract a final-layer hidden state and feed it back as the next step’s input embedding
+across sequential latent updates, PHiT supplies all N thought tokens simultaneously as part of
+the input prompt (Figure 4). Adding N thought tokens therefore increases the prefill sequence
+length and KV-cache footprint by N positions, but requires zero autoregressive intermediate token
+generation and no custom hidden-state feedback loop, preserving standard token-input and KV-cache
+interfaces. Offline, for a catalog of M items and S training interactions, PHiT requires only M
+sparse item encodings and S fast vector aggregations, compared with S full LLM generation calls for
+teacher-trace distillation (quantified in Section 5.4 and summarized in Algorithm 1).
+
+
+                                                        7
+
+
+# PDF 第 8 页
+
+5     E XPERIMENTS
+We evaluate recommendation accuracy on four benchmarks, the effect of input-matched supervision
+through controlled Beauty ablations, and supervision construction and Stage 2 training time.
+
+5.1   E XPERIMENTAL S ETUP
+
+Datasets and baselines. We conduct next-item SID prediction experiments on four benchmarks:
+Amazon Beauty, Instruments, and Sports using the preprocessed splits released by GREAM (Hong
+et al., 2025), and Steam following the experimental setup of LASAR (Chen et al., 2026). Table 1
+summarizes the dataset statistics (numbers of users, items, interactions, sparsity, and held-out
+test instances) from the shared LASAR benchmark inventory. We compare PHiT against seven
+representative baselines spanning traditional sequential recommenders (SASRec (Kang & McAuley,
+2018) and GRU4Rec (Hidasi et al., 2016)), non-reasoning generative recommenders (LC-Rec (Zheng
+et al., 2024) and MiniOneRec (Kong et al., 2025)), latent sequential reasoning (ReaRec (Tang et al.,
+2025)), explicit CoT supervision (Explicit CoTGREAM (Hong et al., 2025)), and the full SFT-plus-RL
+latent reasoning framework LASAR (Chen et al., 2026). All baseline scores in Table 2 are cited
+directly from the LASAR benchmark, whereas PHiT is trained using SFT alone.
+Table 1: Dataset statistics reported for the shared LASAR benchmark. Test examples correspond to
+held-out next-item predictions.
+
+Dataset              Users           Items          Interactions         Sparsity         Test examples
+Beauty              22,363          12,101             176,139          99.935%                  22,363
+Instruments         24,772           9,922              74,316          99.970%                  24,772
+Sports              35,598          18,357             106,794          99.984%                  35,598
+Steam               11,472           3,478             212,303          99.468%                  11,472
+
+
+Evaluation protocol. Following the standard leave-one-out protocol in LASAR, the final interaction
+of each user sequence is held out for testing and a separate validation split is used for hyperparameter
+selection. All hyperparameters for the main experiments are selected on the validation split and fixed
+prior to test evaluation. Models decode ranked candidate lists of item SIDs via beam search, and
+we report Normalized Discounted Cumulative Gain (NDCG@k) and Hit Rate (HR@k) at cutoffs
+k ∈ {5, 10, 20} for the main four-dataset comparison, supplemented by a finer top-rank (@1) cutoff
+in our controlled Beauty ablations. Further dataset and metric specifications appear in Appendix A.
+
+Implementation details. We instantiate PHiT on Qwen3-0.6B, initializing all matched Beauty
+ablation variants from an identical Stage 1 recommendation checkpoint. Offline historical targets are
+extracted using frozen naver/splade v2 max (Formal et al., 2021b;a) encodings with K = 16
+top keywords per user history. The thought-token count is tuned over N ∈ {1, 2, 4, 8} on validation
+data; on Beauty, the selected configuration uses N = 8, historical loss weight λ = 1.0, and decoding
+beam width 50. In our controlled ablations, the + CoT alignment variant supervises thought-token
+hidden states against teacher CoT representations using a mean-squared error (MSE) loss weighted
+by 0.1, whereas LASAR in Table 2 denotes the complete two-stage SFT-and-RL pipeline.
+
+5.2   R ECOMMENDATION P ERFORMANCE
+
+SFT alone delivers consistent gains across all four domains. As shown in Table 2, PHiT achieves
+the highest performance across all 24 dataset–metric combinations spanning Beauty, Instruments,
+Sports, and Steam, with 22 of these 24 improvements reaching statistical significance over the
+strongest respective baseline. PHiT surpasses both explicit CoT supervision (Explicit CoTGREAM ) and
+the recurrent SFT-plus-RL framework LASAR using supervised fine-tuning alone, showing stronger
+recommendation quality without teacher-trace generation or an RL stage.
+
+Strong gains across ranking cutoffs. On Sports, PHiT improves HR@20 by 21.7% and
+NDCG@20 by 12.2% over LASAR, extending its advantage to deeper ranking cutoffs. On Steam, it
+improves HR@5 by 11.2%, strengthening top-ranked recommendations. These gains accompany
+improvements across all six metrics on both Beauty and Instruments.
+
+
+                                                   8
+
+
+# PDF 第 9 页
+
+Table 2: Recommendation results on four datasets. PHiT uses SFT alone. Best values are bold;
+second-best values are underlined.
+
+                                               NDCG ↑                                    HR ↑
+Dataset         Model                   @5          @10           @20            @5          @10           @20
+                Explicit CoTGREAM   0.0089      0.0118        0.0153        0.0138       0.0228        0.0370
+                MiniOneRec          0.0099      0.0126        0.0152        0.0155       0.0237        0.0339
+                ReaRec              0.0086      0.0112        0.0143        0.0151       0.0233        0.0355
+Sports
+
+
+
+
+                LC-Rec              0.0081      0.0100        0.0118        0.0123       0.0184        0.0254
+                GRU4Rec             0.0062      0.0080        0.0101        0.0090       0.0147        0.0232
+                SASRec              0.0060      0.0074        0.0094        0.0089       0.0132        0.0212
+                LASAR               0.0121      0.0152        0.0188        0.0185       0.0280        0.0425
+                PHiT (ours)         0.0122      0.0161*       0.0211*       0.0198*      0.0317*       0.0517*
+                Explicit CoTGREAM   0.0574      0.0621        0.0674        0.0703       0.0850        0.1060
+                MiniOneRec          0.0604      0.0640        0.0677        0.0715       0.0826        0.0974
+Instruments
+
+
+
+
+                ReaRec              0.0494      0.0548        0.0604        0.0705       0.0873        0.1095
+                LC-Rec              0.0533      0.0561        0.0587        0.0616       0.0701        0.0803
+                SASRec              0.0449      0.0475        0.0502        0.0536       0.0617        0.0725
+                GRU4Rec             0.0422      0.0454        0.0489        0.0527       0.0629        0.0769
+                LASAR               0.0612      0.0667        0.0730        0.0763       0.0937        0.1184
+                PHiT (ours)         0.0621*     0.0685*       0.0749*       0.0780*      0.0980*       0.1233*
+                Explicit CoTGREAM   0.0228      0.0293        0.0365        0.0351       0.0553        0.0837
+                MiniOneRec          0.0232      0.0295        0.0358        0.0352       0.0542        0.0795
+                ReaRec              0.0201      0.0255        0.0307        0.0296       0.0464        0.0673
+Beauty
+
+
+
+
+                LC-Rec              0.0178      0.0222        0.0261        0.0260       0.0407        0.0592
+                SASRec              0.0159      0.0195        0.0229        0.0232       0.0343        0.0480
+                GRU4Rec             0.0144      0.0190        0.0242        0.0226       0.0370        0.0573
+                LASAR               0.0239      0.0303        0.0366        0.0365       0.0563        0.0813
+                PHiT (ours)         0.0242      0.0311*       0.0386*       0.0375*      0.0591*       0.0890*
+                Explicit CoTGREAM   0.0273      0.0371        0.0464        0.0417       0.0722        0.1090
+                MiniOneRec          0.0258      0.0357        0.0481        0.0427       0.0732        0.1224
+                ReaRec              0.0277      0.0393        0.0510        0.0485       0.0852        0.1317
+Steam
+
+
+
+
+                LC-Rec              0.0253      0.0384        0.0509        0.0432       0.0727        0.1126
+                SASRec              0.0237      0.0338        0.0460        0.0384       0.0698        0.1185
+                GRU4Rec             0.0276      0.0356        0.0494        0.0476       0.0722        0.1266
+                LASAR               0.0326      0.0429        0.0548        0.0505       0.0862        0.1389
+                PHiT (ours)         0.0352*     0.0470*       0.0562*       0.0561*      0.0927*       0.1414*
+N denotes NDCG. Baseline values are retained from the LASAR manuscript. Gains use unrounded scores. PHiT
+results are averaged over five random seeds. ∗ denotes a significant improvement over the strongest baseline for
+that dataset–metric (p < 0.1).
+
+
+5.3           E FFECTIVENESS OF H ISTORICAL S UPERVISION
+
+Table 3 separates component additions from supervision choices on Beauty. MiniOneRec (SFT) is the
+recommendation-only reference without thought tokens; adding eight thought tokens gives Base. The
+lower block independently adds one auxiliary objective to Base: + Shuffled targets predicts historical
+targets permuted across users; + CoT alignment aligns states with teacher-trace representations; +
+CoT keywords predicts teacher-derived keywords; and PHiT uses semantic targets matched to the
+observed history. The five thought-token conditions share the same Stage 1 initialization.
+
+
+
+
+                                                       9
+
+
+# PDF 第 10 页
+
+Table 3: Beauty component and supervision comparisons. MiniOneRec (SFT) provides the
+recommendation-only reference. Base adds eight thought tokens to recommendation-only SFT;
+each lower-block row independently adds the indicated supervision to Base. Bold marks the highest
+score. ∗ denotes a significant PHiT improvement over Base under a two-sided paired t-test (p < 0.1);
+the gain row reports PHiT improvements over MiniOneRec (SFT).
+
+                                  NDCG                         HR
+                                                                                            24.6
+Variant                    @1       @5       @10          @5        @10
+
+
+
+
+                                                                          NDCG@5 (×10−3 )
+MiniOneRec (SFT)        .00903    .02190    .02860    .03470    .05540                      24.2
++ Thought tokens (Base) .01050    .02356    .03051    .03681    .05848
+                                                                                            23.8
+Base + Shuffled targets    .01061 .02375     .03067 .03698 .05853
+Base + CoT alignment       .01037 .02375     .03056 .03720 .05849
+                                                                                            23.4
+Base + CoT keywords        .01049 .02373     .03083 .03687 .05901
+                                                                                                   Base   + Shuffled    + CoT     + CoT     PHiT
+PHiT                      .01089∗ .02416∗   .03107∗ .03751∗ .05910∗                                        targets     alignment keywords
+
+
+Gain over MiniOneRec      +20.6% +10.3% +8.6% +8.1% +6.7%
+
+
+Figure 5: Five-seed NDCG@5 distributions on Beauty. Each dot is one seed; boxes show the
+interquartile range and median, with whiskers extending to observations within 1.5 interquartile
+ranges. The vertical axis is truncated and scaled by 10−3 . PHiT improves NDCG@5 over all four
+controls under two-sided paired t-tests (p < 0.1).
+
+
+Thought tokens and semantic supervision improve the reference. PHiT improves NDCG@1
+by 20.6% and NDCG@5 by 10.3% over MiniOneRec (SFT), with gains of 8.6% on NDCG@10
+and 8.1% and 6.7% on HR@5 and HR@10. Table 3 shows the component progression: adding
+thought tokens improves the recommendation-only reference, and matched semantic supervision
+further improves all five metrics over Base. We next compare the supervision sources under the same
+thought-token configuration.
+
+Input-matched historical targets drive the supervision gain. The controlled five-variant com-
+parison fixes the thought-token count. PHiT outperforms shuffled-target supervision on NDCG@5
+(p = 0.013). These two conditions share the architecture, head, objective, and target coverage,
+identifying the contribution of matched semantic targets. Figure 5 compares the five conditions; PHiT
+exceeds Base and shuffled targets in every matched run. Appendix F shows the run-level scores and
+paired gains.
+
+Direct historical targets outperform teacher-derived supervision. Across all five evaluation
+metrics in Table 3, PHiT achieves the highest mean score, outperforming both continuous repre-
+sentation alignment (+ CoT alignment) and discrete keyword supervision extracted from teacher
+traces (+ CoT keywords). Relative to + CoT alignment, PHiT improves NDCG@1 by 5.0% and
+achieves higher NDCG@5 in all five matched runs (p = 0.018). Similarly, PHiT outperforms +
+CoT keywords across all cutoffs (p ≈ 0.083 on NDCG@5). These results support our diagnostic
+hypothesis: extracting targets directly from observed items provides more effective intermediate
+supervision than the compared teacher-derived targets.
+
+
+
+
+                                                     10
+
+
+# PDF 第 11 页
+
+Sensitivity to the number of thought tokens.
+
+                                                                                     .0235
+
+
+
+
+                                                                            NDCG@5
+                                                                                     .0230
+Figure 6 examines Base on Beauty with N ∈ {1, 2, 4, 8} and
+recommendation supervision alone. Mean test NDCG@5 scores                            .0225
+
+are 0.02271, 0.02263, 0.02218, and 0.02356, respectively. The                        .0220
+                                                                                             1         2       4        8
+test-set trend agrees with the validation-set trend, with N = 8                                            N
+highest on both splits.
+                                                                           Figure 6: Sensitivity to N on
+                                                                           Beauty.
+
+5.4   S UPERVISION AND T RAINING E FFICIENCY
+
+Table 4 compares the offline supervision construction cost and Stage 2 training time of PHiT against
+teacher-CoT baselines on Beauty (hardware specifications and timing protocols in Appendix G).
+
+Table 4: Beauty supervision construction and Stage-2 training costs. NDCG@5 is averaged over five
+seeds.
+
+Supervision construction                               Per target ↓                              Total (131,413 targets) ↓
+Qwen3.6-35B-A3B CoT generation                             66.20 ms                                                145 min
+PHiT                                                        0.86 ms                                                  113 s
+
+Method                                             Training time                                               NDCG@5
+Base                                                       2,467 s                                                  .02356
++ CoT keywords                                             2,741 s                                                  .02373
+PHiT                                                       2,471 s                                                  .02416
+PHiT and Qwen3.6-35B-A3B construction times are measured on the complete Beauty training set. Per-target
+costs amortize construction over the output targets. Stage-2 conditions use eight thought tokens and eight GPUs.
+Construction hardware and timing protocols are detailed in Appendix G.
+
+
+Reusable item encodings accelerate supervision construction. Generating teacher CoT traces
+for all 131,413 Beauty training examples with Qwen3.6-35B-A3B (Qwen Team, 2026) takes 145
+minutes on eight A800 GPUs (66.20 ms per trace amortized). PHiT encodes each catalog item once
+and reuses its cached sparse weights across user histories, constructing all 131,413 training targets in
+113 seconds on a single GPU (0.86 ms per target amortized).
+
+Historical supervision preserves comparable Stage 2 training time. During Stage 2 fine-tuning
+on eight GPUs, Base and PHiT take 2,467 and 2,471 seconds, respectively, showing comparable
+training time while PHiT achieves higher recommendation accuracy. PHiT also achieves higher
+recommendation accuracy than + CoT keywords while reducing Stage 2 training time from 2,741
+seconds to 2,471 seconds. At test time, neither the sparse encoder nor the keyword head is used; the
+additional execution work comes from the supplied thought-token positions.
+
+6     C ONCLUSION
+We introduced PHiT to learn thought tokens from observed item histories and execute them through
+standard causal prefill. A step-level diagnosis shows that history analysis is the only examined CoT
+component with positive mean contributions to both target-SID prediction and trace coherence; later
+preference and intent steps have negative mean answer contributions. PHiT uses cached item encod-
+ings to supervise contextual thought-token states, eliminating teacher-trace generation and recurrent
+hidden-state feedback. With SFT alone, it outperforms the compared baselines on four benchmarks.
+Controlled ablations support input-matched semantic supervision, and cost measurements show
+efficient target construction with Stage 2 training time comparable to Base.
+
+
+
+                                                      11
+
+
+# PDF 第 12 页
+
+7   L IMITATIONS
+PHiT is evaluated on offline next-item recommendation benchmarks built from item metadata
+and interaction histories. Future work can extend PHiT to multimodal item content, evolving
+catalogs, and larger-scale deployments. Our experiments instantiate PHiT on a Qwen3 backbone with
+hierarchical semantic identifiers; porting the history-informed thought tokens to additional generative
+backbones and identifier schemes would further broaden their applicability. We also plan to explore
+adaptive computation that adjusts the number of thought tokens to individual requests, balancing
+recommendation quality and inference cost.
+
+R EFERENCES
+Keqin Bao, Jizhi Zhang, Yang Zhang, Wenjie Wang, Fuli Feng, and Xiangnan He. Tallrec: An
+  effective and efficient tuning framework to align large language model with recommendation.
+  In Proceedings of the 17th ACM Conference on Recommender Systems, RecSys 2023, pp. 1007–
+ 1014, 2023. doi: 10.1145/3604915.3608857. URL https://doi.org/10.1145/3604915.
+  3608857.
+Haolin Chen, Yihao Feng, Zuxin Liu, Weiran Yao, Akshara Prabhakar, Shelby Heinecke, Ricky
+  Ho, Phil Mui, Silvio Savarese, Caiming Xiong, and Huan Wang. Language models are hidden
+  reasoners: Unlocking latent reasoning capabilities via self-rewarding. CoRR, abs/2411.04282,
+  2024. doi: 10.48550/ARXIV.2411.04282. URL https://doi.org/10.48550/arXiv.
+  2411.04282.
+Yiwen Chen, Fuwei Zhang, Zehao Chen, Hehan Li, Peizhi Xu, Hanmeng Liu, Shuanglong Li, Xin
+  Pei, Fuzhen Zhuang, and Zhao Zhang. LASAR: Latent adaptive semantic aligned reasoning for
+  generative recommendation. arXiv preprint arXiv:2605.10207, 2026. URL https://arxiv.
+  org/abs/2605.10207.
+Jeffrey Cheng and Benjamin Van Durme. Compressed chain of thought: Efficient reasoning through
+   dense representations. CoRR, abs/2412.13171, 2024. doi: 10.48550/ARXIV.2412.13171. URL
+   https://doi.org/10.48550/arXiv.2412.13171.
+Zeyu Cui, Jianxin Ma, Chang Zhou, Jingren Zhou, and Hongxia Yang. M6-rec: Generative pretrained
+  language models are open-ended recommender systems. CoRR, abs/2205.08084, 2022. doi: 10.
+  48550/ARXIV.2205.08084. URL https://doi.org/10.48550/arXiv.2205.08084.
+Yuntian Deng, Kiran Prasad, Roland Fernandez, Paul Smolensky, Vishrav Chaudhary, and Stuart M.
+  Shieber. Implicit chain of thought reasoning via knowledge distillation. CoRR, abs/2311.01460,
+  2023. doi: 10.48550/ARXIV.2311.01460. URL https://doi.org/10.48550/arXiv.
+  2311.01460.
+Yuntian Deng, Yejin Choi, and Stuart M. Shieber. From explicit cot to implicit cot: Learning to
+  internalize cot step by step. CoRR, abs/2405.14838, 2024. doi: 10.48550/ARXIV.2405.14838.
+  URL https://doi.org/10.48550/arXiv.2405.14838.
+Yi Fang, Wenjie Wang, Yang Zhang, Fengbin Zhu, Qifan Wang, Fuli Feng, and Xiangnan He.
+  Reason4Rec: Deliberative user preference alignment of large language models for recommendation.
+  CoRR, abs/2502.02061, 2025. doi: 10.48550/ARXIV.2502.02061. URL https://doi.org/
+  10.48550/arXiv.2502.02061.
+Thibault Formal, Carlos Lassance, Benjamin Piwowarski, and Stéphane Clinchant. SPLADE v2:
+  Sparse lexical and expansion model for information retrieval. arXiv preprint arXiv:2109.10086,
+  2021a. URL https://arxiv.org/abs/2109.10086.
+Thibault Formal, Benjamin Piwowarski, and Stéphane Clinchant. SPLADE: Sparse lexical and
+  expansion model for first stage ranking. In Proceedings of the 44th International ACM SIGIR
+  Conference on Research and Development in Information Retrieval, 2021b. URL https://
+  arxiv.org/abs/2107.05720.
+
+
+
+
+                                                  12
+
+
+# PDF 第 13 页
+
+Tianyu Fu, Yichen You, Zekai Chen, Guohao Dai, Huazhong Yang, and Yu Wang. Think-at-Hard:
+  Dynamic looped transformers for improved reasoning. CoRR, abs/2511.08577, 2025. doi: 10.
+  48550/ARXIV.2511.08577. URL https://doi.org/10.48550/arXiv.2511.08577.
+Jonas Geiping, Sean McLeish, Neel Jain, John Kirchenbauer, Siddharth Singh, Brian R. Bartoldson,
+  Bhavya Kailkhura, Abhinav Bhatele, and Tom Goldstein. Scaling up test-time compute with latent
+  reasoning: A recurrent depth approach. CoRR, abs/2502.05171, 2025. doi: 10.48550/ARXIV.2502.
+  05171. URL https://doi.org/10.48550/arXiv.2502.05171.
+Shijie Geng, Shuchang Liu, Zuohui Fu, Yingqiang Ge, and Yongfeng Zhang. Recommendation as
+  language processing (RLP): A unified pretrain, personalized prompt & predict paradigm (P5).
+  In RecSys ’22: Sixteenth ACM Conference on Recommender Systems, pp. 299–315, 2022. doi:
+  10.1145/3523227.3546767. URL https://doi.org/10.1145/3523227.3546767.
+Sachin Goyal, Ziwei Ji, Ankit Singh Rawat, Aditya Krishna Menon, Sanjiv Kumar, and Vaishnavh
+  Nagarajan. Think before you speak: Training language models with pause tokens. In The
+  Twelfth International Conference on Learning Representations, ICLR 2024, 2024. URL https:
+  //openreview.net/forum?id=ph04CRkPdC.
+Zihao Guo, Jian Wang, Ruxin Zhou, Youhua Liu, Jiawei Guo, Jun Zhao, Xiaoxiao Xu, Yongqi
+  Liu, and Kaiqiao Zhan. S2 gr: Stepwise semantic-guided reasoning in latent space for generative
+  recommendation. CoRR, abs/2601.18664, 2026. doi: 10.48550/ARXIV.2601.18664. URL
+  https://doi.org/10.48550/arXiv.2601.18664.
+Shibo Hao, Sainbayar Sukhbaatar, DiJia Su, Xian Li, Zhiting Hu, Jason Weston, and Yuandong Tian.
+  Training large language models to reason in a continuous latent space. CoRR, abs/2412.06769,
+  2024. doi: 10.48550/ARXIV.2412.06769. URL https://doi.org/10.48550/arXiv.
+  2412.06769.
+Balázs Hidasi, Alexandros Karatzoglou, Linas Baltrunas, and Domonkos Tikk. Session-based
+  recommendations with recurrent neural networks. In 4th International Conference on Learning
+  Representations, ICLR 2016, Conference Track Proceedings, 2016. URL http://arxiv.org/
+  abs/1511.06939.
+Minjie Hong, Zetong Zhou, Zirun Guo, Ziang Zhang, Ruofan Hu, Weinan Gan, Jieming Zhu, and
+ Zhou Zhao. Generative reasoning recommendation via llms. CoRR, abs/2510.20815, 2025. doi: 10.
+ 48550/ARXIV.2510.20815. URL https://doi.org/10.48550/arXiv.2510.20815.
+Wenyue Hua, Shuyuan Xu, Yingqiang Ge, and Yongfeng Zhang. How to index item ids for recommen-
+ dation foundation models. In Annual International ACM SIGIR Conference on Research and De-
+ velopment in Information Retrieval in the Asia Pacific Region, SIGIR-AP 2023, pp. 195–204, 2023.
+ doi: 10.1145/3624918.3625339. URL https://doi.org/10.1145/3624918.3625339.
+Clark Mingxuan Ju, Liam Collins, Leonardo Neves, Bhuvesh Kumar, Louis Yufeng Wang, Tong
+  Zhao, and Neil Shah. Generative recommendation with semantic ids: A practitioner’s hand-
+  book. In Proceedings of the 34th ACM International Conference on Information and Knowl-
+  edge Management, CIKM 2025, pp. 6420–6425, 2025. doi: 10.1145/3746252.3761612. URL
+  https://doi.org/10.1145/3746252.3761612.
+Wang-Cheng Kang and Julian J. McAuley. Self-attentive sequential recommendation. In IEEE
+ International Conference on Data Mining, ICDM 2018, pp. 197–206, 2018. doi: 10.1109/ICDM.
+ 2018.00035. URL https://doi.org/10.1109/ICDM.2018.00035.
+Takeshi Kojima, Shixiang Shane Gu, Machel Reid, Yutaka Matsuo, and Yusuke Iwasawa. Large
+  language models are zero-shot reasoners. In Advances in Neural Information Processing
+  Systems 35: Annual Conference on Neural Information Processing Systems 2022, NeurIPS
+  2022, 2022. URL http://papers.nips.cc/paper_files/paper/2022/hash/
+  8bb0d291acd4acf06ef112099c16f326-Abstract-Conference.html.
+Xiaoyu Kong, Leheng Sheng, Junfei Tan, Yuxin Chen, Jiancan Wu, An Zhang, Xiang Wang, and
+  Xiangnan He. Minionerec: An open-source framework for scaling generative recommendation.
+  CoRR, abs/2510.24431, 2025. doi: 10.48550/ARXIV.2510.24431. URL https://doi.org/
+  10.48550/arXiv.2510.24431.
+
+
+                                               13
+
+
+# PDF 第 14 页
+
+Woosuk Kwon, Zhuohan Li, Siyuan Zhuang, Ying Sheng, Lianmin Zheng, Cody Hao Yu, Joseph E.
+ Gonzalez, Hao Zhang, and Ion Stoica. Efficient memory management for large language model
+ serving with PagedAttention. In Proceedings of the 29th Symposium on Operating Systems
+ Principles, 2023. URL https://arxiv.org/abs/2309.06180.
+Xinhang Li, Chong Chen, Xiangyu Zhao, Yong Zhang, and Chunxiao Xing. E4srec: An elegant
+  effective efficient extensible solution of large language models for sequential recommendation.
+  CoRR, abs/2312.02443, 2023. doi: 10.48550/ARXIV.2312.02443. URL https://doi.org/
+  10.48550/arXiv.2312.02443.
+Jiacheng Lin, Tian Wang, and Kun Qian. Rec-r1: Bridging generative large language models and
+   user-centric recommendation systems via reinforcement learning. Trans. Mach. Learn. Res., 2025,
+   2025. URL https://openreview.net/forum?id=YBRU9MV2vE.
+Enze Liu, Bowen Zheng, Xiaolei Wang, Wayne Xin Zhao, Jinpeng Wang, Sheng Chen, and Ji-Rong
+  Wen. LARES: latent reasoning for sequential recommendation. CoRR, abs/2505.16865, 2025.
+  doi: 10.48550/ARXIV.2505.16865. URL https://doi.org/10.48550/arXiv.2505.
+  16865.
+Zi-Ao Ma, Xian-Ling Mao, Tian Lan, Chen Xu, and Zhijing Wu. Your reasoning model knows what
+  counts: Self-guided chain-of-thought pruning for efficient reasoning. In Proceedings of the 64th
+  Annual Meeting of the Association for Computational Linguistics (Volume 1: Long Papers), pp.
+  586–605, 2026. doi: 10.18653/v1/2026.acl-long.25. URL https://aclanthology.org/
+  2026.acl-long.25/.
+William Merrill and Ashish Sabharwal. The expressive power of transformers with chain of thought.
+ In The Twelfth International Conference on Learning Representations, ICLR 2024, 2024. URL
+ https://openreview.net/forum?id=NjNGlPh8Wh.
+Jacob Pfau, William Merrill, and Samuel R. Bowman. Let’s think dot by dot: Hidden computation in
+  transformer language models. CoRR, abs/2404.15758, 2024. doi: 10.48550/ARXIV.2404.15758.
+  URL https://doi.org/10.48550/arXiv.2404.15758.
+Qwen Team. Qwen3.6-35B-A3B model card. Hugging Face, 2026.                     URL https://
+ huggingface.co/Qwen/Qwen3.6-35B-A3B.
+Shashank Rajput, Nikhil Mehta, Anima Singh, Raghunandan Hulikal Keshavan, Trung Vu, Lukasz
+  Heldt, Lichan Hong, Yi Tay, Vinh Q. Tran, Jonah Samost, Maciej Kula, Ed H. Chi, and Maheswaran
+  Sathiamoorthy. Recommender systems with generative retrieval. In Advances in Neural Information
+  Processing Systems 36: Annual Conference on Neural Information Processing Systems 2023,
+  NeurIPS 2023, 2023. URL http://papers.nips.cc/paper_files/paper/2023/
+  hash/20dcab0f14046a5c6b02b61da9f13229-Abstract-Conference.html.
+Nikunj Saunshi, Nishanth Dikkala, Zhiyuan Li, Sanjiv Kumar, and Sashank J. Reddi. Reasoning with
+  latent thoughts: On the power of looped transformers. In The Thirteenth International Conference
+  on Learning Representations, ICLR 2025, 2025. URL https://openreview.net/forum?
+  id=din0lGfZFd.
+Xuan Shen, Yizhou Wang, Yufa Zhou, Xiangxi Shi, Pu Zhao, Yanzhi Wang, and Jiuxiang Gu. Efficient
+  reasoning with hidden thinking. CoRR, abs/2501.19201, 2025a. doi: 10.48550/ARXIV.2501.19201.
+  URL https://doi.org/10.48550/arXiv.2501.19201.
+Zhenyi Shen, Hanqi Yan, Linhai Zhang, Zhanghao Hu, Yali Du, and Yulan He. CODI: compressing
+  chain-of-thought into continuous space via self-distillation. In Proceedings of the 2025 Con-
+  ference on Empirical Methods in Natural Language Processing, EMNLP 2025, pp. 677–693,
+  2025b. doi: 10.18653/V1/2025.EMNLP-MAIN.36. URL https://doi.org/10.18653/
+  v1/2025.emnlp-main.36.
+Charlie Victor Snell, Jaehoon Lee, Kelvin Xu, and Aviral Kumar. Scaling LLM test-time com-
+  pute optimally can be more effective than scaling parameters for reasoning. In The Thir-
+  teenth International Conference on Learning Representations, ICLR 2025, 2025. URL https:
+  //openreview.net/forum?id=4FWAwZtd2n.
+
+
+                                               14
+
+
+# PDF 第 15 页
+
+Tingyu Song, Mingxin Li, Yanzhao Zhang, Dingkun Long, Pengjun Xie, Zhijie Nie, Yilun Zhao,
+  and Shu Wu. UEmbed: Unified sparse and dense multimodal embeddings. In Proceedings of
+  the 2026 Conference on Empirical Methods in Natural Language Processing, pp. 32396–32414.
+  Association for Computational Linguistics, 2026. doi: 10.18653/2026.emnlp-main.1419. URL
+  https://aclanthology.org/2026.emnlp-main.1419/.
+DiJia Su, Hanlin Zhu, Yingchen Xu, Jiantao Jiao, Yuandong Tian, and Qinqing Zheng. Token
+  assorted: Mixing latent and text tokens for improved language model reasoning. In Forty-
+  second International Conference on Machine Learning, ICML 2025, 2025. URL https:
+  //proceedings.mlr.press/v267/su25g.html.
+Fei Sun, Jun Liu, Jian Wu, Changhua Pei, Xiao Lin, Wenwu Ou, and Peng Jiang. Bert4rec: Sequential
+  recommendation with bidirectional encoder representations from transformer. In Proceedings of
+  the 28th ACM International Conference on Information and Knowledge Management, CIKM 2019,
+  pp. 1441–1450, 2019. doi: 10.1145/3357384.3357895. URL https://doi.org/10.1145/
+  3357384.3357895.
+Jiakai Tang, Sunhao Dai, Teng Shi, Jun Xu, Xu Chen, Wen Chen, Jian Wu, and Yuning Jiang. Think
+   before recommend: Unleashing the latent reasoning power for sequential recommendation. CoRR,
+   abs/2503.22675, 2025. doi: 10.48550/ARXIV.2503.22675. URL https://doi.org/10.
+   48550/arXiv.2503.22675.
+Alicia Tsai, Adam Kraft, Long Jin, Chenwei Cai, Anahita Hosseini, Taibai Xu, Zemin Zhang, Lichan
+  Hong, Ed Huai-hsin Chi, and Xinyang Yi. Leveraging LLM reasoning enhances personalized
+  recommender systems. In Findings of the Association for Computational Linguistics, ACL 2024,
+  pp. 13176–13188, 2024. doi: 10.18653/V1/2024.FINDINGS-ACL.780. URL https://doi.
+  org/10.18653/v1/2024.findings-acl.780.
+Xuezhi Wang, Jason Wei, Dale Schuurmans, Quoc V. Le, Ed H. Chi, Sharan Narang, Aakanksha
+  Chowdhery, and Denny Zhou. Self-consistency improves chain of thought reasoning in language
+  models. In The Eleventh International Conference on Learning Representations, ICLR 2023, 2023.
+  URL https://openreview.net/forum?id=1PL1NIMMrw.
+Ye Wang, Jiahao Xun, Minjie Hong, Jieming Zhu, Tao Jin, Wang Lin, Haoyuan Li, Linjun Li, Yan
+  Xia, Zhou Zhao, and Zhenhua Dong. EAGER: two-stream generative recommender with behavior-
+  semantic collaboration. In Proceedings of the 30th ACM SIGKDD Conference on Knowledge
+  Discovery and Data Mining, KDD 2024, pp. 3245–3254, 2024. doi: 10.1145/3637528.3671775.
+  URL https://doi.org/10.1145/3637528.3671775.
+Jason Wei, Xuezhi Wang, Dale Schuurmans, Maarten Bosma, Brian Ichter, Fei Xia,
+  Ed H. Chi, Quoc V. Le, and Denny Zhou.       Chain-of-thought prompting elicits rea-
+  soning in large language models. In Advances in Neural Information Processing Sys-
+  tems 35: Annual Conference on Neural Information Processing Systems 2022, NeurIPS
+  2022, 2022. URL http://papers.nips.cc/paper_files/paper/2022/hash/
+  9d5609613524ecf4f15af0f7b31abca4-Abstract-Conference.html.
+Yige Xu, Xu Guo, Zhiwei Zeng, and Chunyan Miao. Softcot: Soft chain-of-thought for efficient
+  reasoning with llms. In Proceedings of the 63rd Annual Meeting of the Association for Com-
+  putational Linguistics (Volume 1: Long Papers), ACL 2025, pp. 23336–23351, 2025. URL
+  https://aclanthology.org/2025.acl-long.1137/.
+An Yang, Anfeng Li, Baosong Yang, Beichen Zhang, Binyuan Hui, Bo Zheng, Bowen Yu, Chang
+  Gao, Chengen Huang, Chenxu Lv, Chujie Zheng, Dayiheng Liu, Fan Zhou, Fei Huang, Feng Hu,
+  Hao Ge, Haoran Wei, Huan Lin, Jialong Tang, Jian Yang, Jianhong Tu, Jianwei Zhang, Jianxin
+ Yang, Jiaxi Yang, Jing Zhou, Jingren Zhou, Junyang Lin, Kai Dang, Keqin Bao, Kexin Yang,
+  Le Yu, Lianghao Deng, Mei Li, Mingfeng Xue, Mingze Li, Pei Zhang, Peng Wang, Qin Zhu, Rui
+  Men, Ruize Gao, Shixuan Liu, Shuang Luo, Tianhao Li, Tianyi Tang, Wenbiao Yin, Xingzhang
+  Ren, Xinyu Wang, Xinyu Zhang, Xuancheng Ren, Yang Fan, Yang Su, Yichang Zhang, Yinger
+  Zhang, Yu Wan, Yuqiong Liu, Zekun Wang, Zeyu Cui, Zhenru Zhang, Zhipeng Zhou, and Zihan
+  Qiu. Qwen3 technical report. arXiv preprint arXiv:2505.09388, 2025.
+
+
+
+                                               15
+
+
+# PDF 第 16 页
+
+Shunyu Yao, Dian Yu, Jeffrey Zhao, Izhak Shafran, Tom Griffiths, Yuan Cao, and
+  Karthik Narasimhan.  Tree of thoughts: Deliberate problem solving with large lan-
+  guage models.    In Advances in Neural Information Processing Systems 36: An-
+  nual Conference on Neural Information Processing Systems 2023, NeurIPS 2023,
+  2023.       URL http://papers.nips.cc/paper_files/paper/2023/hash/
+  271db9922b8d1f4dd7aaef84ed5ac703-Abstract-Conference.html.
+
+Runyang You, Yongqi Li, Xinyu Lin, Xin Zhang, Wenjie Wang, Wenjie Li, and Liqiang Nie. R2 ec:
+  Towards large recommender models with reasoning. CoRR, abs/2505.16994, 2025. doi: 10.48550/
+  ARXIV.2505.16994. URL https://doi.org/10.48550/arXiv.2505.16994.
+Ping Yu, Jing Xu, Jason Weston, and Ilia Kulikov. Distilling system 2 into system 1. CoRR,
+  abs/2407.06023, 2024. doi: 10.48550/ARXIV.2407.06023. URL https://doi.org/10.
+  48550/arXiv.2407.06023.
+Junjie Zhang, Beichen Zhang, Wenqi Sun, Hongyu Lu, Wayne Xin Zhao, Yu Chen, and Ji-Rong Wen.
+  Slow thinking for sequential recommendation. CoRR, abs/2504.09627, 2025a. doi: 10.48550/
+  ARXIV.2504.09627. URL https://doi.org/10.48550/arXiv.2504.09627.
+Yang Zhang, Wenxin Xu, Xiaoyan Zhao, Wenjie Wang, Fuli Feng, Xiangnan He, and Tat-Seng
+  Chua. Reinforced latent reasoning for llm-based recommendation. CoRR, abs/2505.19092, 2025b.
+  doi: 10.48550/ARXIV.2505.19092. URL https://doi.org/10.48550/arXiv.2505.
+  19092.
+Bowen Zheng, Yupeng Hou, Hongyu Lu, Yu Chen, Wayne Xin Zhao, Ming Chen, and Ji-Rong Wen.
+  Adapting large language models by integrating collaborative semantics for recommendation. In
+  40th IEEE International Conference on Data Engineering, ICDE 2024, pp. 1435–1448, 2024. doi:
+  10.1109/ICDE60146.2024.00118. URL https://doi.org/10.1109/ICDE60146.2024.
+  00118.
+
+
+
+
+                                             16
+
+
+# PDF 第 17 页
+
+A     E XPERIMENTAL S ETTINGS AND DATA P ROCESSING
+For the three Amazon benchmarks (Beauty, Instruments, and Sports), we directly adopt the prepro-
+cessed data splits released by GREAM (Hong et al., 2025) as used in LASAR, without additional
+filtering or re-splitting; for Steam, we follow the exact dataset protocol of LASAR (Chen et al.,
+2026). Across all main experiments, hyperparameters are tuned on the validation split and fixed
+prior to evaluating on the held-out test split, which reserves each user’s final interaction for next-item
+prediction (dataset statistics in Table 1). Table 5 summarizes the shared configuration of our five-seed
+controlled Beauty ablations.
+
+Table 5: Training configuration of the five-seed Beauty controls. All five conditions share the Stage 1
+initialization and evaluation set.
+
+Setting                                                          Value
+Backbone                                                         Qwen3-0.6B
+Thought tokens                                                   8 fixed vocabulary IDs
+Sparse encoder                                                   naver/splade v2 max (frozen)
+Historical target size                                           16 words per example
+Historical prediction                                            Mean pooling; linear head; balanced BCE
+Historical loss weight                                           1.0
+Full-CoT control                                                 Block-mean targets; MSE weight 0.1
+Beam width                                                       50
+Repeated-run seeds                                               42, 43, 44, 45, 46
+Test examples                                                    22,363
+
+
+Historical target processing. To construct item representations, we concatenate each item’s
+title, brand, categories, and description into a single text field and encode it with frozen
+naver/splade v2 max (Formal et al., 2021b;a). Subword WordPiece tokens are merged into
+normalized whole words, retaining only words that appear verbatim in the source item text. For
+each training instance, we sum the cached lexical weight vectors over the observed items in the
+user’s history and select the top K = 16 words to form the multi-hot target zu . Targets use the
+observed history and exclude the held-out next item. In the + Shuffled targets control, we randomly
+permute the constructed target vectors zu across training examples via a derangement (preventing
+self-assignment), thereby preserving the exact marginal keyword distribution, prediction head, and
+loss function while severing the semantic link to the input history.
+
+Recommendation metrics. Given a ranked list of predicted item SIDs where the ground-truth next
+item appears at 1-based rank r, Hit Rate at cutoff k is defined as HR@k = 1[r ≤ k], and Normalized
+Discounted Cumulative Gain at cutoff k is defined as NDCG@k = 1[r ≤ k]/ log2 (r + 1) (both
+evaluate to zero when r > k). Reported metrics are averaged uniformly over all held-out test users.
+In Table 3, MiniOneRec (SFT) is a single-run reference; the five thought-token conditions report
+five-run means.
+
+B    TARGET C ONSTRUCTION , T RAINING , AND I NFERENCE
+Algorithm 1 outlines the complete PHiT pipeline. Sparse item encodings are computed once and
+cached across all training histories, while test-time inference requires neither the sparse encoder nor
+the auxiliary keyword classification head.
+
+
+
+
+                                                   17
+
+
+# PDF 第 18 页
+
+Algorithm 1 History supervision and standard-prefill recommendation
+Require: Examples D; item texts {di }; thought tokens N ; keywords K
+ 1: Encode and cache sparse word weights ai (w) for each item
+ 2: for each (Hu , yu ) ∈ D do
+ 3:     Sum historical weights and retain top-K observed words as zu
+ 4: end for
+ 5: Add N distinct thought tokens to the tokenizer and model
+ 6: for each training batch do
+ 7:     Run a causal forward pass on history, fixed thought tokens, and target SIDs
+ 8:     Predict zu from mean-pooled thought tokens; compute Lrec + λLhist
+ 9:     Update the recommendation model and auxiliary head
+10: end for
+11: Discard the auxiliary head for inference
+12: for each inference request do
+13:     Prefill history and fixed thought-token IDs; decode SIDs and map them to items
+14: end for
+
+
+C    U1-O NLY S UPERVISION ON I NSTRUMENTS
+Figure 3 and Table 6 report the empirical comparison between full-CoT supervision and U1-only
+supervision on Instruments. Retaining only the history-analysis step reduces the mean supervision
+length from 2,377 characters (full CoT) to 921 characters (U1 -only), a reduction of over 61%, while
+improving all six recommendation metrics.
+
+Table 6: Historical supervision on Instruments. U1-only retains the history-analysis step, reducing
+supervision characters by over 61%. Bold marks the best displayed scores. Run settings are in
+Appendix C.
+
+                                             NDCG ↑                    HR ↑
+                       Supervision     @5     @10      @20      @5     @10     @20
+                       Pure SFT      .0549    .0609    .0674   .0710   .0896   .1153
+                       Full CoT      .0566    .0620    .0686   .0718   .0885   .1147
+                       U1-only       .0569    .0632    .0699   .0727   .0922   .1191
+
+
+Training and evaluation. The full-CoT and U1-only conditions use the LASAR framework with
+SFT alone and are initialized from the same KL Stage 1 backbone. LASAR in Table 2 includes
+subsequent RL training. Stage 2 checkpoints are selected on the validation set and evaluated using
+the same test-time thought-token budget.
+
+D    A C ASE OF H ISTORICAL S EMANTIC S UPERVISION
+Table 7 follows a Beauty example from history to the supervision target. The teacher trace mixes
+product evidence with preference and intent statements. CoT-derived keywords retain wording such
+as core, pattern, missing, and loyal; PHiT instead constructs its target directly from the observed item
+metadata, retaining terms such as shellac, polish, cnd, and coat. Figure 1 uses a subset of this case’s
+terms.
+
+
+
+
+                                                      18
+
+
+# PDF 第 19 页
+
+Table 7: A Beauty case comparing teacher-derived and history-derived supervision. History titles are
+excerpted; the complete three-step teacher CoT and both keyword sets are shown. The reference next
+item is not used to construct the PHiT target.
+
+Component                 Example content
+Observed history          Shellac Remover Wraps; Now Foods Essential Oil, Lemon; Debra Lynn Professional
+(title excerpts)          Clear Pump Dispenser Bottle; CND Shellac Top and Base Set.
+Teacher U1                — Strong focus on at-home gel/shellac manicures: UV gel light dryer, Shellac
+(history analysis)        top/base coat set, remover wraps, manicure cleanup brush.
+                          — Supporting accessories/tools for application and removal: pump dispenser bottle
+                          (for acetone/alcohol), cleanup brush for precision.
+                          — Ancillary item (lemon essential oil) suggests DIY/home care, but core pattern
+                          centers on nail services.
+                          — User appears to be assembling a complete Shellac system (curing, application,
+                          removal) but lacks color coats and some prep/finish liquids.
+Teacher U2                — Prefers salon-quality, professional-grade nail products (CND Shellac system, pro
+(preferences)             UV lamp).
+                          — Values efficient application and removal workflows (remover wraps, pump dis-
+                          penser, precision brush).
+                          — Likely brand-loyal to CND for gel/shellac.
+                          — Practical, versatile choices that support repeated at-home manicures.
+Teacher U3                — Having the UV lamp and CND Shellac top/base implies the next functional need
+(intent)                  is the CND Shellac color coat(s) to complete the manicure system.
+                          — Secondary needs could include pure acetone or isopropyl alcohol and lint-free
+                          wipes, but color is the primary missing component to perform full services.
+CoT keywords              gel, manicures, uv, dryer, shellac, remover, brush, precision, lemon, core, pattern,
+                          nail, missing, prep, cnd, loyal
+PHiT target               nail, beauty, shellac, polish, salon, gel, top, accessories, cnd, professional, remover,
+                          coat, uv, crisp, makeup, skin
+Next item                 CND Shellac Gel Nail Polish Zillionaire .25 Oz
+(reference)
+
+
+
+E    S TEP -L EVEL D IAGNOSTIC R ESULTS
+Table 8 reports mean and median step contributions on the Beauty training set. Both identify history
+analysis as the only step with positive answer and coherence contributions. Step deletion diagnoses
+predictive support; downstream retraining and shuffled-target controls assess the resulting supervision
+design.
+
+Table 8: Step-level utility on the Beauty training set. Medians are in parentheses. Coherence is
+undefined for the final step.
+
+                 Step         Function            ∆A: mean (median) ∆C: mean (median)
+                 1         History analysis     +0.0183 (+0.0006) +0.0344 (+0.0657)
+                 2      Preference construction −0.0627 (−0.0530) −0.0766 (−0.0852)
+                 3          Intent inference    −0.0307 (−0.0806)       N/A
+
+
+
+F    RUN -L EVEL C ONSISTENCY ON B EAUTY
+Figure 7 complements the main-text distributions with run-level scores and matched differences.
+PHiT has the highest mean NDCG@5 among the five conditions; its gain over Base, shuffled targets,
+and CoT alignment is positive in every matched run.
+
+
+
+
+                                                      19
+
+
+# PDF 第 20 页
+
+(a) Seed-level performance                                       (b) Same-seed gains
+Beauty · eight thought tokens · five seeds                       PHiT − reference
+
+
+                Base
+                                                                           vs. Base
+    + Shuffled targets
+
+     + CoT alignment                                          vs. + Shuffled targets
+
+     + CoT keywords
+                                                               vs. + CoT alignment
+                PHiT
+
+                          .0234     .0238    .0242    .0246                            0        4       8
+                                   NDCG@5 ↑                                                ΔNDCG@5 (×10−4)
+                                               One seed          Mean
+
+
+Figure 7: Run-level performance and same-seed gains on Beauty. Eight thought tokens, five seeds.
+(a) Circles show individual NDCG@5 scores; diamonds show means. (b) Each circle is PHiT minus
+the indicated control for the same seed; diamonds show mean differences. The horizontal axis reports
+absolute NDCG@5 gains in units of 10−4 : a value of 4 denotes 0.0004. The three displayed paired
+comparisons improve in all five runs; significance uses two-sided paired t-tests (p < 0.1).
+
+
+G     S UPERVISION AND T RAINING C OST D ETAILS
+
+                  Table 9: Beauty supervision construction and Stage 2 training times.
+
+              Operation                              Scale                Hardware             Time
+              PHiT target construction               131,413 targets      1 GPU + CPU   113 s
+                Item encoding                        12,101 items         1 GPU         77.8 s
+                History aggregation                  176,139 histories    CPU           30.0 s
+              Qwen3.6-35B-A3B CoT generation         131,413 traces       8 A800s     145 min
+              Base Stage 2                           Beauty training set 8 GPUs               2,467 s
+              + CoT keywords Stage 2                 Beauty training set 8 GPUs               2,741 s
+              PHiT Stage 2                           Beauty training set 8 GPUs               2,471 s
+PHiT: three end-to-end runs. Qwen3.6-35B-A3B: 145 minutes for the full training set on eight A800s. Aggrega-
+tion covers the processed history pool; PHiT outputs 131,413 training targets.
+
+
+
+
+                                                       20
