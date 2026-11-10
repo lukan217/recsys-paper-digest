@@ -1,0 +1,1101 @@
+# PDF 第 1 页
+
+                                                   LEGIT: L IVE E LIGIBILITY G ATING OVER I DENTIFIER T RIES FOR
+                                                      C ONSTRAINED D ECODING OF H ETEROGENEOUS PAGES
+
+
+                                                                                    Felix Fang 1 Zheng Liu 1 Robert Saliba 1
+
+
+                                                                                                     A BSTRACT
+                                                A generative recommender names each candidate with a short token sequence, a Semantic ID, and recommends by
+                                                generating those tokens. Some generative recommenders, including the Uber Eats search engine we are building,
+arXiv:2611.10357v1 [cs.IR] 7 Nov 2026
+
+
+
+
+                                                write a whole results page, stores with their menu items, in one decoding pass. Every Semantic ID on such a page
+                                                must name a real store or item that is eligible for the search, such as a store that delivers to the user’s location, and
+                                                that is not already on the page. Each item must also belong to the store above it. A trie over the catalog keeps
+                                                identifiers real, but eligibility and repetition change with every request and token, and the grammar-constrained
+                                                decoder we tried could not enforce these changing rules exactly and quickly. We call this constraint LEGIT, for
+                                                live eligibility gating over identifier tries. Numbering trie leaves depth first turns each rule into a range lookup
+                                                over one store trie and one item trie, and every generated page passes an independent catalog check. On one
+                                                NVIDIA B200 GPU with one or two requests per decode step, a direct implementation that walks the trie on the
+                                                GPU makes each token about 5 times as slow as unconstrained decoding. Across 36 implementations, hardware
+                                                counters and ablations are consistent with kernel launches and CPU-GPU waits as the source of this slowdown.
+                                                Our fastest implementation walks the trie on the CPU while the GPU runs the model, needs no custom kernel,
+                                                and cuts time per output token by 65.9 percent against the direct GPU implementation, to about 1.7 times the
+                                                unconstrained cost. This implementation is also the fastest on a page layout that puts each item before its store.
+
+                                           1. I NTRODUCTION
+                                        A generative recommender names each candidate to rec-
+                                        ommend (a product, a video, a menu item) with a short
+                                        sequence of tokens, a Semantic ID, and recommends by
+                                        generating those tokens (Rajput et al., 2023). The model is
+                                        usually a decoder-only transformer, as in a large language
+                                        model (LLM), and recent industrial systems start from a
+                                        pretrained LLM with Semantic IDs added as new tokens
+                                        (OneRec Team, 2026; He et al., 2026; D’Amico et al., 2026).
+                                        Some of these systems go further and let a single decoding
+                                        pass write a whole result page, so that retrieval, ranking and
+                                        layout become positions in one sequence (Wang et al., 2026;
+                                        Pang et al., 2025; Hu et al., 2026) (Figure 1). This paper
+                                        studies such a system.
+                                        Generated Semantic IDs must name real candidates. Gener-
+                                        ative retrieval (Tay et al., 2022), where a model emits one
+                                        identifier token by token, ensures this with a trie (prefix tree)
+                                        over the real catalog that allows only legal next tokens at              Figure 1. From a ranking pipeline to one decode. (a) The
+                                        each step (De Cao et al., 2021; Wang et al., 2022). A page,            pipeline ranks candidates, then applies the rules. (b) One decode
+                                        however, has rules that a fixed catalog trie cannot express,               writes the page and checks the same rules at every token.
+                                            1
+                                             Uber Technologies, Inc.      Correspondence to: Felix
+                                        Fang <felixfang@uber.com>, Zheng Liu <zheng.liu@uber.com>,            and the same three recur across domains: an eligible set, the
+                                        Robert Saliba <rsaliba@uber.com>.                                     entries that qualify for this request; a blocked set, the entries
+                                        Preprint. Under review.
+                                                                                                              already output and any they rule out; and nesting, one kind
+
+
+# PDF 第 2 页
+
+                                      LEGIT: Constrained Decoding of Heterogeneous Pages
+
+of entry inside another.                                              2. An ablation showing that the grammar alone keeps
+                                                                         pages well formed, with every slot filled, but that with-
+   • Food delivery (this paper): stores, then menu items. A              out the trie and its indexes none of the generated stores
+     store is eligible if it delivers to the requester. A page           exist.
+     holds at most one store per chain, and a store lists each        3. Measurements of where the time goes. In every im-
+     item once.                                                          plementation the GPU’s streaming multiprocessors (its
+   • E-commerce: sellers, then products. A product is eligi-             compute units) are active at most 5.42 percent of the
+     ble if it is in stock and ships to the address, and a page          time, while its utilization counter reads 12.3 to 27.8
+     shows it at most once.                                              percent, because that counter treats the GPU as busy
+   • Video feeds: creators, then videos. A video is eligible             whenever any kernel runs. The GPU’s compute units
+     if it is licensed in the viewer’s region, and a feed shows          sit mostly idle, which points to launches and CPU syn-
+     it at most once.                                                    chronization as the cost.
+   • Advertising: advertisers, then creatives. A creative is          4. A recipe that needs no custom kernel. Walking the trie
+     eligible while budget remains and targeting matches,                on the CPU, with inner subtrie compaction (a small
+     and an advertiser stops appearing after it reaches its              trie over each store’s menu) and a cached blocked set
+     frequency cap.                                                      per row, matches within noise our fastest GPU imple-
+   • Database queries: tables, then columns. A table is                  mentation, the full GPU stack, which launches once
+     eligible if the user may read it, and a query selects each          per step. We call this combination the CPU recipe.
+     column at most once.                                                Three more changes give the full CPU stack, the fastest
+                                                                         implementation on both page layouts we test, store
+We call a constraint with these parts LEGIT, live eligibility            first and item first: walking every group of rows while
+gating over identifier tries (Section 2.4). Prior work covers            the model runs, answering trie queries with plain ar-
+parts of this problem. Methods that accelerate the trie walk             rays, and copying all legal-token lists to the GPU in
+(Anandakumar et al., 2026; Su et al., 2026) assume one                   one transfer per step. The full CPU stack reduces a
+catalog trie shared across requests, GRACE (Fang et al.,                 constrained token from about 5 times the cost of an
+2026) filters per request but walks one kind of identifier,              unconstrained one to about 1.7 times.
+and ahead-of-time grammar engines (Dong et al., 2025;                 5. A build order. We read the 36 implementations as a
+Willard & Louf, 2023; Geng et al., 2025) assume a fixed                  grid over placement, trie layout and launch structure.
+grammar. None handles a constraint that changes with every               The same change can speed up one cell of the grid and
+request and every token. We study one instance, the Uber                 slow down another. Ragged trie nodes, for example,
+Eats search engine on its production catalog. Its decoder                speed up the CPU walk and slow down the GPU walk.
+switches between a store trie and an item trie, and three                From the grid we derive a benchmark method and a
+indexes (map cell to store, store to item, store to chain) filter        build order for teams implementing their own version.
+both tries. We built 36 implementations of this constraint
+(Table 2 names the main ones). The implementations vary in          A separate appendix holds the full ranking, the catalog check
+where the trie walk executes, on the CPU or the GPU; how            of every page and further checks.
+trie nodes are laid out, padded to one width or ragged; and
+whether kernels launch once per group of rows (sequences
+that need the same mask, Section 2.5) or once per step. We             2. T HE CONSTRAINT
+measured them in two load regimes: light, where requests              2.1 Pages of Semantic IDs
+arrive slowly, so a decode step holds one or two of them,
+and saturated, where requests arrive faster than pages finish,      We name each store and item by five discrete codes. Resid-
+so many share each step.                                            ual quantization of its embedding gives the first three (Ra-
+                                                                    jput et al., 2023; Lee et al., 2022), and optimized product
+Our contributions are:                                              quantization of what remains gives the last two (Ge et al.,
+                                                                    2014). Level sizes are [4096, 2048, 2048, 1024, 1024] for
+  1. A data design for mixed pages. One store trie and one
+                                                                    stores and [8192, 4096, 4096, 2048, 2048] for items. They
+     global item trie hold the two kinds of identifier, and
+                                                                    describe about 2 × 1016 store tuples and 6 × 1017 item tu-
+     the page grammar, which fixes what kind of slot comes
+                                                                    ples, while the Uber Eats catalog uses only O(106 ) store and
+     next, selects which one to walk. Every trie numbers its
+                                                                    O(107 ) item identifiers. A store’s menu holds 64 items at
+     leaves depth first, so each rule becomes a sorted array
+                                                                    the median and 24,316 at the 99th percentile. Menu entries
+     and the legal-child test becomes a few binary searches.
+                                                                    reduce to item identifiers in two steps. Repeated text col-
+     A store-to-item index supplies the eligible items of the
+                                                                    lapses O(109 ) store and item pairs to O(108 ) distinct item
+     store just emitted, so the design needs no trie per menu,
+                                                                    texts, and similar texts then share an identifier, about ten
+     and reversing the nesting needs no new offline artifact.
+
+
+# PDF 第 3 页
+
+                                       LEGIT: Constrained Decoding of Heterogeneous Pages
+
+
+
+
+  Figure 2. Where the constraint sits in the page decoder. One decode step. Everything that decides what goes into the mask is the
+constraint. The trie walk can execute on either side of the boundary between the CPU and the GPU. The three inputs at the bottom carry
+their sizes in our benchmark and how often each changes. In the full CPU stack (Section 5.5), the constraint box sends a short list of legal
+                                               tokens, and the GPU applies it to the logits.
+
+
+items per identifier. Only about one in 1010 well-formed                one page of twenty stores, with five items under each store,
+identifiers names a real store or item, so output stays real            and we call a store’s row of items a carousel. The page must
+only through a lookup against the catalog, which we imple-              follow four rules. (1) Every store and every item exists in
+ment as a trie whose edges are Semantic ID tokens. At each              the catalog. (2) Every store delivers to the person’s location,
+step the decoder reads the children of the node matching the            and every item is on the menu of the store above it. (3)
+prefix and masks every other token before sampling.                     No store appears twice on the page, and no item appears
+                                                                        twice in the same store’s carousel. (4) At most one store
+The model decides page length, and with twenty store slots
+                                                                        from each chain appears on the page. An independent store
+the median page is 843 tokens. Sections 5.6 and 5.7 vary
+                                                                        counts as a chain of its own. Rule 1 holds for every request,
+the layout and the slot count. We initialize a 0.6 billion
+                                                                        rule 2 changes per request, and rules 3 and 4 change with
+parameter decoder-only transformer from Qwen3 (Yang
+                                                                        every identifier the page emits. Each tag is one token and
+et al., 2025) and serve it on vLLM (Kwon et al., 2023)
+                                                                        each identifier is five Semantic ID tokens, so a page with
+with continuous batching on one NVIDIA B200 GPU per
+                                                                        one store and one item is
+benchmark run. The constraint is a custom logits processor
+(code that edits the token scores before sampling). The
+                                                                        <page>
+forward pass is identical across every implementation we                  <store> s1 s2 s3 s4 s5
+compare.                                                                    <item> i1 i2 i3 i4 i5 </item>
+                                                                          </store>
+  2.2 The system, end to end                                            </page>
+As a running example, a person opens the app and searches
+for “pizza”. The request carries the query and the person’s             We build five artifacts offline, two tries and three indexes,
+location, given as cells of the H3 hexagonal map grid (Brod-            and all five share one numbering. We number the leaves of
+sky, 2018). Production uses resolutions 6 to 10. Our bench-             each trie in depth-first order, so a store or an item is a single
+mark requests carry only the resolution-6 cell, so their eli-           integer, its leaf id.
+gible sets are smaller than in production. The model writes
+                                                                           • Store trie and item trie. Tries over the Semantic IDs
+
+
+# PDF 第 4 页
+
+                                     LEGIT: Constrained Decoding of Heterogeneous Pages
+
+     of O(106 ) stores and of the items of the stores that carry   Algorithm 1 The control.
+     a menu. They enforce rule 1.                                   1: for each decode step do
+   • Map-cell-to-store index. For each map cell, the sorted         2:   groups ← partition rows by (node, blocked, state)
+     leaf ids of the stores that deliver to it, built from each                                                         ▷ G groups
+                                                                    3: for each group do                             ▷ G iterations
+     store’s production delivery zone. It enforces rule 2 for       4:      children ← children of the node
+     stores.                                                        5:      legal ← children minus blocked, in E(h)
+   • Store-to-item index. For each store, the sorted leaf ids       6:      mask ← scatter legal into a fresh buffer       ▷ launch
+     of its items, O(109 ) store and item pairs in total, since     7:      if mask is empty then                ▷ CPU read, waits
+     menus share items. It enforces rule 2 for items.               8:         fall back to the grammar only set
+                                                                    9:      apply mask to the logits                       ▷ launch
+   • Store-to-chain index. For each store, its chain, and          10: sample
+     for each chain, its stores. Of all stores, 37.5 percent
+     belong to a parent chain. It enforces rule 4.
+                                                                   identifier that is not yet on the page lies below it in the
+In a store slot, the legal tokens start from the union of the      trie. Three properties follow, and together they rule out
+request’s cells in the map-cell-to-store index, then remove        precompiling the constraint.
+every store already on the page and every store that shares a
+chain with one of them. In an item slot, start from the menu         1. L depends on h, so it differs per request.
+of the store that owns the carousel, then remove every item          2. L depends on S, so it differs per token. Emitting an
+already in the carousel. In both, a child token of the current          identifier shrinks the legal set for the rest of the page.
+trie node is legal if at least one remaining candidate lies          3. L is nested. The store the decoder chooses decides
+below it. Before the decoder opens a new slot, it checks at             which items it may walk to next.
+the trie root that a candidate remains. If none does, it masks
+the opening tag, so the decoder never starts an identifier it      Property 1 alone would permit a per-request compile. Prop-
+cannot finish. Section 4 shows how the shared numbering            erty 2 rules that out, and property 3 rules out listing the
+turns each test into a few binary searches.                        reachable states ahead of time. We call a trie constraint with
+                                                                   all three properties live eligibility gating over identifier tries,
+  2.3 The same rules elsewhere                                     or LEGIT. LEGIT names this class of constraint, and the
+A decoder may share our cost structure if an earlier identi-       paper proposes no new decoding engine.
+fier selects the next trie, the request carries a filter, and an
+identifier may be emitted only once. We did not study other          2.5 Where the time goes
+applications. Table 15 in the appendix maps the example            The cost model below predicts that kernel launches and
+onto six applications. If every filter is a sorted array of leaf   waits dominate the cost of a step. A decode batch holds
+ids (Section 4), filters combine by intersection and the range     many rows, one per sequence being written, at different
+lookup applies unchanged.                                          positions. Rows that share a trie node and a blocked set
+                                                                   (compared by a hash of the set) need the same mask, so the
+  2.4 Why it is dynamic                                            constraint sorts the batch into G groups. With d the mean
+Notation. At decode step t, a sequence is in grammar state         number of children at the nodes in play and k the cost of
+g and sits at trie node v. The blocked set S holds the stores      one kernel launch (a call to the GPU) plus the CPU’s wait
+already on the page with every store of their chains, and the      for that kernel to finish, a step costs
+items already in the current carousel. The request carries                                                X
+a set of map cells h, and E(h) is the set of stores eligible                       C(step) = G · k +              O(d)
+in any of them. In an item slot, the menu of the store that                                              groups
+owns the carousel replaces E(h). Outside an identifier, the
+legal tokens are A(g), the set the grammar alone allows.           The second term is the arithmetic, which stays small because
+Inside one, the grammar permits exactly the trie’s tokens,         a node has tens of children on average and the vocabulary
+so g only selects which trie v belongs to.                         has tens of thousands of tokens. The first term grows with
+                                                                   G regardless of d. Algorithm 1 is the production loop that
+Inside an identifier, the legal next tokens are                    every implementation modifies.
+
+        L(g, v, S, h) = { c ∈ children(v) :
+                                                                      3. T HE COST OF VALID PAGES
+                    subtree(c) ∩ (E(h) \ S) ̸= ∅ }.
+                                                                   The constraint is expensive, and valid pages depend on it.
+In words, a child token c is legal if at least one eligible        The control in our tables, a direct GPU implementation that
+
+
+# PDF 第 5 页
+
+                                    LEGIT: Constrained Decoding of Heterogeneous Pages
+
+walks a padded trie on the GPU, makes each token about 5          Algorithm 2 The legal-child test. E is the sorted eligible
+times as slow as unconstrained decoding at light load. The        leaf ids and S the sorted blocked ones inside E.
+full CPU stack brings that to about 1.7 times (Section 5.5).       1: function LEGAL _ CHILDREN(v, E, S)
+Table 1 removes one restriction at a time and checks the           2:   legal ← empty
+                                                                   3:   for edge in offsets[v] .. offsets[v + 1] - 1 do ▷ one slice
+pages produced. Dropping the trie, the request indexes and         4:      c ← child[edge]
+the blocked set together saves 63.4 percent, but none of the       5:      lo, hi ← node_lo[c], node_hi[c]               ▷ leaves of c
+resulting pages’ stores exist.                                     6:      avail ← count of E in [lo, hi)              ▷ two searches
+                                                                   7:      blocked ← count of S in [lo, hi)            ▷ two searches
+The trie row of Table 1 shows why the constraint is needed.        8:      if avail > blocked then           ▷ an unblocked leaf left
+Pages decoded without the trie and its indexes still parse         9:         add tokens[edge] to legal
+and fill all twenty slots, and only 0.3 percent repeat a store,   10:   return legal
+because nonexistent identifiers rarely collide. Yet none
+of their stores exist, and nothing in their shape shows it.
+Grammar engines guarantee well-formed output, which our                count we built it against, and the runtime refuses a
+grammar alone already provides. Guaranteeing that every                mismatch. Equal counts alone cannot prove the same
+identifier names a real entry the request can reach accounts           snapshot. A fingerprint of the sorted identifiers would
+for most of the cost.                                                  be a safer check, which we did not implement.
+                                                                     • The store-to-item index is a second compressed sparse
+                                                                       row structure, about 11 gigabytes of 32-bit integers in
+   4. T HE TRIE AND INDEX DESIGN                                       CPU memory, addressed by store leaf id.
+Every rule reduces to one range lookup. The cost model
+leaves out one step: for each candidate child c, a test of        Algorithm 2 is the whole of the mask arithmetic. Every
+whether subtree(c) intersects E(h) \ S, that                      implementation in Section 5 computes exactly these masks
+is, whether the child’s subtree holds an eligible leaf not yet    and differs only in where Algorithm 2 executes and how
+blocked. As a set intersection per child, this test would         many launches that takes.
+dominate the loop. With the design below the test costs           Compressed sparse row tries and depth-first interval labels
+a few binary searches, so its arithmetic stays small and          are both old, and STATIC uses the same trie layout. Our
+launches and waits make up the rest of the cost. Figure 3         contribution is their combination under this constraint. One
+shows the design on a toy trie.                                   leaf numbering, shared by artifacts that never communicate,
+                                                                  makes the per-request test a range lookup. A blocked count
+   • We store each trie in compressed sparse row form. A          then reduces the rule that no entry repeats to one comparison
+     node’s children are one contiguous slice, so reading a       per candidate and removes dead ends.
+     child list takes one slice and masking takes that slice
+     plus a scatter. Each trie has one leaf per distinct iden-
+                                                                     5. R ESULTS
+     tifier, O(106 ) leaves in 0.16 gigabytes for stores and
+     O(107 ) in 4.0 gigabytes for items. The item trie is           5.1 Setup
+     global, since building a trie for each of O(106 ) menus
+     is not feasible.                                                • Requests are sampled from one week of logged Uber
+   • We number leaves depth first, so the leaves under any             Eats searches, and the logs fall under Uber’s existing
+     node form one range, [node_lo, node_hi). The                      production data retention and anonymization policies.
+     eligible set arrives as a sorted array of leaf ids, so            The prompt holds no user or device identifier.
+     testing a subtree against it is two binary searches.            • Our metric is time per token: end-to-end request time,
+   • A child is legal when its range holds more eligible               queueing included, divided by the output tokens of the
+     leaves than blocked ones, so excluding blocked entries            page returned. We sample three candidates per page, so
+     is a subtraction. With no filter the eligible count is            we cannot record time to first token or separate queue
+     node_hi - node_lo. Counting before descend-                       wait from decode time.
+     ing keeps the decoder out of any prefix whose com-              • We treat the run as the unit of analysis. We collapse
+     pletions are all blocked, which would leave an empty              each run to its median and take intervals from variation
+     legal set mid-identifier.                                         across rounds. Requests in one run share a process and
+   • A leaf id is the rank of an identifier in sorted order,           a cache, and pooling them would shrink intervals by
+     and depends on nothing else. We can build the trie,               about a factor of ten without adding information.
+     the map-cell-to-store index and the store-to-item index         • We run one round at a time. In each round every im-
+     independently, and they line up when built from the               plementation runs once, all in flight together, with the
+     same catalog snapshot. Every artifact records the leaf            order reshuffled so queue position is not confounded
+                                                                       with implementation. Every comparison is against the
+
+
+# PDF 第 6 页
+
+                                                LEGIT: Constrained Decoding of Heterogeneous Pages
+
+Table 1. What each restriction costs and what removing it breaks. Each row removes one restriction and keeps the rest, and the last two
+rows also remove every restriction above them. The saved columns give the percent of the control’s time per token that the removal saves,
+over six rounds per regime. The request indexes are the map-cell-to-store and store-to-item indexes. Pages stay well formed on every row
+                                                              but the last.
+restriction removed             saved, light    saved, saturated   ms/token, light   tokens/s, light   invalid entries emitted            what breaks
+none, the control               0 (reference)   0 (reference)               10.22                98    none                               nothing
+request indexes                 12.4%           29.7%                        8.94               112    99.7% of stores, 100.0% of items   out of reach, off the menu
+blocked set                     25.6%           55.1%                        7.61               131    82.5% of stores are repeats        97% of pages repeat a store
+trie, indexes and blocked set   63.4%           97.7%                        3.74               267    100% of stores are nonexistent     pages still parse
+everything, grammar too         79.5%           98.9%                        2.09               479    not applicable                     no page parses
+
+
+
+
+Figure 3. The structures, on a five-leaf trie. Panel A numbers the leaves depth first, so the leaves under any node form one range, which
+  the node stores as node_lo and node_hi. Panel B shows how we store the trie: per-node arrays hold each node’s leaf range and
+offsets, and per-edge arrays hold each edge’s token and child node. Node v’s children are edges offsets[v] to offsets[v +
+  1] - 1, one slice. Panel C runs the legal-child test at the root for a request whose eligible leaves are 1, 2 and 4, on a page that has
+       already used 1 and 2. The test refuses prefix a: the request can reach it, but every eligible leaf under it is already blocked.
+
+
+      control of the same round, so drift between rounds                                   time), which multiply.
+      cancels.                                                                           • We ran 36 implementations in nine sweeps: 1,258 runs
+    • We measure two load regimes, because they disagree                                   and 125,800 pages. A run is one implementation in one
+      often enough that quoting one alone would mislead.                                   round and one regime. Every implementation carries
+      Light: requests arrive every 6.7 seconds (0.15 queries                               12 rounds per regime, and the control 60. Appendix A
+      per second) and a control page takes about 9.1 seconds,                              adds up these counts, Appendix B finds that 61 of the
+      so about 1.4 requests are in flight, fewer for faster                                70 ranking tests survive a false discovery rate correc-
+      implementations. The light-load figure measures the                                  tion, and Appendix C checks that no implementation
+      decoder. Saturated: requests arrive at 0.7 per second,                               changes its pages.
+      faster than pages finish, so each request spends most of
+      its time in the queue. A change here measures how fast                         Table 2 names the implementations the text discusses, and
+      an implementation drains a full batch, which is closer                         Table 9 ranks every option.
+      to throughput than to the cost of one decode step, and
+      depends on run length. Appendix D gives pages per                                  5.2 Trie layout and walk placement
+      second.
+    • A percentage is the change in time per token against                           The 36 implementations are points in a grid with three axes:
+      the control, so a negative value is faster. Throughput                         where the trie walk executes, whether the node structure is
+      and Table 1’s savings use the opposite sign. Percent-                          padded or ragged, and whether the walk pays for its launches
+      age changes do not add, so to split a result we re-                            per group or per step. The third axis exists only on the GPU,
+      port speedups (control time divided by implementation                          since the CPU walk launches no kernels. Each placement
+                                                                                     has a natural layout. The GPU runs threads in lockstep, so
+
+
+# PDF 第 7 页
+
+                                     LEGIT: Constrained Decoding of Heterogeneous Pages
+
+Table 2. The named implementations. Each row adds its options      Algorithm 3 The full GPU stack, the fastest GPU imple-
+  to the row above. Launch is how often the trie walk launches
+kernels. Overlap walks every group during the forward pass, and
+                                                                   mentation.
+ the numpy trie answers trie queries with numpy on plain arrays.    1: memo ← each row’s blocked set, reset per page
+     All compute the same legal set and pages (Appendix C).
+                                                                    2: for each decode step do
+name              adds to the row above                  launch     3:   refresh memo[row] if its slot just closed           ▷ memo
+                                                                    4:   groups ← partition rows by (node, blocked, state)
+GPU, padded                                                         5:   masks ← one fused launch for ALL groups            ▷ batched
+control           Algorithm 1                            group      6:   apply masks to the batch                        ▷ one launch
+fused kernel      one kernel per group                   group      7:   record emptiness in the buffer, read it next step     ▷ defer
+fused stack       batched launch, deferred check         step       8:   sample
+full GPU stack    blocked set memo                       step
+CPU, ragged
+CPU trie          the walk, on the CPU                   none      through the overlap row (Appendix K), since it never ran
+CPU recipe        inner subtrie compaction, memo         none      paired with the full GPU stack.
+full CPU stack    overlap, numpy trie, batched write     none
+                                                                     5.5 Explaining the fastest implementations
+
+padding every node to one width suits it. The CPU walks            Every batched GPU implementation, from the fused kernel
+one node at a time, so it gains from ragged children with no       with batched launches up to the full GPU stack, pays the
+padding to skip. Table 3 crosses layout and placement. It          launch cost once per step. Algorithm 3 computes the same
+holds the padded GPU control, the ragged CPU walk, and             masks as Algorithm 1 and changes only how many times
+two mismatched ablation cells.                                     the step pays the G · k term.
+
+When saturated the three non-control cells keep the same           The batched launch removes the per-group launch, the de-
+order, but the padded CPU cell turns from a 4.2 percent            ferred check removes the per-group CPU synchronization,
+loss into a 10.3 percent gain. Padding fails on the CPU            and the memo removes a per-row sort of the blocked set
+because it gives every node a fixed 8,192 slots, so a CPU          from every step that does not close a slot. A CUDA graph
+walk reads mostly padding (Figure 8, Appendix J). On the           over the mask step did not improve on the full GPU stack
+GPU, ragged children more than double the cost. The two            (Table 9).
+axes interact strongly. The interaction (the effect of ragged      Figure 4 draws one step four ways. On the GPU, one group’s
+against padded on the CPU, minus the same effect on the            mask is a chain of small kernels. Each read-back makes the
+GPU) has magnitude 127.3 percentage points at light load,          CPU wait for the GPU’s queue to drain, and the GPU then
+against main effects of 59.4 for placement and 49.8 for            waits for the next launch. On the CPU, the walk launches
+layout.                                                            no kernel chain and copies one mask per group. The GPU
+                                                                   path pays a cost once per group, and the CPU walk removes
+  5.3 Effects that depend on placement                             it. If this per-group cost is the cause, the saving should grow
+   • Inner subtrie compaction builds a small trie over one         with the number of groups per step, and the CPU walk is
+     store’s eligible items. When saturated it makes the           indeed 9.7 percent faster at light load and 40.7 percent faster
+     CPU walk 22.3 percent faster, in all twelve rounds, and       when saturated, where steps hold more groups (the saturated
+     the GPU walk 9.1 percent slower, a cost that is not           figure also includes queueing, Table 3). The CPU walk also
+     significant after correction.                                 needs the ragged layout (Section 5.2). A padded CPU walk
+   • Batching the group launches improves the fused kernel         is about 22 times slower in a walk microbenchmark (Figure
+     by 10.5 points at light load and by 31.2 when saturated       8) and loses the whole saving at light load.
+     (Table 9, Appendix B).                                        Hardware counters and a concurrency sweep both point to
+                                                                   waiting as the cost, though neither counts launches directly.
+  5.4 The ranking                                                  Across all 36 implementations, streaming multiprocessor
+                                                                   activity stays between 3.42 and 5.42 percent, and occupancy
+Table 4 shows the leaders and the rows the text discusses,         (share of thread slots used) never exceeds 0.86 percent,
+and Table 9 in the appendix ranks the 35 implementations           while reported utilization runs 12.3 to 27.8 percent (Table
+other than the control.                                            5 gives the averages). Reported utilization is 5.2 times the
+The full GPU stack and the CPU recipe differ by 0.7 stan-          multiprocessor-active share when the walk runs on the GPU
+dard errors at light load and 1.9 when saturated, so twelve        and 2.9 times when it runs on the CPU.
+rounds cannot tell them apart. We do not test equivalence.         The concurrency sweep reran the CPU trie against the con-
+The full CPU stack beats both. Its estimate is composed            trol with a cap on how many rows one decode step may hold
+
+
+# PDF 第 8 页
+
+                                       LEGIT: Constrained Decoding of Heterogeneous Pages
+
+Table 3. Time per token at light load for each trie layout and walk placement, as percent change against the padded GPU control, with 95
+ percent intervals over twelve rounds. Bold marks the fastest cell. Saturated, the ragged GPU, padded CPU and ragged CPU cells are
+                      +108.9, −10.3 and −40.7 percent. Pooled values in Tables 4 and 9 differ by up to 2.5 points.
+                                         padded layout                      ragged layout
+                         on the GPU      0% (control, the reference)        +113.4% [+98.0, +128.9], 12 rounds
+                         on the CPU      +4.2% [+0.1, +8.3], 12 rounds      −9.7% [−13.1, −6.2], 12 rounds
+
+Table 4. Selected rows of the ranking, as percent change in time per token against the control, pooled across sweeps by inverse-variance
+weight, with 95 percent intervals (n.s. marks one spanning zero). The full CPU stack is composed through the overlap row (Appendix K).
+Tokens per second is for one request at light load. Bold marks the best point estimate in each group, which need not be a significant lead.
+                              The bold saturated CPU cell mostly reflects the control’s queue (Section 5.1).
+             implementation                          light                       saturated                    tokens/s, light
+             control: padded trie on the GPU         10.56 ms, the reference     194.43 ms, the reference                  95
+             walk on the GPU
+             inner subtrie compaction                +2.2% [−1.1, +5.6], n.s.    +9.1% [+3.0, +15.3]                      93
+             fused kernel                            −8.9% [−11.9, −6.0]         −11.0% [−17.1, −4.9]                    104
+             fused stack                             −16.8% [−20.1, −13.6]       −49.8% [−53.9, −45.6]                   114
+             full GPU stack                          −21.6% [−24.8, −18.3]       −56.8% [−61.1, −52.4]                   121
+             walk on the CPU
+             CPU trie                                −10.0% [−13.3, −6.6]        −41.2% [−45.2, −37.2]                   105
+             CPU trie + inner subtrie compaction     −16.7% [−20.3, −13.1]       −55.1% [−60.3, −49.9]                   114
+             CPU recipe                              −20.2% [−22.5, −17.8]       −63.5% [−69.0, −58.0]                   119
+             CPU recipe + overlap                    −34.7% [−37.0, −32.3]       −77.6% [−82.9, −72.3]                   145
+             full CPU stack                          −65.9% [−67.5, −64.3]       −97.9% [−98.2, −97.5]                   278
+             ablation
+             replay the prefix each step             +53.9% [+49.7, +58.0]       +91.1% [+83.8, +98.4]                     62
+
+ Table 5. Hardware counters by walk placement, averaged over 24 GPU (control included) and 12 CPU implementations at light load.
+Utilization is the share of time any kernel runs. Counters include idle gaps, so they bound compute activity, and differences under a point
+                                                                 are noise.
+                       counter                                    GPU walk       CPU walk        families overlap
+                       utilization, percent                       24.10          13.77           no
+                       multiprocessor active, percent             4.67           4.76            yes
+                       multiprocessor occupancy, percent          0.76           0.77            yes
+                       CPU cores used, of 4                       1.58           2.51            yes
+
+Algorithm 4 The full CPU stack: the CPU recipe plus overlap, numpy trie and batched write.
+ 1: memo ← each row’s blocked set; cache ← trie state per prefix                                                      ▷ memo, numpy trie
+ 2: for each decode step do                                                                                  ▷ the forward is still running
+ 3:   refresh memo[row] if its slot just closed
+ 4:   for each group of rows do                                                                        ▷ CPU only, no GPU op (overlap)
+ 5:      state ← cache[prefix], else walk and store it
+ 6:      legal ← Algorithm 2 over the child slice                                                                            ▷ a token list
+ 7:   one pinned copy of every group’s list, not waited for                                                               ▷ batched write
+ 8:   apply the lists to the logits, then sample                                                                     ▷ about five launches
+
+
+
+(Appendix L). With 1 row per step there is one group, and              this to 1.53 times, and adding the numpy trie and the batched
+the CPU trie saves nothing. With 4 rows it saves 7.7 percent,          write raises it to 2.93 times, so the three additions multiply
+and with 16, 64 or 256 rows it saves 24 to 25 percent. The             speed by 1.25, 1.22 and 1.92. A constrained token then
+saving appears only once a step holds several groups, as a             costs about 1.7 times an unconstrained one (2.09 ms, Table
+cost paid per group predicts.                                          1), against about 5 times for the control.
+Algorithm 4 queues no GPU work until every walk is done,               We expect a GPU walk to win when the walk itself does
+so the walks run under the forward pass, and the CPU knows             substantial arithmetic, for example a wide beam over a wide,
+an empty list without a read-back. Against the control, the            shallow trie (up to 1,000 candidates per group, Section 7),
+CPU recipe is 1.25 times as fast. Adding the overlap raises            and on servers with fewer than our four CPU cores per GPU.
+
+
+# PDF 第 9 页
+
+                                       LEGIT: Constrained Decoding of Heterogeneous Pages
+
+
+
+
+ Figure 4. One decode step, four ways to build the mask. Schematic, with three groups of two prefix tokens each. Each panel title
+                                  names the implementation and how it launches (Appendix K).
+
+Table 6. The fastest GPU and CPU implementations on the item-first and store-first layouts. The control row is milliseconds per token,
+and other cells are percent change against that layout’s control. The store columns repeat Table 4’s pooled values. The full CPU stack is
+            unpaired on the item layout and composed on the store one (Appendix K). Bold marks the best in each column.
+          implementation                   item, light            item, saturated         store, light       store, saturated
+          control                       7.8 [7.6, 7.9]         17.9 [16.8, 19.0]     10.6 [10.1, 11.1]   199.0 [188.5, 209.6]
+          full GPU stack          −6.3% [−9.7, −2.9]        −5.7% [−14.4, +3.0]               −21.6%                 −56.8%
+          full CPU stack       −51.2% [−52.2, −50.1]      −75.8% [−77.3, −74.2]              −65.9%                  −97.9%
+
+   Table 7. This paper beside the closest prior systems. Wide beam: many beams over one short identifier. Bold marks our column.
+                           FlashTrie           STATIC               GRACE                XGrammar        this paper
+ fixed ahead of time       yes                 yes, per corpus      no, per request      yes             no, per token
+ changes mid sequence      no                  no                   no                   no              yes, blocked set grows
+ identifiers per request   1                   1                    many                 n/a             about 110 per page
+ structures walked         1 trie              1 trie               1 trie + filter      1 grammar       2 tries + 3 indexes
+ walk placement            GPU                 GPU                  GPU                  CPU             both, compared
+ decoding                  wide beam, short    wide beam, short     wide beam, short     n/a             three candidates, 843 tokens
+
+
+We did not test these cases.                                          The item-first control slows only 2.3 times from light to
+                                                                      saturated load, against about 19 times on the store-first
+  5.6 A second page layout                                            layout. The full CPU stack is fastest here too. The full GPU
+                                                                      stack keeps under a third of its store-first gain, at light load
+The same catalog serves an item-first page. Its outer slot is         only.
+an item and its inner slot is the store that sells it. It keeps
+all three properties of Section 2.4. Each inner carousel
+                                                                         5.7 Incremental state and page length
+holds about one store, against five items on the store-first
+layout, and pages are about a third as long (281 output               Incremental state carries the trie position from step to step.
+tokens against 843). Per request, the constraint inverts the          Without it, the decoder replays the prefix from the root at
+slice of the store-to-item index over the stores the request          every step, which is 53.9 percent slower at light load and
+can reach, so no new offline artifact is needed. Table 6              91.1 percent slower when saturated. The replay penalty
+compares the full GPU and full CPU stacks, the fastest of             grows from −1.2 percent at 5 store slots to +91.8 percent at
+each placement on the store-first layout, on this layout.             40, more slowly than page length (Table 16).
+
+
+# PDF 第 10 页
+
+                                    LEGIT: Constrained Decoding of Heterogeneous Pages
+
+   6. L ESSONS AND LIMITATIONS                                   rules with a per-token mask over one-token entities. None
+                                                                 of the three reports the constraint’s cost.
+We suggest this order to a team adding a LEGIT constraint.
+                                                                 Grammar-constrained decoding. XGrammar, Outlines
+  1. Keep the trie and build the structures first (Section 4):   and llguidance compile a grammar ahead of time and apply
+     compressed sparse row tries, depth-first leaf numbers,      it as a token mask, and SGLang (Zheng et al., 2024) adds
+     every filter a sorted array, and the blocked count in the   forced runs of tokens. XGrammar precomputes masks for
+     legal-child test.                                           context-independent tokens, but almost none of a LEGIT
+  2. Walk on the CPU, over a ragged trie (Section 5.2), then     legal set is context independent, since it depends on the map
+     add the two changes of the CPU recipe, inner subtrie        cell and the page so far. We tried three encodings of this con-
+     compaction and a cached blocked set per row. Neither        straint for a grammar engine (Appendix M): the exact one
+     needs a custom kernel.                                      does not compile, a factored one accepts all 6 × 1017 item
+  3. Take the walk off the critical path (Section 5.5): walk     tuples, and a CPU interpreter is 100 times slower. vLLM’s
+     every group under the forward pass, answer trie queries     per-request allowed-token list is fixed for the request; a
+     with plain arrays, and write every list in one copy.        LEGIT legal set changes at every token.
+  4. Carry the trie position from step to step (Section 5.7).    Accelerating the trie walk. FlashTrie walks a bit-
+     Replaying the prefix costs more as pages grow.              compressed trie on the GPU, up to 24 times faster than
+  5. Measure each change where it ships, in both load            a tuned CPU baseline at beam widths up to 1,000. STATIC
+     regimes (Section 5.1). Effects do not add, and a change     compiles a business-logic subset into one sparse matrix per
+     can flip sign with placement, layout or load.               corpus and reports 948 times over a CPU trie. GRACE, the
+                                                                 closest work, enforces advertiser eligibility per request in a
+The evidence has four limits.                                    wide beam over short sequences. All three put the walk on
+                                                                 the GPU, where a wide, shallow walk’s arithmetic may dom-
+   • We measure speed and page validity but not recommen-        inate. Our walk is narrow and deep, with three candidates
+     dation quality.                                             over pages of 843 tokens.
+   • We have no like-for-like external baseline. The gram-
+     mar engine we tried was not both exact and fast, and           8. C ONCLUSION
+     the GPU trie systems target wide beams over short
+     identifiers, a different regime (Section 7).                We built a LEGIT constraint for pages of stores and items
+   • We test one system, one domain and one hardware             and benchmarked 36 ways to enforce it on one B200 GPU.
+     shape: a 0.6 billion parameter model on pages of            Without a trie, output names entries that do not exist. With
+     twenty stores, twice production’s ten. Shorter pages        it, every page passes our independent catalog check that
+     would shrink every percentage. We used one B200             every entry exists, is eligible and appears once. One trie per
+     GPU and four CPU cores per run. Fewer or slower             kind of entry, an index between them and one shared leaf
+     cores may shrink the CPU walk’s lead (Appendix G).          numbering suffice, and the same offline artifacts served a
+   • Several entries can share one Semantic ID. Stores out-      second layout. Our evidence points to kernel launches and
+     number their Semantic IDs by 5.7 percent, and about         waits as the cost. The full CPU stack, which walks the trie
+     ten items share each item ID. The constraint allows         on the CPU while the GPU runs the model and needs no
+     an ID if any entry sharing it is eligible, so mapping a     custom kernel, cuts time per output token by 65.9 percent
+     generated ID back to an entry must choose an eligible       against the control, to about 1.7 times the unconstrained
+     one. Our catalog check covers neither this step nor the     cost.
+     one-store-per-chain rule (Appendix C).
+                                                                    R EFERENCES
+   7. R ELATED WORK                                              Anandakumar, D., Mukkara, A., Hu, W., Chen, J., Kumar,
+Table 7 places LEGIT beside the closest prior systems. Each        M. A., Ye, T., Lou, Q., and Jiao, J. FlashTrie: A GPU-
+enforces a constraint fixed ahead of time or per request, and     Accelerated Constrained Beam Search for Generative
+each walks a single trie or grammar.                               Retrieval. arXiv preprint arXiv:2607.10044, 2026.
+
+From generative retrieval to generative recommenders.            Brodsky, I. H3: Uber’s Hexagonal Hierarchical Spatial
+TIGER brought Semantic IDs to recommendation, and trie-            Index. Uber Engineering blog, 2018. URL https:
+constrained decoding is the standard way to keep generated         //www.uber.com/blog/h3/.
+identifiers real. Generative recommenders now write whole
+                                                                 D’Amico, E., De Nadai, M., Chandar, P., Vohra, D., Lin,
+pages and slates (Section 1). GenPage enforces business
+                                                                   S., Lefarov, M., Gigioli, P., Penha, G., Kopysitsky, I.,
+
+
+# PDF 第 11 页
+
+                                    LEGIT: Constrained Decoding of Heterogeneous Pages
+
+  Senese, I. J., Mei, D., Fabbri, F., Semerci, O., Zhao, Y.,     Lee, D., Kim, C., Kim, S., Cho, M., and Han, W.-S. Autore-
+  Tang, V., St. Thomas, B., Ranieri, A., Smith, M. N. K.,          gressive Image Generation using Residual Quantization.
+  Bernkopf, A., Leung, B., Fazelnia, G., VanMiddlesworth,          In Conference on Computer Vision and Pattern Recogni-
+  M., Heath, T. C., Skiden, P. P., Wang, A. Y., Cole, D. J.,       tion, 2022.
+  Damianou, A., Hristakeva, M., Wilbur, R., Chillara, T.,
+  Radosavljevic, V., Chitkara, P., Adapa, S., Elenter, J.,       OneRec Team. OneReason Technical Report. arXiv preprint
+  Huber, B., Wood, J., Vedantam, S., Stypka, J., Ghael,            arXiv:2606.06260, 2026.
+  S., Gould, M. D., Murgatroyd, D., Raimond, Y., Lalmas,         Pang, Y., Liu, Z., Li, Y., Zhu, S., Luo, Z., Yu, C., Wu, S.,
+  M., and Bennett, P. N. Deploying Semantic ID-based               Shen, S., Xu, C., Wang, B., Jiang, K., Zhuo, C., and Li,
+  Generative Retrieval for Large-Scale Podcast Discovery           Z. HiGR: Industrial-Scale Hierarchical Generative Slate
+  at Spotify. arXiv preprint arXiv:2603.17540, 2026.               Recommendation Framework in Tencent. arXiv preprint
+De Cao, N., Izacard, G., Riedel, S., and Petroni, F. Autore-       arXiv:2512.24787, 2025.
+  gressive Entity Retrieval. In International Conference on
+                                                                 Rajput, S., Mehta, N., Singh, A., Keshavan, R. H., Vu, T.,
+  Learning Representations, 2021.
+                                                                   Heldt, L., Hong, L., Tay, Y., Tran, V. Q., Samost, J., Kula,
+Dong, Y., Ruan, C. F., Cai, Y., Lai, R., Xu, Z., Zhao, Y., and     M., Chi, E. H., and Sathiamoorthy, M. Recommender
+  Chen, T. XGrammar: Flexible and Efficient Structured             Systems with Generative Retrieval. In Advances in Neural
+  Generation Engine for Large Language Models. In Pro-             Information Processing Systems, volume 36, 2023.
+  ceedings of Machine Learning and Systems, volume 7,
+                                                                 Su, Z., Katsman, I., Wang, Y., He, R., Heldt, L., Kesha-
+  2025.
+                                                                   van, R., Wang, S.-C., Yi, X., Gao, M., Dalal, O., Hong,
+Fang, Z., Huang, Y., Zhang, A., He, Y., Xiao, R., Li, C.,          L., Chi, E., and Han, N. Vectorizing the Trie: Efficient
+  Yetim, Y., Yang, S., Wei, X., Tian, F., Wang, L., Sun,           Constrained Decoding for LLM-based Generative Re-
+  C., Li, L., Yan, N., and Liu, G. GRACE: Generative               trieval on Accelerators. In ACM SIGKDD Conference on
+  Recommender Acceleration Engine for Real-Time Ads                Knowledge Discovery and Data Mining, 2026.
+  Retrieval. arXiv preprint arXiv:2608.00938, 2026.
+                                                                 Tay, Y., Tran, V. Q., Dehghani, M., Ni, J., Bahri, D., Mehta,
+Ge, T., He, K., Ke, Q., and Sun, J. Optimized Product              H., Qin, Z., Hui, K., Zhao, Z., Gupta, J., Schuster, T.,
+  Quantization. IEEE Transactions on Pattern Analysis              Cohen, W. W., and Metzler, D. Transformer Memory
+  and Machine Intelligence, 2014.                                  as a Differentiable Search Index. In Advances in Neural
+Geng, S., Cooper, H., Moskal, M., Jenkins, S., Berman,             Information Processing Systems, volume 35, 2022.
+  J., Ranchin, N., West, R., Horvitz, E., and Nori, H.           Wang, L., Pan, J., and Baltrunas, L. GenPage: Towards End-
+  JSONSchemaBench: A Rigorous Benchmark of Struc-                 to-End Generative Homepage Construction at Netflix.
+  tured Outputs for Language Models. arXiv preprint               In Proceedings of the 20th ACM Conference on Recom-
+  arXiv:2501.10868, 2025. Describes and evaluates llguid-         mender Systems, 2026. doi:10.1145/3773078.3831915.
+  ance, software at guidance-ai/llguidance.
+                                                                 Wang, Y., Hou, Y., Wang, H., Miao, Z., Wu, S., Sun, H.,
+He, R., Heldt, L., Hong, L., Keshavan, R., Mao, S., Mehta,        Chen, Q., Xia, Y., Chi, C., Zhao, G., Liu, Z., Xie, X.,
+  N., Su, Z., Tsai, A., Wang, Y., Wang, S.-C., Yi, X.,            Sun, H. A., Deng, W., Zhang, Q., and Yang, M. A Neural
+  Baugher, L., Cakici, B., Chi, E., Goodrow, C., Han, N.,         Corpus Indexer for Document Retrieval. In Advances
+  Ma, H., Rosales, R., Van Soest, A., Tandon, D., Wu,             in Neural Information Processing Systems, volume 35,
+  S.-L., Yang, W., and Zheng, Y. PLUM: Adapting Pre-              2022.
+  trained Language Models for Industrial-scale Generative
+  Recommendations. In The ACM Web Conference, 2026.              Willard, B. T. and Louf, R. Efficient Guided Gener-
+                                                                  ation for Large Language Models. arXiv preprint
+Hu, Y., Guo, J., Ma, J., Li, N., Qin, J., Li, Y., Deng,
+                                                                  arXiv:2307.09702, 2023.
+ Y., Chen, X., and Zhan, K. Once Generated, Ranked:
+  End-to-End Generative Slate Recommendation with                Yang, A., Li, A., Yang, B., Zhang, B., Hui, B., Zheng, B.,
+  Unified Semantic-Collaborative IDs. arXiv preprint               Yu, B., Gao, C., Huang, C., Lv, C., Zheng, C., Liu, D.,
+  arXiv:2608.17613, 2026.                                          Zhou, F., Huang, F., Hu, F., Ge, H., Wei, H., Lin, H., Tang,
+Kwon, W., Li, Z., Zhuang, S., Sheng, Y., Zheng, L., Yu,            J., Yang, J., Tu, J., Zhang, J., Yang, J., Yang, J., Zhou,
+ C. H., Gonzalez, J. E., Zhang, H., and Stoica, I. Efficient       J., Zhou, J., Lin, J., Dang, K., Bao, K., Yang, K., Yu, L.,
+ Memory Management for Large Language Model Serv-                  Deng, L., Li, M., Xue, M., Li, M., Zhang, P., Wang, P.,
+ ing with PagedAttention. In Symposium on Operating                Zhu, Q., Men, R., Gao, R., Liu, S., Luo, S., Li, T., Tang,
+ Systems Principles, 2023. Software, vllm-project/vllm.            T., Yin, W., Ren, X., Wang, X., Zhang, X., Ren, X., Fan,
+
+
+# PDF 第 12 页
+
+                                    LEGIT: Constrained Decoding of Heterogeneous Pages
+
+  Y., Su, Y., Zhang, Y., Zhang, Y., Wan, Y., Liu, Y., Wang,
+  Z., Cui, Z., Zhang, Z., Zhou, Z., and Qiu, Z. Qwen3 Tech-
+  nical Report. arXiv preprint arXiv:2505.09388, 2025.
+Zheng, L., Yin, L., Xie, Z., Sun, C., Huang, J., Yu, C. H.,
+  Cao, S., Kozyrakis, C., Stoica, I., Gonzalez, J. E., Barrett,
+  C., and Sheng, Y. SGLang: Efficient Execution of Struc-
+  tured Language Model Programs. In Advances in Neural
+  Information Processing Systems, volume 37, 2024.
+
+
+   AI U SAGE D ISCLOSURE
+We used Claude Opus models, through Claude Code, in
+this work. Code: mostly AI. The models wrote most of
+the constraint implementations, the benchmark harness, the
+analysis scripts and the figure generators, under the authors’
+direction and review. Writing: part AI, part human. The
+models drafted and revised text that the authors directed
+and edited. Literature search: part AI, part human. The
+models helped find and summarize prior work; the authors
+chose what to cite. Experiments and data: human. The
+authors launched every benchmark sweep, ran the statistics
+with the model-written scripts, and built the catalog tables.
+Human only: research ideation, experiment design and the
+review of drafts. The authors take full responsibility for the
+paper’s content, including every citation.
+
+
+# PDF 第 13 页
+
+                                     LEGIT: Constrained Decoding of Heterogeneous Pages
+
+   A PPENDIX
+  A. How the counts add up
+Terms used throughout this appendix: the CPU recipe is the CPU trie with inner subtrie compaction and the memo; the
+overlap, the numpy trie and the batched write are its three extensions (Appendix K), and the full CPU stack is the recipe
+with all three.
+The benchmark ran as nine sweeps, with 100 requests per run. Each sweep ran every one of its implementations in every
+round and both regimes, the control included in all but sweep 9.
+
+Table 8. The nine sweeps. Implementations include the control, which sweep 9 did not run; a run is one implementation in one round and
+                                                   one regime, with 100 requests.
+sweep                                         dates                         implementations     rounds per regime      runs     pages
+1, the matrix                                 September 23 to 24                           22                     6     262    26,200
+2, CPU trie variants                          September 24                                  4                     6      48     4,800
+3, compositions                               September 24                                 10                     6     120    12,000
+4, leaders replicated                         September 24                                  5                     6      60     6,000
+5, the matrix replicated                      September 25                                 29                     6     348    34,800
+6, leveling                                   September 25                                  9                     6     108    10,800
+7, CPU recipe, with and without memo          September 27                                  3                    12      72     7,200
+8, CPU recipe and overlap, two models         September 30                                  3                    12     144    14,400
+9, numpy trie and batched write, two models   September 30 to October 1                     2                    12      96     9,600
+
+
+   • 36 implementations are 35 alternatives and the control. Implementations recur across sweeps, so the per sweep counts
+     sum to more than 36. Sweeps 8 and 9 each ran two models, the 0.6 billion parameter one and a 4 billion parameter one.
+     Both count in the runs; only the first enters the ranking. Appendix K reports the larger model’s sweep 8 numbers; its
+     sweep 9 runs are page checked but not analysed.
+   • 12 rounds per regime. An implementation in several sweeps enters the ranking with its latest 12 rounds per regime,
+     pooled across sweeps. The control is in every sweep but the last and carries 60.
+   • 70 combinations are the 35 alternatives in two regimes, one ranking test each.
+   • Page checks. The shape and catalog checks cover every page of all nine sweeps (Appendix C). The content comparison
+     covers 64 combinations in sweeps 1 to 6, the implementation added in sweep 7 against that sweep’s floor, and sweeps 8
+     and 9 against their own baselines.
+   • Control values. Each effect uses the control of its own rounds, so the control’s absolute time differs by source. Light,
+     in ms per token: 10.22 in the six rounds of Table 1, 10.6 in sweep 6 (Table 6), 10.30 in sweep 8 (Table 17), and 10.56
+     pooled over the rounds the ranking uses (Tables 4 and 9). Saturated: 186.31, 199.0 and 188.0 for the first three. Its
+     throughput is 0.343 pages per second over its 48 saturated runs in sweeps 1 to 7 and 0.350 in sweep 8.
+   • 1,258 runs rather than 1,260: sweep 1 is missing two runs.
+   • Outside these counts are the side experiments: on the second page layout (Section 5.6), a confirmation sweep of five
+     implementations and a later one of the full CPU stack, each twelve rounds per regime; and the page length sweep
+     (Appendix I).
+
+
+# PDF 第 14 页
+
+                                       LEGIT: Constrained Decoding of Heterogeneous Pages
+
+  B. The full ranking
+
+Table 9. The ranking, all 35 implementations against the control, grouped by where the walk executes, simplest first. Appendix J draws
+the implementations. Lower is faster. Brackets are 95 percent intervals, and n.s. marks one spanning zero. The full CPU stack is composed
+through the overlap row, because its sweep ran no control. Every implementation is on its latest twelve rounds per regime beside a control.
+Tokens per second is for one request at light load, implied by the light effect and the control row’s pooled time. Bold marks the best point
+    estimate in each group, not a significant lead. The fused stack is the fused kernel with the batched launch and the deferred check.
+  implementation                                            light                          saturated                     tokens/s, light
+  control: padded trie on the GPU                           10.56 ms, the reference        194.43 ms, the reference                   95
+  walk on the GPU, one change
+  memo                                                      −1.9% [−5.6, +1.8], n.s.       −10.4% [−16.6, −4.2]                      97
+  candidate cache                                           −0.4% [−4.1, +3.3], n.s.       +7.3% [+0.9, +13.6]                       95
+  blocked bitset                                            +2.3% [−1.6, +6.1], n.s.       +6.5% [+0.5, +12.6]                       93
+  deferred check                                            −6.2% [−8.8, −3.6]             −6.3% [−12.1, −0.6]                      101
+  inner subtrie compaction                                  +2.2% [−1.1, +5.6], n.s.       +9.1% [+3.0, +15.3]                       93
+  outer subtrie compaction                                  +0.3% [−3.6, +4.2], n.s.       +0.5% [−5.7, +6.7], n.s.                  94
+  ragged children on the GPU                                +113.2% [+101.8, +124.7]       +106.4% [+99.0, +113.8]                   44
+  prefetch on a side stream                                 +14.1% [+10.6, +17.5]          +4.6% [+0.3, +9.0]                        83
+  batched chain exclusion                                   +35.4% [+27.2, +43.5]          +105.5% [+90.5, +120.4]                   70
+  batched chain exclusion + memo                            +32.2% [+26.6, +37.9]          +110.8% [+99.1, +122.5]                   72
+  walk on the GPU, fused kernels
+  fused kernel                                              −8.9% [−11.9, −6.0]            −11.0% [−17.1, −4.9]                     104
+  fused kernel + kernel profiling                           −2.5% [−5.6, +0.7], n.s.       +1.8% [−3.0, +6.7], n.s.                  97
+  fused mask apply                                          −10.1% [−12.8, −7.4]           −12.9% [−18.7, −7.2]                     105
+  fused kernel + batched launch                             −19.4% [−22.0, −16.8]          −42.2% [−47.5, −36.9]                    117
+  fused kernel + batched launch + pinned mask index         −18.5% [−21.3, −15.7]          −43.5% [−48.2, −38.7]                    116
+  fused stack                                               −16.8% [−20.1, −13.6]          −49.8% [−53.9, −45.6]                    114
+  full GPU stack                                            −21.6% [−24.8, −18.3]          −56.8% [−61.1, −52.4]                    121
+  fused stack + candidate cache                             −19.7% [−23.1, −16.4]          −45.2% [−51.9, −38.5]                    118
+  fused stack + graph mask step                             −19.8% [−22.9, −16.7]          −47.4% [−51.4, −43.4]                    118
+  fused stack + graph mask step + pinned mask index         −19.1% [−22.7, −15.5]          −43.3% [−48.6, −38.0]                    117
+  fused stack + fused mask apply                            −12.0% [−15.7, −8.4]           −21.3% [−26.7, −15.9]                    108
+  walk on the CPU
+  CPU trie                                                  −10.0% [−13.3, −6.6]           −41.2% [−45.2, −37.2]                    105
+  CPU trie + padded layout                                  +3.9% [+0.5, +7.2]             −11.6% [−15.7, −7.5]                      91
+  CPU trie + memo                                           −16.2% [−19.5, −12.9]          −43.8% [−48.0, −39.5]                    113
+  CPU trie + candidate cache                                −11.0% [−14.9, −7.0]           −37.4% [−43.1, −31.8]                    106
+  CPU trie + deferred check                                 −13.3% [−16.6, −9.9]           −37.1% [−41.0, −33.2]                    109
+  CPU trie + deferred check + memo                          −14.9% [−18.2, −11.5]          −42.0% [−46.8, −37.1]                    111
+  CPU trie + outer subtrie compaction                       −13.2% [−17.1, −9.3]           −40.1% [−44.9, −35.3]                    109
+  CPU trie + outer subtrie compaction + blocked bitset      −14.2% [−17.7, −10.6]          −38.4% [−43.2, −33.7]                    110
+  CPU trie + inner subtrie compaction                       −16.7% [−20.3, −13.1]          −55.1% [−60.3, −49.9]                    114
+  CPU recipe                                                −20.2% [−22.5, −17.8]          −63.5% [−69.0, −58.0]                    119
+  CPU recipe + overlap                                      −34.7% [−37.0, −32.3]          −77.6% [−82.9, −72.3]                    145
+  full CPU stack                                            −65.9% [−67.5, −64.3]          −97.9% [−98.2, −97.5]                    278
+  ablations
+  no row grouping                                           +2.1% [−2.1, +6.4], n.s.       +7.8% [+1.2, +14.4]                        93
+  replay the prefix each step                               +53.9% [+49.7, +58.0]          +91.1% [+83.8, +98.4]                      62
+
+
+   • Multiple tests. Each ranking test is a Welch test, because variance differs between implementations. 61 of the 70
+     ranking tests reach p below 0.05, 53 survive a Bonferroni threshold over 70 tests, and a Benjamini-Hochberg procedure
+     at a 5 percent false discovery rate keeps all 61. No claim we rely on is among those dropped.
+
+  C. Page validity
+Two checks cover validity. The first compares implementations with each other: every implementation must build pages of
+the same shape (Table 10) from the same stores.
+
+   • Same pages. Over every page of the 0.6 billion parameter model in all nine sweeps, 116,100 pages in 176 cells of
+     sweep, implementation and regime (113,800 from the runs of Table 8 and 2,300 from sweep 9’s numpy trie alone arm,
+     which Table 8 does not count), every implementation builds 19.09 stores per page and the same 843 token median. The
+
+
+# PDF 第 15 页
+
+                                       LEGIT: Constrained Decoding of Heterogeneous Pages
+
+     4 billion parameter model builds 93.25 items and 0.76 underfilled slots per page, the same across its implementations,
+     so the model sets that shape. We sample pages at three candidates, so two runs of the same code differ and a page
+     hash has no power. We compare instead the store overlap with a baseline against the baseline’s overlap with itself on
+     another round, 0.1615 for the control at light load. All 64 combinations of sweeps 1 to 6 sit on that floor, as do the
+     implementation added in sweep 7 and all 16 combinations of sweeps 8 and 9, each within 0.009 of its own sweep’s
+     floor. No implementation changes its stores.
+
+
+Table 10. The correctness gate over every page of the 0.6 billion parameter model in all nine sweeps, 116,100 pages in 176 cells of sweep,
+          implementation and regime. Its parse column did not populate, so the independent check of Table 11 stands in for it.
+                       invariant                          result            spread across the 176 cells
+                       stores per page                    19.09             identical to two decimals in every cell
+                       items per page                     94.31             94.05 to 94.55
+                       underfilled store slots per page   0.39              0.32 to 0.46
+                       median output length               843 tokens        identical in every cell
+                       pages with zero stores             3.000 percent     identical to three decimals in every cell
+
+
+The second compares each page with the catalog. We parse every decoded page and join its stores and items against the
+catalog tables and the request’s map cell, with SQL written apart from the decoder, so a bug every implementation shared
+would still be caught. We checked all 122,026 pages with a store in the nine sweeps; the other 3,774 hold no store, because
+three fixed requests return an empty page in every run. The two counts sum to Table 8’s 125,800 pages, so this check covers
+the runs of Table 8; the 2,300 numpy trie only pages of sweep 9 are covered by the gate of Table 10 alone. The last row is
+the ablation arm without the location filter: the same join finds only 63 of its 24,000 stores in reach, so the check can see a
+violation. Chain once is not checked, because the chain table covers only part of the catalog. The item first pages of Section
+5.6 pass the same check with the nesting reversed: 296,296 items, each in the item table, and 315,047 stores under them,
+each selling its item and in reach of the request, with no repeats and no violation.
+
+Table 11. An independent catalog check of every decoded page of all nine sweeps, all implementations and regimes. The last row is a
+                                   positive control: the ablation arm without the location filter.
+                     check                                                identifiers checked    violations
+                     store exists in the catalog                          2,401,522 stores       0
+                     store delivers to the request’s map cell             2,401,522 stores       0
+                     store not repeated on its page                       2,401,522 stores       0
+                     item on the menu of a store with that identifier     11,851,173 items       0
+                     item not repeated in its row                         11,851,173 items       0
+                     positive control: location filter removed            24,000 stores          23,937 out of reach
+
+
+  D. Throughput and tail latency
+At light load every implementation keeps up with arrivals, so pages per second equals the arrival rate, 0.148, and only
+latency moves. When saturated, pages per second is the rate at which a full queue drains. Rows are grouped as in Table 9.
+
+
+# PDF 第 16 页
+
+                                       LEGIT: Constrained Decoding of Heterogeneous Pages
+
+Table 12. Throughput, in pages per second, and tail latency. The CPU recipe and the overlap row are on sweep 8’s rounds, against that
+sweep’s control (0.350 pages per second); the full CPU stack, composed through the overlap, serves about 0.69 against the 0.7 arrival rate.
+ The control row is absolute, with its 95 percent interval over its 48 saturated runs in sweeps 1 to 7; every other row is percent change
+against the control, on the latest twelve rounds per regime and pooled across sweeps as in the ranking, with 95 percent intervals. Higher is
+better in the throughput column and negative is faster in the two latency columns. At light load pages per second equals the arrival rate in
+                                   every implementation. Bold marks the best point estimate in each group.
+      implementation                              throughput, saturated     p95 latency, saturated       p95 latency, light
+      control: padded trie on the GPU               0.343 [0.339, 0.347]    178.2 s [174.6, 181.8]       14.6 s [14.2, 15.0]
+      walk on the GPU
+      ragged children on the GPU                  −37.0% [−39.4, −34.6]     +98.4% [+91.5, +105.3]       +257.6% [+232.9, +282.2]
+      fused kernel                                  +7.1% [+3.6, +10.6]     −10.4% [−16.0, −4.8]         −15.0% [−20.6, −9.4]
+      fused stack                                 +36.2% [+33.4, +39.0]     −46.9% [−50.6, −43.1]        −24.0% [−30.0, −18.0]
+      full GPU stack                              +43.3% [+40.2, +46.3]     −52.9% [−56.7, −49.1]        −28.6% [−35.0, −22.2]
+      walk on the CPU
+      CPU trie                                    +28.1% [+25.7, +30.5]     −38.5% [−42.1, −34.9]        −18.9% [−27.6, −10.2]
+      CPU trie + inner subtrie compaction         +37.4% [+34.6, +40.2]     −49.3% [−53.9, −44.7]        −29.9% [−36.7, −23.1]
+      CPU recipe                                  +44.2% [+39.7, +48.7]     −55.4% [−59.1, −51.6]        −31.4% [−36.3, −26.4]
+      CPU recipe + overlap                        +56.6% [+51.5, +61.7]     −66.1% [−69.2, −63.1]        −42.6% [−47.4, −37.7]
+      full CPU stack                             +96.9% [+90.2, +103.8]     −97.5% [−97.8, −97.2]        −76.5% [−78.5, −74.3]
+
+
+  E. Load amplification
+
+Table 13. Load amplification by family. The light and saturated columns are percent change against the control. The ratio of the saturated
+  effect to the light-load effect orders implementations by how much per-group structure they remove. The CPU family is every CPU
+implementation except the CPU trie on the padded layout. It leaves out the two overlap rows, whose saturated cells mostly measure the
+                                                             control’s queue.
+     family                                        light             saturated         ratio           what it removes
+     CPU trie, all 9 ragged before the overlap     −10.0 to −20.2    −37.1 to −63.5    2.70 to 4.13    the group loop itself
+     batched family, 7 of 8                        −16.8 to −21.6    −42.2 to −56.8    2.18 to 2.96    per group launches
+     batched family + fused apply                  −12.0             −21.3             1.77            some per group launches
+     fused mask apply alone                        −10.1             −12.9             1.28            one pass per group
+     fused kernel alone                            −8.9              −11.0             1.23            work within a group
+     deferred check alone                          −6.2              −6.3              1.02            one CPU read per group
+     ragged on the GPU                             +113.2            +106.4            0.94            nothing; adds divergence
+     prefetch on a side stream                     +14.1             +4.6              0.33            nothing; adds synchronization
+
+
+  F. Stability across rounds
+We split sweep 7’s twelve rounds into halves and estimate each effect in each half against the control of the same rounds.
+The halves agree within their intervals, and 12 rounds give intervals about half as wide as 6.
+
+Table 14. The same effects estimated on each half of sweep 7’s twelve rounds, against the control of the same rounds, with 95 percent
+               intervals. Lower is faster. The CPU recipe is the CPU trie with inner subtrie compaction and the memo.
+          implementation, regime                            rounds 1 to 6             rounds 7 to 12                   all twelve
+          CPU recipe without memo, light            −16.2% [−20.7, −11.7]     −16.9% [−21.0, −12.8]      −16.6% [−19.5, −13.7]
+          CPU recipe, light                         −16.9% [−19.2, −14.6]     −20.5% [−25.8, −15.2]      −18.7% [−21.6, −15.8]
+          CPU recipe without memo, saturated        −56.0% [−61.5, −50.5]     −53.7% [−56.7, −50.7]      −54.8% [−57.9, −51.7]
+          CPU recipe, saturated                     −62.4% [−64.1, −60.7]     −62.8% [−67.3, −58.3]      −62.6% [−64.9, −60.3]
+
+
+  G. Hardware and model size
+Every run had its own container with one NVIDIA B200 GPU, a hard limit of four CPU cores and 48 gigabytes of CPU
+memory. That is the shape of our serving box. The CPU implementations used 2.51 of the four cores at light load and the
+GPU implementations 1.58 (Table 5). We did not measure on fewer cores, on A100 or H100 GPUs, or on another CPU. The
+CPU walk reads one node at a time and needs little memory bandwidth, so we expect it to move with single core speed. The
+fused kernel’s gain comes from removing launches, which we expect to cost about the same on each of these GPUs.
+
+
+# PDF 第 17 页
+
+                                          LEGIT: Constrained Decoding of Heterogeneous Pages
+
+Sweeps 1 to 7 measured one model, with 0.6 billion parameters. At light load its control spends 10.22 ms per token, about
+2.1 ms of them the model and about 8.1 ms the constraint, and the CPU recipe removes about 1.9 ms of those (18.7 percent
+in sweep 7). If that figure stayed fixed, a larger model’s longer forward would shrink its share.
+Appendix K measures a 4 billion parameter model on the same tries and indexes, and the figure grows instead. At light load
+the CPU recipe is 28.9 percent faster on the larger model against 20.1 percent on the smaller in the same rounds, saving 4.0
+ms per token against 2.1 ms. When saturated it is 63.6 and 63.3 percent faster. A hypothesis we did not test: a slower model
+keeps more requests in flight at the same arrival rate, so a step holds more groups, and the recipe’s speedup is per group. If
+so, the speedup depends on the forward’s length, and the budget of Appendix K holds only for the smaller model. This is
+one more size and three implementations: the CPU recipe holds on a model about seven times larger, and the full ranking is
+untested there.
+
+  H. The constraint in other applications
+
+Table 15. The page constraint in other applications. Each row has the three properties: the outer choice selects the inner alphabet, filters
+come with the request, and a repeat is illegal. The first row is this paper; a store without a parent chain is its own chain. Most rows filter
+ by location, and every row has at least one other filter. Each filter is a sorted array of leaf ids, so filters combine by intersection. Rows
+                 other than the first are illustrative; we did not study them. *In development, not part of the benchmark.
+        application          outer slot     inner slot   location filter          other filters       emit once
+        food delivery        store          item         delivers to the cell     orderable*          chain once, item once per row
+        e-commerce           seller         product      ships to the region      in stock            no repeated product
+        travel               property       room type    near the destination     free on dates       no repeated property
+        advertising          advertiser     creative     geographic targeting     budget left         frequency cap per page
+        video feed           creator        video        licensed in region       not removed         no repeated video
+        code completion      module         symbol       none                     in import scope     no repeated suggestion
+        database query       table          column       none                     read permission     no repeated column
+
+
+  I. Page length
+With incremental state turned off, the decoder replays the prefix from the root at every step. Sweeping page length then
+prices what carrying the trie position forward is worth. This sweep is a side experiment, outside the nine sweeps and the run
+counts of Table 8. The penalty grows from nothing to nearly doubling the cost per token across an eightfold range, and each
+doubling adds a roughly constant amount. The first point is near zero, so the other three carry the trend; they cannot separate
+a logarithm from a square root, but the per-token penalty grows more slowly than page length.
+
+Table 16. Page length sweep, with incremental state turned off so the prefix is replayed every step. The per-token penalty grows, but the
+rate at which it grows falls by a factor of 3.4, so the per-token penalty grows more slowly than page length. Token counts are this sweep’s
+own measurement, so twenty slots reads 809 here against the 843 token median of the main benchmark, and its +57.3 percent is the replay
+                                         ablation of Table 4 (+53.9) measured in this separate sweep.
+                tokens per page      store slots    penalty from replaying the prefix       rate over the previous interval
+                207                            5                                 −1.2%
+                409                           10                                +28.3%      0.146 points per token
+                809                           20                                +57.3%      0.073 points per token
+                1,608                         40                                +91.8%      0.043 points per token
+
+
+  J. The implementations, drawn
+The body names each implementation in a sentence. These figures draw what each one changes, on toys small enough to
+read in full. Figures 5 and 6 are the constraint and the decode step every implementation shares; Figures 7 to 11 are the
+changes the ranking compares.
+
+
+# PDF 第 18 页
+
+                                     LEGIT: Constrained Decoding of Heterogeneous Pages
+
+
+
+
+Figure 5. The legal set is assembled per request and then narrowed per token. The map cell selects the eligible store set through the
+map-cell-to-store index. The blocked set then removes what the page has already used. An ahead-of-time compile would need to fix both
+                                    of these, but only the first one is fixed when the request arrives.
+
+
+
+
+Figure 6. Where the three axes act on a decode step. Placement and layout change how the child list is read. Launch structure changes
+how many times the mask work is handed to the GPU. Each acts on one or both of the two stages that run once per group (the brackets
+                                 mark which), which is why none of them changes the arithmetic.
+
+
+# PDF 第 19 页
+
+                                        LEGIT: Constrained Decoding of Heterogeneous Pages
+
+
+
+
+Figure 7. How the request’s filters reach the legal child test. Each filter is a sorted array of leaf ids. For an outer slot the eligible array
+comes from the map-cell-to-store index and the blocked array from the stores already on the page, each widened to its chain; for an inner
+ slot the eligible array is the chosen store’s menu and the blocked array the items already in its carousel. The test is the one of Figure 3.
+
+
+
+
+Figure 8. Padded or ragged child expansion. Both layouts store the same compressed sparse row arrays; they differ in how a group’s
+child lists are expanded when its mask is built. (A) Padded gives every row the width of the widest node, a fixed 8,192 slots on the real
+tries, so the shape is known in advance and the GPU needs no read-back. (B) Ragged lists only the real children, but its length must be
+ read on the CPU before the list can be allocated, which on the GPU is a read-back once per group per step. (C) Each layout suits one
+                                             placement, which is the interaction of Table 3.
+
+
+# PDF 第 20 页
+
+                                        LEGIT: Constrained Decoding of Heterogeneous Pages
+
+
+
+
+Figure 9. Inner subtrie compaction. When a store’s carousel opens, the decoder builds a trie over only that store’s menu and renumbers
+its leaves from zero, then walks the small trie for the rest of the carousel. Every leaf of the small trie is on the menu, so counting eligible
+ leaves in a node’s range becomes a subtraction instead of two binary searches per child edge. Outer subtrie compaction does the same
+over the stores of the request’s map cell; it had no significant effect on the GPU, and on the CPU it never ran in the same round as its base,
+ so we cannot separate it from the base. With it, the CPU trie is 16.7 percent faster than the control at light load and 55.1 percent faster
+                                                            when saturated (Table 4).
+
+
+
+
+Figure 10. Two things the decoder does not recompute every token. (A) The blocked set changes only when a slot closes, so the memo
+keeps it per row and adds each new slot, instead of expanding every filled slot to its chain and sorting on every step. (B) Each row keeps
+ its position in the trie, so a step advances one edge; the ablation replays the whole page prefix every step, and its cost grows with page
+                                                               length (Table 16).
+
+
+# PDF 第 21 页
+
+                                       LEGIT: Constrained Decoding of Heterogeneous Pages
+
+
+
+
+Figure 11. The full CPU stack: three changes on top of the CPU recipe. Schematic. (A) The overlap walks every group before the first
+copy, so the walks run under the forward pass and the step no longer waits for them. (B) The tensor trie re-walks the current identifier’s
+few prefix tokens from the trie root on every query; the page prefix is incremental in both, so this is not the ablation of Figure 10(B). The
+   numpy trie runs the same steps from a cached state, slicing the child edges instead of expanding them, as numpy calls at about 1
+microsecond each instead of about 10 by our estimate of dispatch overhead, and returns a short list of allowed ids instead of a vocabulary
+wide mask. Filled boxes mark the steps that differ. (C) The batched write sends every group’s rows in one pinned copy and a fixed set of
+kernels per step. None changes which tokens are allowed; together they take the CPU recipe’s 20.1 percent at light load to 65.9 percent
+                                                           (Tables 4, 9 and 17).
+
+
+  K. The full CPU stack’s options
+Figure 4(c) shows a wait the CPU recipe does not need: each group opens with a blocking copy of its row indices, which
+queues behind the forward, so the first walk starts only when the forward ends. The full CPU stack adds three options to the
+CPU recipe, each on top of the previous one, and none changes which tokens are allowed. The overlap walks every group
+before the first copy and sends the masks through pinned memory with copies that do not block, so the walks run during
+the forward (Figure 4(d)). The numpy trie answers the same trie queries over the same compressed sparse row arrays at
+about 1 microsecond each instead of about 10, an estimate of the tensor calls’ dispatch overhead rather than a measurement.
+It caches the state each identifier prefix reached, where the CPU recipe’s tensor trie (torch operations on the same arrays)
+re-walks those few tokens from the root, and returns short lists of allowed tokens instead of vocabulary-wide masks. The
+batched write sends every group’s rows in one pinned copy and writes them with a fixed set of kernels per step.
+The options ran in sweeps 8 and 9, on a newer build than sweeps 1 to 7, with twelve rounds per regime and a 4 billion
+parameter model beside the 0.6 billion one. Each arm is compared with the control of its own round. The CPU recipe ran on
+both builds and saves 18.7 and 62.6 percent in sweep 7 against 20.1 and 63.3 in sweep 8, so the newer build does not move
+it. Sweep 9 measured the numpy trie and the batched write on top of the overlap, on the 0.6 billion parameter model, twelve
+rounds per regime, with no control. We pair the full CPU stack with sweep 9’s overlap arm in the same round and compose
+it with the overlap’s effect, multiplying the two ratios and combining their intervals on the log scale. On the item-first layout
+we compare it with that layout’s earlier control instead, by a ratio of geometric means over rounds with a Welch interval.
+Neither interval covers the difference between builds, so we read these numbers as indicative. Composed, it is 65.9 percent
+faster than the control at light load and 97.9 percent faster when saturated, where it serves 96.9 percent more pages per
+second than sweep 8’s control (0.350), about 0.69 against the 0.7 arrival rate. Once an implementation finishes pages faster
+than they arrive, the saturated regime measures the queue it removed rather than the decoder, and the light regime is the
+measure to read. At light load the constraint’s own cost falls from about 8.2 to about 1.4 ms per token, a budget that takes
+the model’s 2.1 ms from sweeps 1 to 7.
+
+
+# PDF 第 22 页
+
+                                      LEGIT: Constrained Decoding of Heterogeneous Pages
+
+Table 17. The full CPU stack’s options, time per token. Each cell is percent change against the control, with a 95 percent interval over
+twelve rounds; the control column is absolute. The last column compares the overlap with the recipe directly. These runs used a newer
+                build than sweeps 1 to 7, so each arm is paired only with the control of its own round. Lower is faster.
+  model      regime        control, ms per token               CPU recipe             recipe + overlap   overlap against the recipe
+  0.6B       light          10.30 [10.05, 10.54]    −20.1% [−22.1, −18.1]      −34.5% [−37.0, −32.1]          −18.1% [−20.3, −15.9]
+  0.6B       saturated   187.98 [178.58, 197.38]    −63.3% [−67.8, −58.8]      −77.6% [−80.7, −74.4]          −37.3% [−48.3, −26.4]
+  4B         light          13.80 [13.36, 14.24]    −28.9% [−31.4, −26.4]      −48.5% [−50.5, −46.5]          −27.5% [−28.9, −26.2]
+  4B         saturated   222.80 [214.76, 230.84]    −63.6% [−66.1, −61.0]      −76.5% [−78.5, −74.4]          −35.0% [−40.9, −29.0]
+
+
+  L. The concurrency ladder
+We reran the CPU trie against the control with a cap on how many rows one decode step may hold. A first version of this
+ladder seemed to climb from 5.4 percent at a batch cap of 1 to 32.8 percent at 256. That climb is an artifact: some rungs ran
+before the cap was forwarded to the serving engine, so they executed at the default batch size whatever rung they were filed
+under. With those runs removed, the CPU trie saves nothing at a cap of 1, 7.7 percent at 4, and 24 to 25 percent at 16, 64 and
+256. At a cap of 1 there is one group, so there is no per group cost to remove. A flat curve fits a fixed cost shared across the
+batch, and fits GPU contention badly. Prefetching the mask on a side stream, which should help if contention were the cause,
+is a 14.1 percent loss at light load in the ranking. These figures come from the ladder run itself and are not regenerated on
+each rebuild.
+
+  M. Grammar engine encodings
+XGrammar precomputes masks for tokens whose validity does not depend on context and computes only the rest at runtime.
+A LEGIT legal set depends on the requester’s map cell, so it is not known when the grammar compiles, and on what the
+page has already emitted, so it is not stable within one request. We tried the three available encodings (Table 18).
+
+          Table 18. Three encodings of this constraint for an ahead of time grammar engine. Exact, compilable, fast: any two.
+                encoding                                 constraint correct     compiles     fast
+                exact grammar, one rule per trie node    yes                    no           untested
+                factored grammar, one rule per level     no                     yes          yes
+                interpreter loop in Python on the CPU    yes                    yes          no, about 100 times slower
+
+
+   • The exact grammar has O(107 ) rules and hundreds of megabytes. Compiling it exhausts memory and time.
+   • The factored grammar accepts the full cross product, about 6 × 1017 item tuples, so greedy decoding lands off catalog
+     and validity collapses.
+   • The interpreter loop runs about 105 tokens per second per actor and uses only about 0.4 percent of the GPU. Its key
+     value cache had 655 times the headroom it needed, so it was waiting on the CPU, not on batch size or memory.
