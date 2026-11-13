@@ -1,0 +1,1400 @@
+# PDF 第 1 页
+
+                                             HeriKGQA: Grounded Knowledge-Graph Question Answering over
+                                                           Cultural Heritage Sensor Data
+
+                                                      Lingxiao Kong 1,2 , Vasileios Arampatzakis 3 , Vasileios Sevetlidis 3 ,
+                                                                       George Pavlidis 3 , Zeyd Boukhers 1,4
+                                             1
+                                               Fraunhofer Institute for Applied Information Technology FIT, 2 University of Cologne,
+                                                   3
+                                                     Athena Research and Innovation Centre, 4 University Hospital of Cologne
+                                                           Correspondence: lingxiao.kong@fit.fraunhofer.de, zeyd.boukhers@fit.fraunhofer.de
+
+
+
+                                                              Abstract
+arXiv:2611.15904v1 [cs.CL] 11 Nov 2026
+
+
+
+
+                                             Cultural heritage sites are increasingly moni-
+                                             tored by sensor networks, but querying their
+                                             data requires database expertise. Large Lan-
+                                             guage Models (LLMs) offer a natural-language
+                                             interface, yet over raw sensor records they
+                                             lose track of which sensor, site, and time
+                                             each value belongs to, and silently miscom-
+                                             pute. We present HeriKGQA, a knowledge-
+                                             graph question-answering method that confines
+                                             the LLM to interpreting questions and phras-
+                                             ing answers, leaving computation to SPARQL               Figure 1: Example challenge of QA over heritage
+                                             and deterministic code. Questions are parsed             data. Over raw text, the LLM mixes two sensors’ read-
+                                             into intents constrained by a heritage ontol-            ings and raises a false alarm (left); HeriKGQA evaluates
+                                             ogy aligning W3C SOSA/SSN with CIDOC-                    sensors separately over the knowledge graph (right).
+                                             CRM, compiled into SPARQL, and answered
+                                             from query results and temporal, spatial, and
+                                             anomaly facts derived by a grounding layer,              miscompute aggregates (Liu et al., 2024). These
+                                             with error correction guarding each LLM step.            errors are silent: a fluent answer hides a miscom-
+                                             On 500 questions over real data from five her-           puted number and can thus mislead conservators
+                                             itage sites, HeriKGQA reaches 99.0% accuracy,
+                                                                                                      deciding whether a monument is at risk.
+                                             18.2 points above the strongest of three base-
+                                             lines using the same LLM and receiving the                  Retrieval-Augmented Generation (RAG) only
+                                             same anomaly rules and answer conventions,               selects which readings enter the prompt, leaving
+                                             with comparable answer quality while running             the LLM to compute over them. Table-oriented
+                                             almost four times faster. Without grounding,             variants like TableRAG (Chen et al., 2024) execute
+                                             accuracy drops by 12.2 points and on anomaly             LLM-written pandas code over retrieved cells, and
+                                             questions from 99% to 66%. We report lessons             LLM-based Knowledge Graph Question Answer-
+                                             from development and live deployment.
+                                                                                                      ing (KGQA) methods such as Interactive-KBQA
+                                                                                                      execute LLM-written SPARQL, including aggre-
+                                         1   Introduction
+                                                                                                      gate queries (Xiong et al., 2024). Their answers
+                                         Cultural heritage sites are increasingly monitored           are thus only as correct as the LLM-written code
+                                         by sensor networks that record temperature, humid-           or queries. Designed for general-domain tables
+                                         ity, and vibration (Bhatta and Dang, 2024; Rossi             and graphs (Pan et al., 2024; Sun et al., 2024),
+                                         and Bournas, 2023). Conservators ask questions               these methods do not address spatial, temporal,
+                                         such as “Has the temperature changed too                     and anomaly-related questions over heritage sensor
+                                         rapidly in the last hour?” (Figure 1), which                 data, whose answers need exact computation.
+                                         are easy to state but require filtering, aggregating,           We present HeriKGQA1 , a KGQA method built
+                                         and checking thousands of raw readings against               on the principle that the LLM reasons over data
+                                         expert-defined thresholds. Large Language Models
+                                                                                                         1
+                                         (LLMs) offer a natural-language interface, but over               The code, dataset snapshot, and QA benchmark are
+                                                                                                      publicly available at https://github.com/engineerkong/
+                                         readings serialised as text, they lose track of which        ARGUS-KGQA. HeriKGQA powers the chatbot of the ARGUS
+                                         sensor, site, and time each value belongs to and             platform (https://argus.athenarc.gr/).
+
+
+                                                                                                  1
+
+
+# PDF 第 2 页
+
+but never computes over it. Rather than letting the             A tempting baseline is to retrieve relevant read-
+LLM write free-form code or queries, HeriKGQA                ings and let an LLM answer from them directly,
+restricts the LLM to a constrained intent, com-              which fails silently in two ways. First, the read-
+piles it deterministically into SPARQL, and com-             ings are serialised as plain text, where the relations
+putes spatial, temporal, and rule-based results with         linking each value to its sensor, site, time, and rule
+pre-implemented, domain-specific functions in a              are no longer explicit: two temperature sensors
+grounding layer; the LLM then verbalises the an-             at Lucretili reading steadily near 10 and 18, once
+swer from these results. Its knowledge graph maps            interleaved, appear to jump by 8 at every step, trig-
+the sensor database onto a heritage ontology that            gering a false alarm against the 1-hour threshold of
+makes each reading’s relations explicit, and the             5 (Figure 1). Second, the LLM computes over raw
+intent enforces their use. Our contributions are:            values itself, which it does unreliably (Liu et al.,
+                                                             2024): Baltanas alone produces about 7,760 read-
+• We realise this principle in HeriKGQA through              ings per day, so the model either answers from a
+  ontology-constrained intent parsing, determinis-           truncated subset or must aggregate thousands of
+  tic SPARQL compilation, a grounding layer, and             values; “the last hour” must be anchored at
+  LLM error correction (Section 3).                          the latest observation, not the current time, as data
+                                                             arrive with delays and gaps; and spatial questions,
+• We construct a 500-question benchmark over real            such as finding the closest pair, require 171 haver-
+  data from five heritage sites, with validated an-          sine distances among the 19 nodes at Delos.
+  swers, on which HeriKGQA outperforms three
+  baselines and two ablations (Section 4).                   3     Method
+• We deploy HeriKGQA in the ARGUS chatbot                    HeriKGQA (Figure 2) answers questions over a
+  for live heritage monitoring, evaluate it on real          knowledge graph (Section 3.1) in three steps (Sec-
+  user questions, and report lessons (Section 5).            tion 3.2), supported by a grounding layer and
+                                                             guarded by error correction (Section 3.3).
+2   Problem Setting
+                                                             3.1   Sensor Knowledge Graph
+We consider five heritage sites, Baltanas, Delos, Lu-        We build the sensor knowledge graph of
+cretili, Ranverso, and Schenkenberg (Table 2(a)),            HeriKGQA on PANOPTES (Pavlidis et al.,
+monitored by 71 sensor nodes. Readings arrive as             2025), a digital twin ontology for cultural her-
+raw, mostly unitless device channels whose names             itage assets that aligns SOSA/SSN (Janowicz
+are reused across sensors (at Baltanas alone, 19             et al., 2019; Haller et al., 2019) with CIDOC-
+sensors report temperature), so a reading is in-             CRM (Doerr, 2003). We map each sensor read-
+terpretable only together with its site, node, sen-          ing to a sosa:ObservationCollection with one
+sor, timestamp, and position. Conservation experts           sosa:Observation per reported quantity, linked
+also defined 37 anomaly rules, each comparing a              to its sensor, node, and site, and each anomaly
+computation over a quantity against a site-specific          rule to a PANOPTES Policy linked to its site (Ta-
+threshold; some refer to quantities, such as crack           ble 2(b)). Every value thus keeps the relations
+width or tilt, that no deployed sensor measures.             that plain-text rows lose (Section 2): its sensor, so
+   Conservators and site managers ask spatial, tem-          that anomaly checks run per sensor and observed
+poral, and anomaly-related questions, alone or as            property even when channel names are shared;
+follow-ups to earlier turns. Formally, given a               its node’s WGS84 coordinates and altitude, for
+knowledge graph G of sites, nodes, sensors, ob-              distances; its timestamp, for time windows; and
+servations, and anomaly rules, a question q, and             its site’s rules, for site-specific thresholds. On-
+an optional history H, the task is to produce an             top (Xiao et al., 2020) serves the graph virtually by
+answer a whose requested quantitative claim (e.g.,           translating each SPARQL query into SQL, so new
+a count, average, extremum, range, distance, dura-           readings are queryable immediately.
+tion, or threshold verdict) is correct with respect to
+G. When G lacks the data needed, a must say so               3.2   Three-Step Pipeline
+instead of producing a number, and when an appli-            Semantic parsing. An LLM maps the question to a
+cable rule cannot be evaluated and no rule fires, an         JSON intent: a target class with filters, return prop-
+anomaly answer must be Cannot be determined.                 erties, joins, and an optional aggregation, ordering,
+
+                                                         2
+
+
+# PDF 第 3 页
+
+Figure 2: Overview of HeriKGQA. Bottom: sensor readings are mapped through a heritage ontology, extended
+with anomaly rules, into a virtual knowledge graph G. Middle: the LLM (purple) only parses the question and
+verbalises the answer, while SPARQL and the grounding layer (teal) compute every number from G. Top: voting
+over intents, retrying failed queries, and verifying answer numbers guard the LLM steps.
+
+and limit. Relative expressions such as “the last              number of values, so an aggregate over no data is
+hour” become a relative_time amount and unit,                  treated as empty rather than reported as 0. Since
+and questions about information the graph does                 truncating rows passed to the LLM would cause
+not model are marked unanswerable and declined                 silent errors, more than 1,000 such rows prompt
+without a query. The parser is schema-constrained:             the user for an aggregate or a narrower question.
+it sees only the instantiated ontology classes and                Answer generation. A second LLM call ver-
+all property, site, and node labels in G, so its filters       balises the answer from the question, the query
+use the graph’s own names. Its prompt also states              results, and the facts and verdicts computed by the
+the reference time (the latest observation in G) and           grounding layer (Section 3.3). Its prompt requires
+keeps computation out of the parser: statistics must           reporting aggregates and verdicts exactly as given,
+be expressed as aggregations, and distance ques-               never recomputing them from the retrieved rows or
+tions return only coordinates. Anomaly questions               presenting a limited result as complete, and stating
+are marked with an anomaly_check flag and an op-               when no data or rule was found. Anomaly answers
+tional as_of time, and target the anomaly rules of             begin with Yes, No, or Cannot be determined,
+the named site for the named quantity; for each re-            and every answer ends with a deterministically ap-
+trieved rule, a second query fetches that quantity’s           pended note on the time range of the data used.
+observations within the rule’s window, which the
+grounding layer evaluates per sensor. Follow-up                3.3   Grounding and Error Correction
+questions are resolved into standalone intents using           Grounding layer. SPARQL covers statistics, but
+the last h question–intent pairs (Appendix B).                 spatial, temporal, and anomaly questions need de-
+   SPARQL execution. The intent is validated                   rived facts, such as distances or rule verdicts, that
+and compiled deterministically into SPARQL, with               the answer LLM would otherwise compute. This
+joins as triple patterns, filters as FILTER expres-            layer therefore derives them from all returned rows,
+sions, and aggregations as GROUP BY clauses, so                each only when the rows contain its inputs: tem-
+all aggregates are computed by the query engine.               poral facts (oldest and newest timestamp, time
+Unlike free-form SPARQL written by an LLM, an                  span, and age of each reading), spatial facts (cen-
+intent can be checked against the schema and voted             troid, bounding box, altitude range, and nearest
+over, and its compiled queries follow fixed patterns:          and farthest node pairs by haversine distance), and
+relative windows end at the latest observation rather          numeric summaries (count, minimum, maximum,
+than the wall clock, and each aggregate returns its            and mean) of the listed distinct values per property,
+
+                                                           3
+
+
+# PDF 第 4 页
+
+never merging quantities. For anomaly questions,             which serialises retrieved readings as plain-text
+each retrieved rule is evaluated by type (a thresh-          rows; (2) TableRAG (Chen et al., 2024), which
+old on the latest value, a windowed sum, mean, or            retrieves columns and cells from the snapshot flat-
+range, a z-score, or a custom metric such as the rate        tened into one table and answers by executing
+of change) per sensor and observed property, with            LLM-written pandas code; and (3) Interactive-
+windows ending at the rule’s latest matching read-           KBQA (Xiong et al., 2024), which has the LLM
+ing (at or before as_of, if given). Per-sensor results       explore the knowledge graph over multiple turns
+are combined by maximum or minimum as the rule               through SPARQL-based tools. We also ablate the
+requires and compared with the site-specific thresh-         grounding layer (w/o grounding), leaving the an-
+old, yielding exceeds or within with supporting              swer LLM to compute the facts and rule verdicts
+values; rules lacking an implementation or match-            from the retrieved rows, and error correction (w/o
+ing data are flagged without a verdict. Verdicts             error correction: one greedy parse, without retries
+and references follow the implemented rules, some            or answer verification). All six systems use the
+approximating the expert definitions (Appendix B),           same LLM (gpt-oss-120b) via an institutional
+rather than an independent risk assessment.                  LLM endpoint. They differ in the setup around
+   Error correction. The two LLM steps can still             the LLM: schema exposure, demonstrations, tools,
+fail: a misparsed intent yields a wrong or empty             and result handling (Table 4). All systems receive
+query, which surfaces as missing data, and the an-           the same answer conventions (lead with the ver-
+swer LLM may alter a number while phrasing it.               dict; say when the data cannot answer the question)
+Three mechanisms guard against this. Error-driven            and the rule definitions, which TableRAG finds as
+retry: if an intent is invalid or its query fails or         rows of its table. HeriKGQA anchors relative time
+returns nothing, the error, query, and intent are fed        windows deterministically at the latest observation;
+back to the parser for at most k retries. Intent vot-        the baselines must infer the anchor: TextRAG is
+ing: the parser samples n intents in parallel, the           told the period the data cover, TableRAG’s table
+greedy parse and n − 1 at temperature 0.7, and               caption gives its date range, and Interactive-KBQA
+keeps the most frequent, breaking ties in favour of          can query the latest timestamp (Appendix B).
+the greedy parse, a form of self-consistency (Wang              Evaluation metrics. Answer accuracy counts an
+et al., 2023). Answer verification: every number             answer as correct only if the requested quantitative
+in the answer is checked against the rows, facts,            claim (Section 2) matches a manually validated ref-
+verdicts, and question (for its occurrence, not for          erence computed independently from G, anomaly
+its association with a sensor, site, or time), and           answers give the correct verdict, and unanswerable
+an anomaly answer must lead with the computed                questions are declined. Verdicts count wherever
+verdict; a failing answer is regenerated once and            they appear in the answer and are extracted by an
+otherwise replaced by a deterministic template an-           LLM classifier. Answer quality is rated by an LLM
+swer. Deterministic compilation ensures that the             judge on readability, conciseness, and comprehen-
+query executes the parsed intent, not that the intent        sion following FLASK (Ye et al., 2024), and com-
+matches the question, so parsing errors remain the           plemented by a human pairwise evaluation against
+main source of errors (Appendix D).                          Interactive-KBQA (Appendix C). Latency is the
+                                                             end-to-end time per question (median, p90).
+4   Offline Experiments                                         Main results. As shown in Table 1, HeriKGQA
+                                                             answers 495 of the 500 questions correctly (99.0%),
+Data and benchmark. Experiments run on a fixed               18.2 points above the strongest baseline, Interactive-
+snapshot of the sensor database covering the five            KBQA (80.8%), and reaches at least 98% on ev-
+sites, 71 nodes, and 37 anomaly rules of Section 2.          ery question type, whereas each baseline falls be-
+The snapshot spans 13 May–12 August 2026, con-               low 60% on at least one. The baselines fail wher-
+tains 5,227,617 observations, and is served by On-           ever computation is left to the LLM, either directly
+top as a virtual knowledge graph over a read-only            (TextRAG) or through code and queries it writes
+database copy. We evaluate on 500 questions,                 (TableRAG, Interactive-KBQA). TextRAG reaches
+100 each of five types: basic, spatial, temporal,            only 17% on basic questions, as it must derive
+anomaly-related, and follow-up (Appendix A).                 statistics from limited retrieved text. TableRAG
+   Baselines and ablations.         We compare               recovers them through pandas code (76%), but its
+HeriKGQA against three baselines: (1) TextRAG,               code rarely reproduces distances or rule evalua-
+
+                                                         4
+
+
+# PDF 第 5 页
+
+                                               Accuracy (%)                              Quality†         Latency (s)
+System                   Mean   Basic   Spatial    Temporal       Anomaly   Follow   Mean ↑   <4 (%) ↓   Median    p90
+TextRAG                  37.6    17       63          26              63      19      4.72       8.4       3.9    12.4
+TableRAG                 48.2    76       22          57              26      60      4.39      32.2      8.9     17.1
+Interactive-KBQA         80.8    95       54          91              79      85      4.85       6.2      46.7    130.9
+HeriKGQA                 99.0    99      100          98              99      99      4.79      3.2       12.0     22.9
+  w/o grounding          86.8    99       83          98              66      88      4.78      9.8       11.4     24.4
+  w/o error correction   97.6    97      100          98              99      94      4.82      3.2        8.1     18.4
+
+Table 1: Answer accuracy, quality, and latency. Accuracy Mean (shaded) averages the five question types. Ablations
+remove the grounding layer or the error-correction mechanisms. Quality is rated by an LLM judge (Appendix C):
+Mean averages the Readability, Conciseness, and Comprehension scores (1–5), and <4 is the share with any category
+scored below 4. Best values in bold. † Human evaluators agree with the judge on 79% of its non-tie verdicts and
+prefer HeriKGQA (66 vs. 28 of 100 questions sampled across judge verdicts; Table 6).
+
+
+tions (22% spatial, 26% anomaly). Interactive-                    through an error-driven retry or intent voting.
+KBQA, despite querying the same graph, performs                      Answer quality and latency. Confining the
+well where SPARQL aggregates suffice (95% ba-                     LLM to verbalisation does not reduce answer qual-
+sic, 91% temporal) but drops on spatial (54%) and                 ity: HeriKGQA scores 4.79 out of 5, on par with
+anomaly (79%) questions, which require distances                  Interactive-KBQA (4.85), with the fewest answers
+and per-sensor rule evaluations that it must express              rated below 4 in any category (3.2%). TableRAG
+in its own SPARQL or estimate from retrieved val-                 scores lowest (4.39), as its answers are concise
+ues. Appendix E tests the generality of our design                but often incomplete (Comprehension 4.00; Ta-
+on MultiTQ (Chen et al., 2023), where HeriKGQA                    ble 5), and removing the grounding layer triples
+is competitive with Interactive-KBQA (75.4% vs.                   the share of low-rated answers (from 3.2% to 9.8%).
+73.4%), and its robustness to a smaller backbone                  HeriKGQA answers in a median of 12.0 s (p90 22.9
+(qwen3-8-27b) with unchanged accuracy.                            s), 3.9 times faster than Interactive-KBQA (46.7 s);
+    Ablations. Without the grounding layer, the                   the faster TextRAG and TableRAG (median 3.9 s
+answer-generation LLM still receives the rule def-                and 8.9 s) stay below 50% accuracy.
+initions, computation conventions, and readings
+                                                                  5    Online Deployment
+each rule applies to, but must compute the facts
+and verdicts itself. Accuracy then falls by 12.2                  Deployment setup. On the ARGUS project’s
+points to 86.8%: basic and temporal questions are                 infrastructure, HeriKGQA answers sensor-data
+barely affected (99% and 98%), as their numbers                   questions in the platform’s chatbot, alongside a
+still come from SPARQL aggregates, but spatial                    document-based RAG service for general questions
+and anomaly accuracy drop to 83% and 66%. 29 of                   about the sites; its data layer runs as four Docker
+the 34 anomaly errors are declines, as the raw read-              services: a PostgreSQL database storing the sensor
+ings the LLM would need exceed the 1,000-row                      data, an ingestion service that polls live readings
+limit; on the 41 verdict questions whose readings                 from the site gateways, another that loads the con-
+fit, the LLM decides 36 correctly, against 41 with                text data (sites, nodes, sensors, and rules), and an
+grounding (Appendix D). The drop thus reflects                    Ontop 5.5 server (Xiao et al., 2020) that exposes
+both the grounding layer’s computation and its an-                the database as a virtual SPARQL endpoint through
+swer check, which cannot run without the com-                     an OBDA mapping onto PANOPTES. HeriKGQA
+puted facts. Compared with Interactive-KBQA,                      queries this endpoint, so newly ingested readings
+which queries the same graph with the same LLM,                   are queryable immediately (Section 3.1), and ac-
+the compiled intent (w/o grounding) raises spatial                cesses the LLM through the same institutional end-
+accuracy from 54% to 83% and overall accuracy                     point as in Section 4. Each answer includes an ex-
+from 80.8% to 86.8%. Removing error correc-                       pandable References section that shows its parsed
+tion costs 1.4 points (97.6%), mostly on basic and                intent, SPARQL query, and retrieved data (Fig-
+follow-up questions (97% and 94%): 7 of its 12                    ure 3), so users can inspect how it was computed.
+errors follow an empty query result, and with er-                    Lessons from development. Three issues
+ror correction 6 of these 7 are answered correctly                on real sensor data shaped the design. Vocabu-
+
+                                                              5
+
+
+# PDF 第 6 页
+
+                                                                 so the gap comes from the remaining 69 questions,
+                                                                 which need a substantive answer (52 vs. 35 correct);
+                                                                 HeriKGQA’s 17 errors mostly involve places not
+                                                                 modelled as sites in the knowledge graph, results
+                                                                 above the 1,000-row cap, and long answer lists.
+
+                                                                 6   Related Work
+                                                                 Cultural heritage monitoring.             Ontologies
+                                                                 combining SOSA/SSN with CIDOC-CRM
+                                                                 link sensor data to heritage documentation,
+Figure 3: HeriKGQA deployed in the chatbot of the                from sensor-enabled digital twins (Nic-
+ARGUS platform. Users select a pilot site (top left;             colucci and Felicetti, 2024) to our previous
+here the House of Masks, Delos), shown as a 3D model             ontology PANOPTES (Pavlidis et al., 2025).
+with its sensor nodes, and ask questions in the chat panel       SigSPARQL (Schwarzinger et al., 2025) adds
+(right). Each answer states the time of the latest reading
+                                                                 signal operators to SPARQL for sensor monitoring.
+used and its data source, with an expandable References
+section holding the parsed intent, SPARQL query, and
+                                                                 Heritage question answering, however, targets
+retrieved data behind it, and a feedback prompt.                 static knowledge, like intangible heritage (Xu
+                                                                 et al., 2024), museum content (Vasic et al., 2025),
+                                                                 and numerical aggregation over genealogical
+lary mismatch: users name quantities differently
+                                                                 graphs (Suissa et al., 2023), not live sensor data.
+from device channels (e.g., “soil temperature” for
+                                                                    LLMs over structured data. LLMs strug-
+soil_temperature), which motivated giving the
+                                                                 gle with precise computation over tables (Liu
+parser all entity and property labels in G. Label
+                                                                 et al., 2024). A common remedy has the LLM
+resolution: resolving result URIs to labels one at a
+                                                                 write code that an engine runs, such as table op-
+time dominated query time, and batching them into
+                                                                 erations in Chain-of-Table (Wang et al., 2024)
+VALUES queries of 50 URIs halves retrieval time
+                                                                 or SQL in MAC-SQL (Wang et al., 2025), and
+for a 200-row result. LLM capacity: when we first
+                                                                 TableRAG (Chen et al., 2024) scales this to million-
+let the LLM compute averages from the retrieved
+                                                                 cell tables by retrieving relevant columns and cells;
+rows, its results on 12 test questions were off by
+                                                                 their results are only as correct as that code. Plan-
+4% on average and up to 21%, which motivated
+                                                                 Compiler (Harikumar, 2026) instead compiles a
+computing requested statistics in SPARQL.
+                                                                 validated, typed LLM plan deterministically, but
+   Evaluation on real user questions. From 21
+                                                                 for generic data-processing workflows.
+August to 14 October 2026, the deployment logged
+                                                                    Knowledge graph question answering. LLM-
+618 queries from project partners and site man-
+                                                                 based KGQA (Pan et al., 2024) either reasons
+agers; 239 were routed to HeriKGQA, the others
+                                                                 over the graph, as in Think-on-Graph (Sun et al.,
+to the document service or general replies. After
+                                                                 2024), or generates executable queries, as in
+removing duplicates, misrouted, and overly vague
+                                                                 Interactive-KBQA (Xiong et al., 2024), schema-
+questions, we kept 80 questions about the sensor
+                                                                 aware SAGA (Zhang and Tsuda, 2026), and a data-
+data and replayed them retrospectively: all sys-
+                                                                 centre telemetry chatbot (Khan et al., 2025). These
+tems were re-run over the frozen snapshot (the
+                                                                 methods return entities, timestamps, or the results
+two follow-ups with their preceding turns) and
+                                                                 of queries the LLM writes, rather than the spa-
+scored against references computed under bench-
+                                                                 tial, temporal, and rule-based facts that HeriKGQA
+mark conventions. This measures replay accuracy,
+                                                                 computes deterministically from observations.
+not that of the original live answers. HeriKGQA
+answers 78.8% (63/80) correctly, ahead of its ab-                7   Conclusion
+lations without grounding (73.8%) and error cor-
+rection (70.0%) and of Interactive-KBQA (57.5%).                 We presented HeriKGQA along with a heritage
+Error correction contributes more here than ground-              sensor knowledge graph and a QA benchmark with
+ing (7 vs. 4 questions), as free phrasing more of-               validated reference answers. Its core principle
+ten uses labels not in the graph. HeriKGQA and                   is that the LLM neither computes nor writes the
+Interactive-KBQA both correctly decline the 11                   code that computes: it parses questions into con-
+questions about data or rules the snapshot lacks,                strained intents and verbalises grounded values,
+
+                                                             6
+
+
+# PDF 第 7 页
+
+while compiled SPARQL and pre-implemented                   rates, and because answers from two systems using
+functions compute every number. HeriKGQA is                 the same LLM are often hard to distinguish.
+more accurate than all baselines and ablations, with
+comparable answer quality and low latency, most             Ethics Statement
+clearly on spatial and anomaly-related questions,           Use of AI assistants. Beyond the LLMs evaluated
+and the principle transfers to other domains through        and used as system components in this work, we
+a new ontology mapping and rule implementations.            used generative AI assistants to polish the writing
+                                                            and help draft code. The research ideas and system
+Limitations                                                 design are the authors’ own; the authors reviewed
+                                                            and verified all AI-assisted text and code and take
+While HeriKGQA answers heritage sensor ques-
+                                                            full responsibility for the paper’s content.
+tions accurately, our work has five main limitations.
+                                                               Human evaluation. Answer quality was com-
+   Benchmark coverage. Our 500-question bench-
+                                                            pared by three volunteer evaluators with mixed
+mark covers five question types, but its questions
+                                                            backgrounds in cultural heritage and musicology.
+are generated from templates over a single snap-
+                                                            One of the three evaluators is a co-author. Eval-
+shot. Questions that real users asked during deploy-
+                                                            uators were informed of the study’s purpose and
+ment are phrased more variably, combine several
+                                                            saw only questions and anonymised system out-
+constraints, or rest on false premises, which the
+                                                            puts, and no personal information was collected
+templates do not capture. Our evaluation on 80
+                                                            about them beyond their academic background.
+user questions (Section 5) only partly addresses
+                                                               Data and deployment. The sensor data are open
+this, and we plan to extend the benchmark with
+                                                            to the public under the project policy. In the deploy-
+user questions in future work.
+                                                            ment, questions, answers, and ratings are logged
+   Graph-specific grounding layer. Although the             anonymously for research, as stated in the interface,
+principle transfers to other datasets such as Mul-          without recording users’ personal information.
+tiTQ, the temporal, spatial, and anomaly computa-              Risks. Wrong answers could mislead conser-
+tions are written for this knowledge graph: they en-        vation decisions. HeriKGQA mitigates this by
+code which classes carry timestamps, which prop-            computing every number deterministically, declin-
+erties hold coordinates, and the anomaly rules, re-         ing unanswerable questions, and exposing the time
+implemented from their original definitions. The            range, intent, and SPARQL query behind each an-
+parser and the SPARQL compiler read the schema              swer, to support rather than replace expert judge-
+from the ontology, so new classes and properties            ment. LLM calls go to an institutional endpoint, so
+can be queried without code changes, but a new              no monitoring data reach third parties.
+type of analysis or rule set requires new code.
+   In-context examples. The parser’s 14 exam-               Acknowledgment
+ples, none from the benchmark, cover existing
+                                                            This work has been supported by the ARGUS EU
+question types, whereas baselines receive at most
+                                                            project (Grant Agreement No. 101132308), funded
+three demonstrations (Table 4). With prompts fixed,
+                                                            by the European Union. Views and opinions ex-
+grounding accounts for 12.2 of the 18.2-point mar-
+                                                            pressed are however those of the author(s) only
+gin over Interactive-KBQA; the remaining 6.0 may
+                                                            and do not necessarily reflect those of the Euro-
+partly reflect both the in-context examples and the
+                                                            pean Union or of the European Research Executive
+intent parsing, neither of which we ablated.
+                                                            Agency (REA). Neither the European Union nor
+   Large results are declined. Questions whose
+                                                            the granting authority can be held responsible for
+listings exceed 1,000 rows are declined rather than
+                                                            them. We thank Ziyue Chen and Ruiyu Ren (Uni-
+truncated, to avoid answers computed from a sam-
+                                                            versity of Cologne) for the human evaluation.
+ple. Questions that genuinely need many rows,
+such as listing all readings in a long window, are
+therefore outside the system’s scope.                       References
+   Human evaluation. The human evaluation com-              Sanjeev Bhatta and Ji Dang. 2024. Use of iot for struc-
+pares HeriKGQA only with Interactive-KBQA on                  tural health monitoring of civil engineering structures:
+100 sampled answer pairs, rated by three evalua-              a state-of-the-art review. Urban Lifeline, 2(1):17.
+tors. Agreement is low (Fleiss’ κ = 0.129), partly          Si-An Chen, Lesly Miculicich, Julian Eisenschlos,
+because the evaluators used “tie” at very different            Zifeng Wang, Zilong Wang, Yanfei Chen, Yasuhisa
+
+
+                                                        7
+
+
+# PDF 第 8 页
+
+  Fujii, Hsuan-Tien Lin, Chen-Yu Lee, and Tomas Pfis-            graphs. In SEMANTiCS, volume 62 of Studies on the
+  ter. 2024. Tablerag: Million-token table understand-           Semantic Web, pages 159–175. IOS Press.
+  ing with language models. In NeurIPS.
+                                                               Omri Suissa, Maayan Zhitomirsky-Geffet, and
+Ziyang Chen, Jinzhi Liao, and Xiang Zhao. 2023. Multi-          Avshalom Elmalech. 2023. Around the GLOBE:
+  granularity temporal question answering over knowl-           numerical aggregation question-answering on hetero-
+  edge graphs. In ACL (1), pages 11378–11392. Asso-             geneous genealogical knowledge graphs with deep
+  ciation for Computational Linguistics.                        neural networks. ACM Journal on Computing and
+                                                                Cultural Heritage, 16(3):51:1–51:24.
+Martin Doerr. 2003. The CIDOC conceptual reference
+ module: An ontological approach to semantic inter-            Jiashuo Sun, Chengjin Xu, Lumingyuan Tang, Saizhuo
+ operability of metadata. AI Mag., 24(3):75–92.                   Wang, Chen Lin, Yeyun Gong, Lionel M. Ni, Heung-
+                                                                  Yeung Shum, and Jian Guo. 2024. Think-on-graph:
+Armin Haller, Krzysztof Janowicz, Simon J. D. Cox,                Deep and responsible reasoning of large language
+  Maxime Lefrançois, Kerry Taylor, Danh Le Phuoc,                 model on knowledge graph. In ICLR. OpenRe-
+  Joshua Lieberman, Raúl García-Castro, Rob Atkin-                view.net.
+  son, and Claus Stadler. 2019. The modular SSN
+  ontology: A joint W3C and OGC standard specify-              Iva Vasic, Hans-Georg Fill, Ramona Quattrini, and
+  ing the semantics of sensors, observations, sampling,           Roberto Pierdicca. 2025. Knowledge graphs vs. large
+  and actuation. Semantic Web, 10(1):9–32.                        language models: Competitors or partners in support-
+                                                                  ing virtual museums. ACM Journal on Computing
+Pranav Harikumar. 2026. Plancompiler: A determinis-               and Cultural Heritage, 18(4):61:1–61:28.
+  tic compilation architecture for structured multi-step
+  LLM pipelines. CoRR, abs/2604.13092.                         Bing Wang, Changyu Ren, Jian Yang, Xinnian Liang, Ji-
+                                                                 aqi Bai, Linzheng Chai, Zhao Yan, Qian-Wen Zhang,
+Krzysztof Janowicz, Armin Haller, Simon J. D. Cox,               Di Yin, Xing Sun, and Zhoujun Li. 2025. MAC-SQL:
+  Danh Le Phuoc, and Maxime Lefrançois. 2019.                    A multi-agent collaborative framework for text-to-sql.
+  SOSA: A lightweight ontology for sensors, obser-               In COLING, pages 540–557. Association for Compu-
+  vations, samples, and actuators. J. Web Semant.,               tational Linguistics.
+  56:1–10.
+                                                               Xuezhi Wang, Jason Wei, Dale Schuurmans, Quoc V.
+Junaid Ahmed Khan, Hiari Pizzini Cavagna, Andrea                 Le, Ed H. Chi, Sharan Narang, Aakanksha Chowd-
+  Proia, and Andrea Bartolini. 2025. From data cen-              hery, and Denny Zhou. 2023. Self-consistency im-
+  ter iot telemetry to data analytics chatbots–virtual           proves chain of thought reasoning in language mod-
+  knowledge graph is all you need. arXiv preprint                els. In ICLR. OpenReview.net.
+  arXiv:2506.22267.
+                                                               Zilong Wang, Hao Zhang, Chun-Liang Li, Julian Martin
+Tianyang Liu, Fei Wang, and Muhao Chen. 2024. Re-                 Eisenschlos, Vincent Perot, Zifeng Wang, Lesly Mi-
+  thinking tabular data understanding with large lan-             culicich, Yasuhisa Fujii, Jingbo Shang, Chen-Yu Lee,
+  guage models. In NAACL-HLT, pages 450–482. As-                  and Tomas Pfister. 2024. Chain-of-table: Evolving
+  sociation for Computational Linguistics.                        tables in the reasoning chain for table understanding.
+                                                                  In ICLR. OpenReview.net.
+Franco Niccolucci and Achille Felicetti. 2024. Digital
+  twin sensors in cultural heritage ontology applica-          Guohui Xiao, Davide Lanti, Roman Kontchakov, Sarah
+  tions. Sensors, 24(12):3978.                                   Komla-Ebri, Elem Güzel Kalayci, Linfang Ding,
+                                                                 Julien Corman, Benjamin Cogrel, Diego Calvanese,
+Shirui Pan, Linhao Luo, Yufei Wang, Chen Chen, Ji-               and Elena Botoeva. 2020. The virtual knowledge
+  apu Wang, and Xindong Wu. 2024. Unifying large                 graph system ontop. In ISWC (2), volume 12507 of
+  language models and knowledge graphs: A roadmap.               Lecture Notes in Computer Science, pages 259–277.
+  IEEE Trans. Knowl. Data Eng., 36(7):3580–3599.                 Springer.
+George Pavlidis, Vasileios Sevetlidis, and Vasileios           Guanming Xiong, Junwei Bao, and Wen Zhao. 2024.
+  Arampatzakis. 2025. Panoptes: A digital twin ontol-            Interactive-kbqa: Multi-turn interactions for knowl-
+  ogy for cultural asset management. In 2025 IEEE In-            edge base question answering with large language
+  ternational Conference on Cyber Humanities (IEEE-              models. In ACL (1), pages 10561–10582. Associa-
+  CH), pages 1–6. IEEE.                                          tion for Computational Linguistics.
+Michela Rossi and Dionysios Bournas. 2023. Structural          Liang Xu, Lu Lu, Minglu Liu, Chengxuan Song,
+  health monitoring and management of cultural her-              and Lizhen Wu. 2024. Nanjing yunjin intelligent
+  itage structures: a state-of-the-art review. Applied           question-answering system based on knowledge
+  Sciences, 13(11):6450.                                         graphs and retrieval augmented generation technol-
+                                                                 ogy. Heritage Science, 12(1):118.
+Tobias Schwarzinger, Gernot Steindl, Thomas Früh-
+  wirth, Thomas Preindl, Konrad Diwold, Katrin Ehren-          Seonghyeon Ye, Doyoung Kim, Sungdong Kim, Hyeon-
+  müller, and Fajar J. Ekaputra. 2025. Sigsparql: Sig-           bin Hwang, Seungone Kim, Yongrae Jo, James
+  nals as a first-class citizen when querying knowledge          Thorne, Juho Kim, and Minjoon Seo. 2024. FLASK:
+
+
+                                                           8
+
+
+# PDF 第 9 页
+
+                                                                                                    (a) Data statistics
+    fine-grained language model evaluation based on                                                 Temperature     Observed
+                                                                Site           Nodes   Sensors                                      Readings    Observations    Rules
+    alignment skill sets. In ICLR. OpenReview.net.                                                      sensors     properties
+                                                                Baltanas          15           30            19             67        709,170     2,138,510        8
+                                                                Delos             19           30            10             43        225,945       580,873        4
+Yiming Zhang and Koji Tsuda. 2026. SAGA: schema-                Lucretili
+                                                                Ranverso
+                                                                                  15
+                                                                                  13
+                                                                                               20
+                                                                                               19
+                                                                                                             18
+                                                                                                              9
+                                                                                                                            39
+                                                                                                                            54
+                                                                                                                                      574,578
+                                                                                                                                      108,150
+                                                                                                                                                  1,454,889
+                                                                                                                                                    511,970
+                                                                                                                                                                  16
+                                                                                                                                                                   5
+  aware grounding for agentic text-to-sparql generation.        Schenkenberg       9           14            12             55         59,713       541,375        4
+
+                                                                                                                         137†
+  CoRR, abs/2607.14494.                                         Total             71          113            68                    1,677,556      5,227,617       37
+
+
+                                                                                               (b) Expert anomaly rules
+Lianmin Zheng, Wei-Lin Chiang, Ying Sheng, Siyuan               Site           Rule                    Checks                                    Threshold(s)   Data
+  Zhuang, Zhanghao Wu, Yonghao Zhuang, Zi Lin,                  Baltanas       R1_ppv                  peak particle velocity (PPV)              0.25
+                                                                               R2_hum_daily_range
+  Zhuohan Li, Dacheng Li, Eric P. Xing, Hao Zhang,                             R3_gnss_change
+                                                                                                       daily humidity range
+                                                                                                       day-over-day GNSS position change
+                                                                                                                                                 10
+                                                                                                                                                 3
+                                                                               R4a_soil_high
+  Joseph E. Gonzalez, and Ion Stoica. 2023. Judging                            R4b_soil_range
+                                                                                                       high soil moisture
+                                                                                                       daily soil moisture range
+                                                                                                                                                 70
+                                                                                                                                                 3
+                                                                               R5a_airflow_const
+  llm-as-a-judge with mt-bench and chatbot arena. In                           R5b_airflow_range
+                                                                                                       airflow constancy
+                                                                                                       airflow range
+                                                                                                                                                 0.05
+                                                                                                                                                 0.35
+                                                                                                                                                                ✓
+                                                                                                                                                                ✓
+                                                                               R6_rain_1h
+  NeurIPS.                                                                                             1-hour rainfall                           10
+                                                                Delos          R1a_rain_1h             1-hour rainfall                           10
+                                                                               R1b_rain_3h             3-hour rainfall                           20
+                                                                               R2_wind                 wind speed                                12             ✓
+A     Data and Benchmark                                                       R3_hum_cross            humidity threshold crossings              9; 75
+                                                                Lucretili      R10_solar_zscore        daily GNSS z-score                        1
+                                                                               R1a_crack_step          crack step                                0.7
+                                                                               R1b_crack_offset        crack offset                              0.9
+Data. Offline experiments use a frozen snapshot                                R2a_tilt_step           tilt step                                 0.7
+                                                                               R2b_tilt_offset         tilt offset                               0.9
+of the sensor database from 13 May to 12 August                                R3_vib_zscore
+                                                                               R4a_hum_spike_6h
+                                                                                                       vibration z-score
+                                                                                                       6-hour humidity spike
+                                                                                                                                                 7
+                                                                                                                                                 98             ✓
+                                                                               R4b_hum_persist_7d      7-day humidity persistence                90             ✓
+2026 (Table 2(a)): 71 sensor nodes at five heritage                            R4c_hum_rapid_1h        rapid 1-hour humidity change              20             ✓
+                                                                               R5_visitors             visitor peak                              3              ✓
+sites host 113 sensors reporting 137 distinct ob-                              R6a_rain
+                                                                               R6b_rain_cum7d
+                                                                                                       1-hour and 24-hour rainfall
+                                                                                                       7-day cumulative rainfall
+                                                                                                                                                 5; 20
+                                                                                                                                                 100
+                                                                                                                                                                ✓
+                                                                                                                                                                ✓
+                                                                               R7_wind                 wind peak ratio                           6              ✓
+served properties, giving 1,677,556 readings and                               R8_baro                 6-hour barometric pressure range          300            ✓
+                                                                               R9a_temp_lt             daily temperature range                   20             ✓
+5,227,617 observations. Each observation carries                               R9b_temp_st             short-term (1-hour) temperature change    5              ✓
+                                                                Ranverso       R1_hum_inside           indoor humidity                           80
+spatial context (the latitude, longitude, and altitude                         R2_rain_7d
+                                                                               R3_temp_nodiff
+                                                                                                       7-day rainfall
+                                                                                                       soil/air temperature difference
+                                                                                                                                                 20
+                                                                                                                                                 2
+                                                                                                                                                                ✓
+
+                                                                               R4a_soil_high
+of its node, known for 68 of the 71 nodes) and                                 R4b_soil_low
+                                                                                                       high soil moisture
+                                                                                                       low soil moisture
+                                                                                                                                                 60
+                                                                                                                                                 5
+                                                                                                                                                                ✓
+                                                                                                                                                                ✓
+
+temporal context (its timestamp), and is reported               Schenkenberg   R1_temp_hum
+                                                                               R2_crack_step
+                                                                                                       low temperature with high humidity
+                                                                                                       crack step
+                                                                                                                                                 0; 90
+                                                                                                                                                 0.1
+                                                                                                                                                                ✓
+
+
+on a raw device channel such as temperature or                                 R3_vib_zscore
+                                                                               R4_pga
+                                                                                                       vibration z-score
+                                                                                                       peak ground acceleration (PGA)
+                                                                                                                                                 4.5
+                                                                                                                                                 0.5
+                                                                                                                                                                ✓
+                                                                                                                                                                ✓
+
+voltage_1. Of the 37 anomaly rules (Table 2(b)),
+19 have usable readings at their site. Of the other 18,        Table 2: Statistics of the evaluation snapshot (13 May–
+                                                               12 Aug 2026), per site. (a) Data statistics: Readings
+12 refer to quantities that no sensor at that site re-         are sosa:ObservationCollections and Observations
+ports, such as crack width, tilt, or indoor humidity;          are sosa:Observations; Rules are Policy instances
+5 refer to quantities reported, but not in the form            linking each rule to its site. † Distinct across sites, since
+the rule uses: rainfall as intensities and running             sites share property names. (b) The 37 AD-RT anomaly
+totals, not windowed amounts (three rules, Bal-                rules with their thresholds; ✓: the snapshot contains
+tanas and Delos), humidity on channels Baltanas’s              usable readings the rule applies to.
+rule excludes, and GNSS as raw fixes, not long-
+term series; and one humidity rule (Delos) needs               template was held out, so the benchmark measures
+smoothing not reproducible on irregular readings.              accuracy on these question forms; generalisation to
+   Questions. We wrote 52 templates covering                   unseen formulations is evaluated separately on real
+basic (counts and statistics of a quantity), spatial           user questions (Section 5) and on MultiTQ (Ap-
+(node positions, distances, and centroids), temporal           pendix E). Seven questions cannot be answered
+(time spans, daily or monthly statistics, and rela-            from G, as they ask for unmeasured quantities
+tive windows), anomaly-related (rule verdicts and              (e.g., CO2 ), unmodelled information, or periods
+thresholds), and follow-up questions (e.g., “What              outside the snapshot, and should be declined. Of
+about Delos?”), each preceded by one earlier                   the anomaly-related questions, 30 ask for a thresh-
+turn (88 questions) or two (12). Spatial ques-                 old and 70 for a verdict, balanced over Yes (23),
+tions include “Which two nodes at Baltanas                     No (25), and Cannot be determined (22). Table 3
+are closest together?”, where distances mat-                   shows example questions with reference answers,
+ter at scale (the 19 nodes at Delos span up to                 including undeterminable and unanswerable ones.
+1,670 m), and temporal questions include “What                    Reference answers. References are computed
+time period do the readings at Baltanas                        from the snapshot in separate SQL and Python code
+cover?”. Templates are instantiated with entities              that follows the rule conventions of Appendix B.
+from the snapshot and sampled with a fixed seed                Times are in UTC, relative windows end at the last
+and per-template quotas, giving 100 questions per              observation (12 August 2026, 09:15), distances are
+type and 95–124 per site; questions coinciding with            haversine distances on a sphere of radius 6,371 km
+any system’s in-context examples are excluded. No              (between nodes, also accepted with their altitude
+
+                                                           9
+
+
+# PDF 第 10 页
+
+difference), and centroids are mean node coordi-               Type          Question                              Reference answer
+                                                               Basic         What is the average soil tempera-     28.216
+nates. For anomaly questions, each (sensor, quan-                            ture observed at Baltanas?
+tity) series is evaluated separately over windows              Spatial       What is the distance between sen-     11.0 m
+                                                                             sor nodes AF3 and GNSS-Rover at
+that end at the rule’s latest matching reading on or                         Baltanas?
+before the named day (or the snapshot’s end), and              Temporal      What was the average temperature    25.871 (4,713 observa-
+                                                                             at Baltanas over the last 24 hours? tions, window ending
+series without readings in a window are skipped.                                                                 12 Aug, 09:15)
+                                                               Anomaly       According to the AD-RT anomaly No: 7-day rainfall 5.2,
+A z-score rule compares each series’ latest reading                          rules, was there a rainfall anomaly below the threshold of
+up to the end of that day with the mean and stan-                            at Ranverso on 2026-07-20?          20 (R2_rain_7d)
+                                                               Follow-up     Q1: What is the average tempera- 44.6 °C
+dard deviation of the series’ readings up to then;                           ture at Lucretili? (23.639 °C)
+as no recency is required, a series that has stopped                         Q2:      What about Baltanas?
+                                                                             (21.722 °C)
+reporting contributes its last reading; 4 Yes verdicts                       Q3: And the maximum there?
+at Schenkenberg rest on stale readings (up to 29              Undeterminable Did the crack width at Schenken-      Cannot be determined:
+                                                              (anomaly)      berg exceed its AD-RT threshold on    no crack width read-
+days old). The verdict is Yes if any applicable rule                         2026-06-02?                           ings at Schenkenberg
+fires, No if every applicable rule was evaluated and          Unanswerable What is the average CO2 concentra-      Declined: no CO2
+                                                                             tion at Lucretili?                    data
+none fired, and Cannot be determined otherwise.
+The rules of a question share their input quantity            Table 3: Example benchmark questions. In the follow-
+and are either all evaluated or none is, so no verdict        up, earlier turns are shown with their reference answers.
+rests on a subset of its rules. For the same reason,
+this definition coincides on the benchmark with the
+one in the baselines’ prompts (Appendix F), under             erator guide, the main graph paths, the rules that
+which No requires at least one evaluated rule and             keep computation out of the parser, and 14 few-
+none fired. A second, independent SQL implemen-               shot examples, followed by the schema of in-
+tation, which also recomputes earlier follow-up               stantiated ontology classes, the labels of all ob-
+turns, reproduces the reference for all 489 ques-             served properties, sites, and nodes, and each site’s
+tions whose answer can be computed, including                 rule identifiers, so that filters use the graph’s own
+the 2 unanswerable questions about unmeasured                 names (e.g., soil_temperature). The user mes-
+quantities, for which it finds no data; there is no           sage holds the reference time (the latest obser-
+disagreement. The other 11 (the 5 unanswerable                vation in G), the last h = 2 question–intent
+questions about unmodelled information or peri-               pairs with result summaries, the question, and,
+ods outside the snapshot, and 6 anomaly questions             on a retry, the error, failed query, and previ-
+with no applicable or evaluable rule) were adjudi-            ous intent. An intent is a JSON object with
+cated manually. Co-authors and colleagues from                target_class, filters, return_properties,
+the pilot sites validated all references. Both imple-         joins, aggregation (count, min, max, avg, sum,
+mentations, per-question verification queries and             or range, optionally grouped by a property or by
+decisions, and the matching rules (numerical toler-           day or month), order_by, limit, anomaly_check,
+ance, units, timestamps, lists) are in our repository.        as_of, relative_time, and unanswerable, a rea-
+                                                              son for declining without a query. Invalid intents
+B   Implementation Details                                    (e.g., contradictory filters) and non-JSON outputs
+                                                              trigger a retry. Compilation maps names to on-
+Knowledge graph mapping.                     Each             tology identifiers: the target class becomes a type
+sosa:ObservationCollection is linked to                       triple, return properties and unfiltered joins become
+the sensor that produced it, the node hosting that            OPTIONAL patterns, filters become FILTER expres-
+sensor, and the site where the node is deployed,              sions (a bare date denoting the whole UTC day),
+so that every reading can be traced from its                  relative windows become timestamp filters ending
+value to its site. Each anomaly rule is mapped                at the reference time, and aggregations become
+to an instance of Policy, the PANOPTES class                  aggregate functions with GROUP BY. Every aggre-
+for conservation policies, which links the rule’s             gate also returns the number of aggregated entities
+definition and site-specific threshold to the site            (n_values), and a result with n_values = 0 is
+it applies to. Beyond policies, PANOPTES also                 treated as empty, so that an average over no data is
+models threats and conservation decisions.                    not reported as 0. A limit combined with joins com-
+   Parsing and compilation. The parser’s sys-                 piles into a subquery, so that “the highest node at
+tem message contains the intent schema, an op-                Baltanas” ranks only Baltanas’s nodes. For exam-
+
+                                                         10
+
+
+# PDF 第 11 页
+
+ple, “What was the highest temperature at Baltanas            dict follows the definition in Appendix A. The an-
+in the last 24 hours?” compiles to:                           swer LLM additionally receives the executed query
+SELECT (MAX(?v) AS ?max)                                      and, for a follow-up, the earlier questions and the
+       (COUNT(DISTINCT ?obs) AS ?n_values)                    parser’s interpretation; its prompt asks for one to
+WHERE {
+  ?oc a sosa:ObservationCollection ;                          three sentences that do not present a limited result
+      sosa:resultTime ?t .                                    as complete and avoid internal identifiers. Besides
+  FILTER(STR(?t) > "2026-08-11T09:15:00+00:00")               checking numbers, the verifier requires an anomaly
+  ?oc herikg:hasObservation ?obs .
+  ?obs sosa:observedProperty ?p .                             answer to lead with the computed verdict; if the
+  ?p rdfs:label ?pl .                                         regenerated answer fails again, a template answer
+  FILTER(LCASE(STR(?pl)) = LCASE("temperature"))              listing the rows and facts, or the verdict and evalu-
+  ?oc herikg:hasSite ?site .
+  ?site rdfs:label ?sl .                                      ated rules, is returned. Every answer ends with the
+  FILTER(LCASE(STR(?sl)) = LCASE("Baltanas"))                 time range of the data it rests on.
+  ?obs sosa:hasSimpleResult ?v . }
+                                                                 Rule implementations. The 19 evaluable rules
+Timestamps are rendered as UTC ISO 8601 strings               are implemented once, for both the grounding layer
+with offset +00:00, so lexical comparison matches             and the rule definitions given to the baselines (Ap-
+chronological order; no upper bound is needed, as             pendix F). A rule fires when its metric exceeds the
+the reference time is the latest observation.                 threshold, or falls below it for R4b_soil_low and
+   Follow-up resolution and execution details.                R5a_airflow_const, which detect low values or
+The parser runs at temperature 0, which also yields           variability; R1_temp_hum fires when temperature
+the greedy parse used in intent voting. For follow-           falls below and humidity exceeds their thresholds.
+ups, each result summary contains the row count,              Windows end at the latest matching reading on
+column names, and up to eight sample values; a                or before the cutoff, and thresholds are stated in
+newly named site or quantity replaces the previous            the channels’ raw units. Eight rules approximate
+one, and “among these” inherits the previous target           their expert definitions: R5a_airflow_const,
+and filters. Relative windows that lie entirely out-          R5b_airflow_range, and R9a_temp_lt use a
+side the data are declined, and the 1,000-row cap             rolling 24 h window instead of calendar days;
+applies only to rows passed to the answer LLM, not            R4c_hum_rapid_1h and R9b_temp_st take the
+to rule readings. Queries run on Ontop 5.5 over the           largest change between consecutive readings in a
+read-only PostgreSQL snapshot with a 120 s time-              rolling 1 h window instead of AD-RT’s resampled
+out; URIs are resolved to labels in batches of 50, as         bins; R4b_hum_persist_7d and R6b_rain_cum7d
+Ontop rejects batches of 100, and non-aggregated              take a plain mean or sum over the raw readings of
+results above 1,000 rows are declined.                        the 7-day window, the former instead of a mean
+   Grounding and answer generation. Beyond                    of daily means; and R1_temp_hum pairs the latest
+the facts of Section 3.3, temporal facts are mea-             reading of each quantity rather than readings at the
+sured from the latest observation in G, and spa-              same timestamp. Z-score rules use the population
+tial facts add all pairwise distances for results of          standard deviation of the series up to the cutoff. No
+at most 25 nodes, per-site centroids for multi-site           rule requires a minimum number of readings or a
+results, and facts about the nodes named in the               recent one, so a series that has stopped reporting
+question. For an anomaly question, the rules of the           contributes its last value (Appendix A). The Delos
+named site that match the named quantity are re-              humidity rule that requires smoothing is not imple-
+trieved; running totals (cumulative rainfall and visi-        mented and is flagged without a verdict; the rule
+tor counts) and rainfall intensity are never matched,         code is versioned in our repository.
+as rule thresholds refer to amounts within a window.             Settings and ablations. All results come from a
+Direct rules compare the latest reading with the              single run per system. The parser votes over n = 3
+threshold, windowed rules compute a sum, mean,                intents, the greedy parse and two sampled at tem-
+or range over 1 h to 7 d, z-score rules compare the           perature 0.7, and is retried at most k = 2 times; the
+latest value with the mean and standard deviation             answer LLM runs at temperature 0.3. All systems
+of the sensor’s values up to the cutoff, and custom           use gpt-oss-120b through an OpenAI-compatible
+rules compute metrics such as the rate of change              endpoint (three concurrent requests, exponential
+or a combination of two quantities; series are com-           backoff, 120 s timeout) and qwen3-embedding-8b
+bined by their maximum, or minimum for rules that             for embeddings. Systems run one after another
+fire on low values or variability. The question’s ver-        on the same endpoint to make latencies compa-
+
+                                                         11
+
+
+# PDF 第 12 页
+
+                      T EXT RAG                      TableRAG                          Interactive-KBQA                 HeriKGQA
+Representation and querying
+Data representation Plain-text rows, chunked by      One flattened table (pandas)      The same virtual RDF             Virtual RDF knowledge graph
+                     site, node, sensor, property,                                     knowledge graph (Ontop)          (Ontop)
+                     and day
+Retrieval            Hybrid BM25 and dense           LLM query expansion, then         Multi-turn exploration via       Single structured intent
+                     retrieval (RRF)                 schema and cell retrieval (top    SPARQL tools
+                                                     5 per query)
+Query generation      –                              Pandas commands written by        Free-form SPARQL written         Deterministic compilation of
+                                                     the LLM in a ReAct loop           by the LLM                       the LLM’s intent
+Schema knowledge      Chunk titles only              Retrieved columns with types      Hand-written schema, tool        Ontology-derived schema of
+                                                     and example values                descriptions, and patterns       instantiated classes
+In-context            None                           No task-specific ones (official   3 demonstration dialogs          14 question–intent examples
+examples                                             prompts)                                                           covering question types
+Computation
+Statistics            LLM, over retrieved rows       LLM-written pandas code           LLM-written aggregates, if       SPARQL aggregates, if parsed
+                                                                                       any
+Temporal and          LLM inference                  LLM-written pandas code or        LLM inference or SPARQL          Deterministic grounding layer
+spatial facts                                        LLM inference
+Anomaly verdicts      LLM judgement against rule     LLM judgement against rule        LLM-written threshold query      Per-sensor rule evaluation
+                      text                           rows, possibly via code                                            with site thresholds
+Relative time         Data range stated in the       Date range stated in the table    Inferred by the LLM, or          Anchored to the latest reading,
+                      prompt                         caption                           queried as the latest            timestamp reported
+                                                                                       timestamp
+Robustness
+Large results         Truncation at 1,000 rows       Cell retrieval capped at 10,000   Truncation at 2,000 characters Request to narrow above
+                                                     values; code runs on the full                                    1,000 rows, no truncation
+                                                     table
+Query failures        –                              LLM self-correction from          LLM self-correction until an     Parser retry with error
+                                                     execution errors (at most 5       action repeats                   feedback (at most 2)
+                                                     steps)
+Follow-up             Previous turns in retrieval    Earlier questions in the          Earlier questions in the         Short history, with new sites
+questions             query and prompt               prompt                            prompt                           or quantities replacing old
+                                                                                                                        ones
+Cost and observed behaviour
+LLM calls per       1                                2 query expansions, plus up to    Up to 10 steps × 3 candidates,   3 parses and 1 answer, plus up
+question                                             5 solver steps                    plus 1 or 2                      to 2 retries and 1 regeneration
+Latency             Low, stable                      Moderate                          High, variable                   Moderate
+Main failure modes Incomplete retrieval,             Step limit reached, incorrect     Parsing errors, exploration      Intent parsing errors,
+                    arithmetic errors                pandas code, false abstentions    detours, incorrect SPARQL        unsupported question types
+
+
+                                            Table 4: Comparison of the evaluated systems.
+
+
+rable. The w/o grounding ablation computes no                                by reciprocal rank fusion, up to 1,000 rows or 50
+facts; for anomaly questions, each rule’s windowed                           chunks, and answers in one call. TableRAG (Chen
+readings and definition are passed to the answer                             et al., 2024), designed for million-cell tables, runs
+LLM, which must reach the verdict itself, and these                          the official agent with its default settings (query
+readings count towards the 1,000-row limit. The                              expansion, schema and cell retrieval with K = 5
+answer check, defined against the computed facts,                            and B = 10,000, and a ReAct solver executing
+is skipped. The w/o error correction ablation uses                           pandas commands for at most five steps) over the
+a single greedy parse, no retries, and no answer                             snapshot flattened into one table, with one row
+check, but an anomaly answer not leading with the                            per observation, one per reading without observa-
+computed verdict is still replaced by the template.                          tions, and one per rule; we raise the per-step output
+   Baselines. All baselines use the same LLM, re-                            limit from 128 to 4,096 tokens, as the model rea-
+ceive the earlier questions of a follow-up, and are                          sons before answering. We verified on these runs
+instructed to lead anomaly answers with the verdict                          that final answers are parsed as in the official code.
+and to say when the data cannot answer a question;                           Interactive-KBQA (Xiong et al., 2024) keeps its
+Table 4 compares them. TextRAG serialises obser-                             three tools (S EARCH N ODES, S EARCH G RAPH PAT-
+                                                                             TERNS , and E XECUTE SPARQL), reimplemented
+vations as text rows chunked by site, node, sensor,
+observed property, and day, with separate chunks                             over our graph, with a tool description covering the
+for sites, nodes, rules, threats, and decisions; it re-                      schema and three graph-specific patterns and three
+trieves chunks with BM25 and dense retrieval fused                           demonstration dialogs. Each of at most ten steps
+
+
+                                                                        12
+
+
+# PDF 第 13 页
+
+[System Prompt]
+You are a helpful and precise assistant in checking the quality of the answer.
+
+[Instruction]
+We would like to request your feedback on the performance of the response of the assistant to the user’s questions displayed below
+      . In the feedback, I want you to rate the quality of the response in these 3 categories according to each scoring rubric:
+
+Readability: Is the response structured to promote readability and coherence? Does the response exhibit excellent organization?
+[Rubrics for scores 1-5 omitted]
+Conciseness: Is the response presented in a concise manner for the reader without any unnecessary information?
+[Rubrics for scores 1-5 omitted]
+Comprehension: Does the response fulfill the requirements of the questions by providing relevant information especially when the
+      questions are complex and include multiple requirements? This includes responding in accordance with the explicit and
+      implicit purpose of the given questions.
+[Rubrics for scores 1-5 omitted]
+
+[User’s Questions]
+Earlier questions in this conversation:
+- What was the average temperature at Baltanas on 2026-08-04?
+
+Current question: And on the following day?
+
+[Assistant’s Responses]
+The average temperature at Baltanas on 2026-08-05 was 23.10 degrees, based on 4,714 temperature observations.
+
+[Instruction]
+Please give feedback on the assistant’s responses. Also, provide the assistant with a score on a scale of 1 to 5 for each category
+      , where a higher score indicates better overall performance. Make sure to give feedback or comments for each category first
+      and then write the score for each category. Only write the feedback corresponding to the scoring rubric for each category.
+      The scores of each category should be orthogonal, indicating that ’correctness’ should not be considered for the ’
+      readability’ category, for example.
+
+Lastly, return a Python dictionary object that has category names as keys and the corresponding scores as values.
+
+
+
+Figure 4: LLM-as-judge prompt (adapted from FLASK’s prompt (Ye et al., 2024) without sample answer; rubrics
+omitted). Only the questions and responses vary; for a question without earlier turns, only the current one is shown.
+
+                                                     Question type                                    Category
+System                   Mean     Basic Spatial Temporal Anomaly Follow              Readability Conciseness Comprehension
+TextRAG                  4.72      4.61       4.70    4.60       4.89      4.77         4.87           4.48            4.80
+TableRAG                 4.39      4.70       4.28    4.58       3.94      4.45         4.31           4.86            4.00
+Interactive-KBQA         4.85      4.93       4.84    4.80       4.95      4.71         4.98           4.72            4.84
+HeriKGQA               4.79        4.77       4.85    4.65       4.96      4.72         4.90           4.57            4.90
+  w/o grounding        4.78        4.82       4.90    4.72       4.70      4.76         5.00           4.63            4.71
+  w/o error correction 4.82        4.82       4.86    4.67       4.94      4.81         4.99           4.57            4.90
+
+Table 5: Answer quality by question type and category, rated by the LLM judge (1–5). Each type score averages the
+three category scores; Mean (shaded) averages the five types. Best value per column in bold.
+
+
+keeps the most frequent of n = 3 candidate actions                   scoring. We use the same three categories for ev-
+sampled at temperature 0.7, matching HeriKGQA’s                      ery answer so that scores are comparable across
+intent voting, and a final call verbalises the dialog,               systems and question types: Readability, Concise-
+since the original returns only query results.                       ness and Comprehension (whether the response
+                                                                     addresses what the question asks); categories that
+C       Answer Quality Measurement                                   require the correct answer are excluded because
+                                                                     correctness is measured by accuracy. The judge
+LLM-as-judge. We rate answer quality with                            prompt (Figure 4) varies only in the questions and
+the LLM-as-judge protocol of FLASK (Ye et al.,                       the responses; HeriKGQA’s provenance note is re-
+2024), which scores a response on fine-grained                       moved so that it does not reveal the system. For
+quality categories, each with its own 1–5 rubric.                    a follow-up question (e.g., “And on the following
+We reuse FLASK2 ’s prompt, category rubrics and                      day?”), earlier questions of its conversation are
+score parser and adapt only the choice of quality                    listed before the current question. The judge is
+categories, the inputs, the judge and its output limit,              deepseek-v4.1-flash (552B parameters), run on
+which we raise because the judge reasons before                      an institutional LLM endpoint with FLASK’s tem-
+                                                                     perature of 0.2, unlike gpt-oss-120b, which all
+    2
+        https://github.com/kaistAI/FLASK
+
+
+                                                                13
+
+
+# PDF 第 14 页
+
+                           Human preference                                                      No Declined False Missed Wrong Wrong
+                                                                   System              Wrong
+                                                                                               answer (size) abst. decline verdict value
+                                                   Agree w/        TextRAG               312       8        0   61       0     44   199
+                    n HeriKGQA IKBQA Tie
+                                                    judge          TableRAG              259      92        0   53       1     25    88
+                                                                   Interactive-KBQA       96       2        0   19       3     25    47
+By judge verdict
+                                                                   HeriKGQA                5       0        0    2       1      0     2
+  HeriKGQA win     34          31        1     2       91%
+                                                                     w/o grounding        66       0       35    2       1      5    23
+  IKBQA win        33          10       22     1       67%           w/o error corr.      12       0        0    9       1      0     2
+  Tie              33          25        5     3        9%
+By evaluator                                                       Table 7: Wrong answers out of 500 per system, by first
+  Evaluator 1      100         67       30     3         –         matching failure category (in column order).
+  Evaluator 2      100         51       31    18         –
+  Evaluator 3      100         42       30    28         –
+                                                                   upper bound since these are the judge’s clearest
+Table 6: Human pairwise evaluation of HeriKGQA ver-
+sus IKBQA (Interactive-KBQA) on 100 questions sam-
+                                                                   verdicts, but on only 9% of its ties, where humans
+pled evenly across judge verdicts (human label: ma-                prefer HeriKGQA in 25 of 33 cases. Across these
+jority vote). Inter-evaluator agreement is slight (Fleiss’         100 questions, humans prefer HeriKGQA on 66
+κ = 0.129; observed 48.0%, chance 40.3%): all three                and Interactive-KBQA on 28.
+agree on 23% of questions and at least two on 98%.
+Answers come from an earlier run (Appendix C).                     D        Failure Analysis and Case Studies
+
+                                                                   Failure taxonomy. We assign each wrong answer
+systems use. We report the mean score of each                      to exactly one category, checked in the following
+category and question type per system in Table 5.                  order: (i) no answer (an empty answer, or a rea-
+   Human evaluation. The human evaluation was                      soning or tool-call trace instead of an answer); (ii)
+carried out on the answers of an earlier run of the                declined (size) (declined because the results exceed
+same two systems on a previous version of the data                 the 1,000-row cap); (iii) false abstention (an an-
+snapshot, which contained fewer sensor measure-                    swerable question answered with “cannot be deter-
+ments. As a diagnostic check of the LLM judge,                     mined” or “no data”); (iv) missed decline (an unan-
+three volunteer evaluators compare HeriKGQA                        swerable question answered anyway); (v) wrong
+with Interactive-KBQA pairwise, as pairwise pref-                  verdict (a wrong anomaly verdict); and (vi) wrong
+erences are more reliable than absolute ratings for                value (a wrong number, timestamp, node, or site,
+human evaluators (Zheng et al., 2023). Since the                   or a failed query). Table 7 gives the counts.
+judge scores each answer separately, we derive                        HeriKGQA’s errors. None of HeriKGQA’s
+its pairwise verdict from the two answers’ quality                 five errors comes from arithmetic. Four start in the
+scores averaged over the three categories; scores                  parser and one in query execution. Two are false ab-
+differing by less than 0.1 are a tie. We select 100                stentions. In A071, the parser reads “1-hour and 24-
+of the 500 questions across the three verdicts: the                hour rainfall rule” as a rule the graph lacks, because
+34 and 33 questions with the largest score gaps in                 the rule’s name (“rainfall short window”) does not
+favour of HeriKGQA and of Interactive-KBQA, re-                    mention its two windows. In F099, a follow-up
+spectively, and 33 random ties. For each question,                 asking “And the relative humidity?” at Lucretili,
+evaluators independently choose the better answer                  the parser declares relative humidity unmodelled,
+or a tie, based on the judge’s category descriptions               although in the five other relative-humidity ques-
+(Figure 4). The answer order is randomised, and                    tions it maps the quantity to the weather station’s
+evaluators do not see the system names, the prove-                 humidity channel. In the missed decline (B099),
+nance note or the judge’s verdict. The human label                 the parser maps “solar radiation” to the illuminance
+is the majority vote (a tie if all three disagree).                channel (measured in lux) and reports its mean in-
+Table 6 reports the results. Inter-evaluator agree-                stead of declining. In T099, the parser omits the
+ment is slight (Fleiss’ κ = 0.129), mainly because                 aggregation for “What was the relative humidity
+evaluators used “tie” at very different rates (3, 18,              at Baltanas on 2026-07-01?”. The query therefore
+and 28 times), while all three prefer HeriKGQA                     returns the 45 distinct values rather than all 296
+more often than Interactive-KBQA. The human                        readings, and their mean (55.2%) differs from the
+label matches the judge on 79% of its non-tie ver-                 reference (57.1%). In T025, the compiled ranking
+dicts (91% when the judge favours HeriKGQA,                        query for the highest peak ground acceleration at
+67% when it favours Interactive-KBQA), likely an                   Schenkenberg exceeds the 120 s timeout, and each
+
+                                                              14
+
+
+# PDF 第 15 页
+
+re-parse yields an equivalent query that times out           the prompt. Of the 41 verdict questions whose read-
+as well. Rule retrieval matches the quantity by              ings fit, the LLM decides 36 correctly, against 41
+keyword and can also retrieve an unrelated rule:             with grounding. Four of its errors answer No where
+in A061, “wind” also matches the description of              no matching readings exist, treating the absence
+a rainfall rule (“short-window rainfall”), which is          of an exceedance as evidence that none occurred,
+evaluated and found within its threshold. As No              and one pools readings across sensors (Case 1).
+requires every retrieved rule to be evaluated, and           Threshold lookups, which need no computation,
+the actual wind rule has no readings up to that day,         are unaffected (30/30).
+HeriKGQA still answers Cannot be determined,                     Case 1: pooled sensors cause a false alarm
+as the reference does; an unrelated rule that fired,         (A005). For “According to the AD-RT expert
+however, would still yield a wrong Yes.                      rules, was there a temperature anomaly at Lucretili
+   Error correction. Without error correction, 7             on 2026-05-14?”, rule R9a fires when a sensor’s
+of the 12 errors follow an empty query result. In            daily temperature range exceeds 20 ◦ C. The win-
+B094 and F025, a misplaced join (a reversed node             dow holds 911 readings from 17 sensors, with a
+join; a value attached to the reading rather than its        largest per-sensor range of 19.0 ◦ C, so the reference
+observation) returns no rows. In B098, F098, F100            is No, as HeriKGQA answers. Without grounding,
+and F036, a property label is not in the graph (“hu-         the LLM receives the same readings and the in-
+midity” instead of the channel hum1, and “soil wa-           struction to evaluate each sensor separately, yet
+ter potential” instead of soil_water_potential).             answers Yes with a range of 20.7 ◦ C: the maximum
+With error correction, 6 of these 7 questions are an-        of one sensor (22.7 ◦ C) minus the minimum of an-
+swered correctly, either because the empty result is         other (2.0 ◦ C). Interactive-KBQA makes the same
+fed back to the parser for a retry or because voting         mistake with the same numbers.
+selects a parse whose query returns rows. In the                 Case 2: geodesic arithmetic (S005). For “How
+seventh, T099, voting selects such a parse, so no            far apart are the two most distant sensor nodes at
+retry is triggered, but that parse omits the aggre-          Schenkenberg?”, the reference is 5.3 m, or 8.4 m
+gation (see above). Overall, 12 questions need at            with the altitude difference; HeriKGQA obtains the
+least one retry and 11 of them are then answered             former from pairwise haversine distances. Other
+correctly; the exception is T025, where every query          systems estimate or misread it. Without grounding,
+times out. The answer check triggers a regenera-             the LLM picks the pair farthest apart with altitude
+tion for 107 of the 500 answers, and 55 of these are         but reports only their altitude difference (8.2 m).
+replaced by the deterministic template answer.               Interactive-KBQA derives about 5.9 m from the
+   Baselines. Interactive-KBQA mostly computes               ranges of latitude and longitude, which no node
+wrong values (47) or verdicts (25), and 12 of its 19         pair spans. TextRAG picks the same pair but over-
+false abstentions come without a single query that           states its horizontal offset (5 m instead of 1.6 m,
+returned rows. TextRAG’s errors are dominated                about 10 m in total), and TableRAG answers “0
+by wrong values (199 of 312), since aggregates               km”. When nodes lie a few metres apart, approxi-
+cannot be computed from a sample of rows, and 61             mate coordinate arithmetic is too imprecise.
+of its answers wrongly declare the retrieved data                Case 3: a z-score rule needing the full series
+insufficient. Of TableRAG’s 500 runs, 352 end                (F073). After “Was the vibration at Schenkenberg
+with a final answer and 148 exhaust the five ReAct           anomalous on 2026-07-23 according to its AD-RT
+steps, in which case the final step is taken as the          rules?”, the user asks “What about on 2026-07-
+answer; 92 of these 148 yield no answer, as the              27?”. Rule R3 compares each sensor’s latest read-
+final step is reasoning or a pandas command.                 ing up to that day with the mean and standard devi-
+   Why anomaly accuracy drops without                        ation of its series. All systems resolve the follow-
+grounding. Without grounding, HeriKGQA an-                   up, and HeriKGQA correctly answers Yes (z-score
+swers 66 of the 100 anomaly questions correctly              7.42). The baselines all answer Cannot be deter-
+instead of 99, and its 34 errors have two causes.            mined: Interactive-KBQA queries only the wrong
+In 29 questions, all of them verdicts at Lucretili           ground-acceleration series, ending in May; Tex-
+and Schenkenberg, the raw rule readings passed to            tRAG retrieves no vibration readings; TableRAG
+the LLM exceed the 1,000-row cap (up to 75,344               filters the day’s rows but computes nothing. None
+rows), so the system declines; with grounding,               assembles the per-sensor series a z-score needs.
+these readings are evaluated in code and never enter         Without grounding, HeriKGQA declines: the raw
+
+                                                        15
+
+
+# PDF 第 16 页
+
+(a) Generality: MultiTQ                                                           direction. Of the 3 questions that only Qwen gets
+                                 Before/   First/   Equal   Before   After
+System             Mean Equal
+                                  After    Last     Multi    Last    First        wrong, two report the number of observations in-
+HeriKGQA         75.4     94.0    71.4     96.3     53.7     67.9    69.0         stead of readings and one names the wrong nearest
+Interactive-KBQA 73.4     90.5    72.6     92.7     56.1     61.9    66.7
+(b) Robustness: backbone LLM on our benchmark
+                                                                                  node. Because the LLM only has to map a question
+Backbone           Mean Basic Spatial Temporal Anomaly Follow-up                  to an intent, and every number in the answer is
+gpt-oss-120b       99.0   99      100       98       99      99                   computed by SPARQL and the grounding layer, a
+qwen3-8-27b        99.0   98       99       99      100      99
+                                                                                  smaller backbone is enough.
+Table 8: Robustness of HeriKGQA. (a) Accuracy
+(%) on 500 MultiTQ questions sampled across its six                               F      LLM Prompts
+question types (82–84 each), with both systems using
+gpt-oss-120b. (b) Accuracy (%) of HeriKGQA with                                   This appendix shows the main parts of the prompts
+two LLM backbones on our 500 benchmark questions                                  sent to the LLM, rendered from the experiment
+(100 per type) as in Table 1. Mean averages question                              code; omitted parts are marked with square brack-
+types. Best per panel in bold.                                                    ets, and everything else is verbatim. None of the
+                                                                                  parser’s 14 few-shot examples is a benchmark ques-
+                                                                                  tion; questions coinciding with any system’s in-
+readings of the two vibration rules (63,041 rows                                  context examples were excluded (Appendix A).
+across all sensors) exceed the 1,000-row cap.
+                                                                                     Semantic parser (system message). The parser
+                                                                                  outputs an intent and computes nothing: statistics
+E        Additional Experiments
+                                                                                  are computed in the query, and distances, times and
+Generality on MultiTQ. We also evaluate                                           rule verdicts by the grounding layer.
+HeriKGQA and Interactive-KBQA on 500 test                                         You are a semantic parser for a heritage sensor knowledge
+                                                                                        graph.
+questions from the temporal KGQA benchmark
+MultiTQ (Chen et al., 2023), sampled across its                                   Given a natural-language query, output ONLY a valid JSON
+                                                                                        object (no markdown fences)
+six question types. Porting HeriKGQA replaces                                     with this exact schema:
+only its domain-facing parts (the ontology, prompts                               {
+and 8 few-shot examples, an entity linker for the                                     "target_class": "<class name, one of: Asset, AssetState,
+                                                                                           Decision, Device, DeviceType, EngineeringUnit,
+graph’s ∼10.5k entities, and a script loading the                                          InstalledDevice, InstalledInstrument, Instrument,
+                                                                                           InstrumentType, Location, Node, Observation,
+data, about 500 lines in all), while the compiler                                          ObservationCollection, ObservedProperty,
+                                                                                           PhysicalQuantity, Policy, Sensor, Site, Threat>",
+and error correction are reused and the temporal                                      "filters": [
+grounding layer gains one generic extension, a time                                      {"property": "<property>", "op":
+                                                                                           "contains|equals|in|gt|lt|from|until|after|before",
+filter anchored at another event’s time (under 100                                         "value": "<string, or a list for in>"}
+                                                                                      ],
+lines); both systems use gpt-oss-120b and the                                         "return_properties": ["<list of properties to SELECT>"],
+same entity linker. HeriKGQA is competitive, with                                     "joins": [
+                                                                                         {
+a modest advantage in this single run (75.4% vs.                                           "class": "<related class>",
+                                                                                           "via": "<property name>",
+73.4%; Table 8(a)): it gains on questions answered                                         "direction": "outgoing|incoming",
+by an ordering over timestamps (e.g., Before Last,                                         "return_properties": ["<properties of the related
+                                                                                           class>"],
++6.0), which the compiler expresses in SPARQL,                                             "filters": [
+                                                                                             {"property": "<property>", "op":
+but trails slightly where a reference time must be                                         "contains|equals|in|gt|lt|from|until|after|before",
+                                                                                           "value": "<string, or a list for in>"}
+resolved from another event, since it declines when                                        ]
+that lookup fails. The design thus carries over to                                       }
+                                                                                      ],
+a different graph with competitive accuracy, and                                      "aggregation": null or {"type":
+                                                                                           "count|min|max|avg|sum|range", "group_by":
+its advantage is clearest on heritage data, where                                          "ClassName.property", "time_bucket":
+spatial and rule-based computation matters most.                                           null|"day"|"month", "target": "<class or property>",
+                                                                                           "distinct": true|false},
+    Smaller backbone. To test whether HeriKGQA                                        "order_by": null or {"variable": "ClassName.property",
+                                                                                           "direction": "ASC|DESC"},
+depends on a large LLM, we rerun it on the 500                                        "limit": null or <integer>,
+                                                                                      "anomaly_check": true|false,
+benchmark questions with qwen3-8-27b, a 27B-                                          "as_of": null or "<ISO date or datetime, e.g.
+parameter model, in place of gpt-oss-120b, leav-                                           '2025-02-11'>",
+                                                                                      "relative_time": null or {"amount": <integer>, "unit":
+ing the configuration, prompts, embeddings and                                             "hours|days|weeks"},
+                                                                                      "unanswerable": null or "<what the knowledge graph does not
+snapshot unchanged. Accuracy does not drop                                                 model>",
+(99.0% with both backbones; Table 8(b)): the two                                      "explanation": "<one sentence>"
+                                                                                  }
+backbones differ on only 6 questions, 3 in each
+
+                                                                             16
+
+
+# PDF 第 17 页
+
+[Operator guide: contains, equals, gt/lt, in, from, until,                 If it can be understood on its own, IGNORE the earlier
+      after, before.]                                                      turns completely.
+                                                                       - When resolving, copy only the specific missing piece.
+Key graph paths (direct edges — use these for joins):                      NEVER carry over filters, aggregations, limits, joins
+  ObservationCollection —[hasSite]→         Site                           or target_class that the current question does not
+  ObservationCollection —[madeBySensor]→ Sensor                            itself imply. A new site/quantity mentioned now
+  ObservationCollection —[hasObservation]→ Observation                     REPLACES the old one — it does not add to it.
+  ObservationCollection —[hasNode]→         Node                       - Relative periods in a follow-up ("the following day",
+  Observation           —[observedProperty]→ ObservedProperty              "the next month", "the day before") are relative to the
+[Multi-hop paths, variable naming, node coordinates, the                   period of the previous turn — read its date from the
+      governance graph of rules and pilot metadata.]                       previous intent and shift it: previous "on 2025-03-04"
+                                                                           + "the following day" → from 2025-03-05, until
+Rules:                                                                     2025-03-05.
+[...]                                                                [...]
+  - "unanswerable": set (to a short reason) ONLY when the
+      question needs something this knowledge graph does not         --- EXAMPLES ---
+      model at all — e.g. ownership, costs, opening hours,
+      construction materials, people — i.e. nothing in the           Q: "Did the airflow at Baltanas trigger an expert-rule alarm
+      schema or the label lists could hold it. Never for a                  on 2025-02-11?"
+      quantity or period that might merely have no readings          {
+      (that is decided by running the query), and never for            "target_class": "Policy",
+      an expert-rule/anomaly question (whether a rule applies          "filters": [{"property": "ruleId", "op": "contains",
+      is decided by the AD-RT rule evaluation). Leave the                   "value": "airflow"}],
+      rest of the intent minimal when set.                             "return_properties": ["policyDescription", "ruleId",
+                                                                            "thresholdValue", "thresholdJson"],
+Queries and aggregation (rules of the query compiler):                 "joins": [
+[...]                                                                     {"class": "Site", "via": "appliesToSite", "direction":
+  - AGGREGATE FIRST — this is a correctness rule, not an                    "outgoing",
+      optimisation. If the question asks for a statistic                   "return_properties": ["label"], "filters": [{"property":
+      ("average", "mean", "total", "sum", "how many",                       "label", "op": "equals", "value": "Baltanas"}]}
+      "highest", "lowest", "maximum", "minimum"), you MUST             ],
+      set "aggregation" so the statistic is computed inside            "aggregation": null,
+      the query. Detail rows go through DISTINCT                       "order_by": null, "limit": null,
+      de-duplication, so any average, sum or count derived             "anomaly_check": true,
+      from them afterwards is WRONG. Only omit "aggregation"           "as_of": "2025-02-11",
+      when the user genuinely wants the individual values              "explanation": "Same Policy lookup as any anomaly_check
+      listed, or when the statistic depends on distances                    question — the date is NOT a filter here (Policy has no
+      between nodes (see the spatial rules: those are                       resultTime), it goes in as_of so the deterministic step
+      computed downstream from the coordinates).                            checks the rule against readings as of that day instead
+[...]                                                                       of the latest available."
+                                                                     }
+Time (rules of the temporal layer):
+  - Time periods are resultTime filters, written with bare           [13 further examples: averages, values and sensors per site,
+      dates and from/until, both ends inclusive:                           the latest readings, a site's quantities, a monthly
+[...]                                                                      count, the month with the lowest mean, a 48-hour count,
+  - "relative_time": set for a window that ends now ("in the               node coordinates, a threshold lookup, an anomaly check
+      last 24 hours", "over the past 7 days", "this past                   on the latest data, a follow-up, and pilot metadata.]
+      week" = 1 week). "Now" is the latest reading in the
+      knowledge graph (given with the query as the reference         --- END EXAMPLES ---
+      time), not today's date; the window is turned into a
+      resultTime filter downstream, so do NOT also add               [The ontology schema: 26 classes and their properties,
+      resultTime filters for it. Null otherwise.                           generated from the ontology file.]
+[...]
+                                                                     Labels in this knowledge graph — filter on them verbatim with
+Spatial questions (rules of the spatial grounding layer):                  op equals (or in), choosing the label that matches the
+  - Counting or picking nodes BY DISTANCE ("how many nodes                 user's wording (e.g. "soil temperature" →
+      are within R m of X", "which node is closest to X") is               soil_temperature, "voltage" → voltage, not voltage_1).
+      a spatial question, not an aggregation: set aggregation              A quantity named in the question is ONE label: use
+      to null and return the coordinates of all nodes of that              equals, never contains (contains "voltage" also matches
+      site — the count or the nearest node is computed                     voltage_1 and voltage_polynomial_4). Use contains only
+      downstream from the distances. An aggregation here                   when the user explicitly asks for a family ("all
+      would count the site's nodes without any distance.                   voltage channels"). A name that appears under
+[...]                                                                      Node.label is a sensor node, not a quantity.
+                                                                     [The 71 node labels, the 137 quantity labels, the 5 site
+Expert rules and anomalies (rules of the AD-RT rule                        labels, and the rule identifiers per site.]
+      evaluation):
+[...]
+  - "anomaly_check": true only for a yes/no verdict against a           Semantic parser (user message). Earlier turns
+      known threshold ("has X exceeded threshold", "is there
+      an anomaly"). False for a plain "what is the threshold
+                                                                     of a follow-up precede it as question–intent pairs,
+      for X" lookup, which wants the definition, not a               each with a note on the previous result (row count,
+      verdict.
+  - When anomaly_check is true: build the intent exactly like        columns and sample values).
+      a Policy threshold lookup (target_class=Policy, filter
+      by ruleId/label contains the quantity, join Site via           [Reference time — the latest reading in the knowledge graph:
+      appliesToSite) — do NOT join or aggregate Observation                2026-08-12 09:15:00+00:00 UTC. Relative time
+      data yourself. A separate deterministic step (outside                expressions refer to this time, not to today's date.]
+      this JSON) takes the rule(s) this query returns and            Query: <question>
+      checks each against its threshold; it needs the rule
+      identity first, which is what this query provides. Do          On a retry, appended:
+      not switch off target_class=Policy just because the            --- FEEDBACK FROM PREVIOUS ATTEMPT ---
+      question mentions a quantity/site.                             <error, failed query and previous intent>
+[...]                                                                Please fix the intent JSON based on this feedback. Use only
+                                                                           SHORT property names without namespace prefix. Output
+Follow-up handling (earlier turns may appear above as                      ONLY the corrected JSON.
+      question → intent pairs):
+  - Treat the current question as SELF-CONTAINED by default.
+                                                                        Answer generator (system message). For the
+
+                                                                17
+
+
+# PDF 第 18 页
+
+w/o grounding ablation, the second sentence reads                    Write a corrected answer.
+“You are given a user question and SPARQL results.
+No numeric summary or analysis is provided.”, the                      An example of the rule check computed by the
+LLM computes times, distances and ranges and                         grounding layer (question A005):
+receives rule definitions and readings, not verdicts.                AD-RT rule check for site='Lucretili', quantity~'R9a_temp_lt,
+                                                                           R9b_temp_st', as of 2026-05-14T23:59:59 (computed here,
+You are a concise sensor data analyst for a cultural heritage              not by the model):
+      monitoring system.                                               - R9a_temp_lt: daily range (max-min per day). Window(s)
+                                                                           ending 2026-05-14T23:55:00+00:00: 24h range=19 (thr 20,
+You are given a user question, SPARQL results, and a numeric               max of 17 sensor series) → combined metric 19 vs
+      summary.                                                             threshold 20 → within. (Despite the '_lt' in the name
+                                                                           this is a RANGE rule, not a less-than rule;
+Rules:                                                                     approximated here as a rolling 24h window.)
+- Answer the question directly in 1-3 short sentences.                 - R9b_temp_st: max absolute 1h change (rate of change). max
+[...]                                                                      |consecutive ∆| over 1h = 0.1, max of 6 sensor series
+- If the question asks about something the results do not                  vs threshold 5 → within. (approximated as the max
+      contain (something the knowledge graph does not model,               |consecutive-sample difference| within a rolling
+      e.g. ownership or costs), say it cannot be answered                  real-time 1h window, not AD-RT's resample-bin-based
+      from the knowledge graph — do not answer a different                 rolling window)
+      question with the rows you have.
+- Do NOT output URIs or internal identifiers — use                      Instructions added to the baselines. All three
+      human-readable names and labels only.
+[...]                                                                baselines receive the earlier questions of a follow-
+Numbers and facts:                                                   up, the instruction to lead an anomaly answer with
+- If the analysis has a section "Facts for this question", it
+      was computed for exactly what was asked (a named pair's
+                                                                     the verdict, and the instruction to say when the
+      distance, the node nearest to a named node, the nodes          data cannot answer the question; TextRAG and
+      within a radius, the distance between site centroids) —
+      answer from it.                                                Interactive-KBQA also receive the rule definitions,
+- Report numbers as the results/analysis give them, in the
+      same unit (do not convert m to km or back) and with at
+                                                                     which TableRAG finds as rows of its table. Each
+      least the decimals shown in the analysis (distances to         rule definition follows the matcher and computation
+      0.1 m or 0.1 km).
+                                                                     of HeriKGQA’s rule evaluation, e.g.:
+Statistics:
+- When the query already computed an aggregate (a                    - site Lucretili: Rule R9a_temp_lt ('AD-RT Lucretili policy -
+      count/avg/min/max/sum column), report that value — it                daily temperature range'), threshold=20, threshold
+      is the authoritative one.                                            parameters={"R9a_temp_lt": 20}, quantities: label
+- Otherwise the rows are a de-duplicated listing, so do NOT                contains any of temp; label contains none of rain_acc,
+      compute an average, total or record count from them;                 counter_acc, rain_1, definition: daily range (max-min
+      give the values, ranges or examples the rows support                 per day), windows: 24h range vs threshold
+      and leave it there.                                                  'R9a_temp_lt', note: Despite the '_lt' in the name this
+[...]                                                                      is a RANGE rule, not a less-than rule; approximated
+                                                                           here as a rolling 24h window.
+AD-RT rule check (when present in the prompt):
+- If a message includes a section starting "AD-RT rule
+      check", that verdict (EXCEEDS/within a threshold) was             TextRAG (system message; the rule definitions
+      computed in Python, not by you — report it as-is, do           are added to the retrieved rule chunks):
+      NOT recompute or second-guess it by comparing raw
+      numbers yourself.                                              You are a sensor data analyst for a cultural heritage
+[...]                                                                      monitoring system.
+- If the prompt says "This is a yes/no anomaly check", START         You are given a user question and sensor data retrieved for
+      with "Yes."/"No."/"Cannot be determined." (Yes if ANY                it, as plain-text rows.
+      listed rule fired), then give the supporting numbers           Answer the question directly in 1-3 sentences, using only the
+      and, if multiple rules were checked, which fired.                    retrieved data, and include the key numbers.
+                                                                     If the retrieved data does not contain the information
+   Answer generator (user message).                                        needed, say that it cannot be determined from the data.
+                                                                     AD-RT expert-rule evaluation (how a verdict is decided): each
+                                                                           rule is evaluated per data series — one quantity of one
+[For a follow-up: the earlier questions and how the parser
+                                                                           sensor — never on readings pooled across sensors or
+      resolved the follow-up.]
+                                                                           quantities; time windows end at the latest matching
+                                                                           reading (at or before the end of the day the question
+User question:
+                                                                           names, if any); a rule fires if any series crosses its
+<question>
+                                                                           threshold. A question's verdict is Yes if any
+                                                                           applicable rule fires, No if at least one rule could be
+SPARQL query executed:
+                                                                           evaluated and none fired, and Cannot be determined if
+```sparql
+                                                                           no applicable rule exists or none could be evaluated
+<compiled query>
+                                                                           (e.g. no matching readings).
+```
+                                                                     If the question asks whether an anomaly occurred or a
+                                                                           threshold was exceeded, start the answer with "Yes.",
+Results — all <n> distinct rows (<m> total):
+                                                                           "No." or "Cannot be determined."
+<rows as JSON>
+
+Pre-computed spatial & temporal analysis:                              Interactive-KBQA (in addition to its original tool
+<facts of the grounding layer>
+                                                                     description and demonstrations):
+<AD-RT rule check, for an anomaly question>
+                                                                     [Appended to the tool description: the expert-rule evaluation
+(This is a yes/no anomaly check — lead your answer with                    paragraph given above for TextRAG, and one definition
+      Yes/No/Cannot be determined.)                                        per rule, 37 in all.]
+
+[After a failed answer check:]                                       [Final request, after the dialog:]
+--- YOUR PREVIOUS ANSWER FAILED A CHECK ---                          Based only on the observations above, answer the question:
+<what was wrong>                                                           <question, with earlier questions for a follow-up>
+
+
+
+                                                                18
+
+
+# PDF 第 19 页
+
+Answer directly in 1-3 sentences with the key numbers. If the
+      observations do not contain the information needed, say
+      that it cannot be determined from the knowledge graph.
+If the question asks whether an anomaly occurred or a
+      threshold was exceeded, start the answer with "Yes.",
+      "No." or "Cannot be determined."
+
+[Only if that answer was another tool call:]
+The tools are no longer available, so no further query can be
+      run. Do not write an Action. Give the final answer now,
+      as asked above, based only on the observations already
+      in this conversation.
+
+
+   TableRAG (the question passed to the agent):
+<question> (If the question asks whether an anomaly occurred
+      or a threshold was exceeded, start the final answer
+      with Yes, No or Cannot be determined. If the table does
+      not contain the information needed, the final answer
+      should say that it cannot be determined.)
+
+
+  A follow-up question is passed to TextRAG,
+TableRAG, and Interactive-KBQA as:
+Earlier questions in this conversation: "<earlier question>";
+      ... . Current question: <question>
+
+
+
+
+                                                                19
