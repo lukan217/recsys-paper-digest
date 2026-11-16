@@ -1,0 +1,1308 @@
+# PDF 第 1 页
+
+                                                                     S TREAM E MBED : R EAL -T IME I NDEXING FROM P IXELS
+                                                                            FOR S CREENSHOT R ETRIEVAL
+
+
+
+                                                   Dayoon Ko 1 2 Yichuan Wang 1 Soyeong Jeong 3 Joseph E. Gonzalez 1 Gunhee Kim 2 Sewon Min 1 †
+                                                                                       § github.com/StarTrail-org/StreamEmbed
+                                                                                      huggingface.co/datasets/dayoon/ScreenMemEval
+arXiv:2611.18516v1 [cs.CV] 13 Nov 2026
+
+
+
+
+                                                                                                     A BSTRACT
+                                                  Screen history can serve as searchable visual memory for people and agents, but unlike an offline corpus, it must
+                                                  be encoded and indexed as each screenshot arrives. OCR-based indexing is fast but loses visual information;
+                                                  visual encoding takes over two seconds. Yet screens change incrementally: most pixels repeat within and across
+                                                  screenshots. This raises a question: do visual encoders need to recompute their representations from scratch for
+                                                  every new screenshot? We present S TREAM E MBED, a system for incremental visual embedding that exploits
+                                                  this redundancy. Guided solely by pixel differences, it combines spatial token pruning, which skips blocks that
+                                                  repeat a neighbor, with temporal KV reuse, which reuses cached keys and values for blocks unchanged across
+                                                  screenshots. A small learned adapter compensates for pruning and reuse to preserve fidelity to full-screenshot
+                                                  embeddings. On S CREEN M EM E VAL, our benchmark of 10,426 questions over 184 hours of screen histories from
+                                                  two humans and a computer-use agent, S TREAM E MBED sets a new accuracy–latency Pareto frontier on an M2
+                                                  Pro GPU: it encodes up to 3.7× faster than full-screenshot encoding without sacrificing accuracy and improves
+                                                  accuracy over OCR-based indexing by up to 6.3 Recall@10 points at matched latency. A memory-efficient vector
+                                                  index stores a simulated year of screenshots in 0.13 GB of RAM. Together, these results make real-time indexing
+                                                  of screen history in its native visual form practical, laying a foundation for fully local visual assistants.
+
+                                         1        I NTRODUCTION                                             Converting each screenshot into OCR text, as existing open-
+                                                                                                            source tools do (OpenRecall, 2024; McGhee, 2023), is fast
+                                         Much of daily computer work passes through laptop screens:         but loses what only pixels capture (Wang et al., 2026c). Di-
+                                         reading papers, browsing products, and messaging col-              rect visual embedding preserves this information but takes
+                                         leagues. Yet people remember few of the details and may            2.3 s per screenshot on the GPU. At one screenshot every 5 s,
+                                         later ask: “Which paper had the pink and blue Pareto fron-         this uses the GPU for 28 minutes per hour of the user’s work,
+                                         tier curves I saw last week?” A searchable screen history          and at one every 2 s, it cannot keep pace. Even commercial
+                                         could help people recover these details, and also provide          systems, such as Microsoft Recall (Microsoft), require dedi-
+                                         persistent memory for locally running agents (Packer et al.,       cated hardware like NPUs and at least 16 GB of RAM. Thus,
+                                         2023; Wu et al., 2025). Because screenshots capture ev-            the central question is: can we retain visual retrieval quality
+                                         ery application without specialized integration, they offer        while keeping continuous encoding lightweight enough to
+                                         a unified interface across text and visual contents (Hu &          run silently in the background?
+                                         Lee, 2020). Answering questions about past activity then
+                                         becomes a retrieval problem over a continuously growing            Screen histories, however, offer a particular opportunity:
+                                         screenshot history.                                                they change incrementally and are largely redundant (Fig-
+                                                                                                            ure 2). Background elements often repeat within and across
+                                         The key challenge is maintaining this visual memory contin-        screenshots, and typing or moving the cursor changes only a
+                                         uously without exhausting system resources. Unlike a fixed         few regions, leaving the rest untouched. This raises a ques-
+                                         corpus that is indexed offline (Karpukhin et al., 2020), this      tion: do we need to compute representations from scratch
+                                         setting requires real-time indexing: encoding and indexing         for every screenshot?
+                                         each screenshot as it arrives, ideally locally to keep private
+                                         content on device, while consuming only a small fraction of        We propose S TREAM E MBED, which encodes screenshots
+                                         the laptop’s capacity.                                             as a stream rather than as isolated images, exploiting this
+                                              †
+                                                                                                            redundancy. Within a screenshot, it drops pixel blocks that
+                                               Corresponding author. 1 University of California, Berkeley   merely duplicate a neighboring block (spatial pruning), cut-
+                                         2
+                                             Seoul National University 3 KAIST.
+                                                                                                            ting the computation by 33–41%. Across screenshots, it
+
+
+# PDF 第 2 页
+
+                                       S TREAM E MBED: Real-Time Indexing from Pixels for Screenshot Retrieval
+
+                  SME-H1                                             SME-H2                                            SME-Agent
+             85                                                                                                   60
+                        better                                  85
+
+
+             80                                                                                                   55
+                                                                80
+ Recall@10
+
+
+
+
+                                                                                                                  50
+             75                                                 75
+
+                                                                                                                  45
+             70                                                 70
+
+                                                                                                                  40
+                  1/8     1/4    1/2     1        2       4          1/8       1/4    1/2       1      2      4        1/8   1/4   1/2      1          2   4
+                                                        Apple M2 Pro GPU latency per screenshot (s, log scale)
+                        StreamEmbed          Screenshot index              OCR text index           StreamEmbed frontier           Baseline frontier
+
+
+
+Figure 1. S TREAM E MBED moves the accuracy–latency frontier. Recall@10 against indexing latency per screenshot (log scale) on
+an M2 Pro GPU, on the three histories of S CREEN M EM E VAL. S TREAM E MBED runs on Qwen3-VL-Embedding-2B at several input
+resolutions and on SigLIP 2. S TREAM E MBED and the +LoRA baselines are fine-tuned on the training split of SME-H1, and all results are
+on held-out test sets (§5.3). We run baselines as released, while S TREAM E MBED uses a linear patch embedding for Qwen-VL (§6.1).
+
+
+recomputes only the changed blocks and reuses cached keys                                   of its accuracy. To cut latency, one can lower the input
+and values for the rest in both the vision encoder and the                                  resolution or use a smaller encoder. When we apply these to
+language model (temporal reuse), cutting the remaining                                      both S TREAM E MBED and the baselines, S TREAM E MBED
+computation by a further 34–57%. These two techniques                                       is more accurate at every latency, by up to 11.4 points (§6.4).
+are largely complementary, and combining them further re-                                   We also show that binary codes of the embeddings reduce
+duces the computation per screenshot by 57–71%. A small                                     memory usage without sacrificing accuracy on SME. With
+adapter merged into the weights compensates for pruning                                     them, an index of five simulated years of screenshots fits in
+and reuse, keeping the resulting embedding close to that of                                 under 1 GB of RAM, and search takes under 0.1 s. Together,
+the full screenshot.                                                                        this work makes real-time indexing of screen history in its
+                                                                                            native visual form practical and efficient, paving the way
+Evaluating S TREAM E MBED presents another challenge,
+                                                                                            for fully local, visual computer-use assistants.
+since no suitable benchmark is available. Such a bench-
+mark needs a screenshot history, questions about it, and the                                In summary, our contributions are as follows:
+screenshots that answer each question, but existing bench-
+marks lack a screenshot history (Wu et al., 2026), ques-                                     • We introduce real-time indexing of screenshot streams:
+tions about the past (Xie et al., 2024), or relevance labels                                   continuously building searchable visual memory on local
+and public data (Wang & Chen, 2025). We therefore build                                        hardware, where existing methods face a trade-off be-
+S CREEN M EM E VAL (SME), consisting of 10,426 questions                                       tween lossy OCR text and slow screenshot embeddings.
+drawn from three screenshot histories, each labeled with                                     • We propose S TREAM E MBED, which exploits redundancy
+the screenshots that answer it. Two histories come from                                        within and across screenshots through spatial token prun-
+human workers on Windows in a public dataset of computer-                                      ing and temporal KV reuse. Both use pixels alone, and
+use recordings (Howland et al., 2025): SME-H1 spans 117                                        a small adapter merged into model weights preserves
+days with 88 hours of screen time, and SME-H2 spans 57                                         fidelity to full-screenshot embeddings.
+days with 18 hours. The third, SME-Agent, spans 43 days
+with 78 hours, recorded on Ubuntu from a computer-use                                        • We build S CREEN M EM E VAL, consisting of 10,426 ques-
+agent (the frontier model GPT-6.1 Sol (OpenAI, 2026a))                                         tions over 184 hours of screen histories from two humans
+performing the tasks of myPCBench (Jang et al., 2026).                                         and a computer-use agent.
+On SME, S TREAM E MBED on Qwen3-VL-Embedding-2B                                              • On S CREEN M EM E VAL, S TREAM E MBED achieves the
+(Li et al., 2026) sets a new accuracy–latency Pareto frontier                                  new latency-accuracy frontier among evaluated methods:
+(Figure 1). Against baselines on the same backbone, fine-                                      it runs up to 3.7× faster than the base screenshot encoder
+tuned on the same data, it is up to 6.3 points more accurate                                   at matched accuracy. We also show its index fits five
+than an OCR-based index at similar latency, and up to 3.7×                                     years of screenshots in under 1 GB of RAM.
+faster than a screenshot index while retaining over 98%
+
+
+# PDF 第 3 页
+
+                                   S TREAM E MBED: Real-Time Indexing from Pixels for Screenshot Retrieval
+
+ Screenshot st                                        Screenshot st+1                                   (d) Share of blocks by source (%)
+                                                                                                          Repeated             Unchanged              Changed
+
+                                                                                                                                                          89         94
+                                                                                                                                            81
+                                               +5 s                                                                  58
+                                                                                                         52
+                                                                                                                              33
+                                                                                                              2523
+                                                                                                                                   18
+                                                                                                                          8                      10            6 0
+                                                                                                                                        1             1
+                                                                                                        WebLINX GUI-World           Wiki. YouTube EPIC
+ 40×22 = 880 blocks                                   “with clear” was typed                                 Screen                        Video
+
+ (a) Spatial redundancy in st+1                       (b) Temporal redundancy from st to st+1           (c) Partition of st+1
+
+
+
+
+                                                +                                                 )
+
+
+    70.6% repeat left or upper neighbor                 872 unchanged from s t    8 changed               70.6%           28.5%         0.9%
+
+Figure 2. Screenshots repeat most of their blocks, unlike natural video. (a) Blocks of st+1 that repeat their left or upper neighbor. (b)
+Blocks of st+1 unchanged from st . (c) (a) and (b) together split st+1 into repeated, unchanged, and changed blocks. (d) Share of repeated,
+unchanged, and changed blocks per source (Lù et al., 2024; Chen et al., 2025; Damen et al., 2022) (Wiki.: Wikimedia Commons).
+
+                                                                                                                   +
+2     P ROBLEM S ETUP                                                            m ≤ n) form the relevant set Sm     (q). For evaluation, each
+                                                                                 history is fully indexed before any question is asked, and
+Real-time indexing. While a human or an agent uses a com-                        retrieval accuracy is the fraction of these recordings that
+puter, its screen history arrives as a stream of screenshots                     Tk (q) hits with at least one screenshot,
+S = (s1 , s2 , . . . ), one every ∆ seconds. Each screenshot
+st is indexed as it arrives, building a memory for future                                              1        +
+                                                                                       Recall@k(q) =     { m : Sm (q) ∩ Tk (q) ̸= ∅ } ,                               (1)
+questions. To keep private content local, indexing runs on                                             n
+the user’s device. Here, indexing st means encoding it into
+                                                                                 averaged over test questions (Thakur et al., 2021).
+a vector vt with an embedding model E and adding vt to a
+growing index.                                                                   Text or screenshots. An index can apply E either to the
+                                                                                 OCR text of each screenshot st , as a text index, or to st
+Indexing is real-time if it keeps pace with the stream, so
+                                                                                 itself, as a screenshot index. Existing open-source tools
+that screenshots never accumulate faster than they are in-
+                                                                                 build text indexes (screenpipe, 2024; OpenRecall, 2024;
+dexed. Let the indexing latency L be the mean time to index
+                                                                                 McGhee, 2023), but OCR text often discards much of what
+one screenshot, including any preprocessing such as OCR.
+                                                                                 the screen shows (Ma et al., 2024; Faysse et al., 2025; Wang
+Keeping pace thus requires, at minimum, L ≤ ∆; practical
+                                                                                 et al., 2026c): it mixes the answer with every other string on
+use further calls for a small L, since the device remains in
+                                                                                 the screen, such as menu labels and text from other windows;
+use for other work during indexing.
+                                                                                 it loses the layout that tells them apart; and it drops state
+Retrieval runs only when a question q arrives: the same                          that only the pixels show, such as which option is selected.
+model E embeds q, and Tk (q) = (s(1) , . . . , s(k) ) returns
+the k indexed screenshots with the highest cosine similarity
+                                                                                 3     V ISUAL E NCODING
+to q, as in dense retrieval (Karpukhin et al., 2020). This
+takes about 0.4 s (Table 4) and runs once per question rather                    A screenshot index encodes each arriving screenshot with a
+than every ∆ seconds, so only indexing is time-constrained.                      vision-language embedding model. This section describes
+                                                                                 the challenge, encoding as the main cost of indexing (§3.1),
+The challenge thus lies in indexing, which has two compet-
+                                                                                 and the opportunity, redundant blocks that account for most
+ing goals: preserving in each vt whatever a future question
+                                                                                 of it (§3.2).
+may need, and keeping L small. Accordingly, §6.2 reports
+retrieval accuracy against L for each method.
+                                                                                 3.1    Challenges
+Questions and evaluation. Each history in SME consists
+of task recordings: contiguous spans of screenshots, each                        Indexing a screenshot has two steps: encoding and insertion.
+covering one task. A question q is answered by n task                            Insertion takes under a millisecond, so nearly all of the
+recordings, and all screenshots of the m-th recording (1 ≤                       cost lies in encoding. A vision-language embedding model
+                                                                                 such as Qwen3-VL-Embedding encodes a screenshot with
+
+
+# PDF 第 4 页
+
+                          S TREAM E MBED: Real-Time Indexing from Pixels for Screenshot Retrieval
+
+Table 1. Mean R@10 and per-screenshot latency (s) of Qwen3-      Embedding a screenshot. A vision-language embedding
+VL-Embedding-2B indexes on the SME. Enc.: encoding; Insert:      model (Ma et al., 2024), such as Qwen3-VL-2B (Li et al.,
+adding the embedding to the index; Total: OCR + Enc. + Insert.   2026), encodes a screenshot in three steps. First, a vision
+                                      Latency (s)                encoder (ViT) (Dosovitskiy et al., 2021) turns each 16×16
+                                                                 patch into a vector. Second, each 2×2 group of patches,
+Index          R@10       OCR      Enc.      Insert     Total
+                                                                 a 32×32 pixel block, forms one visual token. Third, a
+Text            64.0      0.34     0.31      <0.001      0.65    language model (LM) reads these tokens between a fixed
+Screenshot      74.1        –      2.33      <0.001      2.33
+                                                                 text prefix and suffix, and its normalized last-layer hidden
+                                                                 state at the last token is the embedding E(s). The ViT
+a vision encoder and passes the resulting hundreds of visual     and the LM stack self-attention layers, in which each token
+tokens through its language model, whereas a text index          forms a query, key, and value and attends to the keys and
+passes only the OCR text through the language model.             values of all tokens, bidirectionally in the ViT and causally
+As Table 1 shows, encoding a screenshot takes 2.33 s on          in the LM. A 1280×720 screenshot, resized to 1280×704,
+an M2 Pro GPU: 7.5× as long as encoding its OCR text,            becomes a 22×40 grid of 880 blocks and tokens.
+and 3.6× the total latency of a text index even with OCR
+                                                                 Notation. We write bt,i for the block at grid position i
+included. At one screenshot every ∆ = 5 s, encoding
+                                                                 of st , so bt,i and bt+1,i cover the same screen region, and
+thus occupies the GPU nearly half of the time, on a lap-
+                                                                 ∥b − b′ ∥∞ for the largest absolute pixel difference between
+top that remains in use for other work. This cost likely
+                                                                 blocks b and b′ over all RGB channels.
+explains why existing tools index OCR text, despite a 10.1-
+point drop in R@10 (screenpipe, 2024; OpenRecall, 2024;
+McGhee, 2023). Moreover, it recurs for every screenshot,         4.1   Spatial Token Pruning
+since screenshot indexes encode each one from scratch.           We prune before the ViT, so a dropped block is processed
+                                                                 by neither the ViT nor the LM.
+3.2     Opportunities
+Encoding each screenshot from scratch ignores how much of        Neighbor rule. We write ℓ(i) and u(i) for the left and
+a screen repeats, both within a screenshot and across screen-    upper neighbors of block i. A block is dropped if it repeats
+shots. (i) Spatial redundancy arises within a screenshot,        either neighbor within τ , 8 of 255 levels, and kept otherwise,
+where backgrounds, margins, and blank panels span large                         
+                                                                           Pt = i : ∥bt,i − bt,ℓ(i) ∥∞ > τ                  (2)
+areas (Figure 2(a)). (ii) Temporal redundancy arises across
+screenshots, where typing or moving the cursor changes                                 and ∥bt,i − bt,u(i) ∥∞ > τ .
+a few regions and leaves the rest of the screen as it was        A block on the left or top edge is compared only with the
+(Figure 2(b)). Natural video has little of either: texture       neighbor it has, and the top-left block is always kept. Kept
+varies within a frame, and camera motion alters most pixels      blocks keep their original position embeddings in the ViT
+between frames.                                                  and the LM, so each token still encodes where its block lies.
+Figure 2(d) quantifies this. In screen recordings, 67–77% of
+                                                                 Grid keep. The neighbor rule reduces a large uniform
+the pixel blocks that become visual tokens repeat a neigh-
+                                                                 region, such as a blank panel, to a few blocks, which shifts
+bor exactly or are unchanged from the previous screenshot,
+                                                                 the embedding away from that of the full screenshot. We
+against 6–19% in natural video. An encoder that treats
+                                                                 thus also keep Gt , one block of each uniform region in every
+every screenshot as new thus spends most of its work on
+                                                                 fixed 3×3 tile of blocks, so the kept set is Kt = Pt ∪ Gt .
+redundant tokens. It could instead skip blocks that repeat
+a neighbor, reuse the computation of blocks unchanged            Wang et al. (2026a) decide block by block in raster order, so
+since the previous screenshot, and recompute only the rest.      each decision depends on all earlier ones. We instead com-
+S TREAM E MBED builds on this idea (§4).                         pare each block with its neighbors in the original screenshot,
+                                                                 so all blocks are decided independently and in parallel.
+4     S TREAM E MBED
+S TREAM E MBED exploits this redundancy (§3.2) by encod-         4.2   Temporal KV Reuse
+ing screenshots as a stream, computing only what has not         We reuse the keys and values of earlier screenshots and
+been shown before. Spatial pruning removes redundancy            recompute only changed blocks. Reuse is exact only if every
+within a screenshot (§4.1), temporal reuse removes redun-        token a reused token attends to is unchanged. Otherwise, it
+dancy across screenshots by recomputing only changed             approximates, and periodic refresh bounds the error.
+blocks (§4.2), and a consistency adapter keeps the embed-
+ding of the reduced input close to that of the full screenshot   Change detection. Let b̂i be block i as it was when its
+(§4.3). Figure 3 shows how a screenshot is indexed.              cached keys and values were last computed. Among the
+
+
+# PDF 第 5 页
+
+                              S TREAM E MBED: Real-Time Indexing from Pixels for Screenshot Retrieval
+
+                                                                          Temporal KV Reuse §4.2
+  Screenshot      Spatial Token Pruning §4.1    Change Detection             Vision Encoder                    Language Model                              Index
+
+                                                                                        ···                                                                   st+1
+                                                                                                                                                              st
+                                                                            K/V         ViT                 K/V                  LM                           st−1
+                                                                           cache    + Adapter §4.3         cache         + Adapter §4.3                       st−2
+                                                                                                                                                              st−3
+                                                                                        ···                             ···
+                                                                                     kept blocks            prefix      visual        suffix
+
+   Every 5 s      Drop repetition + Grid keep    Compare to cache     Changed blocks as queries           Recompute changed + suffix              One per screenshot
+
+                Dropped (∉ Kt)            Neighbor rule (Pt)         Grid keep (Gt)                  Reused (Kt \ Ct)                    Recomputed (Ct)
+
+
+Figure 3. Indexing with S TREAM E MBED. A screenshot arrives every ∆ = 5 s. Spatial pruning drops blocks that repeat their left or
+upper neighbors (§4.1), and change detection flags kept blocks that are new or have changed beyond a threshold (§4.2). The ViT and LM
+recompute only the flagged blocks (and the suffix), reusing cached keys and values for the rest. The last token’s final hidden state is the
+embedding of the screenshot.
+
+Reused
+Grid
+Neighbor
+Dropped
+keptkeep
+Recomputed(G
+          t \ tK
+          rule
+       (K(∉
+     blocks    C)(C
+                  tt)(P
+                      )t)K
+                         t ) , we recompute those that have no cache or       4.3      Consistency Adapter
+                            t
+have changed by more than δ since then,
+                                                                              We fine-tune the embedding model with LoRA (Hu et al.,
+                                                                             2022) on the training split of S CREEN M EM E VAL (§5.3)
+           Ct =       i ∈ Kt : b̂i does not exist                   (3)       and use it to embed questions. Pruning and reuse, however,
+                                  or ∥bt,i − b̂i ∥∞ > δ ,                     shift the embedding of a reduced screenshot away from that
+                                                                              of the full one. We therefore train a consistency adapter,
+                                                                              a second LoRA initialized from the first and used only to
+with δ = τ . Comparing with b̂i rather than bt−1,i keeps                      encode screenshots, by distilling the fine-tuned model ET
+every reused block within δ of b̂i , even when it changes                     on full screenshots into the adapter ES on pruned ones. For
+slowly over many screenshots.                                                 a screenshot s and its pruned input s̃, the loss is
+ViT. In every layer, we recompute the queries, keys, and                                                                     
+values of the blocks in Ct and update their cache. They                        L = 1 − cos ES (s̃), ET (s) + KL pT ∥ pS + Lmargin ,
+attend to all kept blocks, taking the keys and values of                                                                                 (5)
+unchanged ones from the cache, so each changed block still                    where pT and pS are softmax distributions of the teacher’s
+sees every kept block. The outputs of the other kept blocks                   and student’s similarities over a question’s candidate screen-
+come from the cache. The ViT approximates in that an                          shots, and Lmargin is Margin-MSE loss on a relevant screen-
+unchanged block does not see what changed elsewhere on                        shot and a hard negative.
+the screen.                                                                   Following multi-objective distillation (Sanh et al., 2019;
+LM. In the LM, we likewise recompute, in every layer, the                     Jiao et al., 2020), the three terms match the teacher’s embed-
+visual tokens of Ct and the fixed suffix and update their                     ding (Hwang et al., 2025), its ranking over candidates (Ab-
+cache. They attend causally to all earlier tokens, taking the                 basi Koohpayegani et al., 2020; Fang et al., 2021), and its
+keys and values of the others from the cache. The suffix is                   score gap on hard pairs (Hofstätter et al., 2020). Merged
+always recomputed because it attends to every visual token,                   into the screenshot encoder’s weights, the adapter adds no
+and its last token yields the embedding. The LM approx-                       computation.
+imates in that unchanged visual tokens keep their cached
+keys and values even when earlier tokens have changed.                        5      T HE S CREEN M EM E VAL B ENCHMARK
+Refresh. Reused keys and values drift from those of a full                    Evaluating screenshot retrieval under real-time indexing
+encoding. We therefore re-encode all kept blocks, setting                     (§2) requires a screenshot history, questions about its past,
+Ct ← Kt , when                                                                and relevance labels. The closest benchmark (Wang & Chen,
+                                                                              2025) asks questions over a person’s screenshot history, but
+                |Ct | > ρ |Kt |    or    t − tr ≥ R,                (4)       scores generated answers without relevance labels, and its
+                                                                              data is not public.
+where tr is the last refreshed screenshot, ρ = 0.9, and                       We therefore build S CREEN M EM E VAL (SME), with 10,426
+R = 10. The first condition catches a new screen, on which                    test questions (plus 1,315 for training and validation) over
+partial recomputation saves little, and the second bounds the                 three screenshot histories, two from human workers and
+drift.                                                                        one from a computer-use agent (Table 2). Each question
+
+
+# PDF 第 6 页
+
+                            S TREAM E MBED: Real-Time Indexing from Pixels for Screenshot Retrieval
+
+Table 2. Statistics of the three screenshot histories of SME.                Table 3. Question types in SME, with examples.
+                      SME-H1           SME-H2         SME-Agent      Type           Example question and answer
+Recorded from          human            human             agent      Single-recording
+Days                     117               57               43
+Recordings              2,105             946              787       where         Where did I look up highly rated Vienna hotels
+Screenshots             63.5k            12.8k            55.9k                    with parking and breakfast? → Booking.com
+Questions               5,111            3,507            1,808      when          When did I check the airline’s size rules for flying
+  single / multi     4,265 / 846      3,096 / 411      1,654 / 154                 with a bike? → Jul 29, 4:44 pm
+                                                                     what          What did I do on Rent.com on the afternoon of
+                                                                                   August 7? → Checked utility costs
+is labeled with the task recordings that answer it. SME              how           How did I create the battery report? → Ran
+consists of three sets, SME-H1, SME-H2, and SME-Agent.                             powercfg
+The appendix gives further details.                                  value         What return date did I set for the JFK round-trip
+                                                                                   flight? → June 20th
+5.1   Screen Histories                                               Multi-recording
+Histories from human workers. SME-H1 and SME-H2                      count        How many times in September did I search for
+each hold one worker’s task recordings, in time order, from                       places to stay on Airbnb? → 3
+Howland et al. (2025), a public dataset of instructed tasks on       comparison Did I search for more nights for the Sydney hotel
+                                                                                  or for the Jakarta hotel? → Sydney
+websites and desktop applications on Windows. Screenshot
+are sampled every ∆ = 5 s at 1280×720.                               order        Did I look up a pivot table tutorial first, or check
+                                                                                  the price of Bitcoin? → Pivot table
+History from a computer-use agent. SME-Agent extends                 duration     Which took me longer: finding hiking trails nearby,
+the SME to a computer-use agent’s screen. This reflects                           or looking up the symbol for gold? → Hiking
+an emerging workflow: agents perform tasks, and humans                            trails
+later verify what they did; the history can also serve as the
+agent’s own memory. We run GPT-6.1-sol (OpenAI, 2026a),
+a frontier model, on the 184 tasks of myPCBench (Jang                Multi-recording questions. A multi-recording question
+et al., 2026). The tasks are built around one persona, whose         counts how often an event occurred, compares two values,
+Ubuntu virtual machine holds personal files, 17 self-hosted          orders two events, or compares two durations. Its answer
+web applications, and desktop applications. Since each task          is computed from the annotations or verified answers of
+involves many steps, we use an LLM to split them into                single recordings, and an LLM only phrases the question.
+787 sub-tasks, which we then place on a 43-day calendar.             To ensure each question needs all its evidence, a comparison,
+Each sub-task forms one recording, captured at the same              order, or duration, a question is kept only if an LLM answers
+resolution and interval as the human histories.                      it correctly from the relevant recordings, but fails once any
+                                                                     one is removed. A count must match two independent LLM
+5.2   Questions                                                      recounts exactly. In SME-Agent, GPT-6-astra also checks
+                                                                     that every recording a question combines shows its task
+SME has single- and multi-recording questions q, answered
+                                                                     done on screen.
+by one (n = 1) or several (n ≥ 2) recordings (Table 3).
+Single-recording questions. A single-recording question              5.3    Relevance Labels and Splits
+asks where, when, what, or how a task was done, or which
+                                                                     Relevance labels. Questions ask about tasks, not single
+value was entered, and is phrased in the first person, as the
+                                                                     screenshots, so relevance is labeled per task recording. For
+worker or the persona would ask it. Opus 5.5 (Anthropic,
+                                                                     a single-recording question (n = 1), S1+ (q) in Eq. (1) holds
+2026) writes one of each type for each recording, based on
+                                                                     the screenshots of its recording and of every recording the
+its annotations, which describe the task, application, and
+                                                                     judge labeled relevant. A multi-recording question has one
+time. The generator never sees screenshots or OCR text,
+                                                                     set per piece of evidence, holding the screenshots of the
+so it favors neither index type. Most screenshots in every
+                                                                     recording that supplies it and of any recording judged to
+history show a clock, so times can be matched on screen.
+                                                                     give the same evidence. As in parallel multi-hop search (Ko
+To keep each answer unique, the same model, as a judge,              et al., 2026), each piece of evidence can be retrieved in-
+compares each question with similar recordings, discards it          dependently and then combined. Comparison, order, and
+if another recording answers differently, and labels record-         duration questions have n = 2, and for a count question n
+ings with the same answer as relevant. For SME-Agent,                equals its answer, from 2 to 8. Since a SME-Agent record-
+GPT-6-astra (OpenAI, 2026b) also checks that the record-             ing averages 71 screenshots, we also score SME-Agent on
+ing’s screens and actions support the answer.                        only the screenshots that show the evidence.
+
+
+# PDF 第 7 页
+
+                                                 S TREAM E MBED: Real-Time Indexing from Pixels for Screenshot Retrieval
+
+                                                             SME-H1                                                    SME-H2                                            SME-Agent
+
+                                            R@10 ↑           GPU (s) ↓           CPU (s) ↓        R@10 ↑               GPU (s) ↓         CPU (s) ↓         R@10 ↑          GPU (s) ↓        CPU (s) ↓
+                                   BM25
+                         Qwen3-Emb-0.6B
+                           Qwen3-Emb-8B
+Text index
+
+
+
+
+                           Qwen3-Emb-4B
+                            Qwen3-VL-2B
+                        Qwen3-VL-2B (FT)          77.4           0.62                    1.87            77.4              0.65                  2.00           51.3           0.69                 2.15
+                      Qwen3-VL-2B+BM25
+                   Qwen3-VL-2B (FT)+BM25          78.6           0.62                    1.86             78.7             0.65                  1.98            53.2          0.69                 2.12
+
+                                SigLIP2-B
+Screenshot index
+
+
+
+
+                               SigLIP2-So
+                                 Vultron
+                            Qwen3-VL-2B
+                        Qwen3-VL-2B (FT)           83.4                 2.33               5.42               84.5              2.34               5.47           58.2             2.34               5.81
+                            Qwen3-VL-8B
+
+                            StreamEmbed            82.1             0.66                 1.97              83.3             0.84                 2.61             57.6         0.63                 1.87
+                                            60    80       0.1      1   5      0.1   1    5       60     80          0.1    1   5      0.1   1    5        40     60     0.1   1   5      0.1   1    5
+
+
+                                                       Text index              Screenshot index        StreamEmbed                  Fine-tuned (hatched)        Capture interval (5 s)
+
+Figure 4. Main results. S TREAM E MBED approaches the accuracy of a screenshot index at close to the latency of a text index. Recall@10
+and mean indexing latency per screenshot on the GPU and CPU of an M2 Pro (§6.1), latency on a log scale. Text indexes use Apple
+Vision OCR on the GPU and RapidOCR on the CPU, since Apple Vision OCR runs on the Neural Engine. OCR latency is almost equal to
+the BM25 latency, since BM25 adds under 0.1 ms.
+
+6                  E XPERIMENTS                                                                               SigLIP2-B and SigLIP2-So400m (SigLIP2-So) (Tschannen
+                                                                                                              et al., 2025), VultronRetriever-Flash (Vultron) (Vultr, 2026),
+We first compare S TREAM E MBED with text and screenshot                                                      or Qwen3-VL-2B or -8B (Li et al., 2026). Qwen3-VL-2B
+indexes (§6.2). We then index a long stream, simulating up                                                    serves as both a text and a screenshot encoder in the main
+to five years of screenshots to test how different index types                                                comparison, used base or fine-tuned with LoRA (FT).
+scale (§6.3). Finally, we apply S TREAM E MBED to other
+encoders (§6.4) and ablate its components (§6.5).                                                             Implementation. S TREAM E MBED uses τ = δ = 8, tiles
+                                                                                                              of 3×3 blocks, ρ = 0.9, and R = 10, chosen on the
+6.1                 Setup                                                                                     SME-H1 validation questions, and encodes screenshots with
+                                                                                                              the consistency adapter (§4.3). The Qwen3-VL screenshot
+Datasets. We evaluate on the three histories of SME (§5).                                                     baselines run as released, with a Conv3d patch embedding.
+Fine-tuned models are trained on 1,000 questions about the                                                    S TREAM E MBED computes it with an equivalent linear one
+earliest recordings of SME-H1, and all checkpoints and set-                                                   (§6.5). LoRA and the consistency adapter are merged into
+tings are selected on 315 questions about the next 79 record-                                                 the weights and do not change latency.
+ings; neither set overlaps with the test questions. SME-H1
+is thus in-domain for every fine-tuned model, SME-H2                                                          Metrics. We report (i) Recall@10 of each dataset for ac-
+tests transfer to another worker, and SME-Agent is out-                                                       curacy and (ii) indexing latency for cost, the mean time to
+of-domain, recorded from a computer-use agent on another                                                      encode a screenshot and add it to the index on the GPU
+operating system (§5.1).                                                                                      and CPU of an Apple M2 Pro, including OCR for the text
+                                                                                                              index. We measure latency over the first 50 consecutive
+Baselines. We compare S TREAM E MBED with text and                                                            screenshots, or all if fewer, of 30, 30, and 20 recordings
+screenshot indexes. A text index extracts the OCR text                                                        sampled from SME-H1, SME-H2, and SME-Agent.
+of each screenshot with Apple Vision OCR (Apple Inc.)
+for GPU latency and with RapidOCR (RapidAI, 2021) for                                                         6.2          Main Results
+CPU latency, since Apple Vision OCR runs on the Neural
+Engine. It then ranks the text with BM25 (Robertson &                                                         Figure 4 compares S TREAM E MBED against all text and
+Zaragoza, 2009), or embeds it with Qwen3-Emb-0.6B, -4B,                                                       screenshot indexes across the three histories, reporting
+or -8B (Zhang et al., 2025) (and gte-modernbert-base (Li                                                      R@10 and mean latency on the GPU and CPU.
+et al., 2023; Zhang et al., 2024) in Figure 1) or with the                                                    S TREAM E MBED is 2.8–3.7× faster than the screenshot
+embedding model Qwen3-VL-2B (Li et al., 2026). We also                                                        index and stays within 1.3 R@10 of it. Against the
+fuse the ranking of Qwen3-VL-2B with that of BM25 by                                                          fine-tuned Qwen3-VL-2B screenshot index, which takes
+reciprocal rank fusion (Cormack et al., 2009). A screenshot                                                   2.33–2.34 s per screenshot on the GPU, S TREAM E MBED
+index embeds the full screenshot with the NaFlex variants of                                                  takes 0.66, 0.84, and 0.63 s on SME-H1, SME-H2, and
+
+
+# PDF 第 8 页
+
+                                         S TREAM E MBED: Real-Time Indexing from Pixels for Screenshot Retrieval
+
+                    SME-H1                                           SME-H2                                               SME-Agent
+                                                                                                                     60
+               80                                               80
+   Recall@10
+
+
+
+                                                                                                                     50
+
+               70                                                                                                                                       Qwen3-VL-8B
+                                                                70
+                                                                                                                                                        Qwen3-VL-2B
+                                                                                                                     40                                 Others
+
+                           0.2         0.5    1      2     3                0.2         0.5    1          2     3                0.2         0.5    1         2        3
+
+                                                                80
+
+                                                                                                                     40
+   Recall@10
+
+
+
+
+               70                                               70
+
+
+                                                                                                                     30
+                                                                60
+               60                                                                                                                                  SigLIP2-So (1.1B)
+                                                                                                                                                   SigLIP2-B (0.4B)
+                                                                                                                                                   Others
+
+                    0.05         0.1          0.2         0.4        0.05         0.1           0.2            0.4        0.05         0.1          0.2            0.4
+
+                                                         Apple M2 Pro GPU latency per screenshot (s, log scale)
+                                                                      StreamEmbed frontier            Baseline frontier
+
+Figure 5. S TREAM E MBED with lower resolution and smaller encoders. Bands are the Pareto frontiers of Qwen3-VL (top) and SigLIP2
+(bottom) over encoder size and resolution, with and without S TREAM E MBED; arrows give the R@10 gain of S TREAM E MBED at a similar
+or lower latency. Labels give the encoder size and input width (SigLIP2: maximum patches, p) and, for S TREAM E MBED, the fraction of
+dropped blocks. Gray crosses are other indexes, off both frontiers.
+
+SME-Agent and scores 1.3, 1.2, and 0.6 R@10 lower (Fig-                                  At 0.19 s on SME-H1, Qwen3-VL-2B with S TREAM E M -
+ure 4). It is more accurate than the base screenshot in-                                 BED at 480×270 reaches 75.3 R@10, against 65.0 for
+dex on SME-H1 and SME-H2 and 1.0 R@10 below it on                                        the full screenshot at 320×180. The gain narrows near
+SME-Agent. Only Qwen3-VL-8B is clearly more accurate,                                    0.7 s, where both sides approach the accuracy of the full
+on SME-Agent, at about eight times the latency.                                          encoder, yet S TREAM E MBED on Qwen3-VL-2B still scores
+                                                                                         2.7 R@10 above Qwen3-VL-8B at 480×270 while running
+S TREAM E MBED is more accurate than every text in-
+                                                                                         faster. Lowering the resolution or the encoder size applies
+dex, at a similar latency. The strongest text index, the
+                                                                                         to S TREAM E MBED as well, and S TREAM E MBED makes
+fine-tuned Qwen3-VL-2B fused with BM25, scores 3.5–4.6
+                                                                                         each resolution cheaper, so most points on its frontier pair
+R@10 below S TREAM E MBED, and larger text encoders
+                                                                                         S TREAM E MBED with a lower resolution.
+such as Qwen3-Emb-8B do not close this gap while tak-
+ing longer. On the GPU, S TREAM E MBED nearly matches
+its latency on SME-H1 (0.66 vs. 0.62 s) and is faster on                                 6.3   Indexing a Long Stream
+SME-Agent (0.63 vs. 0.69 s). On SME-H2 it takes 0.84                                     So far, we have shown that S TREAM E MBED makes real-
+against 0.65 s, but it still fits within a capture interval of                           time encoding practical, but on-device retrieval poses a
+1 s, which the screenshot index (2.34 s) does not. The same                              second challenge: can a growing screenshot index fit within
+holds on the CPU. S TREAM E MBED takes 1.87–2.61 s, close                                a laptop’s RAM? Memory already constrains deployment
+to the strongest text index (1.86–2.12 s), while the fine-tuned                          (e.g., Recall (Microsoft) requires at least 16 GB).
+screenshot index takes 5.42–5.81 s, longer than even a 5 s
+capture interval.                                                                        To quantify how far an index can go, we grow a simulated
+                                                                                         index from one to five years of screenshots (2.1M per year
+S TREAM E MBED moves the Pareto frontier beyond lower                                    at one every 5 s over eight hours a day, whose fp16 em-
+resolution and smaller encoders. A common way to cut                                     beddings take 8.6 GB) by adding Gaussian noise to copies
+indexing latency is to lower the input resolution or to use a                            of the real embeddings. We compare exact search (Flat),
+smaller encoder. Whereas Figure 1 runs each baseline at its                              approximate search with an inverted file (IVF) (Jégou et al.,
+default resolution, Figure 5 revisits the comparison by apply-                           2011) or a graph (HNSW) (Malkov & Yashunin, 2020), and
+ing both to the screenshot index as well as to S TREAM E M -                             compressed codes kept in RAM whose top 1,000 candidates
+BED , which can also raise its drop ratio. Even then, on                                 are re-ranked with the full embeddings on disk, namely
+both encoder families and all three histories, S TREAM E M -                             product quantization (PQ) (Jégou et al., 2011) and 1-bit
+BED scores 2.6–11.4 R@10 higher than the baseline at                                     codes (Shakir et al., 2024; Yamada et al., 2021), all imple-
+a similar or lower latency. The gain is largest at low la-                               mented in Faiss (Douze et al., 2024).
+tency, where the baseline must fall back to a small input.
+
+
+# PDF 第 9 页
+
+                                 S TREAM E MBED: Real-Time Indexing from Pixels for Screenshot Retrieval
+
+Table 4. Index types as the index grows. B/entry is RAM per screenshot. R@10 is on real histories, and subscripts give the change
+from Flat. RAM, search, and insertion on CPU are for 1–5 years of screenshots (2.1M/year), simulated from the real embeddings with
+Gaussian noise. PQ and 1-bit re-rank the top 1,000 with fp16 vectors on the SSD. Search times the index only; encoding a query adds
+52 ms on average. – exceeds 24 GB of RAM.
+                                                         R@10                             RAM (GB)                        Search (ms)                       Insert (ms)
+Index                       B/entry        SME-H1             SME-Agent            1 yr      2 yr     5 yr         1 yr      2 yr          5 yr      1 yr         2 yr        5 yr
+Flat                          4,096              82.1             57.6            8.6       17.2        –      440           881         –          0.002         0.002        –
+IVF                           4,104              80.9−1.2         54.8−2.8       8.6        17.3       –        92           184         –          0.09          0.09         –
+HNSW                          4,368              81.7−0.4         56.2−1.4       9.2        18.4       –       0.96          1.3         –          0.55          0.67         –
+PQ (128 B)                     128               82.0−0.1         57.5−0.1       0.27       0.54      1.35      65           129        359          0.14          0.14       0.14
+1-bit (all 2048 dims)          256               82.1             57.6           0.54       1.08      2.69     24.8          44.1       102         0.007         0.007      0.007
+1-bit (first 512 dims)          64               82.1             57.6           0.13       0.27      0.67     15.5          29.5       56.0        0.010         0.010      0.010
+
+
+Table 5. S TREAM E MBED on other encoders. Full screenshot                                 Table 6. Ablation. Components of S TREAM E MBED added one at
+and S TREAM E MBED for each encoder, all fine-tuned with LoRA                              a time to the fine-tuned Qwen3-VL-2B screenshot index. Latency
+on SME-H1. Latency is GPU / CPU in seconds per screenshot.                                 is GPU / CPU in sec per screenshot.
+Darker blue marks higher R@10 and darker pink marks lower                                                                  SME-H1                 SME-H2            SME-Agent
+GPU latency, within each column.                                                                                    R@10      Latency       R@10     Latency      R@10     Latency
+                       SME-H1                SME-H2                SME-Agent
+                                                                                           Screenshot (FT)           83.4    2.33 / 5.42     84.5   2.34 / 5.47    58.2   2.34 / 5.81
+                    R@10    Latency       R@10      Latency      R@10    Latency           + Linear patch embed.     83.4    1.65 / 5.42     84.5   1.64 / 5.47    58.2   1.66 / 5.81
+                                                                                           + Spatial pruning         82.8    1.00 / 2.96     83.8   1.17 / 3.64    57.1   1.08 / 3.48
+Qwen3-VL-8B         84.0   5.15 / 14.82   85.0    5.19 / 14.88   61.9   5.16 / 14.68
+                                                                                             w/o grid keep           82.6    0.84 / 2.49     83.5   1.03 / 3.07    55.2   0.91 / 2.60
+ S TREAM E MBED     83.0   1.59 / 6.31    83.0     2.08 / 7.78   60.7    1.49 / 5.93
+                                                                                           + Temporal reuse          81.8    0.66 / 1.97     82.9   0.84 / 2.61    56.2   0.63 / 1.87
+Qwen3-VL-2B         83.4   2.33 / 5.42    84.5     2.34 / 5.47   58.2   2.34 / 5.81        + Consistency adapter     82.1    0.66 / 1.97     83.3   0.84 / 2.61    57.6   0.63 / 1.87
+ S TREAM E MBED     82.1   0.66 / 1.97    83.3     0.84 / 2.61   57.6   0.63 / 1.87
+SigLIP2-So (1.1B)   77.5   0.34 / 0.81    78.7     0.34 / 0.80   49.6   0.34 / 0.81
+  S TREAM E MBED    76.3   0.19 / 0.39    78.8     0.23 / 0.51   46.9   0.18 / 0.37
+                                                                                           Insertion stays negligible even with five years of history.
+                                                                                           Inserting a screenshot takes at most 0.67 ms, for HNSW,
+Vultron (0.8B)      78.9   1.05 / 2.47    80.7     1.05 / 2.51   60.4   1.05 / 2.44
+  S TREAM E MBED    77.8   0.71 / 1.22    79.7     0.79 / 1.49   56.8   0.67 / 1.21        and 0.01 ms for 1-bit codes, against 0.63–0.84 s to encode
+SigLIP2-B (0.4B)    68.7   0.13 / 0.22    71.4     0.13 / 0.22   39.4   0.13 / 0.22
+                                                                                           it with S TREAM E MBED. This confirms the premise of §3.1
+  S TREAM E MBED    68.2   0.09 / 0.12    70.3     0.10 / 0.15   38.1   0.09 / 0.12        that the cost of real-time indexing lies in encoding, not
+                                                                                           insertion, even as the history grows, and it is this cost that
+                                                                                           S TREAM E MBED reduces.
+Table 4 reports the accuracy of each index on SME-H1 and
+SME-Agent, and its RAM, search time, and insertion time
+                                                                                           6.4      Generalization to Other Encoders
+as the history grows, on the CPU of the M2 Pro.
+                                                                                           Table 5 applies S TREAM E MBED with the same thresholds to
+Indexes that keep full embeddings in RAM may not scale
+                                                                                           four other screenshot encoders, each fine-tuned with LoRA
+to years of screenshots. Flat needs 8.6 GB of RAM per
+                                                                                           on SME-H1, and compares it with each encoder on full
+year and exceeds 24 GB at five years, and its search time
+                                                                                           screenshots.
+grows with the index, from 440 ms at one year to 881 ms at
+two. IVF searches about five times faster than Flat but loses                              S TREAM E MBED generalizes to every encoder, staying
+up to 2.8 R@10, since relevant screenshots can fall outside                                close to its full-screenshot accuracy. It lowers the GPU
+the clusters it searches. HNSW searches in about 1 ms but                                  latency of all five encoders, by 1.3–1.9× on SigLIP2 and
+needs 7% more RAM than Flat for its graph and loses up to                                  Vultron and by 2.5–3.7× on Qwen3-VL, while losing only
+1.4 R@10.                                                                                  1.3 R@10 on average.
+Compressed codes with re-ranking from disk keep R@10                                       The speedup grows with the computation that reuse can
+at a small fraction of the RAM. PQ and 1-bit codes stay                                    skip. S TREAM E MBED speeds up the Qwen3-VL encoders
+within 0.1 R@10 of Flat, since the codes only need to place                                by 2.5–3.7× on the GPU, since temporal reuse also saves
+the relevant screenshots among the top 1,000, and re-ranking                               computation in the language model. On SigLIP2, which has
+with the full embeddings restores their order. 1-bit codes                                 no language model, and on Vultron, whose language model
+of the first 512 dimensions take 64 bytes per screenshot,                                  mostly uses linear attention, S TREAM E MBED reuses keys
+64 times less than Flat, and hold five years in 0.67 GB.                                   and values only in the vision encoder and still speeds them
+Comparing bit codes is also cheap, so they search in 56 ms                                 up by 1.3–1.9× on the GPU and 1.5–2.2× on the CPU. On
+after five years, against 359 ms for PQ. With the 52 ms of                                 Vultron, which stores one vector per visual token, pruning
+encoding a question, retrieval takes about 0.1 s even after                                also stores 23–30% fewer vectors per screenshot, trading
+five years.                                                                                some accuracy on SME-Agent for a smaller index.
+
+
+# PDF 第 10 页
+
+                          S TREAM E MBED: Real-Time Indexing from Pixels for Screenshot Retrieval
+
+6.5   Ablation                                                   to a trained retriever (Kishore et al., 2023) and when to
+                                                                 update it (Ko et al., 2025; Kim et al., 2024). For screenshots,
+Table 6 adds the components of S TREAM E MBED one at a
+                                                                 however, encoding is the bottleneck. Work that faces this
+time to the released Qwen3-VL-2B, fine-tuned with LoRA,
+                                                                 cost encodes less or defers it, using cheaper models (Hsieh
+starting with the equivalent linear patch embedding that
+                                                                 et al., 2018), fewer frames (Kang et al., 2020), early exit (Cai
+S TREAM E MBED uses for Qwen3-VL (§6.1).
+                                                                 et al., 2025), smaller encoders (Teiletche et al., 2025), or
+S TREAM E MBED speeds up encoding by 2.8–3.7× over               lower resolution (Wang et al., 2026c). Instead, we remove
+the released model, mostly through spatial pruning and           only the computation that screens repeat, which is combined
+temporal reuse. Spatial pruning removes the repetition           with a smaller encoder, lower resolution, or a skip gate. A
+within a screenshot and temporal reuse removes the rep-          growing index must also stay small. Lyu et al. (2026) re-
+etition across screenshots, each speeding up encoding by         rank compressed codes from disk, and Wang et al. (2026b)
+about 1.5× at about 1 R@10. Their savings thus multiply,         recompute embeddings at search time on a laptop. We study
+to 2.0–2.6× together. Their overhead is small, as pruning        how to fit a screenshot index in a laptop’s memory.
+and change detection add about 0.01 s per screenshot, and in
+the final configuration the vision encoder and the language
+model each run two to three times faster than without them.      Streaming VLMs. Streaming VLMs keep each arriving
+Grid keep and the consistency adapter recover the accu-          frame in their context to answer questions about the video at
+racy lost due to pruning on SME-Agent. Pruning every             any time (Chen et al., 2024), so their main concern is what to
+redundant block costs far more on SME-Agent than on the          keep. Instead, we store each screenshot in an index for later
+human histories, suggesting that dropping every redundant        queries, as in Jeong et al. (2025), so our main concern is
+block shifts the embedding. Grid keep recovers most of           how fast each one is encoded. This leads to three differences.
+this loss for about 0.15 s per screenshot, and the consis-       These models keep tokens or their keys and values, which
+tency adapter recovers more at no latency cost, leaving          they evict, compress (Xu et al., 2025a), or retrieve for each
+S TREAM E MBED within 1.3 R@10 of the full screenshot on         question (Di et al., 2025; Ning et al., 2026). Our index
+all three histories.                                             holds only one embedding per screenshot. Methods that
+                                                                 cut computation across frames decide what to skip inside
+7     R ELATED W ORK                                             or after the vision encoder (Yao et al., 2025; Wang et al.,
+                                                                 2026d). Others decide from pixels but reuse computation in
+Screen history. Re-finding what was once on a computer           at most one of the encoder and the LM (Choudhury et al.,
+screen has long been studied, with people searching the          2024; Xu et al., 2025b). In contrast, our method decides
+files, e-mail, and web pages they have opened (Dumais            fast from pixels before the encoder and reuses unchanged
+et al., 2003) or browsing past screenshots (Hu & Lee, 2020).     blocks in both. Finally, prior work keeps accuracy with
+Such histories serve not only people but also agents, which      modules added at inference (Aggarwal & Welleck, 2026;
+complete more later tasks when they reuse past experi-           Hwang et al., 2025; Soldan et al., 2025). Our adapter is
+ence (Wang et al., 2024; Agashe et al., 2025) or see past        instead a LoRA merged into the weights, adding no latency.
+screenshots rather than summaries (Luo et al., 2026). Recent
+systems build such histories using vision-language models
+(VLMs), turning screenshots into the text memory of an           8    C ONCLUSION
+agent (Wang & Chen, 2025) or a log of each task (Yin et al.,     We introduced S TREAM E MBED, which indexes a grow-
+2026), or answering questions over them (Li et al., 2025).       ing screenshot history in real time by encoding it as a
+These systems rely on large cloud models (Wang & Chen,           stream. Since a rendered screen repeats most of its blocks,
+2025; Li et al., 2025) or, to run on the device, process only    S TREAM E MBED prunes blocks that repeat a neighbor,
+some screenshots (Yin et al., 2026), and either way repre-       reuses keys and values of unchanged blocks in both the
+sent screenshots as text. Yet retrieving from pixels is more     vision encoder and the language model, and keeps the re-
+accurate than from text on documents and the web (Ma et al.,     duced embedding close to the full one at no added cost. On
+2024; Faysse et al., 2025). We thus keep every screenshot        S CREEN M EM E VAL, built from the screenshot histories of
+as an embedding of its pixels, computed on the device.           human workers and a computer-use agent, S TREAM E MBED
+                                                                 matches a text index in latency and a screenshot index in ac-
+Growing indexes. Earlier work has studied indexes that           curacy, while binary codes keep a year of screenshots within
+grow over time, but it rarely treats the cost of encoding each   the laptop’s memory. Future work could learn what to re-
+new item as the bottleneck. Real-time search indexes text,       compute from the stream itself, lowering cost and raising
+which is cheap (Busch et al., 2012), and updatable vector        accuracy further. Agents could also search a person’s screen-
+indexes leave embedding as a separate step (Xu et al., 2023).    shot history to complete long-horizon tasks that depend on
+Work on evolving corpora studies how to add documents            screens seen days or weeks earlier.
+
+
+# PDF 第 11 页
+
+                          S TREAM E MBED: Real-Time Indexing from Pixels for Screenshot Retrieval
+
+ACKNOWLEDGMENTS                                                   Choudhury, R., Zhu, G., Liu, S., Niinuma, K., Kitani, K. M.,
+                                                                    and Jeni, L. A. Don’t look twice: Faster video transform-
+We sincerely thank Donghyun Lee, Prasann Singhal, and               ers with run-length tokenization. Advances in Neural
+Ryan Wang for their valuable feedback and support.                  Information Processing Systems, 37:28127–28149, 2024.
+
+R EFERENCES                                                       Cormack, G. V., Clarke, C. L., and Buettcher, S. Reciprocal
+                                                                    rank fusion outperforms condorcet and individual rank
+Abbasi Koohpayegani, S., Tejankar, A., and Pirsiavash, H.
+                                                                    learning methods. In Proceedings of the 32nd interna-
+  Compress: Self-supervised learning by compressing rep-
+                                                                    tional ACM SIGIR conference on Research and develop-
+  resentations. Advances in neural information processing
+                                                                    ment in information retrieval, pp. 758–759, 2009.
+  systems, 33:12980–12992, 2020.
+
+Agashe, S., Han, J., Gan, S., Yang, J., Li, A., and Wang, X.      Damen, D., Doughty, H., Farinella, G. M., Furnari, A.,
+ Agent S: An open agentic framework that uses computers             Kazakos, E., Ma, J., Moltisanti, D., Munro, J., Perrett,
+  like a human. In International Conference on Learning             T., Price, W., and Wray, M. Rescaling egocentric vision:
+ Representations, volume 2025, pp. 22924–22946, 2025.               Collection, pipeline and challenges for epic-kitchens-100.
+                                                                    International Journal of Computer Vision, 130(1):33–55,
+Aggarwal, P. and Welleck, S. Visual token routing: Learning         2022.
+  to keep tokens that matter, 2026. URL https://arxi
+  v.org/abs/2611.06854.                                           Di, S., Yu, Z., Zhang, G., Li, H., Cheng, H., Li, B., He,
+                                                                    W., Shu, F., and Jiang, H. Streaming video question-
+Anthropic. System card: Claude Opus 5.5. https://                   answering with in-context video kv-cache retrieval. In
+ www-cdn.anthropic.com/fc1b44717c85dc0                              International Conference on Learning Representations,
+  68bc6ba5024219938094694bd/Claude%20O                              volume 2025, pp. 42115–42127, 2025.
+  pus%205.5%20System%20Card.pdf, September
+  2026. Accessed: 2026-10-19.                                     Dosovitskiy, A., Beyer, L., Kolesnikov, A., Weissenborn,
+                                                                    D., Zhai, X., Unterthiner, T., Dehghani, M., Minderer,
+Apple Inc. Recognizing text in images. Apple Developer              M., Heigold, G., Gelly, S., Uszkoreit, J., and Houlsby,
+  Documentation, Vision framework. https://develo                   N. An image is worth 16x16 words: Transformers for
+  per.apple.com/documentation/vision/r                              image recognition at scale. In International Conference
+  ecognizing-text-in-images.                                        on Learning Representations (ICLR), 2021.
+Busch, M., Gade, K., Larson, B., Lok, P., Luckenbill, S.,
+                                                                  Douze, M., Guzhva, A., Deng, C., Johnson, J., Szilvasy,
+  and Lin, J. Earlybird: Real-time search at twitter. In 2012
+                                                                    G., Mazaré, P.-E., Lomeli, M., Hosseini, L., and Jégou,
+  ieee 28th international conference on data engineering,
+                                                                    H. The Faiss library. arXiv preprint arXiv:2401.08281,
+  pp. 1360–1369. IEEE, 2012.
+                                                                    2024.
+Cai, D., Wang, S., Peng, C., Zhang, Z., Lu, Z., Qi, T., Lane,
+  N. D., and Xu, M. Ubiquitous memory augmentation via            Dumais, S., Cutrell, E., Cadiz, J. J., Jancke, G., Sarin, R.,
+  mobile multimodal embedding system. Nature Commu-                 and Robbins, D. C. Stuff i’ve seen: a system for per-
+  nications, 16(1):5339, 2025.                                      sonal information retrieval and re-use. In Proceedings
+                                                                    of the 26th annual international ACM SIGIR conference
+Chen, D., Huang, Y., Wu, S., Tang, J., Zhou, H., Zhang, Q.,         on Research and development in informaion retrieval, pp.
+  He, Z., Bai, Y., Gao, C., Chen, L., Li, Y., Wang, C., Yu, Y.,    72–79, 2003.
+  Zhou, T., Li, Z., Gui, Y., Wan, Y., Zhou, P., Gao, J., and
+  Sun, L. Gui-world: A video benchmark and dataset for            Fang, Z., Wang, J., Wang, L., Zhang, L., Yang, Y., and
+  multimodal gui-oriented understanding. In International           Liu, Z. {SEED}: Self-supervised distillation for visual
+  Conference on Learning Representations, volume 2025,              representation. In International Conference on Learning
+  pp. 22812–22864, 2025.                                            Representations, 2021. URL https://openreview
+                                                                    .net/forum?id=AHm3dbp7D1D.
+Chen, J., Lv, Z., Wu, S., Lin, K. Q., Song, C., Gao, D., Liu,
+  J.-W., Gao, Z., Mao, D., and Shou, M. Z. Videollm-online:       Faysse, M., Sibille, H., Wu, T., Omrani, B., Viaud, G.,
+  Online video large language model for streaming video.            Hudelot, C., and Colombo, P. Colpali: Efficient document
+  In 2024 IEEE/CVF Conference on Computer Vision and                retrieval with vision language models. In International
+  Pattern Recognition (CVPR), pp. 18407–18418. IEEE,                Conference on Learning Representations, volume 2025,
+  2024.                                                             pp. 61424–61449, 2025.
+
+
+# PDF 第 12 页
+
+                          S TREAM E MBED: Real-Time Indexing from Pixels for Screenshot Retrieval
+
+Hofstätter, S., Althammer, S., Schröder, M., Sertkan, M.,      Kang, D., Guibas, J., Bailis, P., Hashimoto, T., and Zaharia,
+  and Hanbury, A. Improving efficient neural ranking mod-          M. Semantic indexes for machine learning-based queries
+  els with cross-architecture knowledge distillation. arXiv        over unstructured data. arXiv preprint arXiv:2009.04540,
+  preprint arXiv:2010.02666, 2020.                                 2020.
+Howland, A., Thinnappan, A., and Mohammed, J. S. Com-            Karpukhin, V., Oguz, B., Min, S., Lewis, P., Wu, L., Edunov,
+  puter use data - paradigm shift ai, 2025. URL https:             S., Chen, D., and Yih, W.-t. Dense passage retrieval
+ //huggingface.co/datasets/anaisleila                              for open-domain question answering. In Proceedings
+ /computer-use-data-psai.                                          of the 2020 conference on empirical methods in natural
+                                                                   language processing (EMNLP), pp. 6769–6781, 2020.
+Hsieh, K., Ananthanarayanan, G., Bodik, P., Venkataraman,
+  S., Bahl, P., Philipose, M., Gibbons, P. B., and Mutlu, O.     Kim, J., Ko, D., and Kim, G. Dynamicer: Resolving emerg-
+  Focus: Querying large video datasets with low latency            ing mentions to dynamic entities for rag. In Proceedings
+  and low cost. In 13th USENIX Symposium on Operating              of the 2024 Conference on Empirical Methods in Natural
+  Systems Design and Implementation (OSDI 18), pp. 269–            Language Processing, pp. 13752–13770, 2024.
+  286, 2018.
+                                                                 Kishore, V., Wan, C., Lovelace, J., Artzi, Y., and Wein-
+Hu, D. and Lee, S. W. Screentrack: Using a visual history of       berger, K. Q. Incdsi: Incrementally updatable document
+  a computer screen to retrieve documents and web pages.           retrieval. In International conference on machine learn-
+  In Proceedings of the 2020 CHI Conference on Human               ing, pp. 17122–17134. PMLR, 2023.
+ Factors in Computing Systems, pp. 1–13, 2020.
+                                                                 Ko, D., Kim, J., Kim, S., Kim, J., Lee, J., Song, S., Lee, M.,
+Hu, E. J., Shen, Y., Wallis, P., Allen-Zhu, Z., Li, Y., Wang,      and Kim, G. When should dense retrievers be updated in
+  S., Wang, L., and Chen, W. LoRA: Low-rank adaptation             evolving corpora? detecting out-of-distribution corpora
+  of large language models. In International Conference            using gradnormir. In Findings of the Association for
+  on Learning Representations, 2022. URL https://op                Computational Linguistics: ACL 2025, pp. 25977–25996,
+  enreview.net/forum?id=nZeVKeeFYf9.                               2025.
+Hwang, J., Kim, D., Lee, S., Kim, Y., Heo, G., Kim, H.,          Ko, D., Kim, J., Park, H., Kim, S., Lee, D., Jo, Y., Kim,
+ Jeong, Y., Meaza, T., Park, E., Ahn, J., and Park, J. Déjà      G., Lee, M., and Lee, K. Hybrid deep searcher: Scalable
+ vu: Efficient video-language query engine with learning-          parallel and sequential search reasoning. In International
+ based inter-frame computation reuse. arXiv preprint               Conference on Learning Representations, volume 2026,
+ arXiv:2506.14107, 2025.                                           pp. 38580–38616, 2026.
+Jang, L. K., Jang, A. K., Koh, J. Y., and Salakhutdinov,         Li, J. N., Zhang, Z., and Ma, J. Omniquery: Contextually
+  R. Mypcbench: A benchmark for personally intelligent             augmenting captured multimodal memories to enable per-
+  computer-use agents. arXiv preprint arXiv:2606.16748,            sonal question answering. In Proceedings of the 2025
+  2026.                                                            CHI Conference on Human Factors in Computing Sys-
+                                                                   tems, pp. 1–20, 2025.
+Järvelin, K. and Kekäläinen, J. Cumulated gain-based evalu-
+    ation of ir techniques. ACM Transactions on Information      Li, M., Zhang, Y., Long, D., Chen, K., Song, S., Bai, S.,
+   Systems (TOIS), 20(4):422–446, 2002.                            Yang, Z., Xie, P., Yang, A., Liu, D., Zhou, J., and Lin, J.
+                                                                   Qwen3-vl-embedding and qwen3-vl-reranker: A unified
+Jégou, H., Douze, M., and Schmid, C. Product quantization         framework for state-of-the-art multimodal retrieval and
+   for nearest neighbor search. IEEE Transactions on Pat-          ranking. arXiv preprint arXiv:2601.04720, 2026.
+   tern Analysis and Machine Intelligence, 33(1):117–128,
+   2011. doi: 10.1109/TPAMI.2010.57.                             Li, Z., Zhang, X., Zhang, Y., Long, D., Xie, P., and Zhang,
+                                                                   M. Towards general text embeddings with multi-stage
+Jeong, S., Kim, K., Baek, J., and Hwang, S. J. Videorag:           contrastive learning. arXiv preprint arXiv:2308.03281,
+  Retrieval-augmented generation over video corpus. In             2023.
+  Findings of the Association for Computational Linguis-
+  tics: ACL 2025, pp. 21278–21298, 2025.                         Lù, X. H., Kasner, Z., and Reddy, S. Weblinx: Real-
+                                                                   world website navigation with multi-turn dialogue. arXiv
+Jiao, X., Yin, Y., Shang, L., Jiang, X., Chen, X., Li, L.,         preprint arXiv:2402.05930, 2024.
+   Wang, F., and Liu, Q. Tinybert: Distilling bert for natural
+   language understanding. In Findings of the association        Luo, J., Liao, Z., Teng, J., and Wang, Y. Causalcache:
+   for computational linguistics: EMNLP 2020, pp. 4163–            Conditional high-fidelity restoration for long-horizon gui
+   4174, 2020.                                                     agents. arXiv preprint arXiv:2608.22577, 2026.
+
+
+# PDF 第 13 页
+
+                        S TREAM E MBED: Real-Time Indexing from Pixels for Screenshot Retrieval
+
+Lyu, X., Duan, M., Shao, R., Koh, P. W., and Min,            Sanh, V., Debut, L., Chaumond, J., and Wolf, T. Distilbert,
+  S. Frustratingly simple retrieval improves challenging,      a distilled version of bert: smaller, faster, cheaper and
+  reasoning-intensive benchmarks. In International Con-        lighter. arXiv preprint arXiv:1910.01108, 2019.
+  ference on Learning Representations, volume 2026, pp.
+  10248–10285, 2026.                                         screenpipe. screenpipe: Open computer history. http
+                                                               s://github.com/screenpipe/screenpipe,
+Ma, X., Lin, S.-C., Li, M., Chen, W., and Lin, J. Unifying     2024. GitHub repository. Accessed: 2026-10-15.
+ multimodal retrieval via document screenshot embed-
+ ding. In Proceedings of the 2024 Conference on Em-          Shakir, A., Aarsen, T., and Lee, S. Binary and scalar em-
+ pirical Methods in Natural Language Processing, pp.           bedding quantization for significantly faster & cheaper
+ 6492–6505, 2024.                                              retrieval. https://huggingface.co/blog/em
+                                                               bedding-quantization, 2024. Hugging Face
+Malkov, Y. A. and Yashunin, D. A. Efficient and robust
+                                                               Blog.
+ approximate nearest neighbor search using hierarchical
+ navigable small world graphs. IEEE Transactions on          Soldan, M., Heilbron, F. C., Ghanem, B., Sivic, J., and Rus-
+ Pattern Analysis and Machine Intelligence, 42(4):824–         sell, B. Residualvit for efficient temporally dense video
+ 836, 2020. doi: 10.1109/TPAMI.2018.2889473.                   encoding. In 2025 IEEE/CVF International Conference
+McGhee, J. rem: An open source approach to locally record      on Computer Vision (ICCV), pp. 22305–22315. IEEE,
+ and enable searching everything you view on your Mac.         2025.
+ https://github.com/jasonjmcghee/rem,
+ 2023. GitHub repository. Accessed: 2026-10-15.              Teiletche, P., Macé, Q., Conti, M., Loison, A., Viaud,
+                                                               G., Colombo, P., and Faysse, M. Modernvbert: To-
+Microsoft. Retrace your steps with Recall. https://            wards smaller visual document retrievers. arXiv preprint
+ support.microsoft.com/en-us/windows/                          arXiv:2510.01149, 2025.
+ ai/ai-features/retrace-your-steps-wit
+ h-recall. Microsoft Support.                                Thakur, N., Reimers, N., Rücklé, A., Srivastava, A., and
+                                                               Gurevych, I. Beir: A heterogenous benchmark for zero-
+Ning, Z., Liu, G., Jin, Q., Li, C., Ding, W., Guo, M., and     shot evaluation of information retrieval models. arXiv
+  Zhao, J. Livevlm: Efficient online video understand-         preprint arXiv:2104.08663, 2021.
+  ing via streaming-oriented kv cache and retrieval. In
+  Proceedings of the 63rd ACM/IEEE Design Automation         Tschannen, M., Gritsenko, A., Wang, X., Naeem, M. F.,
+  Conference, pp. 1–7, 2026.                                   Alabdulmohsin, I., Parthasarathy, N., Evans, T., Beyer,
+                                                               L., Xia, Y., Mustafa, B., Hénaff, O., Harmsen, J.,
+OpenAI. Introducing GPT-6.1 Sol. https://openai
+                                                               Steiner, A., and Zhai, X. SigLIP 2: Multilingual vision-
+  .com/index/introducing-gpt-6-1-sol/,
+                                                               language encoders with improved semantic understand-
+  2026a. Released Sep. 29, 2026. Accessed: 2026-10-29.
+                                                               ing, localization, and dense features. arXiv preprint
+OpenAI. GPT-6 Astra: A new generation of intelligence.         arXiv:2502.14786, 2025.
+  https://openai.com/index/gpt-6-astra/,
+  2026b. Released Sep. 3, 2026. Accessed: 2026-10-29.        Vultr. VultronRetrieverFlash-Qwen3.5-0.8B. https://
+                                                               huggingface.co/vultr/VultronRetrieve
+OpenRecall. OpenRecall: A fully open-source, privacy-first     rFlash-Qwen3.5-0.8B, 2026. Hugging Face model
+  alternative to Microsoft’s Windows Recall. https://          card. Accessed: 2026-10-28.
+  github.com/openrecall/openrecall, 2024.
+  GitHub repository. Accessed: 2026-10-15.                   Wang, N., Jin, Z., Chen, C., and Lu, H. Pixelprune: Pixel-
+                                                              level adaptive visual token reduction via predictive cod-
+Packer, C., Wooders, S., Lin, K., Fang, V., Patil, S. G.,
+                                                              ing. arXiv preprint arXiv:2604.00886, 2026a.
+  Stoica, I., and Gonzalez, J. E. Memgpt: Towards llms
+  as operating systems. arXiv preprint arXiv:2310.08560,     Wang, Y. and Chen, X. Mirix: Multi-agent memory system
+  2023.                                                       for llm-based agents. arXiv preprint arXiv:2507.07957,
+RapidAI, T. Rapid OCR: Ocr toolbox. https://gith              2025.
+  ub.com/RapidAI/RapidOCR, 2021.
+                                                             Wang, Y., Li, Z., Liu, S., Wu, Y., Mao, Z., Zhao, Y., Yan,
+Robertson, S. and Zaragoza, H. The probabilistic relevance    X., Xu, Z., Zhou, Y., Stoica, I., Min, S., Zaharia, M., and
+  framework: BM25 and beyond. Foundations and Trends          Gonzalez, J. E. Leann: A low-storage overhead vector
+  in Information Retrieval, 3(4):333–389, 2009. doi: 10.1     index. Proceedings of Machine Learning and Systems, 8:
+  561/1500000019.                                             944–961, 2026b.
+
+
+# PDF 第 14 页
+
+                          S TREAM E MBED: Real-Time Indexing from Pixels for Screenshot Retrieval
+
+Wang, Y., Li, Z., Wang, Z., Teiletche, P., Jin, L., Zaharia,     Yao, L., Li, Y., Wei, Y., Li, L., Ren, S., Liu, Y., Ouyang, K.,
+ M., Gonzalez, J. E., and Min, S. Pixelrag: Web screen-            Wang, L., Li, S., Li, S., Kong, L., Liu, Q., Zhang, Y., and
+ shots beat text for retrieval-augmented generation. arXiv         Sun, X. Timechat-online: 80% visual tokens are naturally
+ preprint arXiv:2606.28344, 2026c.                                 redundant in streaming videos. In Proceedings of the
+                                                                   33rd ACM International Conference on Multimedia, pp.
+Wang, Y., Liu, X., Gui, X., Lin, X., Yang, B., Liao, C., Chen,     10807–10816, 2025.
+ T., and Zhang, L. Accelerating streaming video large
+ language models via hierarchical token compression. In          Yin, H., Wen, Z., Cao, J., Yuan, B., and Yang, R. Focal:
+ Proceedings of the IEEE/CVF Conference on Computer                Filtered on-device continuous activity logging for effi-
+ Vision and Pattern Recognition, pp. 18523–18533, 2026d.           cient personal desktop summarization. arXiv preprint
+                                                                   arXiv:2604.19541, 2026.
+Wang, Z. Z., Mao, J., Fried, D., and Neubig, G. Agent
+ workflow memory. arXiv preprint arXiv:2409.07429,               Zhang, X., Zhang, Y., Long, D., Xie, W., Dai, Z., Tang,
+ 2024.                                                             J., Lin, H., Yang, B., Xie, P., Huang, F., Zhang, M.,
+                                                                   Li, W., and Zhang, M. mgte: Generalized long-context
+Wu, D., Wang, H., Yu, W., Zhang, Y., Chang, K.-W., and Yu,
+                                                                   text representation and reranking models for multilingual
+ D. Longmemeval: Benchmarking chat assistants on long-
+                                                                   text retrieval. In Proceedings of the 2024 Conference
+ term interactive memory. In The Thirteenth International
+                                                                   on Empirical Methods in Natural Language Processing:
+ Conference on Learning Representations, 2025. URL
+                                                                   Industry Track, pp. 1393–1412, 2024.
+ https://openreview.net/forum?id=pZiy
+ CaVuti.                                                         Zhang, Y., Li, M., Long, D., Zhang, X., Lin, H., Yang, B.,
+Wu, D., Ji, Z., Kawatkar, A., Kwan, B., Gu, J.-C., Peng, N.,       Xie, P., Yang, A., Liu, D., Lin, J., Huang, F., and Zhou,
+ and Chang, K.-W. Longmemeval-v2: Evaluating long-                 J. Qwen3 Embedding: Advancing text embedding and
+ term agent memory toward experienced colleagues. arXiv            reranking through foundation models. arXiv preprint
+ preprint arXiv:2605.12493, 2026.                                  arXiv:2506.05176, 2025.
+
+Xie, T., Zhang, D., Chen, J., Li, X., Zhao, S., Cao, R.,
+  Hua, T. J., Cheng, Z., Shin, D., Lei, F., Liu, Y., Xu, Y.,
+  Zhou, S., Savarese, S., Xiong, C., Zhong, V., and Yu,
+  T. Osworld: Benchmarking multimodal agents for open-
+  ended tasks in real computer environments. Advances
+  in Neural Information Processing Systems, 37:52040–
+  52094, 2024.
+Xu, R., Xiao, G., Chen, Y., He, L., Peng, K., Lu, Y., and
+  Han, S. StreamingVLM: Real-time understanding for
+  infinite video streams. arXiv preprint arXiv:2510.09608,
+  2025a.
+Xu, S., Wang, Y., Xia, C., Zhu, D., Huang, T., and Xu,
+  C. Vla-cache: Efficient vision-language-action manipula-
+  tion via adaptive token caching. In Advances in Neural
+ Information Processing Systems, volume 38, pp. 164448–
+ 164473, 2025b.
+Xu, Y., Liang, H., Li, J., Xu, S., Chen, Q., Zhang, Q., Li,
+  C., Yang, Z., Yang, F., Yang, Y., Cheng, P., and Yang,
+  M. Spfresh: Incremental in-place update for billion-scale
+ vector search. In Proceedings of the 29th Symposium on
+ Operating Systems Principles, pp. 545–561, 2023.
+Yamada, I., Asai, A., and Hajishirzi, H. Efficient passage
+  retrieval with hashing for open-domain question answer-
+  ing. In Proceedings of the 59th Annual Meeting of the
+  Association for Computational Linguistics and the 11th
+  International Joint Conference on Natural Language Pro-
+  cessing (Volume 2: Short Papers), pp. 979–986, 2021.
+
+
+# PDF 第 15 页
+
+                          S TREAM E MBED: Real-Time Indexing from Pixels for Screenshot Retrieval
+
+A    B ENCHMARK D ETAILS
+                                                                 Table 7. S CREEN M EM E VAL and ScreenshotVQA. Days counts
+Table 7 compares S CREEN M EM E VAL with Screen-                 days with at least one recording, as in Table 2, and Span counts
+shotVQA (Wang & Chen, 2025), a screen benchmark.                 calendar days from the first to the last recording, on the simulated
+                                                                 calendar for SME-Agent. Screen time is the number of screenshots
+Questions. The generator writes questions for 12 record-         times the 5 s interval. Relevance marks recording-level relevance
+ings at a time from their annotations, which are the instruc-    labels, and Role is the use of each history when encoders are fine-
+tion, application, times, and planned steps for SME-H1 and       tuned. For ScreenshotVQA, span and screenshots are averaged
+SME-H2, and the sub-task instruction, the agent’s actions,       over its three histories.
+and the scheduled time for SME-Agent. To keep answers                                               S CREEN M EM E VAL (Ours)
+unique, the judge compares each question with up to 30                             Screenshot-
+                                                                                               SME-H1      SME-H2      SME-Agent
+recordings of the same history chosen from annotations                                VQA
+alone, such as recordings of the same task or on the same        History
+site, and always every sibling sub-task in SME-Agent. No         Days                   –        117         57             43
+evaluated index chooses them, so the labels favor neither        Span (days)           22        172         78             43
+index type. Each count recount (§5.2) runs over a shuffled       Screenshots          9.8k      63.5k       12.8k          55.9k
+list of the candidate recordings.                                  per recording        –         30         13             71
+                                                                 Screen time (h)        –        88          18             78
+Relevance and splits. For screenshot-level scoring on
+SME-Agent, GPT-6-astra marks the keyframes that show             Questions
+                                                                 Questions            87        5,111       3,507          1,808
+each question’s evidence, and each keyframe counts with its
+run of near-identical screenshots. Training uses the earliest    Evaluation
+710 recordings of SME-H1, and the 1,121 questions about          Relevance            ✗           ✓            ✓           ✓
+the 433 of them without training questions are test questions.   Scored on          answer                   retrieval
+                                                                 Latency               –                     indexing
+Training and validation recordings stay in the index and are
+                                                                                                train         test        test
+relevant to 54 test questions, and removing these questions      Role                  –
+                                                                                                + test   (new worker) (new source)
+changes R@10 by at most 0.03 for both the fine-tuned full        Released              ✗          ✓            ✓           ✓
+screenshot and S TREAM E MBED.
+Data. SME-H1 and SME-H2 come from Howland et al.
+(2025), recorded by consenting workers who authorized            sion encoder and of the LM or text tower. It is trained with
+public release, under the MIT license. SME-Agent shows           InfoNCE on the 1,000 training questions of SME-H1, each
+a synthetic persona and holds no data of real people. We         with two hard negatives, for 300 steps at a learning rate of
+release all three histories with their questions, relevance      7×10−6 for Qwen3-VL, 5×10−5 for SigLIP2, and 3×10−5
+labels, and splits.                                              for Vultron. The consistency adapter is a second LoRA
+                                                                 initialized from the first and distilled from the frozen fine-
+B    F ULL R ESULTS                                              tuned model with the loss of Eq. (5), on screenshots pruned
+                                                                 by the neighbor rule, for 300 steps at 10−5 . Text indexes use
+Table 8 lists every system of the main results with R@10         Apple Vision OCR at its accurate level with language correc-
+split into single- and multi-recording questions, together       tion, and the fused text index combines Qwen3-VL-2B and
+with nDCG@10 (Järvelin & Kekäläinen, 2002). For a multi-      BM25 by reciprocal rank fusion with k = 10 and weight
+recording question, R@10 is the fraction of its evidence sets    0.5 on BM25. All checkpoints, the settings of S TREAM E M -
+hit, as in Eq. (1). nDCG@10 gives each evidence set one          BED , and the fusion are chosen on the SME-H1 validation
+unit of gain at the rank of its first retrieved screenshot and   questions.
+normalizes by the ideal ranking of min(n, 10) sets.
+                                                                 Latency. We time every index on an Amazon EC2 mac2-
+OCR engines. Table 9 compares the text indexes on the            m2pro instance, an Apple M2 Pro with 32 GB of memory,
+two OCR engines, Apple Vision OCR used for GPU la-               left idle, with PyTorch on MPS in fp16 for the GPU and in
+tency and RapidOCR used for CPU latency. The engine              fp32 on 8 threads for the CPU. Screenshots are processed
+changes R@10 by at most 1.6, so every text index stays           one at a time in their recorded order, caches start empty at
+below S TREAM E MBED with either engine.                         each recording, and the timer runs from reading the image
+                                                                 to the embedding, including OCR for a text index.
+C    I MPLEMENTATION D ETAILS                                    Patch embedding. The Qwen3-VL screenshot baselines
+Training. Every fine-tuned encoder uses LoRA (Hu et al.,         run the released Conv3d patch embedding, and S TREAM E M -
+2022) with rank 32 on the attention projections of the vi-       BED computes the same map as one matrix multiplica-
+                                                                 tion, whose embeddings have a cosine similarity of at least
+
+
+# PDF 第 16 页
+
+                              S TREAM E MBED: Real-Time Indexing from Pixels for Screenshot Retrieval
+
+
+Table 8. Full main results. R@10 over all questions (All), single-recording questions (Single), and multi-recording questions (Multi),
+and nDCG@10 over all questions. FT marks fine-tuning with LoRA on SME-H1, and other rows use base models.
+                                                         SME-H1                                    SME-H2                               SME-Agent
+                                            All    Single     Multi         nDCG        All    Single   Multi    nDCG       All    Single    Multi   nDCG
+Text index (Apple Vision OCR)
+  BM25                                    58.6      64.3          29.9          51.0   56.7     58.6     42.3     47.1      35.3    36.0     27.3    26.2
+  Qwen3-Emb-0.6B                          69.2      75.0          39.9          61.2   69.3     72.1     48.8     60.1      40.1    41.1     29.6    28.3
+  Qwen3-Emb-4B                            73.8      80.0          42.3          66.2   71.5     75.0     45.3     63.0      49.0    50.4     34.1    36.0
+  Qwen3-Emb-8B                            75.0      81.1          44.5          68.2   72.8     76.0     49.1     64.4      46.0    47.3     31.1    33.9
+  Qwen3-VL-2B                             73.5      79.4          44.1          65.3   71.2     73.6     52.7     62.6      47.4    48.7     32.9    34.3
+  Qwen3-VL-2B (FT)                        77.4      83.3          47.7          70.4   77.4     80.1     57.2     68.4      51.3    52.9     34.1    37.4
+  Qwen3-VL-2B + BM25                      74.8      80.5          45.9          66.5   72.4     74.7     54.8     63.5      48.8    50.1     34.8    35.2
+  Qwen3-VL-2B (FT) + BM25                 78.6      84.4          49.4          71.3   78.7     81.1     60.0     68.7      53.2    54.7     37.0    38.3
+Screenshot index
+  SigLIP2-B                               66.2      73.0          31.9          58.0   67.5     70.6     44.1     57.2      36.1    37.1     25.3    26.2
+  SigLIP2-So                              73.3      80.2          38.8          65.6   73.3     76.3     51.2     63.4      43.8    45.4     26.1    31.7
+  Vultron                                 77.8      84.7          43.4          70.3   79.9     83.4     53.4     69.4      57.6    60.0     31.5    43.1
+  Qwen3-VL-2B                             81.4      87.6          50.3          73.8   82.3     85.2     60.5     72.2      58.6    60.5     38.3    44.5
+  Qwen3-VL-2B (FT)                        83.4      89.2          54.2          76.3   84.5     87.3     63.7     74.7      58.2    59.9     40.9    44.9
+  Qwen3-VL-8B                             82.2      88.4          51.2          75.9   83.1     86.2     59.6     74.0      61.9    64.4     34.5    47.0
+S TREAM E MBED (Qwen3-VL-2B)              82.1      88.0          52.2          75.5   83.3     86.1     62.4     73.9      57.6    59.4     39.0    43.8
+
+
+
+Table 9. Text indexes on two OCR engines. R@10 with OCR                                Table 10. Latency breakdown on SME-H1. Mean GPU latency
+text from Apple Vision OCR or RapidOCR. FT marks fine-tuning                           per screenshot (s) of the fine-tuned Qwen3-VL-2B as parts of
+with LoRA on SME-H1.                                                                   S TREAM E MBED are added, with preprocessing in Total. The
+                       Apple Vision OCR                  RapidOCR                      top block is the latency sample used throughout the paper, as in
+Text encoder       SME-H1 SME-H2 SME-Agent SME-H1 SME-H2 SME-Agent                     Table 6, with grid keep. The bottom block is a separate set of 2,000
+                                                                                       SME-H1 test screenshots without grid keep. Comp. is computation
+Qwen3-Emb-0.6B      69.2   69.3      40.1         70.0     69.7          39.8
+Qwen3-Emb-4B        73.8   71.5      49.0         74.3     72.3          48.8          in TFLOPs per screenshot.
+Qwen3-Emb-8B        75.0   72.8      46.0         74.6     71.2          46.3                                             Latency (s)            Comp.
+Qwen3-VL-2B         73.5   71.2      47.4         73.5     71.7          46.8
+Qwen3-VL-2B (FT)    77.4   77.4      51.3         78.0     77.3          51.7                                     Total      ViT        LM     ViT    LM
+                                                                                       Latency sample of the paper (994 screenshots)
+                                                                                       Screenshot, Conv3d        2.33    1.66    0.66         3.53    2.64
+0.99986 in fp16. Vultron runs with an equivalent but faster                            + Linear patch embed.     1.65    0.96    0.68         3.53    2.64
+layout of its own Conv3d, so this baseline is faster than                              + Spatial pruning         1.00    0.52    0.45         1.87    1.60
+released.                                                                              + Temporal reuse          0.66    0.34    0.29         1.01    0.85
+                                                                                       Separate set of 2,000 screenshots, no grid keep
+D      R ESOLUTION AND D ROP VARIANTS                                                  Screenshot, Conv3d         2.35     1.67    0.66       3.53    2.64
+                                                                                       + Linear patch embed.      1.65     0.96    0.67       3.53    2.64
+Figure 6 splits the frontiers of Figure 5 by model size, so                            + Neighbor rule            0.88     0.45    0.40       1.56    1.37
+each size of S TREAM E MBED is compared with the same                                  + Reuse in the ViT         0.75     0.34    0.38       0.87    1.16
+size of the base encoder at lower resolutions. S TREAM E M -                           + Reuse in the LM          0.67     0.34    0.30       0.87    0.75
+BED uses the fine-tuned encoder with its consistency adapter.
+Latency of the lower-resolution baselines is measured on
+SME-H1 and reused for the other histories.
+Fine-tuned baseline. The baselines in Figures 5 and 6 are
+base encoders. On Qwen3-VL, fine-tuning alone moves the
+full screenshot by −0.4 to 2.2 R@10 (Tables 8 and 5), less
+than every Qwen3-VL gain in Figure 5. At 960×540, the                                  screenshot latency matches the other histories. S TREAM E M -
+fine-tuned Qwen3-VL-2B needs half the computation of a                                 BED is 1.4–1.9× faster than it and 2.0 R@10 more accurate
+full screenshot and takes 1.22 s per screenshot on the GPU                             on SME-Agent, while staying within 1.3 R@10 on the hu-
+with the released Conv3d, timed on SME-H1, where full-                                 man histories.
+
+
+# PDF 第 17 页
+
+                                          S TREAM E MBED: Real-Time Indexing from Pixels for Screenshot Retrieval
+
+                     SME-H1                                                SME-H2                                               SME-Agent
+
+                85                                                    85
+                                                                                                                         60
+
+                80                                                    80
+    Qwen3-VL
+    Recall@10
+
+
+
+
+                                                                                                                         55
+
+                75                                                    75
+                                                                                                                         50
+                70                                                    70
+                                                                                                                         45
+                65                                                    65
+                            0.2     0.5      1       2        5                   0.2     0.5       1     2        5                 0.2       0.5     1     2          5
+
+
+                80                                                    80                                                 50
+                70                                                    70
+                                                                                                                         40
+    Recall@10
+
+
+
+
+                60
+     SigLIP2
+
+
+
+
+                                                                      60
+                                                                                                                         30
+                50
+                                                                      50
+
+                40                                                                                                       20
+                                                                      40
+
+                30
+                                                                                                                         10
+                     0.05         0.1        0.2             0.5           0.05         0.1         0.2          0.5          0.05          0.1        0.2          0.5
+
+                                                              Apple M2 Pro GPU latency per screenshot (s, log scale)
+
+         StreamEmbed                    full resolution (small / large)            lower resolution           50 % drop                    60 % drop         frontier
+       Baselines (base)                 full screenshot                            lower resolution           other baselines                                frontier
+
+
+Figure 6. Frontiers per model size. R@10 against GPU latency per screenshot for Qwen3-VL (top) and SigLIP2 (bottom). Pink
+and purple mark S TREAM E MBED on the small and large model, and light and dark slate the baselines. Solid lines are frontiers of
+S TREAM E MBED over full resolution, lower resolutions, and drop rates of 50% and 60%, and dashed lines are frontiers of the base full
+screenshot over lower resolutions. Stars mark S TREAM E MBED at full resolution. GTE-MB-149M is gte-modernbert-base on Apple
+Vision OCR text without language correction. In the Qwen3-VL row of SME-Agent, points below 42 R@10 are omitted.
+
+
+E       L ATENCY B REAKDOWN                                                                   model. Its 99th-percentile latency, 1.47–1.77 s, stays below
+                                                                                              the mean of the released full screenshot, 2.33–2.34 s.
+Table 10 splits the GPU latency of S TREAM E MBED into its
+vision encoder (ViT) and language model (LM). With reuse                                      Memory. By our count from the model configuration, the
+in the ViT only, the LM reuses the prefix before the first                                    cache of temporal reuse holds at most about 0.46 GB in fp16
+changed token. Pruning and reuse make the ViT 2.8× and                                        for Qwen3-VL-2B and does not grow with the history.
+the LM 2.3× faster than with the linear patch embedding
+alone, and the ViT 4.9× faster than in the released model.                                      F       S ENSITIVITY TO T HRESHOLDS
+On the CPU of SME-H1, the ViT runs 3.2× faster (3.72 to
+1.16 s) and the LM 2.2× faster (1.69 to 0.78 s).                                              Tables 11 and 12 show how R@10 and computation change
+                                                                                              around the settings of S TREAM E MBED, varying one at a
+Speedup and redundancy. S TREAM E MBED computes                                               time. S TREAM E MBED is not sensitive to its thresholds.
+1.95, 2.67, and 1.79 TFLOPs per screenshot on SME-H1,                                         Changing the refresh settings moves R@10 by at most 0.2
+SME-H2, and SME-Agent, or 32%, 43%, and 29% of the                                            and the tile size by at most 1.4, and even raising both pixel
+6.17 TFLOPs of a full screenshot. This follows the redun-                                     tolerances 16-fold costs at most 2.0 R@10 while cutting
+dancy of each history, where 72.4%, 63.3%, and 75.6% of                                       computation up to 2.0×. The settings are chosen on the
+blocks repeat a neighbor or are unchanged (Appendix G),                                       SME-H1 validation questions (§6.1), and the tables report
+and grid keep, refresh, and the suffix add a little work to                                   R@10 on the test questions. Every row uses the fine-tuned
+the remaining 24–37%. On the GPU, S TREAM E MBED is                                           Qwen3-VL-2B with all parts of S TREAM E MBED, and com-
+accordingly 3.5×, 2.8×, and 3.7× faster than the released                                     putation is in TFLOPs per screenshot (TF).
+
+
+# PDF 第 18 页
+
+                           S TREAM E MBED: Real-Time Indexing from Pixels for Screenshot Retrieval
+
+
+Table 11. Grid keep tile size. R@10 and computation (TF). None      Table 13. Redundancy by source. Share of blocks (%) that repeat
+uses the neighbor rule alone, and – was not run.                    a neighbor (Spatial), or else are unchanged from the frame 5 s
+                          SME-H1         SME-H2     SME-Agent       earlier (Temporal), and their sum (Combined), averaged over con-
+                                                                    secutive frame pairs. SME-Agent uses 142 of its 787 recordings.
+Tile                     R@10 TF R@10 TF R@10 TF
+                                                                    Source                     Pairs Spatial Temporal Combined
+None                 82.4 1.68 82.9 2.37 55.5               1.59
+2×2                  82.0 2.13 83.1 2.88 56.9               1.92    Screen
+3×3 (S TREAM E MBED) 82.1 1.95 83.3 2.67 57.6               1.79      SME-H1                 64,855    46.9     25.5        72.4
+4×4                   –     –   –     –  56.2               1.74      SME-H2                 11,845    41.4     21.9        63.3
+                                                                      SME-Agent               6,098    39.4     36.2        75.6
+                                                                      WebLINX                 2,975    52.4     24.5        76.9
+                                                                      GUI-World                 194    58.2      8.4        66.6
+Table 12. Pixel tolerances and refresh. R@10 and computation        Natural video
+(TF). The top block raises τ and δ together, and the bottom block     Wikimedia Commons       1,065    17.6      1.3        18.9
+changes one reuse setting on SME-H2. – was not run.                   YouTube                   470    10.1      0.6        10.7
+                                   SME-H2          SME-Agent          EPIC-KITCHENS             300    5.6       0.1         5.7
+                                 R@10      TF     R@10       TF
+τ = δ = 8 (S TREAM E MBED)        83.6    2.67     57.4     1.79    same blocks, interval, and tolerance. The public sources are
+τ = δ = 16                        83.0    2.34     56.4     1.59
+τ = δ = 32                        83.1    1.99     55.8     1.31    WebLINX (Lù et al., 2024), GUI-World (Chen et al., 2025),
+τ = δ = 64                        82.8    1.82     55.8     1.04    and natural video from Wikimedia Commons, YouTube, and
+τ = δ = 128                       82.6    1.55     55.4     0.88    EPIC-KITCHENS-100 (Damen et al., 2022).
+δ = 16                            83.4    2.45       –       –
+δ = 32                            83.2    2.21       –       –      H     Q UALITATIVE E XAMPLES
+δ = 64                            82.5    2.13       –       –
+R = 20                            83.5    2.61       –       –      Table 14 shows the screenshot that each index ranks first for
+R = 40                            83.4    2.58       –       –
+                                                                    four single-recording questions, three from SME-H1 and
+No ρ refresh                      83.6    2.70       –       –
+                                                                    one from SME-H2. All three indexes use the fine-tuned
+                                                                    Qwen3-VL-2B, and the text index embeds the Apple Vision
+                                                                    OCR text of each screenshot. We chose the questions among
+Grid keep. Without grid keep, SME-Agent loses 2.1 R@10,             those on which the text index and S TREAM E MBED rank
+while SME-H1 and SME-H2 change by at most 0.4. Tiles                different recordings first, so they are not a random sample;
+of 3×3 blocks match or exceed the accuracy of 2×2 tiles             Figure 4 gives the accuracy over all questions.
+on every history with less computation, and 4×4 tiles lose
+1.4 R@10 on SME-Agent. With 3×3 tiles, S TREAM E M -                On all four questions, the screenshot index and S TREAM E M -
+BED keeps 63%, 69%, and 71% of the blocks on SME-H1,                BED rank a gold screenshot first, and S TREAM E MBED in-
+SME-H2, and SME-Agent.                                              dexes a screenshot in 0.66–0.84 s, against 2.33–2.34 s for the
+                                                                    screenshot index. The text index ranks the gold recording
+Pixel tolerances. The runs of Table 12 encode screenshots           16th to 752nd and instead ranks first a screenshot of another
+in fp16, so their reference row differs from the main results       task, such as setting a desktop background for the profile-
+by up to 0.3 R@10. Raising both tolerances from 8 to 128            photo question or adding an LG television to a Costco cart
+levels lowers computation 1.7× on SME-H2 and 2.0× on                for the wishlist question.
+SME-Agent at 1.0 and 2.0 R@10. Over all settings we
+tried, R@10 changes by at most 1.1 on SME-H2 and 2.0 on
+SME-Agent. Changing R or ρ moves R@10 by at most 0.2
+and computation by at most 4%.
+Dropping more blocks. To drop a set fraction of blocks,
+as in Figure 5, we choose τ for each screenshot by bi-
+nary search. Drop rates of 50% and 60% give 81.9 and
+81.2 R@10 on SME-H1 and 55.8 and 52.4 on SME-Agent,
+against 82.3 and 57.4 for the fp16 reference.
+
+G      R EDUNDANCY BY S OURCE
+Table 13 gives the redundancy of §3.2 per source, including
+the three histories of S CREEN M EM E VAL, measured with the
+
+
+# PDF 第 19 页
+
+                                S TREAM E MBED: Real-Time Indexing from Pixels for Screenshot Retrieval
+
+
+
+
+                 Text index                                 Screenshot index                             S TREAM E MBED
+           0.62–0.65 s per screenshot                     2.33–2.34 s per screenshot                   0.66–0.84 s per screenshot
+
+Question. Which smartphone model did I add to my cart?
+
+
+
+
+Question. Which work app did I update my profile photo in?
+
+
+
+
+Question. Which all-in-one desktop did I look up the starting price of?
+
+
+
+
+Question. Which television did I add to my newly created wishlist?
+
+
+
+
+Table 14. Screenshots ranked first for four questions. For each single-recording question, the screenshot that each index ranks first,
+framed in green if it belongs to a gold recording and in red otherwise. All indexes use the fine-tuned Qwen3-VL-2B. Below each index is
+its mean GPU time to index one screenshot on SME-H1 and SME-H2 (Figure 4).
