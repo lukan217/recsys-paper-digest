@@ -1,0 +1,121 @@
+# 20261117 来源覆盖与筛选记录
+
+- 来源覆盖：covered
+- 历史未补齐缺口：7
+- 挂起待核实：4
+- Skill：3.5.5
+
+- `2511.16543v3`｜pending｜本次重新请求精确版本官方 arxiv.org/pdf/2511.16543v3 与 export.arxiv.org/pdf/2511.16543v3 均返回 HTTP 404，无法核验首页作者机构与正文线上 A/B。
+  - 后续处理：automatic
+- `2611.18878v1`｜excluded｜首页全部作者机构为格拉纳达大学计算机/代数系及其 DaSCI 研究所，没有大型科技平台作者。
+  - 证据位置：PDF 第 1 页作者与机构
+- `2611.18901v1`｜excluded｜首页作者机构为 Capital One 和南加州大学；Capital One 是传统金融企业，不属于本轮规定的成熟科技/互联网平台门槛。
+  - 证据位置：PDF 第 1 页作者与机构
+- `2611.19074v1`｜selected｜腾讯作者参与，正文 §5.2 报告微信视频号广告 pCVR 排序骨干替换的真实线上 A/B：保持特征、样本流、出价和服务预算一致，GMV 显著提升 2.33%。
+  - 机构：PDF 第 1 页作者机构 1 为 Tencent Inc.，多位作者标注该机构；机构 2 为香港理工大学。
+  - 线上实验：§5.2 在微信视频号广告真实流量上对照现网模型；两组特征输入、训练样本流、出价策略、服务预算相同，仅替换排序骨干。GMV +2.33%，作者报告统计显著；online AUC +0.16%（原文百分比）。未报告实验时长、流量占比或显著性检验细节。
+- `2611.19320v1`｜excluded｜第 4 节实验仅在 Amazon Industrial and Scientific、Musical Instruments、Yelp、MovieLens1M 四个静态数据集上采用 5-core/leave-one-out 比较 Hit/NDCG，结论与附录仍为这些离线实验；没有生产流量 control/treatment 与线上业务指标。
+  - 证据位置：第 4 节 Experiments / 4.1.1 Datasets、表 2、第五节 Conclusion、附录 A
+- `2611.19655v1`｜excluded｜首页唯一作者 Venkata Pagadala 标注 KL University 在读博士研究者，没有大型科技平台机构。
+  - 证据位置：PDF 第 1 页作者与机构
+- `2611.19847v1`｜excluded｜首页九位作者机构均为英属哥伦比亚大学、香港理工大学、香港科技大学、北京大学、卢森堡大学或香港大学，没有大型科技平台作者。
+  - 证据位置：PDF 第 1 页作者与机构
+- `2611.19926v1`｜excluded｜首页三位作者机构均为西南交通大学，没有大型科技平台作者。
+  - 证据位置：PDF 第 1 页作者与机构
+- `2611.19967v1`｜excluded｜实验主体为 HotpotQA、2Wiki 各 1,500 个开发集问题，评价 EM 和完整证据覆盖；live agent 只是固定题目的实时代理执行。附录 F live web pilot 仍是每集合 200 个固定问题调用 DeepSeek Search 的对比，不是生产用户流量 A/B，无线上业务指标。
+  - 证据位置：第 5.1、5.4 节；第 6—7 节；附录 F Live web pilot（第 12 页）
+- `2611.19974v1`｜excluded｜首页全部作者机构为英属哥伦比亚大学、香港理工大学、香港大学、香港科技大学及卢森堡大学，没有大型科技平台作者。
+  - 证据位置：PDF 第 1 页作者与机构
+- `2611.20034v1`｜excluded｜首页三位作者均属于清华大学，没有大型科技平台作者。
+  - 证据位置：PDF 第 1 页作者与机构
+- `2611.20319v1`｜excluded｜研究 680 万篇生物医学论文中的数据共享声明、FAIR 合规与数据基础设施的纵向演化，解决科研数据共享计量问题；不研究查询理解、召回、排序、推荐、广告或直接服务这些任务的方法。
+- `2611.20378v1`｜excluded｜研究用 opt-in 消费者面板连接 AI 对话与后续浏览，比较同一个人前几周及匹配时点；Limitations 明确为 observational study，随机化 AI 推荐商品属于后续因果检验建议。未实施生产流量 control/treatment，不满足线上 A/B。
+  - 证据位置：第 2 节 Data and Measurement（第 2—3 页）、第 5 页 Open questions 和 Limitations
+- `2611.20388v1`｜excluded｜首页作者机构为 Duke University、Stanford University 和 Independent Researcher，没有大型科技平台作者。
+  - 证据位置：PDF 第 1 页作者与机构
+- `2611.20443v1`｜excluded｜首页全部机构为大学及 NII、hessian.ai、ScaDS.AI 等学术研究机构，没有大型科技平台作者。
+  - 证据位置：PDF 第 1 页作者与机构
+- `2611.20448v1`｜selected｜当前版本PDF首页作者机构为小红书，§5.1–5.2明确报告生产用户级A/B，相对图像召回后重排的现网对照，完整IntentFlow提升Top-4 QCTR、QCTR与人均搜索结果页停留时长。
+  - 机构：PDF首页全体作者统一列于Xiaohongshu Inc机构下；通讯邮箱chengchen7@xiaohongshu.com。
+  - 线上实验：§5.1–5.2/Table1：小红书多模态搜索生产用户级A/B，control为图像候选召回后重排；treatment先加入意图识别和意图条件重排，再加入多模态召回。两配置均相对同一control，前者Top-4 QCTR +21.65%、QCTR +15.12%、人均结果页时长 +9.66%，完整配置分别 +28.17%、+18.96%、+12.56%。周期、流量比例、显著性和资源增量未报告；独立生产监控给出端到端P50 1.07秒、P90 1.34秒，并非相对资源增量。
+- `2611.20449v1`｜excluded｜研究多模态图模型跨域迁移，以节点分类和链路预测为目标，提出元路径消息传播及面向图预测的证据提示；摘要未涉及搜索/推荐/广告任务的查询、物品排序或检索目标，属于通用图学习任务。
+- `2611.20702v1`｜excluded｜首页五位作者均属于西北工业大学，没有大型科技平台作者。
+  - 证据位置：PDF 第 1 页作者与机构
+- `2611.20721v1`｜excluded｜虽已在腾讯工业视频搜索部署 CARE-SID，但第 7 节报告的是 2,990 条查询/1,001,700 文档池离线 SID recall；Limitations 明确 All results are offline and measured at the SID level，端到端 GR 结果留待后续版本。部署本身不等于生产 A/B，正文没有线上业务指标实验。
+  - 证据位置：第 7 节 Experiments；第 8 节 Deployment in Video Search；第 9 节及 Limitations（第 15—16 页）
+- `2611.20758v1`｜excluded｜首页全部作者机构为同济大学、浙江大学；文中称在蚂蚁部署不构成作者任职证据。公司门槛不满足，未继续核验线上 A/B。
+  - 证据位置：第 1 页作者机构
+- `2611.20837v1`｜excluded｜全文实验为 Amazon Books/MovieTV 历史数据上的候选排列、图证据对照、训练种子与离线用户 bootstrap；结论亦基于冻结新用户测试，无生产流量 control/treatment 或线上业务指标。公司项未作为本次排除依据。
+  - 证据位置：第 1–4 页，§2–5，表 1–6
+- `2611.21032v1`｜excluded｜首页作者机构为 Politecnico di Bari、Univ. Autónoma de Madrid 与 Wideverse，未列成熟大型科技平台作者；公司门槛不满足，未继续核验线上 A/B。
+  - 证据位置：第 1 页作者机构
+- `2611.21461v1`｜excluded｜百度作者机构通过；实验是 Release-200/Uniform-300 离线相关性、合成质量人工审计和固定 200 问答路由，结论未报告生产线上 A/B。
+  - 证据位置：第 5–8 页，§4–5，表 2–4
+- `2611.18588v1`｜excluded｜首页机构为 Rice University 三个院系/研究所及独立研究者，无大型科技平台作者；未继续核验线上 A/B。
+  - 证据位置：第 1 页作者机构
+- `2611.18617v1`｜excluded｜首页机构为福建师范大学和数字福建物联网实验室，无大型科技平台作者；未继续核验线上 A/B。
+  - 证据位置：第 1 页作者机构
+- `2611.18634v1`｜excluded｜首页机构为 Vanderbilt、Florida、Tohoku 大学，无大型科技平台作者；未继续核验线上 A/B。
+  - 证据位置：第 1 页作者机构
+- `2611.19106v1`｜excluded｜研究纵向用药轨迹中的异常治疗识别和异常访视定位，目标是临床异常检测，不是查询理解、检索、排序、推荐或广告优化。
+- `2611.19110v1`｜selected｜首页 Meta 作者机构通过；正文 Instagram 生产配置的用户随机五臂累积消融及独立补给实验报告线上兴趣交付业务变化，两项门槛均通过。
+  - 机构：第 1 页全部作者机构明确列出 Meta。
+  - 线上实验：§7.4、表3及附录B：Instagram 用户随机五臂累积消融，相对全部模块关闭，完整生产配置使当天兴趣匹配交付增加33.5pp；另一个7日用户随机补给实验以固定 sourcing-age 为控制，改为动态兴趣选择后，≥3秒匹配兴趣比例+8.34% [8.07%,8.61%]，有显式兴趣交付用户天+2.43% [2.24%,2.63%]。流量比例未报告；不能把顺序消融的三个增量视为独立贡献。
+- `2611.19166v1`｜excluded｜首页全部作者隶属 Rensselaer Polytechnic Institute，无大型科技平台作者；未继续核验线上 A/B。
+  - 证据位置：第 1 页作者机构
+- `2611.19220v1`｜excluded｜首页全部作者隶属 University of Utah，无大型科技平台作者；未继续核验线上 A/B。
+  - 证据位置：第 1 页作者机构
+- `2611.19752v1`｜excluded｜首页唯一作者机构为 Causal Dynamics Lab，无大型科技平台作者；未继续核验线上 A/B。
+  - 证据位置：第 1 页作者机构
+- `2611.19770v1`｜excluded｜首页作者机构为独立研究者、USC、Islamic Azad University，无大型科技平台作者；未继续核验线上 A/B。
+  - 证据位置：第 1 页作者机构
+- `2611.19849v1`｜excluded｜首页全部作者机构为 UC Berkeley，无大型科技平台作者；未继续核验线上 A/B。
+  - 证据位置：第 1 页作者机构
+- `2611.19900v1`｜excluded｜首页全部作者机构为 Albukhary International University，无大型科技平台作者；未继续核验线上 A/B。
+  - 证据位置：第 1 页作者机构
+- `2611.20976v1`｜excluded｜首页全部作者隶属 Genloop，非选题要求的成熟大型科技平台；公司门槛不满足，未继续核验线上 A/B。
+  - 证据位置：第 1 页作者机构
+- `2611.20979v1`｜excluded｜实验仅 BIRD 和 Spider 各 500 NL–SQL 对的离线 table recall/precision、预算匹配和延迟；结论明确 SQL 端到端验证留待未来，无生产 A/B。
+  - 证据位置：第 5–12 页，§4–7
+- `2611.21260v1`｜excluded｜研究语义通信中的二进制哈希索引分配与噪声信道传输，以下游文本分类衡量语义保真；不直接解决搜索、推荐、广告或其检索排序任务。
+- `2506.16552v4`｜excluded｜Microsoft、Tencent AI Lab 作者机构通过；实验均 CoIR、BRIGHT、BEIR 离线 nDCG@10 及训练/规模消融，结论无生产 A/B。
+  - 证据位置：第 5–10 页，§4–7
+- `2602.07526v2`｜selected｜已核实大型科技/电商平台作者和生产线上 A/B。
+  - 机构：第 1 页作者机构为 ByteDance Search 和 ByteDance AML。
+  - 线上实验：第 4.4 节明确 Douyin Search 线上 A/B，相对已服务数亿用户的 RankMixer 生产模型，总体 Active Days +0.0503%、Change Query -0.1337%、Watch Time +0.2958%、Finish Play +0.2071%。
+- `2602.12612v3`｜excluded｜作者含 Roblox；正文用公开离线数据和 Agent4Rec/PUB 用户模拟评估，明确把真实 A/B 留作未来部署研究。
+  - 证据位置：第 4 节及第 11 页 Limitations
+- `2602.23530v4`｜selected｜已核实大型科技/电商平台作者和生产线上 A/B。
+  - 机构：第 1 页作者均属 Target Corporation；正文第 VI-B 节说明线上商品目录达千万级、为 Target.com 多通道搜索融合，符合成熟大型电商平台范围。
+  - 线上实验：第 IV-C 节生产搜索平台按 visitor 随机，各组 5% 流量跑两周，对照 weighted interleaving；完整模型 CTR +1.46%、ATC +2.81%、Conversion +2.85%，95% 显著性。
+- `2603.04836v3`｜excluded｜作者均为 Target；全文实验报告离线 nDCG 和部署方式，称监控 CTR/CVR，但没有生产流量 control/treatment 的业务增量结果。
+  - 证据位置：第 IV 节实验、第 IV-H 节及结论
+- `2603.22916v3`｜selected｜已核实大型科技/电商平台作者和生产线上 A/B。
+  - 机构：第 1 页作者隶属 Alibaba International Digital Commercial Group。
+  - 线上实验：第 4.8 节生产平台一月用户级随机 A/B，实验/对照各 20% 流量，GMV +2.6%、CTR +1.1%、Order +1.6%，额外延迟小于 5ms。
+- `2605.12335v3`｜excluded｜作者机构仅 NYU 与 NYU Abu Dhabi，不符合大型科技平台作者门槛；线上实验不再检查。
+  - 证据位置：第 1 页作者机构
+- `2606.14557v2`｜excluded｜研究 DNA 数据存储的双服务器隐私信息检索协议，关注信息论隐私及生化查询成本，不研究搜广推相关性检索或排序。
+- `2606.25787v2`｜excluded｜研究为既存生成搜索引用数据的多语种审计，不是生产线上随机对照实验；作者机构列 EUAS 与 Rankfor.AI，未据此认定大型平台。
+  - 证据位置：第 2–5 节及 Declarations
+- `2606.27058v2`｜selected｜精排统一扩模方法；当前版本 PDF 首页作者机构为 Kuaishou Technology，第 5.6.1 节在快手与快手极速版主短视频频道报告 7 天、5% 生产流量 A/B 及业务收益，两项门槛均通过。
+  - 机构：PDF 第 1 页全部作者署名 Kuaishou Technology, Beijing, China，包含快手邮箱。
+  - 线上实验：第 5.6.1 节：UniFormer 部署于 Kuaishou 与 Kuaishou Lite 最大短视频频道，7 天 A/B，5% 生产流量进入 treatment；表 2 App Stay Time 分别 +0.102%/+0.260%，Watch Time 分别 +0.729%/+1.113%。论文称统计显著，未报告检验方法、置信区间、随机单位或对照模型具体配置。第 5.6.2 节另报相对未解耦 UniFormer QPS +48%，不是相对旧线上模型。
+- `2607.24402v2`｜excluded｜作者含 JD.com，但实验仅 Amazon Reviews 2014 的 Beauty/Sports/Toys 离线序列推荐，指标为 Hit/NDCG，无生产线上 A/B。
+  - 证据位置：第 4 节实验、表 1–3
+- `2609.02486v3`｜excluded｜在 MMLongBench、LongDocURL 上进行文档检索与 LVLM 问答实验，使用 LLM-as-a-judge 和查询 bootstrap，不是生产流量 A/B；公司门槛未继续核验。
+  - 证据位置：第 4 节实验
+- `2508.12536v5`｜excluded｜唯一作者隶属 RIKEN Center for Advanced Intelligence Project，为研究机构而非大型科技平台；线上实验不再检查。
+  - 证据位置：第 1 页作者机构
+- `2512.16795v2`｜excluded｜作者仅来自 BITS Pilani 和 Carnegie Mellon University，不符合大型科技平台作者门槛；线上实验不再检查。
+  - 证据位置：第 1 页作者机构
+- `2601.00821v5`｜excluded｜实验为合成对话、LoCoMo、LongMemEval 的受控离线检索表示消融，以 LLM judge 评估，没有生产随机流量的业务指标；公司门槛未继续核验。
+  - 证据位置：第 4 节实验、第 6 节分析
+- `2602.02343v4`｜excluded｜研究大模型参数与激活引导的偏好—效用权衡，不直接服务于搜广推任务。
+- `2603.27910v3`｜excluded｜实验为 LoCoMo-10、MemoryArena 离线记忆检索和 LLM judge 评分，没有生产流量 A/B；公司门槛未继续核验。
+  - 证据位置：第 4 节实验设置、第 5 节结果
+- `2605.00087v3`｜excluded｜作者为 USC 与独立研究者，没有大型科技平台作者；线上实验不再检查。
+  - 证据位置：第 1 页作者机构
+- `2608.30468v2`｜excluded｜作者均隶属 POSTECH，不符合大型科技平台作者门槛；线上实验不再检查。
+  - 证据位置：第 1 页作者机构
+- `2609.04504v2`｜excluded｜研究可穿戴生理信号融合和数字生物标志物，不研究搜广推任务。
