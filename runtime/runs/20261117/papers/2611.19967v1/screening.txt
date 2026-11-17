@@ -1,0 +1,871 @@
+# PDF 第 1 页
+
+                                               DetouR: Plugging Association Routes into Search Agents for
+                                                            Multi-hop Question Answering
+                                                            Tingwei Chen∗                              Yunxiao Shi∗†                               Zhendong Chu
+                                                            Zhiying Deng                                   Min Xu                                  Qingsong Wen
+                                         Abstract                                                                next. How completely an agent assembles this chain largely deter-
+                                         Search agents answer multi-hop questions by interleaving reason-        mines how well it answers.
+                                         ing with retrieval, deciding at each step what to search next. Exist-      A rich line of work has studied how such agents should decide
+                                         ing agents follow semantic routes: they infer what is missing and       what to retrieve. IRCoT [48] interleaves retrieval with chain-of-
+                                                                                                                 thought reasoning, issuing each newly generated reasoning sen-
+arXiv:2611.19967v1 [cs.IR] 15 Nov 2026
+
+
+
+
+                                         phrase it as a query, reaching only what the model can name. Yet
+                                         the decisive page is often one the question never names, frequently     tence as the next query. ReAct [65] alternates free-form thoughts
+                                         just one hyperlink away from evidence already retrieved. Follow-        with explicit search actions, so that retrieval follows an evolving
+                                         ing such association routes reaches more gold pages than semantic       plan. Self-Ask [35] makes decomposition explicit, posing and an-
+                                         search under the same budget. Exploiting them raises two chal-          swering follow-up sub-questions before composing the final an-
+                                         lenges: obtaining the association structure without costly offline      swer [71]. Query rewriting and expansion methods reformulate
+                                         graph construction, and keeping linked evidence in the reader’s lim-    the request into queries better matched to the retriever [14, 31, 53].
+                                         ited context, where relevance- and fusion-based selection discards      Most recently, Search-R1 [22] and its successors [44, 45] learn when
+                                         it. We propose DetouR, a plug-in that reuses the links arriving with    and what to search end to end with reinforcement learning.
+                                         retrieved pages and adds no search or LLM call. Link Rerouting             Different as they are, these methods share one premise: the agent
+                                         replaces near-repeat queries with routes to linked pages, chosen by     infers the implicit intent behind the request, articulates what it still
+                                         a lightweight learned scorer; Chain-aware Context Selection runs        lacks, and expresses that need in words a retriever can match. We
+                                         personalized PageRank over these links so that evidence chains          call the path by which an agent arrives at a piece of evidence a
+                                         reach the reader intact. Across four agents, DetouR improves EM         retrieval route, and this dominant kind a semantic route, since
+                                         by 4.0 points on 2Wiki and 1.4 on HotpotQA on average. We also          its next target is derived from meaning. Its blind spot is that it
+                                         find that heavier LLM models struggle with this non-semantic ev-        reaches only what the model can name, while the decisive page in a
+                                         idence, adding little over these simple selectors or even falling       multi-hop question is often the one the question does not name. Yet
+                                         behind. In summary, our work reveals association routes as a cheap      evidence can also be reached by a route that is not semantic at all.
+                                         complement to semantic routes that current search agents overlook:      For a 2Wiki question asking where Nancy Lincoln’s husband was
+                                         added as a plug-in, they improve every agent we test, in replay and     buried (Figure 1), the first search already returns Nancy Lincoln’s
+                                         in live runs, at no extra search or LLM cost.                           page, which links to her husband, Thomas Lincoln; the agent never
+                                                                                                                 inferred that he was the next person to look up and pursued Joseph
+                                         CCS Concepts                                                            Hanks instead. We call such a step an association route: its
+                                                                                                                 next target is read off an explicit association from an item
+                                         • Information systems → Information retrieval; Information
+                                                                                                                 already retrieved, not inferred from what the request means.
+                                         retrieval query processing.
+                                                                                                                 The case is not isolated. On HotpotQA, 53–73% of the gold pages
+                                                                                                                 that four agents never retrieve are linked from a page in their own
+                                         Keywords                                                                top-three results, and under the same search budget association
+                                         search agents, retrieval-augmented generation, multi-hop question       routes reach 85.8% of the gold pages against 76.7% for semantic
+                                         answering, hyperlinks, rank fusion                                      routes (§3.3).
+                                                                                                                    Such associations are woven into how information is organized.
+                                         1     Introduction                                                      The Web already wires entities together through hyperlinks, knowl-
+                                                                                                                 edge graphs and related-item lists [11, 43, 56]. Graph-based retrieval,
+                                         Retrieval-augmented generation (RAG) strengthens the correctness        which walks hyperlinks [2, 60] or knowledge graphs [12, 15, 46],
+                                         of a large language model’s answers by retrieving passages from         likewise recovers multi-hop evidence that text similarity misses.
+                                         external collections, allowing the model to respond with knowl-         This leads to our research question: can a search agent follow
+                                         edge beyond what it has memorized in its parameters [27]. Search        non-semantic association routes, grounded in the evidence it
+                                         agents carry this idea further: they interleave reasoning with search   has already retrieved, to gather more complete evidence and
+                                         and decide at each step what to look up next [28, 32]. Multi-hop        answer multi-hop questions more accurately?
+                                         question answering has become the canonical testbed for this capa-         Answering this question raises two challenges. The first is how
+                                         bility [17, 64], because its evidence forms a chain: each hop reveals   to obtain the association structure. Graph-based RAG extracts it
+                                         an intermediate entity, unstated in the question, that leads to the     offline from the entire corpus with an LLM [12, 15], and link-aware
+                                                                                                                 retrievers are trained on one collection’s links [2]; both are costly
+                                         ∗ Equal contribution.
+                                                                                                                 to build and maintain at Web scale. Fortunately, the Web already
+                                         † Corresponding author.
+
+
+# PDF 第 2 页
+
+    Generic Search Agent                        redundant queries yield no new evidence                         retrieved evidence is excluded
+
+                                                                        Iterative retrieval                                      Answer generation
+     Question q                                 Query                                                       Context                       Reader             gold evidence
+                                             formulation                                                  construction                                       other page
+       e1    named in q                                                                                                              e1     e2
+                                                  qt                                                            top n                                        link
+                                                             Search        retrieved lists
+
+
+
+    DetouR Plug-in                                                    +0 Search calls                                                                           +0 LLM calls
+
+
+      (a) Link Rerouting                                                                     (b) Chain-aware Context Selection
+
+       Near-repeat query                       agent alone                                    Retrieved lists                                      Agent alone: RRF
+                                Jaccard                                                        e1                                                    e1
+            qt     ≈      qj
+                                ≥θ                  same pages, no new evidence
+                                                                                                              e1
+                                                                                                                                e2                                  e2
+                   DetouR: follow links instead
+                                                                                                    one list per call          rerouted call              e2 dropped
+       Candidate routes              Route scorer            Replace query
+                                     predicted new gold
+                                                                 title(e2) + q                Round-robin               Personalised               Reader context
+                           e2                                                                 prior π                   PageRank                   top n
+                                      e2                     same call, same budget
+                                                                                               e1                       seed                         e1
+            e1                                                                                                                                       e2
+                                                                                                                          e1
+                                                                                                                                     e2
+       retrieved                                                                               e2
+
+
+                                           best route
+                                                                      e2                                                                              e1 + e2 kept
+                       unretrieved         (LightGBM)            e2 retrieved                         s(d) = p(d) + μ / (π(d) + 1)
+
+
+Figure 1: Overview of DetouR. Top: a generic search agent; red notes mark where it loses evidence. Bottom: DetouR plugs into
+query formulation and context construction without extra calls. (a) A near-repeat query is replaced by a query for 𝑒 2 , linked
+from 𝑒 1 . (b) RRF drops 𝑒 2 ; personalized PageRank from 𝑒 1 keeps both.
+
+provides this structure: pages embed hyperlinks and recommender-                             replaces it, within the same call, with a route to a page linked from
+generated related-item lists to aid navigation and discovery [8],                            the retrieved evidence, selected by a lightweight learned estimate
+and the 5.2M Wikipedia abstracts behind HotpotQA alone contain                               of the new evidence it will bring. Chain-aware Context Selection
+19.5M hyperlinks. These links arrive with the very pages an agent                            runs personalized PageRank over the links among retrieved pas-
+retrieves, so the graph can be exploited during search without                               sages from the pages the question names and combines it with a
+building anything in advance.                                                                Round-robin prior, so that the passages of a chain enter the reader’s
+   The second challenge is that retrieved evidence is not necessarily                        context together. Neither component adds a search or LLM call, and
+read. The reader sees only a fixed budget of passages, selected by                           the agent and reader stay unchanged.
+relevance to the question [33, 47, 68] or by rank fusion such as                                We attach DetouR to four agents that search in different ways
+RRF [7, 39], which favors passages that rank high and recur across                           (IRCoT, ReAct, Search-R1 and a plan-then-search agent) on Hot-
+result lists [49]. Evidence reached through an association loses on                          potQA and 2Wiki. Without any extra call, DetouR improves all
+both counts: it shares little with the question and is usually found by                      four agents on both collections, by 4.0 EM points on 2Wiki and
+a single call, so even after Thomas Lincoln is retrieved, RRF leaves                         1.4 on HotpotQA on average. Further analysis reveals three key
+him out (Figure 1). Worse, as near-repeat queries accumulate, RRF                            findings. ① Reaching evidence pays off only when it is kept:
+contexts become less complete with further search (§3.4). Yet what                           rerouting adds only 0.8 EM points on 2Wiki and 0.3 on HotpotQA,
+makes Thomas Lincoln relevant is his link to Nancy Lincoln, whom                             and Chain-aware Context Selection adds 2.5 and 0.8. But the full
+the question names. Personalized PageRank [16, 19, 34] captures                              DetouR gains 4.0 and 1.4, more than the 3.3 and 1.1 their separate
+exactly this: seeded at the question’s pages and paired with a Round-                        sum. ② Lightweight selectors rival heavy LLM models: in Link
+robin merge [4, 50] that ignores repetition, it scores a chain as a                          Rerouting, a LightGBM is enough to choose which link to follow,
+whole rather than each passage in isolation.                                                 since re-ranking its top routes with cross-encoders of up to 0.6B pa-
+   Driven by these insights, we propose DetouR, which lets a                                 rameters changes EM by at most 0.2 points. In Chain-aware Context
+search agent take a short detour through a link when the di-                                 Selection, PageRank needs no model call, yet it beats an 8B reranker
+rect semantic route stalls. DetouR is not a new search agent but                             and an LLM judge in complete contexts on 2Wiki (64.5% vs. 57.9%
+a plug-in for the two decisions that matter most for an agent’s evi-                         and 53.8%) and matches the reranker on HotpotQA (67.9% ≈ 68.1%;
+dence: query formulation, which determines what is retrieved, and                            the judge reaches 61.8%). ③ DetouR nearly eliminates evidence
+context construction, which determines what is read. Link Rerout-                            lost at the merge: a retrieved gold page misses the reader’s context
+ing detects a follow-up query that nearly repeats an earlier one and                         in only 0.2% (2Wiki) and 1.0% (HotpotQA) of its wrong answers.
+                                                                                        2
+
+
+# PDF 第 3 页
+
+   In summary, our contributions are:                                       3 Preliminaries and Motivation
+• We identify an overlooked limitation of search agents: relying            3.1 Definitions
+  on semantic routes alone, they miss evidence one link away and
+                                                                            A search agent answers a request 𝑞 by interleaving reasoning with
+  lose retrieved evidence before it reaches the reader.
+                                                                            retrieval over a collection D. Each retrieval call returns a ranked
+• We introduce association routes as a non-semantic complement,             list of the top-𝑘 passages. The process starts with 𝑞 0 = 𝑞 and 𝐿0 =
+  realized with a LightGBM route scorer that improves coverage              𝑅𝑘 (𝑞 0 ). The agent then reasons over the retrieved evidence and
+  and personalized PageRank that improves retention. Both plug              decides whether further retrieval is needed. After 𝑇 ≤ 𝐵 follow-up
+  into existing agents without extra search or LLM calls.                                                          Ð
+                                                                            queries, the retrieved pool is D𝑇 = 𝑇𝑡=0 𝐿𝑡 , where 𝐵 is the retrieval
+• Extensive experiments on four agents and two collections trace            budget.
+  the gains to the association structure itself.                                Whether an agent can use a piece of evidence depends on two
+                                                                            steps: query formulation, which determines what is retrieved, and
+                                                                            context construction, which determines which retrieved passages
+2   Related Work                                                            reach the reader. Evidence reaches the reader only if it is first
+Search agents and redundant search. Search agents alternate reason-         retrieved and then selected, so these two steps together govern
+ing with retrieval [48, 65], decompose the question [35], or learn          the agent’s access to evidence (§3.2). We write both in a common
+when and what to search with reinforcement learning [22, 44]. To            notation. (1) Query formulation. At each follow-up step 𝑡, the
+reduce repeated search, ReSP adds an LLM summarizer [20], and               agent discovers a retrieval target 𝑧𝑡 = 𝛾 (𝑞, 𝑠𝑡 −1 ) and realizes it as
+Search Wisely [58], HiPRAG [57], StepSearch [69] and OTC [51]               a query 𝑞𝑡 = 𝜙 (𝑞, 𝑠𝑡 −1, 𝑧𝑡 ), which retrieves 𝐿𝑡 = 𝑅𝑘 (𝑞𝑡 ). Here 𝛾 is
+penalize redundant calls in training. Other methods add planners [6,        target discovery, 𝜙 is query realization, and 𝑠𝑡 −1 summarizes the
+29], evidence controllers [70], parallel queries [30] or budget con-        request and the information gathered by earlier searches. The target
+trol [13, 18]. All of these change the agent’s policy, so each agent        may be an unresolved information need or a specific item to look up.
+has to be retrained or redesigned. DetouR only rewrites a flagged           We separate target discovery from query realization because the two
+query and reorders the final context, so it needs no retraining. Its        kinds of routes defined below differ only in the former. (2) Context
+route scorer is a form of query performance prediction [5].                 construction. After the last search, a selection step 𝛽 chooses at
+   Routes from what has been retrieved. Pseudo-relevance feedback           most 𝑛 passages from the retrieved pool, 𝑊 = 𝛽 (𝑞; 𝐿0, . . . , 𝐿𝑇 ) ⊆
+expands the next query with terms from retrieved text [1, 26, 41],          D𝑇 with |𝑊 | ≤ 𝑛, and the reader answers 𝑎ˆ = 𝜌 (𝑞,𝑊 ). Agents may
+Wikipedia [63], anchor text [10] or linked entities [9], and                also manage their context during intermediate reasoning; we treat
+HyDE [14], GenRead [66] and FLARE [21] retrieve with model-                 this as part of the agent state, and 𝛽 denotes the final selection.
+generated text. All of them derive the next query from the question’s           Retrieval routes. We distinguish two ways of discovering subse-
+wording, whereas an association route searches for a page that              quent retrieval targets, semantic routes and association routes. Let
+a retrieved page links to. Multi-hop retrievers follow hyperlinks           V denote the set of items (passages) in the collection. An item is
+and bridge entities [2, 60, 61, 67], but they are trained on one            grounded if it appears in a retrieved list available to the agent, regard-
+collection and replace the agent’s retriever. Browsing agents click         less of whether the LLM explicitly identifies it. Let 𝐺𝑡 −1 ⊆ V denote
+links [32, 72] and Think-on-Graph [46] walks a knowledge graph,             the set of grounded items before retrieval step 𝑡. Let E ⊆ V × V
+both with a model call at every step. DetouR needs neither. It              be an association graph representing relations between items.
+rewrites only calls that would repeat an earlier query and picks the
+                                                                               Definition 3.1 (Semantic Route). A retrieval step 𝑡 follows a se-
+link with a lightweight scorer.
+                                                                            mantic route if its target 𝑧𝑡 = 𝛾 sem (𝑞, 𝑠𝑡 −1 ) is discovered through the
+   Graph propagation, fusion and context selection. Personalized
+                                                                            LLM’s interpretation of the request and available evidence, without
+PageRank biases a random walk toward seed nodes [16, 19, 34].
+                                                                            following an explicit, precomputed item-association link. The query
+Kurland and Lee rerank retrieved documents by centrality [24], Hip-
+                                                                            𝑞𝑡 = 𝜙 (𝑞, 𝑠𝑡 −1, 𝑧𝑡 ) is then formulated to retrieve information about
+poRAG seeds personalized PageRank with the query’s entities over
+                                                                            the target. Semantic routes include request rewriting, sub-question
+a graph that an LLM extracts from the whole corpus in advance [15],
+                                                                            decomposition, and identifying entities for further investigation.
+and other systems build or encode graph indexes [3, 12, 36, 54] or
+walk a user–item graph [37]. Chain-aware Context Selection runs                Definition 3.2 (Association Route). A retrieval step 𝑡 follows an
+personalized PageRank over the corpus links among the passages              association route if the agent discovers a target item 𝑚 ∉ 𝐺𝑡 −1 by
+an agent retrieved, after any agent and without model calls. List           following an available association link (𝑎, 𝑚) ∈ E from a grounded
+fusion rewards documents that several lists retrieve (the chorus            item 𝑎 ∈ 𝐺𝑡 −1 . The agent then sets 𝑧𝑡 = 𝑚 and formulates 𝑞𝑡 =
+effect [42, 49]). RRF [7] merges query variants in RAG-Fusion [39],         𝜙 (𝑞, 𝑠𝑡 −1, 𝑚) using the linked item’s name together with relevant
+and Round-robin merging comes from distributed retrieval [4, 50].           terms from the original request. The target 𝑚 is not yet grounded
+A page reached through a single route appears in only one list,             when the association link is followed.
+so fusion of this kind tends to drop it. Rerankers [33, 47, 68] and
+compressors [62] score each passage separately, with a model call              The distinction between the two routes lies in how the next
+per passage.                                                                retrieval target is discovered. A semantic route derives its target
+   Prior methods change the agent or its retriever, or build a graph        through LLM reasoning, whereas an association route obtains its
+offline. DetouR works with the links that retrieved pages already           target by following an explicit item association. For example, for
+carry, without extra search or LLM calls.                                   the question of Figure 3, a semantic route must infer that Nancy
+                                                                        3
+
+
+# PDF 第 4 页
+
+Table 1: Reach of semantic and association routes (%), with
+the best five follow-up calls of each type chosen by an oracle.                                               (a) IRCoT, 2Wiki                 (b) ReAct, HotpotQA
+                                                                                                         70
+
+
+
+
+                                                                                 Complete contexts (%)
+                           Best 5 calls reach (%) Missed,
+  Collection Edges    Req. Sem. Assoc. Both 1 hop (%)                                                    60
+  HotpotQA Hyperlinks 66.6 76.7 85.8         91.1  53–73
+  2Wiki      Titles   61.2 69.4 83.9         88.1  39–78                                                 50                                                            −5.6
+                                                                                                                                    −10.9
+                                                                                                         40
+
+Lincoln’s husband is the next entity to search for, whereas an asso-                                                   Chain-aware selection            RRF
+                                                                                                         30            Round-robin                      RRF, no near-repeats
+ciation route obtains that target directly from the link.
+                                                                                                              1    2    3     4    5     6     1    2   3     4    5      6
+3.2    Information Coverage and Retention                                                                                          Retrieval calls, τ
+We measure evidence availability using the annotated gold passages             Figure 2: Context completeness as the agent makes more
+for each request. Let G𝑞 denote this set. A request is covered if              retrieval calls. Chain-aware selection is the context selector
+all gold passages are retrieved, G𝑞 ⊆ D𝑇 , and its final context is            of DetouR (§4.2).
+complete if all gold passages are passed to the reader, G𝑞 ⊆ 𝑊 .
+Since 𝑊 is selected from the retrieved passages, the probability of            Table 2: Near-repeat follow-up calls compared with all other
+obtaining a complete context can be decomposed as                              calls, mean of four agents.
+      Pr[G𝑞 ⊆ 𝑊 ] = Pr[G𝑞 ⊆ D𝑇 ] · Pr[G𝑞 ⊆ 𝑊 | G𝑞 ⊆ D𝑇 ],           (1)
+                                                                                                                                2Wiki     HotpotQA
+where Pr[·] denotes the fraction of requests in the dataset satisfying                                                      Repeat Other Repeat Other
+the corresponding event. The first term is the coverage rate, i.e.,                                      Share of calls (%)   28      72   22     78
+the fraction of requests for which all annotated gold passages are
+                                                                                                         Seen passages (%)    87      43   83     41
+retrieved. The second term is the retention rate, i.e., among covered
+requests, the fraction for which all annotated gold passages are                                         New gold per call   0.01   0.20  0.01   0.11
+retained in the final context. Coverage depends on which queries
+are issued, while retention depends on which retrieved passages are            above assumes an oracle choice, and spending search calls on them
+kept for the reader. A retrieved gold passage is lost during context           without displacing useful semantic queries. This motivate the §4.1.
+construction when it belongs to D𝑇 but not to 𝑊 .
+                                                                               3.4                       Retrieved Evidence Can Be Lost During
+3.3    Missing Evidence Is Often One Hop Away                                                            Context Construction
+Experimental Setting. We measure the reach of the two route types              Experimental Setting. We test whether more searches always give
+on HotpotQA and 2Wiki. On HotpotQA, the association graph is                   the reader a more complete context. For each request, we take the
+given by Wikipedia hyperlinks; 2Wiki has none, so we add an edge               agent’s first 𝜏 retrieval calls 𝐿0, . . . , 𝐿𝜏 −1 , where 𝐿0 is retrieved by
+from paragraph 𝑎 to paragraph 𝑏 when the title of 𝑏 appears in 𝑎.              the request itself, and build a context of 𝑛=10 passages from these
+Both route types use the same BM25 retriever [40] and five follow-             lists of 𝑘=10 passages each. The retrieved pool only grows with
+up searches. For each route type, an oracle selects from its candidate         𝜏, so coverage cannot decrease, and by Equation (1) any drop in
+queries the five that retrieve the most gold items; route reach is the         the share of complete contexts comes from lower retention. We
+fraction of gold items these five searches retrieve. In Table 1, Req. is       compare two merges. Reciprocal rank fusion (RRF) [7], common in
+the request alone and Both combines the two route types. The last              multi-query RAG [39], scores a passage by summing 1/(𝑐 + 𝑟 ) over
+column is the share of the gold pages an agent never retrieves that            the lists in which it appears at rank 𝑟 (𝑐=59), so passages retrieved
+are linked from its top three results, as a range over four agents.            by several lists rank higher. Round-robin merging interleaves the
+   Results. Association routes reach more gold evidence than seman-            lists and removes duplicates [4, 50]; it ignores repetition and serves
+tic routes on HotpotQA and 2Wiki, and combining both reaches                   as a control. A follow-up query is a near-repeat if it equals an earlier
+the most (Table 1). Among the gold pages that the agents fail to               query or has a content-word Jaccard similarity of at least 0.8 with
+retrieve, 53–73% on HotpotQA and 39–78% on 2Wiki are linked                    one. To test whether near-repeats cause the drop, we also apply
+from a page in the top three of an earlier result.                             RRF after removing the lists returned by near-repeat calls (“RRF, no
+   Findings. Missing evidence is often reachable from pages the                near-repeats”). Figure 2 shows IRCoT [48] on 2Wiki and ReAct [65]
+agent has already retrieved. Since both route types use the same               on HotpotQA; Table 2 averages over all four agents.
+retriever and budget, the gap lies in how the next target is chosen:               Results. Under RRF, the share of complete contexts peaks after
+agents reason over text and do not reliably follow the associations            two or three calls and then falls, by 10.9 points for IRCoT on 2Wiki
+that retrieved evidence exposes. The two route types reach differ-             and 5.6 points for ReAct on HotpotQA, while Round-robin merging
+ent evidence, so association routes complement semantic search                 keeps rising (Figure 2). At the end of search, RRF excludes a retrieved
+rather than replace it. Exploiting associations under a fixed budget           gold passage that Round-robin keeps in 18.6% of 2Wiki and 13.9%
+therefore requires selecting which links to follow, since the reach            of HotpotQA questions.
+                                                                           4
+
+
+# PDF 第 5 页
+
+    Table 2 shows that near-repeats make up about a quarter of                The selected route is executed through the agent’s existing retrieval
+follow-up calls. Most passages they return were already retrieved,            interface, and the resulting evidence is returned to the agent for its
+and they add almost no new gold passages. Removing their lists                subsequent decisions.
+almost removes the decline: from 10.9 to 0.3 points for IRCoT on
+2Wiki, and from 5.6 to 1.5 points for ReAct on HotpotQA.                      4.2    Chain-aware Context Selection
+    Findings. More retrieval does not guarantee a more complete               Chain-aware Context Selection combines Round-robin merging,
+context: beyond the first few calls, losses in retention outweigh             which ignores repetition, with personalized PageRank over associ-
+gains in coverage. The loss arises when repeated search meets a               ations. After the agent’s final search, we form a prior order 𝜋 by
+merge that rewards repetition, so passages the agent already has              interleaving the distinct retrieval lists in Round-robin order, keep-
+push out gold passages that only one list returns. Round-robin                ing each passage once. Equivalently, passages are ordered by their
+merging keeps improving under the same context budget, so the                 best rank across the lists, with ties broken by list order.
+budget alone does not explain the loss. Near-repeat calls thus add                We then identify seeds from retrieved passages corresponding
+little evidence while harming retention. A page reached through an            to items mentioned in the original request. If no such passages are
+association is new when retrieved and appears in a single list, so a          found, we use the highest-ranked passages in 𝜋. Using existing
+repetition-based merge is likely to drop it; keeping such evidence            corpus associations, we build a graph over the retrieved passages
+requires selecting context by how passages relate to the rest of the          and run personalized PageRank [16, 19] from the seeds to obtain
+evidence rather than by how often they are retrieved. This motivate           an association score 𝑝 (𝑑) for each passage. We combine this score
+the §4.2.                                                                     with the prior ranking as 𝑠 (𝑑) = 𝑝 (𝑑) + 𝜇/(𝜋 (𝑑) + 1), where 𝜋 (𝑑)
+                                                                              is the 0-based position of passage 𝑑 and 𝜇 controls the contribution
+4     DetouR                                                                  of the prior. The final context contains the top 𝑛 passages ranked
+DetouR is a plug-in that raises the probability of a complete reader          by 𝑠 (𝑑), with near-duplicates removed.
+context, Pr[G𝑞 ⊆ 𝑊 ], without extra retrieval budget. Its two compo-
+nents target the two factors of Equation (1). Link Rerouting improves         5 Experimental Setup
+coverage. It redirects follow-up calls flagged as near-repeats onto
+association routes, and because a rerouted call replaces the origi-           5.1 Datasets
+nal call, the number of calls stays the same. Chain-aware Context             HotpotQA [64] comes with 5.23M Wikipedia abstracts and 19.5M
+Selection improves retention by keeping related evidence together             hyperlinks, which serve as its associations. For 2WikiMultiHopQA
+when it builds the reader context.                                            (2Wiki) [17] we use the 415K-paragraph collection of IRCoT [48];
+                                                                              it has no hyperlinks, so paragraph 𝑎 links to paragraph 𝑏 when 𝑏’s
+4.1    Link Rerouting                                                         title occurs in 𝑎 (§3.3, Appendix A). As the official test answers are
+Link Rerouting identifies near-repeat queries and redirects them              not public, we follow prior work [22, 48] and evaluate on develop-
+through existing associations in the retrieved evidence. A follow-up          ment questions, which have gold answers and supporting passages.
+query 𝑞𝑡 is flagged if it matches an earlier query after normalization,       We sample 1,500 development questions per collection, drawn at
+or if                                                                         random from the development split before the experiments; the
+                              |𝑤 (𝑞𝑡 ) ∩ 𝑤 (𝑞 𝑗 )|                            route scorer is trained only on questions from the training split.
+                      max                          ≥ 𝜃,
+                      0≤ 𝑗 <𝑡 |𝑤 (𝑞𝑡 ) ∪ 𝑤 (𝑞 𝑗 )|
+                                                                              5.2    Budget-matched Comparison
+where 𝑤 (𝑥) denotes the set of lower-cased content words after
+                                                                              Every agent first searches with the question itself and may then
+stopword removal, 𝑞 0 is the original question, and 𝜃 = 0.8. For a
+                                                                              make at most five follow-up searches, each returning 10 passages.
+flagged query, we construct candidate association routes C𝑡 from
+                                                                              An agent alone and the same agent with DetouR share the retriever,
+links on top-ranked retrieved passages, called anchors. Each linked
+                                                                              this limit and the reader budget. A rerouted call replaces the agent’s
+page not yet retrieved provides a candidate route formed by its title
+                                                                              call instead of adding one, and the plug-in makes no LLM call.
+and the first six content words of 𝑞. Previously executed routes are
+excluded.
+   We rank candidate routes by their expected contribution to the             5.3    Baselines
+retrieved evidence. For training, the gain of a route 𝑟 in search             We compare each agent (§5.5.2) alone with the same agent plus De-
+state 𝑠 is defined as the number of newly retrieved gold passages,            touR. Alone, an agent’s retrieved lists are merged into the reader’s
+𝑔(𝑟 | 𝑠) = |(𝑅𝑘 (𝑟 ) ∩ G𝑞 ) \ D (𝑠)|. We use a lightweight LightGBM           10 passages by Round-robin [4, 50], which interleaves the lists by
+ranker [23], trained with LambdaRank on route gains recorded                  rank and removes duplicates. We use it as the default context con-
+from training search trajectories, to estimate this gain for candidate        struction because it keeps more gold passages than RRF [7], the
+routes. The ranker uses features of the route, original question, and         other common merge (§3.4). To test whether a costlier context se-
+search history.                                                               lector would do as well, we also compare two off-the-shelf selectors
+   When a query is flagged and candidate routes are available, we             that score passages with a model. The LLM judge asks Qwen2.5-7B-
+replace it with the highest-scoring route:                                    Instruct for each passage whether it helps answer the question, and
+             (                                                                Qwen3-Reranker-8B [68] uses its released weights. Both score the
+        ′                    ˆ | 𝑠𝑡 −1 ), if flagged and C𝑡 ≠ ∅,
+               arg max𝑟 ∈ C𝑡 𝑔(𝑟                                              distinct passages among the top 40 of the RRF merge, and the ten
+       𝑞𝑡 =
+              𝑞𝑡 ,                        otherwise.                          highest-scoring passages form the context. For the rerouted call,
+                                                                          5
+
+
+# PDF 第 6 页
+
+ (a) Link Rerouting             Ê Detect a near-repeat query (≈ call 5)        (b) Chain-aware Context Selection                   gold page        other page
+                                                                                                                                         darker = higher score
+                                      burial place of Joseph Hanks
+   1     2     3       4    5     6
+                                      in Allerton Cemetery
+               Ë Candidate routes: links from found pages                       Joseph Hanks .10                John Hanks       Allerton Cemetery .07
+                                   Thomas Lincoln …            +.21            Ê Seed: page named in the question
+                                   Abraham …                   −.32
+       Nancy Lincoln
+                                   Fatimah …                   −.44
+                                   Some …                      −.52             Nancy Lincoln .64           Thomas Lincoln .42   Sarah Bush Lincoln .18
+                                   Unknown …                   −.54            Ë PageRank over links among retrieved pages
+  Burial place of Fatimah
+                                Ì Route scorer predicts new evidence           Ì Fill the reader context by score                               3
+                   Í Run the best route in the same call
+                                                           1           6                  RRF: Thomas Lincoln cut                               7
+
+
+Figure 3: DetouR on a 2Wiki question, “Where was Nancy Lincoln’s husband buried?” (ReAct; squares: gold pages). (a) Link
+Rerouting replaces call 6, a near-repeat of call 5, with a route to Thomas Lincoln. (b) Chain-aware Context Selection keeps him,
+while RRF cuts him; shading shows 𝑠 (𝑑).
+
+we compare the route scorer with no rerouting, a random link, title             46 kB (2Wiki) and 122 kB (HotpotQA); the association graphs, stored
+match and cross-encoder rerankers (§6.3.2).                                     as memory-mapped compressed-sparse-row arrays, occupy 8.4 MB
+                                                                                and 119.8 MB beyond the corpus and index the agent already uses.
+5.4     Evaluation                                                              The model-based selectors of §5.3 run a 7B or 8B model on about
+5.4.1 Plug-in replay. We run each agent alone once and record its               28 passages per question.
+queries, results and stopping point; every method is evaluated on
+                                                                                5.5.2 Agents. We attach DetouR to four agents (Table 6 in Ap-
+this recorded run. A rerouted call adds its results to the retrieved
+                                                                                pendix B). IRCoT [48] issues each reasoning sentence as a query
+pool, but the agent’s later queries stay as recorded, so all methods
+                                                                                and makes five follow-up searches; ReAct [65] chooses between
+make the same number of searches. Replay is exact for Plan, whose
+                                                                                SEARCH and FINISH; Search-R1 [22] uses the released 7B PPO
+queries are fixed in advance, and for every comparison without
+                                                                                checkpoint, trained with E5 [52] on NQ [25] and HotpotQA, with
+rerouting (Table 5). Results are from replay unless marked as live.
+                                                                                BM25 in place of E5; and Plan, our own baseline, writes three sub-
+5.4.2 Live agent. Live, the agent sees what a rerouted call found               questions and two keyword queries in one LLM call. IRCoT, ReAct
+and may change course; we run IRCoT, ReAct and Search-R1 live                   and Plan run on Qwen2.5-7B-Instruct [38].
+with DetouR on the same questions, against the same Alone runs.
+A live run may make at most as many searches as the agent alone                 5.5.3 Reader. The reader, Qwen2.5-7B-Instruct, answers from 10
+made on that question, and it reuses the recorded responses up to               passages of 600 characters [48] in every QA comparison.
+the first rerouted call.
+                                                                                6     Results
+5.4.3 Metric. We report exact match (EM) of the reader’s answer
+and the share of complete contexts, which hold every annotated gold             The results answer four research questions.
+passage or a near-duplicate of it (§3.2). For each comparison, we                 RQ1 (Effectiveness). With the same search calls and reader,
+estimate the mean paired difference and its 95% confidence interval               does DetouR answer more questions correctly for every agent,
+with a paired bootstrap over questions (10,000 resamples); four-                  in replay and live? (§6.1)
+agent averages resample questions jointly. In the tables, † marks                 RQ2 (Contribution). How much does each component con-
+a difference whose 95% confidence interval excludes zero, against                 tribute, and do the two depend on each other? (§6.2)
+the agent alone unless the caption names another reference.                       RQ3 (Mechanism). Do the links cause the gain, or would re-
+                                                                                  ordering, model scoring or a stronger route selector do as well?
+5.5     Implementation                                                            (§6.3)
+All settings are shared by all agents and collections (details in Ap-             RQ4 (Limits). What limits the gain, and on which questions and
+pendix A, variations in Appendix C). Retrieval uses BM25. Link                    agents does DetouR help most? (§6.4)
+Rerouting flags a follow-up call at 𝜃 = 0.8; one LightGBM Lamb-
+daRank scorer [23] per collection ranks the candidate routes, trained           6.1      Answer Accuracy under Matched Budgets
+on training questions disjoint from evaluation. Chain-aware Con-
+                                                                                DetouR raises EM for every agent on both collections without any
+text Selection uses at most four seeds, excludes hubs with corpus
+                                                                                extra call, in replay and in live runs (significantly in 13 of 16 cells).
+in-degree above 1,000, and runs personalized PageRank with 𝛼 = 0.3
+                                                                                Under replay (Table 3), averaged over the four agents, DetouR adds
+and prior weight 𝜇 = 0.2.
+                                                                                4.0 points to the agents alone on 2Wiki and 1.4 on HotpotQA. On
+5.5.1 Computational overhead. Neither component adds an LLM                     2Wiki the gain ranges from +2.3 for Search-R1 to +5.3 for Plan;
+or retrieval call, and both run on a CPU. The route scorer occupies             on HotpotQA it is smallest for Search-R1 (+0.6), the agent that
+                                                                           6
+
+
+# PDF 第 7 页
+
+Table 3: EM (%) of each agent alone and with DetouR, 1,500                     Table 4: EM and complete contexts (%) with each component
+questions per collection.                                                      of DetouR switched off, mean of four agents in replay. Dag-
+                                                                               gers mark differences from the full DetouR.
+      Agent         Calls   Alone   Replay        Live
+                            2Wiki                                                     Link    Context           EM        Complete (%)
+      IRCoT          6.0     33.5  37.8 +4.3† 38.0 +4.5†                            Rerouting Selection 2Wiki HotpotQA 2Wiki HotpotQA
+      ReAct       5.10/5.05 32.8   36.7 +3.9† 36.7 +3.9†                               –         –       31.6†    40.6†  59.3†   60.2†
+                                                                                       ✓                      †        †      †  61.1†
+      Search-R1   3.81/3.69 34.1   36.5 +2.3† 36.1 +2.0†                                         –       32.4     40.9   63.0
+                                                                                                 ✓            †        †      †  67.9†
+      Plan∗          6.0     26.1        31.5 +5.3†                                    –                 34.1     41.4   64.5
+      Mean                   31.6  35.6 +4.0† 35.6 +3.9†                               ✓         ✓      35.6      42.0   70.4    70.4
+                           HotpotQA
+      IRCoT          6.0     43.4  44.7 +1.3   45.1 +1.7†                      Table 5: Context selection on the agents’ own lists without
+      ReAct       5.10/5.06 42.3   44.1 +1.9 † 44.0 +1.7†                      rerouting, mean of four agents. Daggers mark differences
+      Search-R1   3.39/3.33 41.9   42.5 +0.6   42.1 +0.2                       from Chain-aware.
+      Plan∗          6.0     35.0        36.8 +1.8†
+      Mean                   40.6  42.0 +1.4† 42.0 +1.4†                                                 Model         EM        Complete (%)
+                                                                               Context selection          calls 2Wiki HotpotQA 2Wiki HotpotQA
+                                                                               RRF                          0    30.1†   39.6†  50.5†  52.0†
+searches least. Against RRF merging (Table 5), the gains would be              Round-robin (alone)          0    31.6†   40.6   59.3 † 60.2†
++5.5 and +2.4 points.                                                                                  ‡
+                                                                               Chain-aware (DetouR)         0    34.1    41.4   64.5   67.9
+   The gain holds when the agents run live. On the same questions,
+                                                                                 named pages, no links 0         32.9†   40.4†  61.0†  62.4†
+DetouR improves EM over the agents alone by 3.9 points on 2Wiki                                                      †        †      †
+and 1.4 on HotpotQA, averaged over the four agents (Plan’s queries               text-similarity graph      0    32.7    40.2   61.1   63.4†
+                                                                                 rewired links              0    32.8†   41.3   63.4 † 65.9†
+are fixed, so its live run equals its replay). Per agent, the live gains
+differ from the replayed ones by at most 0.4 points and on average             LLM judge (7B)            27–28 32.1†     40.5   53.8†  61.8†
+by none, so replay and live runs give the same estimate. ReAct                   + link propagation      27–28 34.1      41.8   64.2   68.5†
+and Search-R1 make slightly fewer searches with DetouR (Calls in               Qwen3-Reranker (8B)‡ 27–28 32.6†          42.0   57.9†  68.1
+Table 3). Live, rerouting adds 1.5 and 0.6 points over Chain-aware             ‡ Retrieved gold pages that the question does not name, share kept in the context:
+Context Selection alone, both significant.                                     Chain-aware 97.8% (2Wiki) and 96.2% (HotpotQA); Qwen3-Reranker 81.2% and 97.8%.
+   The gain also holds with 5, 10 or 20 passages, untruncated
+passages or a Qwen2.5-32B-Instruct reader (+4.3 and +2.0), and
+changes by less than one point with the rerouting threshold or the
+                                                                               6.3.1 Keeping the Evidence: Chain-aware Context Selection. In Ta-
+scorer’s training data (Appendix C). Under a dense retriever the
+                                                                               ble 5, model calls counts the passages a selector scores per question.
+EM gain shrinks (§6.4).
+                                                                               Replacing the links costs EM. We keep everything else fixed and
+                                                                               replace only the links (Table 5, indented rows). We put the named
+6.2    Contribution of the Two Components
+                                                                               pages first without links, spread the scores over text similarity in-
+Both components are needed, and rerouting helps mainly once                    stead, or spread them over randomly rewired links. Each change
+context selection keeps what it finds. We remove each component                keeps fewer complete contexts on both collections and costs about
+of DetouR to measure what it contributes (Table 4). Without Link               one EM point. The only case where EM holds is rewired links on
+Rerouting, EM drops by 1.5 points on 2Wiki and 0.6 on HotpotQA;                HotpotQA, and even there fewer contexts are complete. The gain
+without Chain-aware Context Selection, it drops by 3.2 and 1.1.                needs the collection’s links, which connect the pages a question
+   The two components depend on each other. On its own, rerout-                needs.
+ing adds almost nothing to EM (+0.8 and +0.3). A page found by                    An LLM judge and Qwen3-Reranker-8B score each retrieved
+a rerouted call usually appears in only one list, which merging                passage with a model. On 2Wiki, Chain-aware Context Selection
+tends to drop (§3.4). By Equation (1), rerouting raises coverage, but          keeps more complete contexts than either (64.5% against at most
+without better retention little of this gain reaches the reader. Once          57.9%) without any model call; on HotpotQA it ties with the reranker.
+context selection keeps such pages through their links, rerouting              With rerouting added, DetouR is 3.5 and 1.5 EM points above the
+adds +1.5 and +0.6 EM points, and its gain in complete contexts                judge, 3.0 points above the reranker on 2Wiki, and level with it on
+grows from +3.7 to +6.0 points on 2Wiki and from +0.9 to +2.5 on               HotpotQA. Both models judge each passage against the question
+HotpotQA.                                                                      alone, so a second-hop page such as Thomas Lincoln (Figure 3),
+                                                                               which the question never mentions, scores low; only its link to
+6.3    Why the Links Matter                                                    Nancy Lincoln shows that it belongs. Adding link propagation to
+In both components, the gain comes from following the collection’s             the judge’s ranking raises complete contexts from 53.8% to 64.2% on
+links. We start with context selection, on which rerouting depends             2Wiki and from 61.8% to 68.5% on HotpotQA (Table 5). The gap lies
+(§6.2).                                                                        in pages the question does not name, which Chain-aware Context
+                                                                           7
+
+
+# PDF 第 8 页
+
+                                           2Wiki                       HotpotQA
+                                                                                                raise EM by at most 3.1 and 2.8 points (Appendix A). Reading errors
+                    No rerouting     −1.5                              −0.6
+                                                                                                make up 55% and 57% of wrong answers. Complete contexts do not
+                    Random link     −1.0                                −0.4                    guarantee correct answers: the reader answers 43.8% and 51.3% of
+                     Title match       −0.7                                   −0.1              them correctly, and even given only the gold pages it reaches 48.8
+   Full DetouR (LightGBM)                            35.6                            42.0       and 57.3 EM. Further gains therefore depend more on the reader
++ MiniLM cross-encoder (22M)                          +0.2                           +0.2
+                                                                                                than on finding or keeping evidence.
+         + bge reranker (278M)                        +0.2                           +0.2
+                                                                                                   The gain also depends on the retriever and on whether links exist.
+      + Qwen3-Reranker (0.6B)                 −0.2                                   +0.1
+                                                                                                With Search-R1’s native E5 retriever, DetouR still adds complete
+                                   −1.5 −1 −0.5 0 +0.5           −1.5 −1 −0.5 0 +0.5
+                                                                                                contexts, but its EM gain is significant only on HotpotQA (Table 8,
+                                                                                                Appendix C); on live web search, where associations come only from
+                                   EM difference from the full DetouR (points)
+                                                                                                noisy entity mentions, the average gain stays positive but small
+Figure 4: EM change from the full DetouR under other ways                                       (Appendix F). The gain is largest for HotpotQA bridge questions
+of choosing the route, mean of four agents.                                                     and 2Wiki inference and compositional questions, and rerouting
+   Coverage: no link reaches it              Retention: retrieved, left out                     helps most for IRCoT and Plan, which always make five follow-up
+   Coverage: a link reaches it               Reading: complete, still wrong                     searches (Appendix E).
+                                            1.2
+      2Wiki           26.6          17.2                        55.0
+                                                                                                7   Conclusion and Limitations
+  HotpotQA              32.3         9.2                        56.6                            Search agents lose evidence in two ways. They often leave avail-
+                                           1.9                                                  able association routes unused, and rank fusion tends to push out
+Figure 5: Breakdown of wrong answers with Chain-aware                                           retrieved pages that only one search found. DetouR plugs into an
+Context Selection (no rerouting) by where the evidence is                                       agent at these two points: it reroutes near-repeat queries along
+lost.                                                                                           links of retrieved pages and keeps linked evidence in the reader’s
+                                                                                                context, without extra retrieval or LLM calls. It raises EM for all
+Selection almost always keeps and the reranker drops in nearly a                                four agents on both datasets, in replay and in live runs.
+fifth of 2Wiki cases.                                                                               DetouR needs an association graph, so its gain is small on live
+                                                                                                web search, where results rarely keep their links, and our web test
+6.3.2 Reaching the Evidence: Link Rerouting. When a query is
+                                                                                                is small. The near-repeat test can also flag a query that shares most
+flagged, the choice is which link to follow. We replace the LightGBM
+                                                                                                words with an earlier one but asks for a different fact. Better entity
+route scorer with simpler choices (no rerouting, a random link, title
+                                                                                                matching could carry association routes to open web search, where
+match) and re-rank its top five routes with three cross-encoders:
+                                                                                                links must be inferred from page text, and since most remaining
+MiniLM [55] (22M), bge [59] (278M) and Qwen3-Reranker [68]
+                                                                                                errors are reading errors, readers that use the links among passages
+(0.6B) (Figure 4, per agent in Appendix D). Simpler route choices
+                                                                                                are a natural next step.
+lose EM. Taking a random link from the same candidates, or not
+rerouting at all, costs one to one and a half EM points on 2Wiki
+and about half a point on HotpotQA (Figure 4). Title match, which
+needs no training, comes within 0.7 points of our scorer on 2Wiki
+and 0.1 on HotpotQA.
+   Re-ranking the scorer’s top five routes with off-the-shelf cross-
+encoders of up to 0.6B parameters changes EM by at most 0.2 points.
+In about 80% of flagged calls, none of the candidate links leads to
+a new gold page, so following a grounded link matters more than
+which one is chosen, and a small scorer is enough.
+
+6.4     Limits and Where DetouR Helps Most
+Most remaining errors come from reading rather than from lost
+evidence (Figure 5). Over the 6,000 agent–question pairs per collec-
+tion, we assign each wrong answer of the agents with Chain-aware
+Context Selection, before rerouting, to the step where its evidence
+is lost (Equation (1)): coverage misses, where a gold page is not
+retrieved; retention misses, where a retrieved gold page is left out
+of the context; and reading errors, where the context is complete
+but the answer is wrong. Retention misses are rare, at 1.2% and
+1.9% of wrong answers, because Chain-aware Context Selection
+keeps almost all retrieved evidence (§6.3.1). Few coverage misses
+can be fixed by rerouting: only 39% (2Wiki) and 22% (HotpotQA)
+of them have the missing page among the top five link targets of
+some flagged call. Even an oracle choice among these routes would
+                                                                                            8
+
+
+# PDF 第 9 页
+
+References                                                                                    [22] Bowen Jin, Hansi Zeng, Zhenrui Yue, Jinsung Yoon, Sercan O Arik, Dong Wang,
+ [1] Nasreen Abdul-Jaleel, James Allan, W Bruce Croft, Fernando Diaz, Leah Larkey,                 Hamed Zamani, and Jiawei Han. 2025. Search-R1: Training LLMs to Reason and
+     Xiaoyan Li, Mark D Smucker, and Courtney Wade. 2004. UMass at TREC 2004:                      Leverage Search Engines with Reinforcement Learning. In Second Conference on
+     Novelty and HARD. (2004).                                                                     Language Modeling. https://openreview.net/forum?id=Rwhi91ideu
+ [2] Akari Asai, Kazuma Hashimoto, Hannaneh Hajishirzi, Richard Socher, and Caim-             [23] Guolin Ke, Qi Meng, Thomas Finley, Taifeng Wang, Wei Chen, Weidong Ma,
+     ing Xiong. 2020. Learning to Retrieve Reasoning Paths over Wikipedia Graph                    Qiwei Ye, and Tie-Yan Liu. 2017. LightGBM: A Highly Efficient Gradient Boosting
+     for Question Answering. In International Conference on Learning Representations.              Decision Tree. In Advances in Neural Information Processing Systems, Vol. 30.
+     https://openreview.net/forum?id=SJgVHkrYDH                                                    Curran Associates, Inc. https://proceedings.neurips.cc/paper_files/paper/2017/
+ [3] Andre Bacellar. 2026. Calibrated Fusion for Heterogeneous Graph-Vector Re-                    file/6449f44a102fde848669bdd9eb6b76fa-Paper.pdf
+     trieval in Multi-Hop QA. arXiv:2603.28886 [cs.IR]                                        [24] Oren Kurland and Lillian Lee. 2005. PageRank without hyperlinks: structural re-
+ [4] James P. Callan, Zhihong Lu, and W. Bruce Croft. 1995. Searching distributed                  ranking using links induced by language models. In Proceedings of the 28th annual
+     collections with inference networks. In Proceedings of the 18th annual interna-               international ACM SIGIR conference on Research and development in information
+     tional ACM SIGIR conference on Research and development in information retrieval              retrieval. ACM, 306–313. doi:10.1145/1076034.1076087
+     - SIGIR ’95. ACM Press, 21–28. doi:10.1145/215206.215328                                 [25] Tom Kwiatkowski, Jennimaria Palomaki, Olivia Redfield, Michael Collins, Ankur
+ [5] David Carmel and Elad Yom-Tov. 2010. Estimating the Query Difficulty for Informa-             Parikh, Chris Alberti, Danielle Epstein, Illia Polosukhin, Jacob Devlin, Kenton Lee,
+     tion Retrieval. Springer International Publishing. doi:10.1007/978-3-031-02272-2              Kristina Toutanova, Llion Jones, Matthew Kelcey, Ming-Wei Chang, Andrew M.
+ [6] Wei Chen, Lili Zhao, Zhi Zheng, HuiJun Hou, and Tong Xu. 2026. STRIDE: Strate-                Dai, Jakob Uszkoreit, Quoc Le, and Slav Petrov. 2019. Natural Questions: A
+     gic Iterative Decision-Making for Retrieval-Augmented Multi-Hop Question                      Benchmark for Question Answering Research. Transactions of the Association for
+     Answering. arXiv:2604.17405 [cs.AI]                                                           Computational Linguistics 7 (2019), 452–466. doi:10.1162/tacl_a_00276
+ [7] Gordon V. Cormack, Charles L A Clarke, and Stefan Buettcher. 2009. Reciprocal            [26] Victor Lavrenko and W. Bruce Croft. 2001. Relevance based language models. In
+     rank fusion outperforms condorcet and individual rank learning methods. In                    Proceedings of the 24th annual international ACM SIGIR conference on Research and
+     Proceedings of the 32nd international ACM SIGIR conference on Research and                    development in information retrieval. ACM, 120–127. doi:10.1145/383952.383972
+     development in information retrieval. ACM, 758–759. doi:10.1145/1571941.1572114          [27] Patrick Lewis, Ethan Perez, Aleksandra Piktus, Fabio Petroni, Vladimir Karpukhin,
+ [8] Nick Craswell and Martin Szummer. 2007. Random walks on the click graph. In                   Naman Goyal, Heinrich Küttler, Mike Lewis, Wen-tau Yih, Tim Rocktäschel,
+     Proceedings of the 30th annual international ACM SIGIR conference on Research and             Sebastian Riedel, and Douwe Kiela. 2020. Retrieval-Augmented Generation for
+     development in information retrieval. ACM, 239–246. doi:10.1145/1277741.1277784               Knowledge-Intensive NLP Tasks. In Advances in Neural Information Processing
+ [9] Jeffrey Dalton, Laura Dietz, and James Allan. 2014. Entity query feature expansion            Systems, Vol. 33. Curran Associates, Inc., 9459–9474. https://proceedings.neurips.
+     using knowledge base links. In Proceedings of the 37th international ACM SIGIR                cc/paper_files/paper/2020/file/6b493230205f780e1bc26945df7481e5-Paper.pdf
+     conference on Research & development in information retrieval. ACM, 365–374.             [28] Xiaoxi Li, Guanting Dong, Jiajie Jin, Yuyao Zhang, Yujia Zhou, Yutao Zhu, Peitian
+     doi:10.1145/2600428.2609628                                                                   Zhang, and Zhicheng Dou. 2025. Search-o1: Agentic Search-Enhanced Large
+[10] Van Dang and Bruce W. Croft. 2010. Query reformulation using anchor text.                     Reasoning Models. In Proceedings of the 2025 Conference on Empirical Methods in
+     In Proceedings of the third ACM international conference on Web search and data               Natural Language Processing. Association for Computational Linguistics, Suzhou,
+     mining. ACM, 41–50. doi:10.1145/1718487.1718493                                               China, 5420–5438. doi:10.18653/v1/2025.emnlp-main.276
+[11] Lukas Eberhard, Thorsten Ruprechter, and Denis Helic. 2025. Large Language               [29] Xingyu Li, Rongguang Wang, Yuying Wang, Mengqing Guo, Chenyang Li, Tao
+     Models as Narrative-Driven Recommenders. In Proceedings of the ACM on Web                     Sheng, Sujith Ravi, and Dan Roth. 2026. PAR2 -RAG: Planned Active Retrieval and
+     Conference 2025. ACM, 4543–4561. doi:10.1145/3696410.3714668                                  Reasoning for Multi-Hop Question Answering. In Proceedings of the 64th Annual
+[12] Darren Edge, Ha Trinh, Newman Cheng, Joshua Bradley, Alex Chao, Apurva                        Meeting of the Association for Computational Linguistics (Volume 6: Industry Track).
+     Mody, Steven Truitt, Dasha Metropolitansky, Robert Osazuwa Ness, and Jonathan                 Association for Computational Linguistics, San Diego, California, USA, 1727–
+     Larson. 2025. From Local to Global: A Graph RAG Approach to Query-Focused                     1737. doi:10.18653/v1/2026.acl-industry.118
+     Summarization. arXiv:2404.16130 [cs.CL]                                                  [30] Jiabei Liu, Wenyu Mao, Junfei Tan, Chunxu Shen, Lingling Yi, Jiancan Wu, and
+[13] Zhengru Fang, Senkang Forest Hu, Zhonghao Chang, Yu Guo, Yihang Tao,                          Xiang Wang. 2026. Scaling Retrieval-Augmented Reasoning with Parallel Search
+     Hongyao Liu, Mengzhe Ruan, Jun Huang, and Yuguang Fang. 2026. Inference-                      and Explicit Merging. arXiv:2605.13534 [cs.AI]
+     Time Budget Control for LLM Search Agents. arXiv:2605.05701 [cs.AI]                      [31] Xinbei Ma, Yeyun Gong, Pengcheng He, Hai Zhao, and Nan Duan. 2023. Query
+[14] Luyu Gao, Xueguang Ma, Jimmy Lin, and Jamie Callan. 2023. Precise Zero-Shot                   Rewriting in Retrieval-Augmented Large Language Models. In Proceedings of the
+     Dense Retrieval without Relevance Labels. In Proceedings of the 61st Annual                   2023 Conference on Empirical Methods in Natural Language Processing. Associa-
+     Meeting of the Association for Computational Linguistics (Volume 1: Long Papers).             tion for Computational Linguistics, Singapore, 5303–5315. doi:10.18653/v1/2023.
+     Association for Computational Linguistics, Toronto, Canada, 1762–1777. doi:10.                emnlp-main.322
+     18653/v1/2023.acl-long.99                                                                [32] Reiichiro Nakano, Jacob Hilton, Suchir Balaji, Jeff Wu, Long Ouyang, Christina
+[15] Bernal Gutiérrez, Yiheng Shu, Yu Gu, Michihiro Yasunaga, and Yu Su. 2024.                     Kim, Christopher Hesse, Shantanu Jain, Vineet Kosaraju, William Saunders, Xu
+     HippoRAG: Neurobiologically Inspired Long-Term Memory for Large Lan-                          Jiang, Karl Cobbe, Tyna Eloundou, Gretchen Krueger, Kevin Button, Matthew
+     guage Models. In Advances in Neural Information Processing Systems 37. Neu-                   Knight, Benjamin Chess, and John Schulman. 2022. WebGPT: Browser-assisted
+     ral Information Processing Systems Foundation, Inc. (NeurIPS), 59532–59569.                   question-answering with human feedback. arXiv:2112.09332 [cs.CL]
+     doi:10.52202/079017-1902                                                                 [33] Rodrigo Nogueira, Zhiying Jiang, Ronak Pradeep, and Jimmy Lin. 2020. Document
+[16] Taher H. Haveliwala. 2002. Topic-sensitive PageRank. In Proceedings of the 11th               Ranking with a Pretrained Sequence-to-Sequence Model. In Findings of the Associ-
+     international conference on World Wide Web. ACM, 517–526. doi:10.1145/511446.                 ation for Computational Linguistics: EMNLP 2020. Association for Computational
+     511513                                                                                        Linguistics, Online, 708–718. doi:10.18653/v1/2020.findings-emnlp.63
+[17] Xanh Ho, Anh-Khoa Duong Nguyen, Saku Sugawara, and Akiko Aizawa. 2020.                   [34] Lawrence Page, Sergey Brin, Rajeev Motwani, and Terry Winograd. 1999. The
+     Constructing A Multi-hop QA Dataset for Comprehensive Evaluation of Reason-                   PageRank Citation Ranking : Bringing Order to the Web. In The Web Conference.
+     ing Steps. In Proceedings of the 28th International Conference on Computational               https://api.semanticscholar.org/CorpusID:1508503
+     Linguistics. International Committee on Computational Linguistics, Barcelona,            [35] Ofir Press, Muru Zhang, Sewon Min, Ludwig Schmidt, Noah Smith, and Mike
+     Spain (Online), 6609–6625. doi:10.18653/v1/2020.coling-main.580                               Lewis. 2023. Measuring and Narrowing the Compositionality Gap in Language
+[18] Abhinav Java, Srivathsan Koundinyan, Nagarajan Natarajan, and Amit Sharma.                    Models. In Findings of the Association for Computational Linguistics: EMNLP 2023.
+     2026. FrugalRAG: Less is More in RL Finetuning for Multi-Hop Question An-                     Association for Computational Linguistics, Singapore, 5687–5711. doi:10.18653/
+     swering. arXiv:2507.07634 [cs.CL]                                                             v1/2023.findings-emnlp.378
+[19] Glen Jeh and Jennifer Widom. 2003. Scaling personalized web search. In Proceed-          [36] Tong Qi, Jingyu Wu, Youbing Yin, Spencer Hong, Daben Liu, and Erin Babin-
+     ings of the twelfth international conference on World Wide Web - WWW ’03. ACM                 sky. 2026. CAGE: Coherence-Aware Graph Encoding for Retrieval-Augmented
+     Press, 271. doi:10.1145/775152.775191                                                         Generation. arXiv:2609.04647 [cs.CL]
+[20] Zhouyu Jiang, Mengshu Sun, Lei Liang, and Zhiqiang Zhang. 2025. Retrieve,                [37] Zhangchi Qiu, Linhao Luo, Zicheng Zhao, Shirui Pan, and Alan Wee-Chung
+     Summarize, Plan: Advancing Multi-hop Question Answering with an Iterative                     Liew. 2025. Graph Retrieval-Augmented LLM for Conversational Recommendation
+     Approach. In Companion Proceedings of the ACM on Web Conference 2025. ACM,                    Systems. Springer Nature Singapore, 344–355. doi:10.1007/978-981-96-8180-8_27
+     1677–1686. doi:10.1145/3701716.3716889                                                   [38] Qwen, :, An Yang, Baosong Yang, Beichen Zhang, Binyuan Hui, Bo Zheng, Bowen
+[21] Zhengbao Jiang, Frank Xu, Luyu Gao, Zhiqing Sun, Qian Liu, Jane Dwivedi-                      Yu, Chengyuan Li, Dayiheng Liu, Fei Huang, Haoran Wei, Huan Lin, Jian Yang,
+     Yu, Yiming Yang, Jamie Callan, and Graham Neubig. 2023. Active Retrieval                      Jianhong Tu, Jianwei Zhang, Jianxin Yang, Jiaxi Yang, Jingren Zhou, Junyang
+     Augmented Generation. In Proceedings of the 2023 Conference on Empirical Meth-                Lin, Kai Dang, Keming Lu, Keqin Bao, Kexin Yang, Le Yu, Mei Li, Mingfeng Xue,
+     ods in Natural Language Processing. Association for Computational Linguistics,                Pei Zhang, Qin Zhu, Rui Men, Runji Lin, Tianhao Li, Tianyi Tang, Tingyu Xia,
+     Singapore, 7969–7992. doi:10.18653/v1/2023.emnlp-main.495                                     Xingzhang Ren, Xuancheng Ren, Yang Fan, Yang Su, Yichang Zhang, Yu Wan,
+                                                                                                   Yuqiong Liu, Zeyu Cui, Zhenru Zhang, and Zihan Qiu. 2025. Qwen2.5 Technical
+
+                                                                                          9
+
+
+# PDF 第 10 页
+
+     Report. arXiv:2412.15115 [cs.CL]                                                               Proceedings of the 47th International ACM SIGIR Conference on Research and De-
+[39] Zackary Rackauckas. 2024. Rag-Fusion: A New Take on Retrieval Augmented                        velopment in Information Retrieval. ACM, 641–649. doi:10.1145/3626772.3657878
+     Generation. International Journal on Natural Language Computing 13, 1 (2024),             [60] Wenhan Xiong, Xiang Li, Srini Iyer, Jingfei Du, Patrick Lewis, William Yang
+     37–47. doi:10.5121/ijnlc.2024.13103                                                            Wang, Yashar Mehdad, Scott Yih, Sebastian Riedel, Douwe Kiela, and Barlas
+[40] Stephen Robertson and Hugo Zaragoza. 2009. The Probabilistic Relevance Frame-                  Oguz. 2021. Answering Complex Open-Domain Questions with Multi-Hop
+     work: BM25 and Beyond. Foundations and Trends® in Information Retrieval 4, 1-2                 Dense Retrieval. In International Conference on Learning Representations. https:
+     (2009), 1–174. doi:10.1561/1500000019                                                          //openreview.net/forum?id=EMHoBG0avc1
+[41] Joseph John Rocchio Jr. 1971. Relevance feedback in information retrieval. The            [61] Wenhan Xiong, Mo Yu, Xiaoxiao Guo, Hong Wang, Shiyu Chang, Murray Camp-
+     SMART retrieval system: experiments in automatic document processing (1971).                   bell, and William Yang Wang. 2019. Simple yet Effective Bridge Reasoning for
+[42] Joseph A Shaw and Edward A Fox. 1995. Combination of multiple searches. NIST                   Open-Domain Multi-Hop Question Answering. In Proceedings of the 2nd Work-
+     special publication SP (1995), 105–105.                                                        shop on Machine Reading for Question Answering. Association for Computational
+[43] Yunxiao Shi, Haoning Shang, Xing Zi, Wujiang Xu, Yue Feng, and Min Xu.                         Linguistics, Hong Kong, China, 48–52. doi:10.18653/v1/D19-5806
+     2025. Answering Narrative-Driven Recommendation Queries via a Retrieve–                   [62] Fangyuan Xu, Weijia Shi, and Eunsol Choi. 2024. RECOMP: Improving Retrieval-
+     Rank Paradigm and the OCG-Agent. In Proceedings of the 2025 Conference on                      Augmented LMs with Context Compression and Selective Augmentation. In The
+     Empirical Methods in Natural Language Processing. Association for Computational                Twelfth International Conference on Learning Representations. https://openreview.
+     Linguistics, Suzhou, China, 13181–13202. doi:10.18653/v1/2025.emnlp-main.667                   net/forum?id=mlJLVigNHp
+[44] Huatong Song, Jinhao Jiang, Yingqian Min, Jie Chen, Zhipeng Chen, Wayne Xin               [63] Yang Xu, Gareth J.F. Jones, and Bin Wang. 2009. Query dependent pseudo-
+     Zhao, Lei Fang, and Ji-Rong Wen. 2025. R1-Searcher: Incentivizing the Search                   relevance feedback based on wikipedia. In Proceedings of the 32nd international
+     Capability in LLMs via Reinforcement Learning. arXiv:2503.05592 [cs.AI]                        ACM SIGIR conference on Research and development in information retrieval. ACM,
+[45] Huatong Song, Jinhao Jiang, Wenqing Tian, Zhipeng Chen, Yuhuan Wu, Jiahao                      59–66. doi:10.1145/1571941.1571954
+     Zhao, Yingqian Min, Wayne Xin Zhao, Lei Fang, and Ji-Rong Wen. 2025. R1-                  [64] Zhilin Yang, Peng Qi, Saizheng Zhang, Yoshua Bengio, William Cohen, Ruslan
+     Searcher++: Incentivizing the Dynamic Knowledge Acquisition of LLMs via                        Salakhutdinov, and Christopher D. Manning. 2018. HotpotQA: A Dataset for
+     Reinforcement Learning. arXiv:2505.17005 [cs.CL]                                               Diverse, Explainable Multi-hop Question Answering. In Proceedings of the 2018
+[46] Jiashuo Sun, Chengjin Xu, Lumingyuan Tang, Saizhuo Wang, Chen Lin, Yeyun                       Conference on Empirical Methods in Natural Language Processing. Association for
+     Gong, Lionel Ni, Heung-Yeung Shum, and Jian Guo. 2024. Think-on-Graph:                         Computational Linguistics, Brussels, Belgium, 2369–2380. doi:10.18653/v1/D18-
+     Deep and Responsible Reasoning of Large Language Model on Knowledge Graph.                     1259
+     In The Twelfth International Conference on Learning Representations. https:               [65] Shunyu Yao, Jeffrey Zhao, Dian Yu, Nan Du, Izhak Shafran, Karthik Narasimhan,
+     //openreview.net/forum?id=nnVO1PvbTv                                                           and Yuan Cao. 2023. ReAct: Synergizing Reasoning and Acting in Language
+[47] Weiwei Sun, Lingyong Yan, Xinyu Ma, Shuaiqiang Wang, Pengjie Ren, Zhumin                       Models. In International Conference on Learning Representations (ICLR).
+     Chen, Dawei Yin, and Zhaochun Ren. 2023. Is ChatGPT Good at Search? Investi-              [66] Wenhao Yu, Dan Iter, Shuohang Wang, Yichong Xu, Mingxuan Ju, Soumya Sanyal,
+     gating Large Language Models as Re-Ranking Agents. In Proceedings of the 2023                  Chenguang Zhu, Michael Zeng, and Meng Jiang. 2023. Generate rather than
+     Conference on Empirical Methods in Natural Language Processing. Association for                Retrieve: Large Language Models are Strong Context Generators. In The Eleventh
+     Computational Linguistics, Singapore, 14918–14937. doi:10.18653/v1/2023.emnlp-                 International Conference on Learning Representations. https://openreview.net/
+     main.923                                                                                       forum?id=fB0hRu9GZUS
+[48] Harsh Trivedi, Niranjan Balasubramanian, Tushar Khot, and Ashish Sabharwal.               [67] Jiahao Zhang, Haiyang Zhang, Dongmei Zhang, Liu Yong, and Shen Huang.
+     2023. Interleaving Retrieval with Chain-of-Thought Reasoning for Knowledge-                    2024. End-to-End Beam Retrieval for Multi-Hop Question Answering. In Pro-
+     Intensive Multi-Step Questions. In Proceedings of the 61st Annual Meeting of the               ceedings of the 2024 Conference of the North American Chapter of the Association
+     Association for Computational Linguistics (Volume 1: Long Papers). Association                 for Computational Linguistics: Human Language Technologies (Volume 1: Long Pa-
+     for Computational Linguistics, Toronto, Canada, 10014–10037. doi:10.18653/v1/                  pers). Association for Computational Linguistics, Mexico City, Mexico, 1718–1731.
+     2023.acl-long.557                                                                              doi:10.18653/v1/2024.naacl-long.96
+[49] Christopher C. Vogt and Garrison W. Cottrell. 1999. Fusion Via a Linear Com-              [68] Yanzhao Zhang, Mingxin Li, Dingkun Long, Xin Zhang, Huan Lin, Baosong Yang,
+     bination of Scores. Information Retrieval 1, 3 (1999), 151–173. doi:10.1023/a:                 Pengjun Xie, An Yang, Dayiheng Liu, Junyang Lin, Fei Huang, and Jingren Zhou.
+     1009980820262                                                                                  2025. Qwen3 Embedding: Advancing Text Embedding and Reranking Through
+[50] Ellen M. Voorhees, Narendra K. Gupta, and Ben Johnson-Laird. 1995. Learning                    Foundation Models. arXiv:2506.05176 [cs.CL]
+     collection fusion strategies. In Proceedings of the 18th annual international ACM         [69] Xuhui Zheng, Kang An, Ziliang Wang, Yuhang Wang, and Yichao Wu. 2025.
+     SIGIR conference on Research and development in information retrieval - SIGIR ’95.             StepSearch: Igniting LLMs Search Ability via Step-Wise Proximal Policy Opti-
+     ACM Press, 172–179. doi:10.1145/215206.215357                                                  mization. In Proceedings of the 2025 Conference on Empirical Methods in Natural
+[51] Hongru Wang, Cheng Qian, Wanjun Zhong, Xiusi Chen, Jiahao Qiu, Shijue                          Language Processing. Association for Computational Linguistics, Suzhou, China,
+     Huang, Bowen Jin, Mengdi Wang, Kam-Fai Wong, and Heng Ji. 2025. Acting Less                    21805–21830. doi:10.18653/v1/2025.emnlp-main.1106
+     is Reasoning More! Teaching Model to Act Efficiently. arXiv:2504.14870 [cs.AI]            [70] Chenyu Zhou, Yaqi Wu, Xiaolei Guo, Jiaqi Huang, Xianfa Zhang, Junxu Zhang,
+[52] Liang Wang, Nan Yang, Xiaolong Huang, Binxing Jiao, Linjun Yang, Daxin Jiang,                  Zhuo Yu, Zhubo Shi, Jianghao Lin, and Dongdong Ge. 2026. DynaKRAG: A Unified
+     Rangan Majumder, and Furu Wei. 2024. Text Embeddings by Weakly-Supervised                      Framework for Learnable Evidence Control in Multi-Hop Retrieval-Augmented
+     Contrastive Pre-training. arXiv:2212.03533 [cs.CL]                                             Generation. arXiv:2607.06507 [cs.CL]
+[53] Liang Wang, Nan Yang, and Furu Wei. 2023. Query2doc: Query Expansion with                 [71] Denny Zhou, Nathanael Schärli, Le Hou, Jason Wei, Nathan Scales, Xuezhi Wang,
+     Large Language Models. In Proceedings of the 2023 Conference on Empirical Meth-                Dale Schuurmans, Claire Cui, Olivier Bousquet, Quoc V Le, and Ed H. Chi. 2023.
+     ods in Natural Language Processing. Association for Computational Linguistics,                 Least-to-Most Prompting Enables Complex Reasoning in Large Language Models.
+     Singapore, 9414–9423. doi:10.18653/v1/2023.emnlp-main.585                                      In The Eleventh International Conference on Learning Representations. https:
+[54] Qizhi Wang. 2025. Democratizing GraphRAG: Linear, CPU-Only Graph Retrieval                     //openreview.net/forum?id=WZH7099tgfM
+     for Multi-Hop QA. arXiv:2602.23372 [cs.IR]                                                [72] Shuyan Zhou, Frank F. Xu, Hao Zhu, Xuhui Zhou, Robert Lo, Abishek Sridhar,
+[55] Wenhui Wang, Furu Wei, Li Dong, Hangbo Bao, Nan Yang, and Ming Zhou. 2020.                     Xianyi Cheng, Tianyue Ou, Yonatan Bisk, Daniel Fried, Uri Alon, and Graham
+     MiniLM: Deep Self-Attention Distillation for Task-Agnostic Compression of Pre-                 Neubig. 2024. WebArena: A Realistic Web Environment for Building Autonomous
+     Trained Transformers. In Advances in Neural Information Processing Systems,                    Agents. In The Twelfth International Conference on Learning Representations. https:
+     Vol. 33. Curran Associates, Inc., 5776–5788. https://proceedings.neurips.cc/                   //openreview.net/forum?id=oKn9c6ytLx
+     paper_files/paper/2020/file/3f5ee243547dee91fbd053c1c4a845aa-Paper.pdf
+[56] Robert West and Jure Leskovec. 2012. Human wayfinding in information net-
+     works. In Proceedings of the 21st international conference on World Wide Web.
+     ACM, 619–628. doi:10.1145/2187836.2187920                                                 A     Implementation details
+[57] Peilin Wu, Mian Zhang, Kun Wan, Wentian Zhao, Kaiyu He, Xinya Du, and                     Routes and scorer. Routes come from links on the top three passages
+     Zhiyu Chen. 2026. HiPRAG: Hierarchical Process Rewards for Efficient Agentic
+     Retrieval Augmented Generation. arXiv:2510.07794 [cs.CL]                                  of the question’s list and the top two of each later list (at most 20
+[58] Peilin Wu, Mian Zhang, Xinlu Zhang, Xinya Du, and Zhiyu Chen. 2025. Search                or 10 targets per passage, ranked by title-word overlap with the
+     Wisely: Mitigating Sub-optimal Agentic Searches By Reducing Uncertainty. In
+     Proceedings of the 2025 Conference on Empirical Methods in Natural Language
+                                                                                               question; routes already run are removed). A route runs as a BM25
+     Processing. Association for Computational Linguistics, Suzhou, China, 19723–              search for the target title plus the first six content words of the
+     19734. doi:10.18653/v1/2025.emnlp-main.998                                                question. The scorer’s 30 features describe the route (16, including
+[59] Shitao Xiao, Zheng Liu, Peitian Zhang, Niklas Muennighoff, Defu Lian, and Jian-
+     Yun Nie. 2024. C-Pack: Packed Resources For General Chinese Embeddings. In                IDF-based predictors [5]), the question (2) and the search history
+                                                                                               (12).
+                                                                                          10
+
+
+# PDF 第 11 页
+
+Table 6: How each agent reads search results in its original                                Table 7: EM (%) of the agents alone and with DetouR under
+paper and in our protocol. In our protocol every agent shares                               other settings, mean of four agents. The default row is the
+the same retriever and reader.                                                              main setting of Table 3, and other rows change one setting.
+                                                                                            The 𝜃 rows change the near-repeat threshold (default 0.8).
+Agent       Native evidence; who answers         In our protocol
+IRCoT       BM25 top 𝐾 ≤8 per step, ≤15 in       5 follow-up calls, top 10 per call;                                         2Wiki      HotpotQA
+            arrival order; separate reader       sees up to 8 full paragraphs                Setting                   Alone DetouR Alone DetouR
+ReAct       first 5 sentences of one Wikipedia   BM25 top 10, sees the top 5 as
+            page per search; the agent           full paragraphs; ≤5 follow-up               Default (𝑛 = 10, 𝜃 = 0.8)  31.6     35.6† 40.6   42.0†
+                                                 searches                                                                            †
+Search-R1   E5 top 3 passages per search, 𝐵=4;   BM25 top 10, policy sees top 3;
+                                                                                             Context, 𝑛 = 5 passages    31.9     36.2  40.3   43.2†
+            the RL-trained policy                ≤5 follow-up searches                       Context, 𝑛 = 20 passages 33.6       36.0† 40.2   41.5†
+Plan        Our planner: one LLM call writes     the five queries in order after the                                                 †
+            three sub-questions and two          initial search, results never read          Reader, untruncated        32.9     36.7  40.9   42.6†
+            keyword queries                                                                  Reader, Qwen2.5-32B        46.5     50.8† 47.2   49.2†
+                                                                                             𝜃 = 0.6                    31.6     36.4† 40.6   42.4†
+                                                                                             𝜃 = 0.9                    31.6     35.3† 40.6   41.6†
+    Context construction. Seeds are retrieved passages whose title,
+without parenthesized disambiguation, matches whole words of
+the question (at most four); otherwise the first three Round-robin                          Table 8: EM and complete contexts (%) of Search-R1 with
+passages. Pages with corpus in-degree above 1,000 are excluded,                             its native E5 retriever, with each component of DetouR
+PageRank runs 30 iterations, and near-duplicates (same normalized                           switched on, replayed on 1,500 questions per collection. Seeds
+title and first 300 characters) enter the context once.                                     keep only the longest of nested title matches, and the route
+    Title-mention links. On 2Wiki, 𝑎 links to 𝑏 when 𝑏’s title (at least                    scorer is retrained on E5 runs.
+four characters) occurs in 𝑎’s text as whole words. A Qwen2.5-72B
+judge on 150 random links finds that 41% refer to the intended                                                           EM         Complete (%)
+entity, but 99% of links between two gold pages are correct; all                            Setting                2Wiki HotpotQA 2Wiki HotpotQA
+sampled links into pages with over 1,000 in-links were wrong, and
+                                                                                            Agent alone             36.9    42.9   83.2     70.0
+the hub cut removes them.
+                                                                                            Context selection only 36.6     44.2   84.7     73.9
+    Upper bound for rerouting. For every flagged call, an oracle keeps
+its query or takes one of the five top-ranked routes, a question                            Link Rerouting only     37.3    43.2   84.3     71.2
+counts as covered if some choice retrieves every gold page, and                             DetouR                  36.8    44.5†  86.3     75.5
+a newly covered question is credited with the answer of a reader
+given only the gold pages. The agent’s later queries are kept as
+recorded.
+    Training data and leakage. The scorer is trained on roll-outs over                         Dense retriever. With Search-R1’s native E5 retriever (Table 8),
+1,500 HotpotQA and 3,000 2Wiki training questions under several                             only 12% of calls are near-repeats and 83% of the 2Wiki contexts
+call-selection policies, labeled by the gold pages each route would                         are already complete, so DetouR adds complete contexts on both
+add (2.1M and 0.67M candidates). Training and evaluation questions                          collections but EM only on HotpotQA. Under E5, seeds keep only
+are disjoint; 3.2% (HotpotQA) and 8.0% (2Wiki) of evaluation gold                           the longest of nested title matches, because E5 also retrieves pages
+pages are also training gold pages, and no feature identifies a page.                       whose shorter titles sit inside the named entity (Iron Man (1951
+                                                                                            film) for The Iron Man), and with the main-study seed rule these
+B       Agents in the study                                                                 wrong-entity seeds lower 2Wiki EM by 1.1 points instead of 0.1. We
+                                                                                            chose this rule after inspecting evaluation questions. Retraining
+Table 6 compares how each agent reads search results in its original                        the scorer on E5, or also flagging calls whose results were mostly
+paper and in our protocol. Answers come from one shared reader,                             seen, changes EM by at most 0.4 points.
+so that an agent alone and the agent with DetouR differ only in                                Why complete contexts rise without EM under E5. With the main-
+their evidence. With IRCoT’s original stopping rule, the 7B model                           study seed rule, context selection alone raises complete 2Wiki con-
+answers right after the initial search on 80.5% of 2Wiki and 94.3%                          texts by 1.5 points but lowers EM by 1.5. The loss comes from
+of HotpotQA questions, leaving almost no repeated queries for                               contexts that were already complete (71 answers turn wrong, 56
+DetouR, and its EM drops by 5.9 and 8.5 points; we therefore ask it                         turn right), and rarely from removed evidence. Of the contexts that
+to name the next fact to look up instead of answering, so it always                         turn wrong, 38% keep the same ten passages in a new order, and
+makes five follow-up searches.                                                              only 1% of the passages pushed out contain the answer. Instead,
+                                                                                            these questions have 0.72 wrong-entity seeds on average (0.24 un-
+C       Robustness checks                                                                   der BM25), and PageRank from them moves pages about the wrong
+Table 7 varies the default settings, which all agents and collections                       entity to the front, which the 7B reader follows; with the same
+share. Taking links from fewer or more passages per list, or training                       passages in Round-robin order, 53 of the 71 losses disappear, and
+the route scorer on the other collection or on a tenth or a third of                        Qwen2.5-72B as reader shows no net loss. A stronger retriever thus
+the 2Wiki training questions, changes EM by at most 0.3 points.                             leaves context selection less to complete.
+                                                                                       11
+
+
+# PDF 第 12 页
+
+Table 9: EM (%) of each way of choosing the route, per agent. Everything else is the same as in DetouR. Cross-encoders re-rank
+the scorer’s top five routes, and the Mean columns are those of Figure 4.
+
+                                                                2Wiki                                          HotpotQA
+      Route selection                       IRCoT    ReAct     Search-R1      Plan   Mean     IRCoT    ReAct    Search-R1     Plan   Mean
+      No rerouting                           35.6      36.3       36.3        28.3    34.1     43.9     43.5       42.4       35.9    41.4
+      Random link                            36.5      35.8       36.4        29.7    34.6     44.4     43.8       42.2       36.0    41.6
+      Title match                            36.2      37.1       36.7        29.7    34.9     44.3     44.2       42.3       36.9    41.9
+      LightGBM (DetouR)                      37.8      36.7       36.5        31.5    35.6     44.7     44.1       42.5       36.8    42.0
+        + MiniLM cross-encoder (22M)         38.1      37.0       36.6        31.5    35.8     44.5     43.9       43.1       37.5    42.2
+        + bge reranker (278M)                37.9      37.6       36.6        31.2    35.8     44.8     44.4       42.6       37.2    42.2
+        + Qwen3-Reranker (0.6B)              37.1      36.9       37.0        30.9    35.4     44.5     43.7       43.0       37.4    42.1
+
+
+D    Route selection per agent                                                Table 10: EM (%) of three agents with live web search
+                                                                              (DeepSeek Search), 200 questions per collection.
+Table 9 gives the per-agent results behind Figure 4.
+
+                                                                                              Agent      2Wiki HotpotQA
+E    Gains by question type and agent
+                                                                                              ReAct       39.5   37.5
+Question types. Across collections, association routes add more
+                                                                                                + DetouR 41.0    37.5
+reach over semantic routes on 2Wiki than on HotpotQA (14.5
+against 9.1 points for the best five calls; Table 1), and DetouR’s                            IRCoT       37.5   31.5
+gain is also larger on 2Wiki (Table 3). The same holds across ques-                             + DetouR 36.5    31.5
+tion types. On HotpotQA, bridge questions, whose second page is                               Plan        30.0   31.5
+named only in the first, gain 1.8 EM points (significant), while com-                           + DetouR 33.5    32.0
+parison questions, which name both pages, gain nothing (−0.2). On                             Mean        35.7   33.5
+2Wiki, the gain is largest for inference and compositional questions                            + DetouR 37.0    33.7
+(+4.6, +4.4), followed by bridge-comparison (+4.0) and comparison
+questions (+2.9).
+   Agents. Rerouting matters most for IRCoT and for Plan, which               released checkpoint. Queries longer than the search service’s limit
+writes all its queries before reading any result. It matters least for        of 128 characters are truncated.
+ReAct and Search-R1, which decide after each search whether and                  On the web, associations come only from entity mentions in
+what to search next (+0.4 and +0.2 on 2Wiki). One reason is that              the returned text and are much noisier than corpus links. Even so,
+routed pages partly substitute for later searches: the agent finds            DetouR keeps a positive average gain without extra calls. Averaged
+18% and 14% of the gold pages that rerouted calls retrieve on its             over the three agents, EM rises by 1.3 points on 2Wiki, mostly
+own, from 2–3% for IRCoT to 68% and 33% for Search-R1.                        through context selection, and by 0.2 on HotpotQA (Table 10). With
+                                                                              200 questions per collection, neither gain is significant. The room
+                                                                              for gains is smaller than on the curated collections, because web
+F   Live web pilot
+                                                                              search already puts the answer in many contexts and result pages
+To test DetouR beyond curated collections, we ran ReAct, IRCoT                rarely keep their links, so rerouting adds little. Most remaining
+and Plan with live web search (DeepSeek Search, top 10 results                errors come from entities that share a name with the intended one
+with their page text; October 2026) on 200 questions per collection           and from comparison questions whose seeds cover only one of the
+from the main study. Before the agent reads a result list, we drop            two entities. These errors need better entity matching, and a better
+pages that may contain a question with its answer, namely dataset             route choice does not fix them.
+mirrors (Hugging Face, GitHub and similar sites), question-answer
+and quiz sites, and pages that contain the question verbatim. Web
+results rarely link to one another and many sites block crawlers,
+so associations follow the 2Wiki rule on the returned text, and
+a page is associated with an entity when the entity’s Wikipedia
+title occurs in it, dropping common words and titles that occur
+for many questions. Two rules are adapted to web pages. A result
+is a seed when its cleaned title contains a question entity, and
+routes are multi-word entity titles that co-occur with a question
+entity, ranked by co-occurrence and searched with the first six
+content words of the question. These rules were fixed on the first
+50 HotpotQA questions and applied unchanged to 2Wiki and to all
+three agents. Search-R1 is not included because it needs its own
+                                                                         12
