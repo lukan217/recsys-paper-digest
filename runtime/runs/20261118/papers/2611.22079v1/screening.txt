@@ -1,0 +1,1094 @@
+# PDF 第 1 页
+
+                                                           SIMQ: A Single Graph-based Index for
+                                                                   Multi-Vector Query
+                                                  Yifan Lu1 , Jiabao Jin1 , Xiaoyao Zhong1 , Peng Cheng1 , Xiangyu Wang2 , Haotian Li2 , Hua Chen2 ,
+                                                                                Junqing Chen2 , Wei Xi3 , Heng Tao Shen1
+                                                 1
+                                                     Tongji University, Shanghai, China; 2 Ant Group, Shanghai, China; 3 Xi’an Jiaotong University, Xi’an, China
+                                                          2353549@tongji.edu.cn, jiabaojin0723@gmail.com, xiaoyao.zhong@hotmail.com, cspcheng@tongji.edu.cn,
+                                                        {wxy407827, tianlan.lht, xuanji.ch, junqing.cjq}@antgroup.com, xiwei@xjtu.edu.cn, shenhengtao@hotmail.com
+
+
+
+                                            Abstract—Multi-vector retrieval models such as ColBERT              (a) Single-vector retrieval
+                                         achieve state-of-the-art effectiveness by representing documents                                                                               d
+arXiv:2611.22079v1 [cs.IR] 17 Nov 2026
+
+
+
+
+                                         as sets of token-level vectors and scoring via MaxSim, but                     q
+                                                                                                                                0.92                                    q              0.92
+                                         their high computational cost limits scalability to large corpora.                                    d
+                                         Existing approximate methods face fundamental bottlenecks:
+                                         centroid interaction matrix approaches require computing a full        (b) Multi-vector retrieval (MaxSim)
+                                         matrix at every query and rely on GPU-accelerated clustering,
+                                         while data-oblivious compression methods yield unstable recall                 q                                               d₁       d₂         d₃   d₄
+                                         that requires repeated compensation. Graph-based approaches                                                            q₁      0.61    0.77     0.92    0.54
+                                                                                                                   q₁                          d₁     +
+                                         may retain existing centroid-clustering and residual-compression                                                       q₂      0.50    0.86     0.66    0.71
+                                         pipelines, operate at the document-set level with complex con-                                        d₂
+                                                                                                                   q₂                          d₃
+                                                                                                                                                                q₃      0.74    0.63     0.59    0.81
+                                         struction procedures, or demand specialized GPU hardware. We
+                                         propose SIMQ (Single Graph Index for Multi-vector Query), a               q₃                          d₄              MaxSim       0.92 + 0.86 + 0.81 = 2.59
+                                         framework that bridges single-vector graph indices and multi-
+                                         vector retrieval through data-aware sampling-based clustering         Fig. 1. Multi-vector retrieval represents each document as a set of token-level
+                                         and per-token graph navigation, simultaneously bypassing all          vectors and scores a query through late-interaction MaxSim.
+                                         aforementioned bottlenecks. SIMQ organizes all token vectors
+                                         into fine-grained clusters via data-aware sampling, builds a single      Existing multi-vector retrieval methods each face fundamen-
+                                         graph index over cluster centroids independently of PLAID’s           tal limitations rooted in their partitioning strategy. PLAID’s [3]
+                                         residual representation, and approximates the MaxSim score            centroid-based approach, although data-aware in its k-means
+                                         through per-token graph search without materializing any in-          clustering, is forced by the interaction-matrix bottleneck to
+                                         teraction matrix or relying on GPU acceleration. We provide
+                                         theoretical analysis showing that, under a manifold assump-           keep the number of centroids K small; each centroid must then
+                                         tion and successful cell retrieval, data-aware partitioning has       cover a large, semantically diverse region that may span multi-
+                                         a smaller expected approximation error than a data-oblivious          ple clusters, and running k-means over hundreds of millions of
+                                         partition. Building on this foundation, SIMQ+ further introduces      token vectors further requires GPU acceleration. IGP [4] adds
+                                         count-based scoring and a dynamic candidate set to improve            graph navigation over PLAID’s existing clustering centroids,
+                                         robustness across varying query conditions. Experiments on five
+                                         benchmarks compare recall, throughput, and construction time          but retains the underlying clustering and residual-compressed
+                                         against several baselines, primarily on CPU; large-scale PLAID        token representation. MUVERA’s [5] LSH partitioning, by
+                                         k-means centroids are built on a separate GPU machine. SIMQ           contrast, is data-oblivious: the random hyperplanes slice the
+                                         has been integrated into VSAG, an Ant Group’s open-source             space, which mixes semantically distinct tokens into the same
+                                         vector search library.                                                cell. Repeating the pipeline many times compensates for the
+                                            Index Terms—multi-vector retrieval, approximate nearest            resulting recall variability.
+                                         neighbor search, data-aware partition
+                                                                                                                  Designing an efficient multi-vector retrieval framework
+                                                                                                               faces three key challenges: (C1) Data-aware partitioning
+                                                                 I. I NTRODUCTION                              without GPU. Producing fine-grained, semantically coherent
+                                                                                                               clusters typically requires k-means clustering over hundreds
+                                            Multi-vector retrieval has emerged as a highly effective           of millions of token vectors, which is prohibitively slow on
+                                         paradigm for dense passage retrieval, achieving state-of-the-         CPU and depends on GPU acceleration. A partitioning strategy
+                                         art performance across a wide range of benchmarks [1],                must remain data-aware while avoiding iterative convergence.
+                                         [2]. As illustrated in Fig. 1, unlike single-vector models that       (C2) Avoiding the interaction matrix bottleneck. Any approach
+                                         compress an entire document into one embedding, multi-vector          that computes a full centroid-query interaction matrix at every
+                                         models, such as ColBERT [1], produce contextualized token-            query faces a fundamental trade-off: reducing the number of
+                                         level embeddings, capturing richer semantic structure. Then, to       centroids hurts cluster granularity, while increasing it raises the
+                                         estimate the similarity between two multi-vectors, the MaxSim         per-query cost proportionally. The framework must bypass the
+                                         scoring mechanism is commonly used, however, whose exact              interaction matrix entirely while retaining fine-grained cluster-
+                                         evaluation computation complexity is prohibitive at scale.            ing. (C3) Robust approximate scoring. Under a fine-grained
+
+
+# PDF 第 2 页
+
+partition, centroid inner products are uniformly close to 1          Definition 1 (Multi-Vector Retrieval). Given a query Q =
+for all retrieved centroids, making the approximate scores of        {q1 , . . . , qm } ⊂ Rh and a document corpus D =
+different candidate documents similar in magnitude. A robust         {d1 , . . . , dN }, where each document d is represented by a set
+scoring mechanism must separate relevant documents from              of vectors V (d) = {v1 , . . . , vpd } ⊂ Rh , the MaxSim score
+                                                                     between Q and d measures their semantic similarity. In inner
+irrelevant ones under such near-uniform centroid similarity.         product form, it is defined as:
+   In this paper, we propose SIMQ (single graph index for                                          m
+multi-vector query), a framework that bridges single-vector
+                                                                                                   X
+                                                                                       M(d, Q) =          max ⟨qi , v⟩.            (2)
+graph indices and multi-vector retrieval through a data-aware                                      i=1
+                                                                                                         v∈V (d)
+
+centroid graph. SIMQ organizes all token vectors into fine-          Equivalently, by Eq. 1, MaxSim’s distance form is:
+grained clusters via sampling-based data-aware partitioning,
+                                                                                                      m
+builds a single graph index over the centroids, and com-                                           1X
+                                                                                  M(d, Q) = m −           min δ 2 (qi , v).        (3)
+putes the approximate score M(d,
+                               f Q) through per-token graph                                        2 i=1 v∈V (d)
+search, where Q indicates a query and d denotes a document.
+                                                                      The two forms (Eqs. 2 and 3) are mathematically equiva-
+SIMQ constructs its token-level partition through sampling,
+                                                                     lent. Throughout this paper, we use whichever form is more
+assignment, and local splitting, then indexes the updated
+                                                                     convenient for the context. The goal of multi-vector retrieval
+cluster centroids. SIMQ addresses (C1) with sampling and
+                                                                     is to efficiently retrieve the top-k documents with the highest
+graph-guided assignment, followed by local splits for over-
+                                                                     MaxSim scores from D.
+sized clusters, rather than corpus-wide iterative k-means. It
+addresses (C2) by bypassing the interaction matrix. SIMQ+              For a query with m token vectors and a corpus of N doc-
+addresses (C3) with count-based scoring and a dynamic candi-         uments averaging p token vectors per document, the MaxSim
+date set. We provide a theoretical analysis that under the stated    scoring mechanism incurs O(m·N ·p) computation complexity.
+manifold and successful-cell-retrieval assumptions, SIMQ’s
+                                                                     B. Existing Multi-Vector Retrieval Approaches
+data-aware partitioning has smaller expected approximation
+error than MUVERA’s data-oblivious LSH partitioning.                     Existing methods partition token vectors, but differ in
+   To summarize, we make the following contributions:                whether they preserve token-level interactions or compress
+• We identify the dual bottleneck of centroid interaction
+                                                                     each document into a single vector, and whether their par-
+   matrix methods and the partition instability of data-oblivious    titions adapt to the data or not.
+   compression methods for multi-vector retrieval, and formal-       PLAID. PLAID [3] applies data-aware k-means to cluster the
+   ize the problem in §II.                                           N p token vectors into K centroids. It preserves the multi-
+• We propose SIMQ, a framework that applies data-aware
+                                                                     vector structure by computing a K × m centroid–query-token
+   sampling-based clustering and per-token graph navigation to       interaction matrix, then progressively refines the candidate
+   approximate MaxSim without interaction matrices or GPU-           documents and exactly reranks them. Residual quantization
+   accelerated clustering in §III. We provide a theoretical anal-    compresses token storage. The full interaction matrix is a
+   ysis showing that, under explicit manifold and successful-        query-time bottleneck, while clustering very large token sets
+   cell-retrieval assumptions, SIMQ’s data-aware partitioning        typically requires GPU acceleration.
+   has lower expected intra-cell approximation error than MU-        MUVERA. Let b be the number of binary hash bits per parti-
+   VERA’s data-oblivious LSH partitioning in §IV.                    tion, dproj the projected dimension per cell, and R the number
+• We propose SIMQ+ with count-based scoring and a dynamic
+                                                                     of independent partition repetitions. MUVERA [5] uses data-
+   candidate set to further improve robustness in §V.                oblivious LSH to partition tokens into 2b cells, then aggregates
+• We conduct extensive experiments on five standard bench-
+                                                                     and projects each cell into a fixed-dimensional encoding (FDE)
+   marks to validate the efficiency and effectiveness of SIMQ        of size 2b dproj per document. These encodings can be indexed
+   and SIMQ+ in §VI.                                                 as single vectors. To reduce the instability of randomized
+                                                                     partitions, MUVERA repeats this process R times and aver-
+                      II. P RELIMINARIES                             ages the scores. The cells do not adapt to token distributions,
+A. Problem Definition                                                and compressing low-dimensional token embeddings may lose
+                                                                     useful information. Before optional product quantization, the
+   Let D be a corpus of N documents. A query Q contains
+                                                                     FDE space is O(R2b dproj N ), growing exponentially with b
+m token vectors, and V (d) is the set of token vectors of
+                                                                     and linearly with R.
+document P d, with pd = |V (d)| and corpus average token size
+p = N −1 d∈D pd . Every token vector has dimension h. We                               III. SIMQ F RAMEWORK
+use k for the number of documents returned to the user.              A. Overview
+   We note δ(v, v ′ ) = ∥v − v ′ ∥2 for the ℓ2 distance between
+vectors v and v ′ , and ⟨v, v ′ ⟩ denotes their inner product. For      We propose SIMQ framework to efficiently solve the
+a query-token vector q and a document-token vector v, both           multi-vector retrieval problem. Figure 2 illustrates the overall
+ℓ2 -normalized as in ColBERT-style models, inner product and         framework pipeline, which has three phases: (1) data-aware
+ℓ2 distance satisfy:
+                                                                     partitioning: all token vectors in the corpus are organized into
+                     ⟨q, v⟩ = 1 − 21 δ 2 (q, v).               (1)   fine-grained clusters via a sampling-based strategy, where the
+
+
+# PDF 第 3 页
+
+                                                                                                                     �1
+                                                                                                                     �2
+               Index Construction                                                                                    �6
+                                                                                                                     �8
+                                                                                                                     �15
+                    �1                                                                                                                     �1
+                                                                                                               ��                          �2      Approximate
+                                                               Build Graph                                                                 �6         Score
+                    �2
+                                                                                                                                           �8
+                         · · ·                                                                                 ��                          �15
+                                                                                                                      �1                   �23
+                                                                                                                      �2
+                                                                                                                      �6
+                    ��
+                                                                                                                      �8
+                                                                                                                      �23
+
+
+               Query Processing                                                 ����� (= 4)                                                  ��         ��     Approx.
+
+                                                                                 ��       ��
+                                                                                                                                     �2
+                                       Rerank                                                    MaxSim
+                                                                                                                                     �1
+                                        �1         MaxSim Rerank       �2      0.83       0.86     1.69         IP Rerank
+                                        �8                             �1      0.92       0.90     1.82
+                                                                                                                                     �8
+                                                                                                                                     �23
+                                        �2                             �8      0.87       0.88     1.75
+                                                                                                   1.53
+                                                                                                                                     �6
+                                        �23                            �23     0.71       0.82
+                                                                                                                                     �15
+
+
+                    Doc Token vector    Centroid        HNSW edge            Local cell        Query Token vector      Entry point               Search path      Document
+
+
+Fig. 2. Overview of the SIMQ framework. Given a document corpus, SIMQ (1) samples initial centroids, assigns token vectors, splits oversized clusters, and
+updates their centroids, (2) builds a single query graph index over the updated centroids, and (3) at query time, performs per-token graph navigation to collect
+candidate documents and compute approximate MaxSim scores M(d,     f Q).
+
+sampled vectors initialize the clusters, whose centroids are                              vectors in each iteration until convergence, reducing the build
+subsequently updated after assignment and splitting; (2) graph                            time from O(N · p · I) full-data iteration work (i.e., I is
+construction: a single graph index is built over the centroids,                           the number of iterations) to graph-guided assignment, with
+enabling efficient per-token nearest-neighbor search at query                             approximately logarithmic search cost per token under fixed
+time; (3) query processing: for each query token, graph                                   search settings; this comparison excludes local splitting and
+search retrieves the nc nearest centroids, and the documents                              final graph construction and suppresses vector dimension and
+associated with these centroids form the candidate set. An                                centroid-comparison costs. Second, the initial centroids are
+approximate MaxSim score M(d, f Q) (defined in Eq. 6) is                                  sampled directly from the data, thus follows the empirical
+then accumulated from centroid inner products, and the top                                data distribution; by contrast, k-means centroids are arithmetic
+candidates are re-ranked by exact MaxSim computation.                                     means that may fall between clusters in low-density areas, par-
+                                                                                          ticularly when K is constrained to be small. After assignment
+B. Data-Aware Sampling-Based Partitioning                                                 and local splitting, SIMQ updates each centroid to its cluster’s
+                                                                                          normalized mean, then final centroids need not coincide with
+   SIMQ adopts a data-aware sampling-based partitioning
+                                                                                          observed token vectors.
+strategy derived from the Point Aggregation Graph (PAG) [6].
+PAG is a proximity graph structure over a sampled subset
+of vectors, called aggregation points, that supports efficient                            C. Motivation
+nearest-neighbor navigation for the remaining residual points.                               The main bottleneck of PLAID [3] is that computing the
+Aggregation points are obtained via uniform random sampling                               full K × |Q| centroid–query interaction matrix at every query
+and used to construct a proximity graph; residual points are                              is mandatory. As illustrated in Figure 3, changing the cluster
+subsequently assigned to their nearest aggregation point. PAG                             number K cannot resolve this, as decreasing K increases
+builds a high-quality partition without iterative clustering,                             document candidate filter costs while increasing K inflates
+achieving significantly lower construction cost than k-means                              matrix computation costs. Additionally, producing PLAID’s
+while remaining entirely data-aware.                                                      centroids via k-means requires processing all token vectors
+   In SIMQ, we adapt PAG to the multi-vector retrieval set-                               and typically relies on GPU acceleration at scale.
+ting: aggregation points serve as initial centroids. After token                             Rather than computing this full matrix, SIMQ leverages
+assignment and splitting of oversized clusters, each centroid                             data-aware sampling and graph-based indexing to navigate
+is updated to its cluster’s normalized mean. A single query                               each query token directly to its most relevant centroids,
+graph index is built over these updated centroids for efficient                           naturally bypassing irrelevant ones. This allows SIMQ to
+per-token navigation.                                                                     use far more centroids than PLAID without the associated
+   Compared with PLAID’s k-means clustering, the PAG-                                     computational penalty, yielding smaller and more precise
+based partition has two key advantages. First, it avoids the                              clusters while keeping query-time cost low and avoiding GPU
+iterative Lloyd’s algorithm that must scan all N · p token                                dependency entirely.
+
+
+# PDF 第 4 页
+
+  (a) Effect of centroid count K in PLAID       (b) Trade-off in PLAID                         Algorithm 1: SIMQ Index Construction
+                                                cost              Filter Cost
+                              Large K                             (Candidate Documents)
+                                                                                             Input: Corpus D = {d1 , . . . , dN }; sampling ratio α; split
+      Small K
+                                                                  Matrix Cost                        threshold T
+                                                                  (Interaction Matrix)
+                                                                                             Output: Graph index G; membership map A; mappings ϕ,
+                                                                                                       Ψ
+                                                                                           1 V ← flatten all token vectors from D;
+                                                                                           2 ϕ(v) ← doc(v) for all v ∈ V;
+                                                                                           3 C ← UniformSample(V, α);
+   coarse clusters,                                                                        4 Build temporary graph Ginit over C for token assignment;
+                      fine-grained clusters,
+   more candidate                                                                          5 A[c] ← {c} for every c ∈ C;
+                    larger interaction matrix
+     documents                                                                             6 foreach v ∈ V \ C do
+   token vector   centroid   cluster boundary              number of centroids K           7     c∗ ← nearest centroid found by graph search on Ginit
+           Fig. 3. The trade-off in PLAID’s number of clusters K.                                 for v;
+                                                                                           8     A[c∗ ] ← A[c∗ ] ∪ {v};
+D. Index Construction
+                                                                                           9 S ← {A[c] : c ∈ C};
+   Given a corpus of multi-vector documents, each document                                10 while some Sj ∈ S has |Sj | > T do
+d is represented by a set of single vectors {v1 , v2 , . . . , vpd } ⊂                    11     split Sj into nonempty children Sa , Sb using local
+Rh , where pd denotes the number of token vectors in docu-                                        k-means with k = 2;
+ment d. We denote the average number of token vectors per                                 12     S ← (S \ {Sj }) ∪ {Sa , Sb };
+document as p, then the total number of single vectors across                             13 C ← ∅; A ← ∅;
+the corpus is approximately N · p. We construct two auxiliary                             14
+                                                                                                        P Sj ∈S do
+                                                                                             foreach cluster        P
+mappings: ϕ(v) = d maps each token v ∈ V (d) to its source                                15     cj ←      v∈Sj v /  v∈Sj v ;
+
+document d, and Ψ(cj ) = {ϕ(v) : v ∈ Sj } maps a centroid cj                              16     C ← C ∪ {cj }; A[cj ] ← Sj ;
+to the source documents of the member-tokens in its cluster.                              17 Build graph index G over C (e.g., using HNSW [7]);
+                                                                                          18 foreach centroid c ∈ C do
+Centroid Initialization. Following the PAG strategy, we uni-                              19     Ψ(c) ← {ϕ(v) : v ∈ A[c]}
+formly sample a subset of single vectors as initial cluster                               20    return G, A, ϕ, Ψ;
+centroids with sampling ratio α ∈ (0, 1]. Since N · p ≫ α1 ,
+the density of sampled centroids converges in probability to
+the overall distribution of vectors in the embedding space; in
+expectation, C = α · N · p centroids are selected initially.                              the unit hypersphere, consistent with the ℓ2 -normalized token
+Cluster Assignment and Splitting. We first build a tempo-                                 vectors produced by ColBERT-style models.
+rary graph-index Ginit over the sampled centroids. For each                               Graph Construction. SIMQ indexes the centroids through a
+remaining token vector, graph search on Ginit approximately                               replaceable graph-based ANNS backend. HNSW [7] is our
+identifies its nearest centroid for assignment. The online                                default implementation; other graph indices (e.g., Vamana [8]
+scheme described below updates the graph during assignment.                               or NSG [9]) can be substituted depending on the deploy-
+Because uniform sampling can under-represent locally dense                                ment scenario. We empirically validate SIMQ’s compatibility
+regions, some sampled centroids may receive many vectors                                  with alternative graph structures in §VI, demonstrating that
+from the same region. We therefore enforce a maximum cluster                              the framework maintains strong performance across different
+size T . There are two ways to enforce this bound:                                        graph backends. Construction is commonly modeled as ap-
+   Online split-insertion. Clusters exceeding T trigger imme-                             proximately O(|C| log |C|) for HNSW under fixed dimension,
+diate splitting using a farthest member as the new centroid,                              degree, and construction-search settings, where C denote the
+followed by local reassignment and incremental graph inser-                               set of cluster centroids.
+tion. This handles local density well but couples assignment                                 Algorithm 1 details the deferred construction procedure
+with graph mutation, requiring synchronization and limiting                               used in our multi-threaded implementation. In Algorithm 1,
+it to single-threaded builds. Extra insertions can also degrade                           doc(v)    returns the source document of v. Let V =
+construction efficiency and search quality in less robust graph                           S
+                                                                                            d∈D V (d) denote all corpus token vectors. The function
+backends.                                                                                 UniformSample(V, α) samples an α fraction of the token-
+   Deferred recursive k = 2 splitting. Vectors are assigned                               vector collection V. It first flattens the corpus token vectors,
+against a fixed centroid set before oversized clusters undergo                            records their source documents, samples initial centroids, and
+recursive binary splitting until all sizes are ≤ T . Final cen-                           builds the temporary assignment graph (Lines 1–5). The re-
+troids are inserted into the graph in a single phase. Decoupling                          maining vectors are assigned to their nearest retrieved centroid,
+assignment from graph mutation enables safe parallelization                               and the initial clusters are formed (Lines 6–9). Each oversized
+with minimal clustering overhead.                                                         cluster is then recursively split into two using local k-means
+Centroid Update. For a cluster j, let cj be its centroid,                                 with k = 2 until every cluster has at most T members (Lines
+A[cj ] = Sj be its member-token set, and µj be its unnormal-                              10–12). Finally, the algorithm computes normalized cluster
+ized mean.PEach centroid is updated as cj = µj /∥µj ∥, where                              means, rebuilds the centroid and membership maps, constructs
+µj = |S1j | v∈Sj v. Normalization ensures all centroids lie on                            the final graph, and creates the centroid-to-document map Ψ
+
+
+# PDF 第 5 页
+
+(Lines 13–20). This is the deferred strategy used in the multi-         Algorithm 2: SIMQ Query Processing
+threaded experiments; online split-insertion is an alternative        Input: Query Q = {q1 , . . . , qm }; Graph index G; mapping
+described above.                                                             Ψ; access to document token vectors V (d) for
+                                                                             reranking; nc ; per-token document budget nd ;
+Running Example. Consider a small corpus of three docu-                      reranking budget kr ; final result count k
+ments d1 , d2 , d3 with token vectors in a 2-dimensional embed-       Output: Top-k documents ranked by exact MaxSim
+ding space. The coordinates below illustrate vector directions;                M(d, Q)
+all vectors are ℓ2 -normalized before assignment and scoring.       1 foreach query token qi ∈ Q do
+
+Suppose d1 contains vectors near (0.9, 0.1) (corresponding          2     Ci ← Search(G,
+                                                                                S           qi , nc );
+                                                                    3     Ui ← c∈Ci Ψ(c);
+to the term “machine”), d2 contains vectors near (0.1, 0.9)         4     compute si (d) for each d ∈ Ui using Eq. 4;
+(corresponding to “algorithm”), and d3 contains both. With          5     Di ← TopDocs(Ui , si , nd );
+sampling ratio α = 0.5, two centroids c1 ≈ (0.9, 0.1)               6 Dcand ←
+                                                                                Sm
+                                                                                  i=1 Di ;
+and c2 ≈ (0.1, 0.9) are selected. After cluster assignment,         7 foreach d ∈ Dcand do
+S1 contains the “machine” vectors of d1 and d3 , while S2                  f Q) ← P
+                                                                          M(d,
+                                                                    8                      i: d∈Di si (d);
+contains the “algorithm” vectors of d2 and d3 . The graph
+connects c1 and c2 (as the only two centroids), with mappings       9 T ← top-kr in Dcand by M;
+                                                                                             f
+                                                                   10 foreach d ∈ T doP
+Ψ(c1 ) = {d1 , d3 } and Ψ(c2 ) = {d2 , d3 }. At query time,               M(d, Q) ← m
+                                                                   11                  i=1 maxv∈V (d) ⟨qi , v⟩;
+a query token q near (0.85, 0.15) would be navigated to
+                                                                   12    return top-k in T by M(d, Q);
+c1 via graph search, yielding candidate documents {d1 , d3 }
+through Ψ(c1 ), correctly identifying the documents containing
+“machine”-related vectors.
+                                                                   document’s original token vectors. The approximation quality
+E. Query Processing                                                is analyzed formally in §IV.
+   Given a query Q = {q1 , . . . , qm }, SIMQ processes each
+                                                                   Re-ranking. Let T denote the top-kr candidates ranked by
+query token independently to retrieve candidate documents and
+                                                                   M,
+                                                                    f where kr is the reranking budget and k is the count of
+compute approximate scores.
+                                                                   final results. For every d ∈ T , we then access its original token
+Centroid Retrieval and Candidate Collection. For each              vectors V (d) and compute the exact MaxSim score M(d, Q).
+query token qi , we retrieve the nc nearest centroids via graph    The system returns the top-k documents under these exact
+search: Ci = Search(G, qi , nc ), where Search returns up to
+nc centroid vectors from graph G for query token qi . The          scores. This final step corrects ranking errors that may arise
+graph search starts from an entry point, then greedily traverses   when a cluster centroid is an imperfect proxy for one or more
+the graph toward the query token qi and returns the nearest        of its member tokens.
+centroids found. Under fixed dimension and search settings,           Algorithm 2 describes the query steps. For each query
+well-constructed graphs commonly exhibit approximately log-
+arithmic search scaling in |C|; this is not a worst-case guar-     token, SIMQ searches the centroid graph index, gathers the
+antee and does not account for increasing nc . In this work,       documents represented by the retrieved clusters, scores each
+we use HNSW [7] as the underlying graph index.     S Candidate     document using its best-matching retrieved centroid, and keeps
+documents for qi first form the raw pool Ui = c∈Ci Ψ(c).           up to nd documents (Lines 1–5). It unions the retained per-
+Let C(d) be the centroids whose clusters contain tokens of         token sets, sums their proxy scores, and selects the top-kr
+document d. For d ∈ Ui , define its per-token approximate          candidates (Lines 6–9). It then accesses the original token
+score as
+                    si (d) =     max ⟨qi , c⟩.               (4)   vectors of these candidates, computes exact MaxSim, and
+                               c∈Ci ∩C(d)                          returns the top-k documents (Lines 10–12).
+ The per-token document budget nd limits how many docu-
+ments are retained. We note Di = TopDocs(Ui , si , nd ), where                  IV. T HEORETICAL A NALYSIS OF SIMQ
+TopDocs keeps the highest-scoring
+                         Sm           nd documents. The full
+candidate set is Dcand = i=1 Di . This design avoids iterating        We analyze when SIMQ’s data-aware partitioning can
+through individual cluster members during query processing.        achieve smaller MaxSim approximation error than MUVERA’s
+                                                                   data-oblivious LSH partitioning. Throughout this section, we
+Approximate Scoring. For each candidate document d ∈
+Dcand , only the per-token scores retained in Di are accumu-       use ṽiS (εS ) and ṽiM (εM ) to denote the approximate vectors
+lated. The approximate MaxSim score is                             (approximation MaxSim errors) of SIMQ and MUVERA,
+                                    X                              respectively, and M(d,
+                                                                                       f    Q) for the approximate MaxSim score.
+                    M(d,
+                    f Q) =                  si (d),          (5)   We assume token vectors concentrate on a low-dimensional
+                                  i: d∈Di
+                                                                   manifold and form multiple semantic clusters [10], [11]. We
+ For each query token qi and document d, multiple retrieved        state the additional cluster-separation and partition-mixing
+clusters may contain token vectors from d. SIMQ uses the           assumptions needed by the comparison explicitly below; the
+centroid with the highest inner product with qi to represent       result is therefore conditional rather than a claim that every
+these matches. This maximum is taken over the retrieved            random LSH partition must mix every pair of semantic clus-
+centroids, while exact MaxSim takes the maximum over the           ters.
+
+
+# PDF 第 6 页
+
+A. Approximation Framework                                                  Interpretation. Lemma IV.1 states that comparing the total
+Definition 2 (Approximate Vector). For a query token qi and                 approximation errors of two methods reduces to comparing
+a document d, let vi∗ = arg maxv∈V (d) ⟨qi , v⟩ be the true best-           their per-token average errors. This simplification is significant
+matching vector. We define ṽi as the approximate vector of                 because it allows us to analyze a single query-token/document-
+vi∗ : the centroid vector of the cluster cell containing vi∗ .              vector pair (qi , vi∗ ) in isolation, rather than reasoning about
+                                                                            the full query-document interaction. In the remainder of this
+   For example, if the query token qi ’s true best-matching                 section, we focus on bounding E[δ(vi∗ , ṽi )] for a single token
+vector vi∗ is in cluster j, the approximate vector ṽi = cj . As            pair under each method.
+Alg. 2 shows, we find ṽi only from the retrieved nc centroids
+                                                                            Lemma IV.2 (SIMQ Has Smaller Per-Token Error under Clus-
+through graph search of query token qi . Since usually nc                   ter Separation). Under the low-dimensional-manifold assump-
+is much smaller than the size of document tokens, the time                  tion, suppose that SIMQ cells are contained within semantic
+complexity to find ṽi is also much smaller than that to calculate          clusters with radius at most rS , and that a MUVERA cell
+the true best-matching vector vi∗ . According to Eq. 4, we can              crosses semantic-cluster boundaries with probability pmix >
+denote ṽi = arg maxc∈Ci ∩C(d) ⟨qi , c⟩, where Ci is the retrieved          0. If the inter-cluster separation dominates the within-cell
+                                                                            radius, then for any query token qi and its true best-matching
+nc centroids through graph search for query token qi , and C(d)             vector vi∗ :
+is the set of centroids whose corresponding clusters contains                                   E[δ(vi∗ , ṽiS )] < E[δ(vi∗ , ṽiM )]             (10)
+tokens of document d.
+                                                                            Proof. We analyze the two sides separately. Let δmin denote
+Definition 3 (Approximate MaxSim Score). The approximate
+MaxSim score is:                                                            the minimum inter-cluster distance on the data manifold.
+                                       m
+                                                                               SIMQ (data-aware partitioning). SIMQ samples centroids
+                                       X                                    from the data itself and forms a Voronoi partition. By the
+                       M(d,
+                       f Q) =            ⟨qi , ṽi ⟩                  (6)
+                                                                            characteristic of data-aware Voronoi partitioning [12], the cell
+                                       i=1
+                                                                            radius adapts to local data density: within a semantic cluster (a
+where m is the size of query tokens.                                        high-density region), cells are small and semantically coherent.
+                                                                            Let rS denote the cell radius of SIMQ within a semantic
+Definition 4 (Approximation MaxSim Error). The approxi-                     cluster. Since all vectors in the cell lie within a ball of radius
+mation MaxSim error is:                                                     rS , the aggregation vector ṽiS (the cell centroid) satisfies:
+                                              m
+                                                                                                         δ(vi∗ , ṽiS ) ≤ rS
+                                              X
+          ε = M(d, Q) − M(d,
+                        f Q) =                    ⟨qi , vi∗ − ṽi ⟩   (7)                                                                         (11)
+                                              i=1
+                                                  |      {z      }
+                                                          εi                    MUVERA (data-oblivious partitioning). MUVERA uses b
+By Cauchy–Schwarz, each per-token error satisfies:                          random Gaussian projections to partition the space into 2b
+                                                                            cells via SimHash. Since the partitioning hyperplanes are
+               εi = ⟨qi , vi∗ − ṽi ⟩ ≤ ∥qi ∥ · δ(vi∗ , ṽi )         (8)   independent of the data distribution, they cannot adapt to
+                                                                            semantic cluster boundaries. By the collision probability of
+The quality of the approximation thus depends on δ(vi∗ , ṽi ):             random hyperplane LSH [13], two vectors at angle θ are
+how close the aggregation vector is to the true best-matching               separated with probability θ/π > 0. Consequently, MUVERA
+                                                                            cells can mix vectors from multiple semantic clusters with
+vector. Under the manifold and successful-cell-retrieval as-                positive probability. Conditioned on such a mixed cell, let the
+sumptions stated below, we compare the expected per-token                   cell containing vi∗ intersect s clusters with centers µ1 , . . . , µs
+error of SIMQ’s data-aware partitioning with MUVERA’s                       satisfying δ(µj , µl ) ≥ δmin for j ̸= l. The aggregation vector
+data-oblivious partitioning.                                                ṽiM is the mean of all vectors Psin the cell, which is pulled
+                                                                            toward the centroid µ̄ = 1s j=1 µj of the mixed cluster
+B. Approximation Analysis                                                   centers. For any vi∗ belonging to cluster k, by the triangle
+Lemma IV.1 (Reduction to Per-Token Comparison). Suppose                     inequality:
+two methods each apply a fixed partition to all token vectors
+and, at query time, successfully identify the cell containing                         δ(vi∗ , ṽiM ) ≥ δ(µk , µ̄) − δ(vi∗ , µk ) − δ(ṽiM , µ̄)   (12)
+each true best-matching vector vi∗ . Then for the same query                 Since the clusters are well-separated and each has bounded
+Q, the total approximation error comparison reduces to per-                 internal radius, δ(µk , µ̄) = Ω(δmin ) while the correction
+token average error comparison:                                             terms are o(δmin ). Therefore, after accounting for the mixing
+                 E[εS ] < E[εM ] ⇐⇒ εS < εM                           (9)
+                                                                            probability:
+                                                                                                E[δ(vi∗ , ṽiM )] = Ω(pmix δmin )                 (13)
+             1
+               Pm
+where ε = m        i=1 E[εi ] is the per-token average error.                 If pmix δmin ≫ rS , Eqs. 11 and 13 together yield:
+Proof. Since both methods apply a fixed partition to all token                                                                            
+vectors, each vi∗ is approximated by the aggregation vector of                     E[δ(vi∗ , ṽiS )] ≤ rS ≪ pmix δmin = O E[δ(vi∗ , ṽiM )]
+its cell under the same mechanism. By linearity of expectation:
+                               m
+                               X
+                      E[ε] =         E[εi ] = m · ε                         Interpretation. Lemma IV.2 highlights the geometric ad-
+                               i=1
+                                                                            vantage of data-aware partitioning: SIMQ’s centroids (ṽiS )
+ For the same query, m is identical for both methods. There-                faithfully represent semantic clusters, whereas MUVERA’s
+fore, E[εS ] < E[εM ] if and only if εS < εM .                              boundary crossings pull centroids (ṽiM ) toward multi-cluster
+
+
+# PDF 第 7 页
+
+                                                                              (a) True ranking by MaxSim                                         (b) Bad case of approximate scoring
+                       SIMQ                         SIMQ+                                     ��          ��                                                   ��        ��
+                                                                               query                               document   ��   �� MaxSim      query                          document   Approx. Result
+            ��         ��       Approx.     ��       ��   Approx.                                                                                                                  �1        1.58 pruned
+                                                                                                                     �1       0.92 0.90   1.82
+     �1                                     √        √        2                                              ...     �2       0.83 0.86   1.69
+                                                                                                                                                                                   �2        1.66 selected
+                                                                               ��                                                                                       ...
+     �2                                                                                                                                           ��
+                                            √        √        2                     0.92              0.90                                             0.72          0.86
+                                                                                                                                                         overestimate               Approximate
+     �6                                     √        √        2                                                       True ranking:
+                                                                               ��
+                                                                                                             ...                                                           ...    ranking: �� > ��
+     �8                                     √        √        2                        0.83        0.86                  �� > ��                  ��
+                                                                                                                                                       0.78             0.88      ranking reversal
+     �15                                             X                                                                                                   underestimate
+                                            √                 1
+     �23                                    X        √        1                               Fig. 5. Ranking-reversal bad case motivating SIMQ+.
+                                ����� (=4)
+                          ��        ��     MaxSim            Rerank          MUVERA with R = 20 repetitions remains sensitive to the
+                  �1     0.92       0.90    1.82               �1            data-oblivious partitioning strategy.
+   Count Rerank                                     Rerank
+                  �2     0.83       0.86    1.69               �8
+                  �6     0.84       0.86    1.70               �6
+                  �8     0.87       0.88    1.75               �2                                                      V. SIMQ+ F RAMEWORK
+           Fig. 4. Overview of the SIMQ+ query processing.                      The theoretical analysis in §IV shows that SIMQ’s data-
+                                                                             aware partitioning produces fine-grained, semantically coher-
+averages. The factor pmix δmin captures the frequency and
+                                                                             ent cells, where each cell contains vectors from a small,
+severity of this distortion.
+                                                                             locally coherent region of a semantic cluster. Under such
+Proposition IV.1 (Expected Approximation Error under                         a partition, the centroid of each cell closely approximates
+Data-Aware Partitioning). Under the manifold, cluster-                       its member vectors, and query tokens that are semantically
+separation, and partition-mixing assumptions above, and as-
+suming that graph search identifies the cell containing each                 similar to document tokens are more likely to effectively cover
+true best-matching vector, for the same query Q and document                 them through graph search. This causes relevant documents to
+d:                                                                           accumulate hits across more query tokens, naturally separating
+                              E[εS ] < E[εM ]                         (14)   them from irrelevant ones. SIMQ+ is designed around this
+                                                                             observation, introducing count-based scoring and a dynamic
+Proof. Immediate from Lemma IV.1 and Lemma IV.2: the                         candidate set to further improve retrieval quality.
+total error comparison reduces to per-token comparison                          Figure 4 illustrates the SIMQ+ pipeline. Given a query
+(Lemma IV.1), and SIMQ’s per-token error is strictly smaller                 Q, the per-token centroid search and raw document-pool
+(Lemma IV.2).                                                                construction are shared with basic SIMQ. However, SIMQ+
+                                                                             counts all documents in each raw pool, without per-token
+Interpretation. Proposition IV.1 establishes a lower ex-                     approximate-document-score filtering or top-nd truncation.
+pected approximation error for SIMQ under standard assump-                   The key modifications are in the scoring and candidate se-
+tions. This advantage stems from SIMQ’s data-aware partition-                lection stages: (1) instead of computing approximate MaxSim
+ing producing semantically coherent cells, unlike MUVERA’s                   scores M(d,
+                                                                                     f Q) from centroid inner products, SIMQ+ assigns
+data-oblivious LSH which mixes distinct regions.                             each candidate document a hit count cnt(d) reflecting how
+Remark IV.1 (Limitation of MUVERA’s Repeated Partitions).                    many distinct query tokens retrieved it; (2) instead of selecting
+MUVERA repeats its LSH partitioning R times with inde-
+pendent hash functions and averages the resulting scores. Let                a fixed top-kr candidate set, SIMQ+ collects candidates in
+Mf(r) denote the approximate score under the r-th partition,                 decreasing order of cnt(d) and stops at the first count level at
+     fM (R) = 1 PR M      f(r) . Under independent repetitions,              which the accumulated candidate count reaches the minimum
+and M           R    r=1
+the law of large numbers gives:                                              reranking candidate count Nmin , retaining all ties at that level.
+                                                                             If fewer candidates are available, all are retained. The selected
+                         R
+             fM (R) = 1
+                        X
+                            f(r) −−−−→ E[M
+                                         f(r) ]
+                                                                             candidates are then re-ranked by exact MaxSim computation
+             M              M                                         (15)
+                      R r=1       R→∞                                        M(d, Q).
+                                                                                Figure 5 illustrates the ranking-reversal bad case that moti-
+ Thus, increasing R makes the result approach the average                    vates SIMQ+. A relevant document with a high exact MaxSim
+behavior of the data-oblivious partitions; it does not select or             score can be represented by an approximate lower point,
+recover the best individual partition. Repetition reduces the                while an irrelevant document with a lower exact score can be
+variance caused by the random hyperplanes, but it does not                   represented by an approximate upper point. The approximate
+remove a systematic bias caused by the mismatch between                      ranking may therefore reverse the order of the two documents
+the LSH partition and the data distribution.                                 before exact re-ranking. We call a document d underestimated
+Interpretation. This remark addresses a natural question:                    when its approximate score satisfies M(d, f Q) < M(d, Q),
+can MUVERA compensate for a weak random partition by                         and overestimated when M(d, Q) > M(d, Q). A relevant
+                                                                                                          f
+repeating the pipeline many times? Repetition does not search                document with a high exact MaxSim score may therefore
+for the best partition; it averages independent partitions and               be pushed downward by an underestimated proxy, while an
+converges toward their expected behavior. Although this re-                  irrelevant document with a low exact score may be promoted
+duces variance, it cannot remove a systematic partitioning bias.             by an overestimated proxy. The resulting inversion is espe-
+This interpretation is consistent with the results in §VI, where             cially harmful when a fixed candidate cutoff separates the two
+
+
+# PDF 第 8 页
+
+documents. This is the failure mode that motivates the count-              Algorithm 3: SIMQ+ Query Processing
+based scoring and dynamic candidate selection in SIMQ+.                  Input: Query Q = {q1 , . . . , qm }; Graph index G; mapping
+                                                                                Ψ; access to document token vectors V (d) for
+A. From Inner Products to Count-Based Scoring                                   reranking; centroids retrieved per token nc ; final
+   Under SIMQ’s fine-grained partition, each centroid cj                        top-k; minimum candidate size Nmin
+                                                                         Output: Top-k documents ranked by exact MaxSim M
+lies close to its member vectors. Since all vectors are ℓ2 -           1 foreach query token qi ∈ Q do
+normalized, the inner product ⟨qi , cj ⟩ between a query token         2     Ci ← Search(G,   qi , nc );
+and a nearby centroid is close to 1 for all retrieved centroids.
+                                                                                   S
+                                                                       3     Ui ← c∈Ci Ψ(c);
+As a result, the approximate MaxSim scores across different            4 foreach documentP d such that ∃ i : d ∈ Ui do
+candidate documents become similar in magnitude, and the               5      cnt(d) ← m    i=1 1[d ∈ Ui ];
+relative ordering of documents is driven more by how many              6 Dcand ←
+                                                                                    Sm
+                                                                                      i=1 Ui ;
+query tokens hit each document than by the precise inner               7 if |Dcand | ≥ Nmin then
+product values.                                                        8      select the largest feasible threshold τ using Eq. 16;
+   This motivates replacing inner-product scoring S   with count-      9      Dcand ← {d ∈ Dcand : cnt(d) ≥ τ };
+                                                        m
+based scoring. For each candidate document d ∈ i=1 Ui , let           10    foreach documentPd ∈ Dcand do
+1[A] be 1 Pwhen condition A holds and 0 otherwise.      We define     11        M(d, Q) ← m   i=1 maxv∈V (d) ⟨qi , v⟩;
+             m                              S
+cnt(d) = i=1 1[d ∈ Ui ], where Ui = c∈Ci Ψ(c) contains                12    return top-k documents in Dcand ranked by M(·, Q);
+all documents represented in the clusters retrieved for qi . Set
+membership ensures that a document contributes at most one
+hit per query token, even if several retrieved clusters contain its   least one query token before any document truncation. When
+tokens. Unlike basic SIMQ, SIMQ+ does not compute si (d) or           this pool contains at least Nmin documents, we select
+apply TopDocs to this pool. Before exact reranking, centroid
+inner products guide graph search but do not filter or rank the                             Dcand = {d : cnt(d) ≥ τ },
+document candidates. A document’s count reflects the number                                    τ =         max         t.              (16)
+                                                                                                          t∈{1,...,m}
+of distinct query tokens for which it was covered, providing a                                       |{d:cnt(d)≥t}|≥Nmin
+more robust signal than inner product values when centroids
+are close to their member vectors.                                       If the pool contains fewer than Nmin documents, we retain
+   Count-based scoring treats all hits equally, flattening the        the entire pool; an empty pool yields no results. This ensures
+tail of the score distribution and reducing the advantage of          that all documents sharing the same boundary count value are
+spurious high-scoring irrelevant documents that arise from fa-        included together, preventing arbitrary exclusion of relevant
+vorable centroid alignment. When the number of query tokens           documents that happen to tie at the threshold. When enough
+m is large, relevant documents accumulate hits across more            candidates are available, the selected set has at least Nmin
+tokens due to semantic relevance, and count-based scoring             documents and may be larger when many documents share
+naturally produces a clear separation between relevant and            the boundary count.
+irrelevant documents.                                                    The motivation for the dynamic candidate set is as fol-
+   From a probabilistic perspective,                                  lows. Under basic SIMQ, the top-kr candidates are selected
+                                  Pm the expected hit count of
+a document d is E[cnt(d)] =          i=1 P (d ∈ Ui ), where the
+                                                                      by the approximate score M(d,f Q). When many documents
+probability is taken over the randomness of the query. For            share similar approximate scores, a fixed cutoff at kr may
+a relevant document whose token vectors are semantically              split documents with identical scores, including some while
+close to many query tokens, P (d ∈ Ui ) is high for a large           excluding others arbitrarily. By contrast, the dynamic strategy
+fraction of tokens, yielding a large expected count. For an           retains all documents tied at the boundary count. When at least
+irrelevant document, P (d ∈ Ui ) is small for most tokens,            Nmin candidates are available, the selected set exceeds Nmin
+yielding a small expected count. The difference in expected           only when including the entire boundary group takes its size
+counts provides a robust signal for separating relevant from          beyond that minimum. Thus, the amount of expansion depends
+irrelevant documents, which is more reliable than the fine-           on the number of tied documents at the boundary, rather than
+grained inner product values when centroids are close to their        on high hit counts alone. This avoids arbitrarily splitting a tied
+member vectors.                                                       group while excluding documents with lower counts than the
+                                                                      boundary.
+B. Dynamic Candidate Set                                                 Algorithm 3 summarizes SIMQ+ query processing. It
+   SIMQ uses a fixed top-kr candidate set for re-ranking.             searches the centroid graph for each query token and forms
+SIMQ+ replaces this with a dynamic threshold strategy: candi-         the corresponding document pools (Lines 1–3). It counts how
+dates are collected in decreasing order of cnt(d), and collection     many distinct query-token pools contain each document and
+stops at the first count level where at least Nmin documents          forms the full candidate set (Lines 4–6). If at least Nmin
+have been collected. Equivalently, τ is the largest integer           candidates are available, it applies the dynamic threshold
+                             Sm Nmin documents. In the sets
+threshold that retains at least                                       τ , retaining all candidates tied at the boundary (Lines 7–
+below, d ranges only over i=1 Ui , the documents hit by at            9). Finally, it computes exact MaxSim from the selected
+
+
+# PDF 第 9 页
+
+                           TABLE I                                     2) Baselines: We compare SIMQ and SIMQ+ against the
+                      DATASET S TATISTICS .                         following state-of-the-art multi-vector retrieval methods:
+Dataset       Doc.    Avg.    Queries         Avg. q.      h        • PLAID [3]: A multi-stage retrieval engine built on Col-
+               tok. tok./doc.                  tok.                    BERTv2, employing residual quantization and a centroid
+NQ           264.4M    98.6    3.5K            11.9       64           interaction matrix for candidate pruning.
+LoTTE-pooled 389.5M   138.2    3.9K            11.3       64        • MUVERA [5]: It reduces multi-vector retrieval to single-
+Quora         8.5M     16.3    10K             13.7       64           vector retrieval via Fixed Dimensional Encodings (FDEs)
+SciDocs       4.2M    164.4     1K             15.1       64
+HotpotQA     349.1M    66.7    7.4K            21.6       64           using LSH-based partitioning and random projections.
+                                                                    • IGP [4]: A graph-based multi-vector retrieval method op-
+                                                                       erating on the compressed centroid/residual representation.
+documents’ original token vectors and returns the top-k results
+                                                                       We use the PLAID-style compressed index and search the
+(Lines 10–12).
+                                                                       centroid graph before residual-decode reranking.
+                 VI. E XPERIMENTAL S TUDY                           • GEM [15]: A native graph-based index for multi-vector
+                                                                       retrieval, which constructs proximity graphs over document
+   In this section, we evaluate the performance of SIMQ and            vector sets using set-level clustering and bridges between
+SIMQ+ through extensive experiments on five benchmark                  local graphs.
+datasets. We evaluate index construction and query processing
+                                                                       All methods use the same ColBERTv2 token embed-
+on CPU-based systems to demonstrate the practical efficiency
+                                                                    dings [2] with dimension h = 64 and the same evaluation
+of our approach. PLAID’s large-scale k-means centroids are
+                                                                    qrels. Unless otherwise stated, we report Recall@100@100.
+the exception: because CPU construction was prohibitively
+                                                                       3) Metrics: We evaluate the following metrics:
+slow, those final centroids were generated on a separate GPU
+machine. We aim to answer the following research questions:         • Recall@k@k: For each query, we divide the size of
+                                                                       the intersection between the exact top-k documents under
+• RQ1: How does SIMQ compare with state-of-the-art multi-
+                                                                       MaxSim and the retrieved top-k documents by k, then
+   vector retrieval methods in terms of recall, query throughput,
+                                                                       average this fraction over the evaluation queries. The main
+   and index construction time?
+                                                                       experiment reports k ∈ {20, 50, 100}; unless otherwise
+• RQ2: How does the PAG-based clustering strategy compare
+                                                                       stated, the remaining experiments use k = 100.
+   with alternative clustering methods (e.g., k-means and LSH)
+                                                                    • Queries Per Second (QPS): The number of queries the
+   in terms of retrieval quality and query throughput?
+                                                                       system can process per second, measuring throughput.
+• RQ3: How does SIMQ+ improve upon SIMQ, and what
+                                                                    • Index Construction Time: The time required to build in-
+   benefit does its count-based scoring and dynamic candidate
+                                                                       dexes, including any clustering or graph construction steps.
+   selection provide?
+• RQ4: Can SIMQ support different graph-based ANNS                     4) Implementation and Hardware: SIMQ and SIMQ+
+   backends?                                                        are implemented in C++ with HNSW graph construc-
+                                                                    tion and search based on the hnswlib library.1 Except for
+A. Experimental Setup                                               PLAID’s large-scale k-means centroid generation, the index-
+                                                                    construction and query-processing experiments are conducted
+   1) Datasets: We evaluate our methods on five widely-used
+                                                                    on a single-socket AMD EPYC 9T24 host with 96 physical
+information retrieval datasets from the BEIR benchmark [14]
+                                                                    cores, 192 logical threads, approximately 1.1 TiB memory, and
+and the ColBERTv2 evaluation suite [2]:
+                                                                    local NVMe storage. SIMQ, SIMQ+, and IGP graph construc-
+• Quora: A duplicate question retrieval dataset with 522,931        tion use 16 threads where applicable. The default is α = 0.1;
+  passages and 10K queries. Each query seeks semantically           the sensitivity sweep also evaluates {0.05, 0.08, 0.15, 0.20}.
+  equivalent questions.                                                5) Parameter Settings:
+• SciDocs: A scientific paper retrieval dataset with 25,657
+                                                                    • PLAID: 4-bit residual quantization (threshold 0.3) with
+  passages and 1K queries, where queries are paper titles and
+                                                                       K = 7.5k (SciDocs), 15k (Quora), and 262.1k (others).
+  relevant passages are abstracts.
+                                                                       Experiments sweep the number of centroid cells probed per
+• NQ (Natural Questions): A large-scale question answering
+                                                                       query token ncells from 1 to 25 at the candidate-document
+  dataset with 2,681,468 passages and 3.5K queries, derived
+                                                                       filtering budget ndocs = 4k, retaining 1,000 documents for
+  from Google search queries and Wikipedia articles.
+                                                                       exact MaxSim reranking.
+• HotpotQA: A multi-hop question answering dataset with
+                                                                    • MUVERA: The FDE uses R = 20 independent partition
+  5,233,329 passages and 7.4K queries, requiring reasoning
+                                                                       repetitions, b = 4 SimHash bits per partition, and projected
+  across multiple documents.
+                                                                       dimension dproj = 16 per cell. The DiskANN index [8]
+• LoTTE-pooled: A collection of five domain-specific forums
+                                                                       uses maximum graph degree Rd = 32, construction-search
+  (Writing, Lifestyle, Science, Technology, Recreation) with
+                                                                       candidate-list size L = 100, and edge-pruning factor αe =
+  2,819,103 passages and 3.9K queries, serving as an out-of-
+                                                                       1.2. Both constructions use 16 threads.
+  domain benchmark.
+   The statistics of datasets are summarized in Table I.             1 https://github.com/nmslib/hnswlib
+
+
+# PDF 第 10 页
+
+                                        SIMQ                        GEM                         MUVERA                       PLAID                                  IGP
+    1000                                      200                                   200                                          200
+                                              100                                   100                                          100                                            200
+      500
+
+
+
+
+                                        QPS
+
+
+
+
+                                                                              QPS
+QPS
+
+
+
+
+                                                                                                                           QPS
+
+
+
+
+                                                                                                                                                                          QPS
+                                                                                                                                                                                100
+                                               50                                    50                                           50
+                                                                                                                                                                                 50
+      200                                      20                                    20                                           20                                             20
+            0.8         0.9         1               0.7   0.8      0.9    1               0.6   0.7   0.8       0.9    1                      0.8           0.9      1                0.4 0.5 0.6 0.7 0.8 0.9
+                  Recall                                  Recall                                 Recall                                            Recall                                   Recall
+        (a) Quora, 20@20                       (b) SciDocs, 20@20                     (c) LoTTE, 20@20                                  (d) NQ, 20@20                            (e) HotpotQA, 20@20
+    1000                                      200                                   200                                          200
+                                              100                                   100                                          100                                            200
+
+
+
+
+                                                                              QPS
+      500
+QPS
+
+
+
+
+                                        QPS
+
+
+
+
+                                                                                                                           QPS
+
+
+
+
+                                                                                                                                                                          QPS
+                                                                                                                                                                                100
+                                               50                                    50                                           50
+                                                                                                                                                                                 50
+      200                                      20                                    20                                           20                                             20
+            0.7   0.8         0.9   1               0.7   0.8      0.9    1               0.5 0.6 0.7 0.8 0.9                          0.7          0.8      0.9     1                0.4 0.5 0.6 0.7 0.8 0.9
+                  Recall                                  Recall                                 Recall                                            Recall                                   Recall
+            (f) Quora, 50@50                   (g) SciDocs, 50@50                     (h) LoTTE, 50@50                                  (i) NQ, 50@50                            (j) HotpotQA, 50@50
+    1000                                                                            200
+                                              200                                                                                200
+                                                                                    100                                                                                         200
+      500                                     100                             QPS
+                                                                                                                                 100
+QPS
+
+
+
+
+                                        QPS
+
+
+
+
+                                                                                                                           QPS
+
+
+
+
+                                                                                                                                                                          QPS
+                                                                                                                                                                                100
+                                               50                                    50                                           50                                             50
+      200                                      20                                    20                                           20                                             20
+            0.7   0.8         0.9   1               0.7   0.8      0.9    1               0.5   0.6       0.7    0.8                         0.7      0.8     0.9    1                0.4 0.5 0.6 0.7 0.8 0.9
+                  Recall                                  Recall                                 Recall                                            Recall                                   Recall
+       (k) Quora, 100@100                      (l) SciDocs, 100@100                 (m) LoTTE, 100@100                             (n) NQ, 100@100                          (o) HotpotQA, 100@100
+                                                Fig. 6. QPS versus Recall on five datasets. QPS is on a logarithmic vertical axis.
+
+• SIMQ: Sampling ratio α = 0.1, maximum cluster size                                                  compressed representation. Larger K yields finer clusters but
+  T = 160, and two children per recursive split (K = 2,                                               increases matrix computation; smaller K reduces this cost but
+  local to this splitting step). The multi-threaded construction                                      coarsens clusters and can increase candidate-processing work.
+  uses deferred recursive splitting after token assignment.                                           At fixed K, probing fewer cells does not remove the full
+  The HNSW graph uses degree parameter M = 32 and                                                     matrix cost, while probing more cells increases downstream
+  construction-search candidate-list size efConstruction =                                            document-scoring work. SIMQ instead navigates directly to
+  50. The per-token candidate-document budget is nd = 1000;                                           relevant centroids through per-token graph search, supporting
+  nc separately counts the centroids retrieved per query token.                                       fine-grained partitions without a full centroid scan, thus can
+  The exact-reranking budget is kr = 1000.                                                            beat the baselines in query performance.
+• SIMQ+: We use the same index, graph-search, and ex-                                                    MUVERA’s LSH cell quality depends on how its random
+  ecution settings as SIMQ, with minimum candidate size                                               hyperplanes align with non-uniform token structures; while
+  Nmin = 1000.                                                                                        R = 20 repetitions reduce variance, the partition remains data-
+• GEM: The number of clusters probed during search is                                                 oblivious. In contrast, SIMQ’s PAG-based partitioning adapts
+  nprobe = 1–2. Its dataset-specific K and 20-iteration k-                                            directly to the token distribution.
+  means settings follow PLAID.                                                                           GEM [15] builds proximity graphs over document vector
+• IGP: PLAID-style 4-bit residual-compressed index, centroid                                          sets via a costly pipeline (set-level clustering, local graphs,
+  HNSW graph built with 16 threads, and residual-decode                                               and bridging). IGP adds a centroid graph to PLAID’s rep-
+  reranking. The parameter probe topk = 1400 controls the                                             resentation, reporting build overhead relative to PLAID. All
+  candidate-document search budget. The parameter nprobe                                              methods are evaluated using Pareto frontiers rather than single
+  controls the number of clusters probed; the Quora sweep                                             operating points.
+  uses nprobe = 1–20.                                                                                      b) Sampling Ratio Sensitivity.: To assess the effect of the
+                                                                                                      sampling ratio, we compare SIMQ with α values 0.05, 0.08,
+B. Experimental Results                                                                               0.1, 0.15, and 0.20 on NQ and Quora. The default setting is
+  1) RQ1: Comparison with Baselines:                                                                  α = 0.1. For each setting, we vary the retrieval parameter and
+     a) QPS-Recall Performance.: Figure 6 shows SIMQ and                                              plot the measured QPS–Recall@100@100 operating points.
+baseline QPS–Recall curves across five datasets for 20@20,                                               Figure 7 shows that SIMQ maintains broadly comparable
+50@50, and 100@100 retrieval settings.                                                                QPS–Recall trade-offs for sampling ratios α between 0.08
+  SIMQ and PLAID have different query-time trade-offs.                                                and 0.20 on both datasets, with the default α = 0.1 in this
+PLAID computes a full K × m centroid–query interaction                                                stable range. The smallest setting, α = 0.05, is less robust; its
+matrix, where K is the total centroid count in its residual-                                          throughput lags at the high-recall end on NQ and offers no
+
+
+# PDF 第 11 页
+
+                               TABLE II                                                                              TABLE III
+       T OTAL I NDEX C ONSTRUCTION T IME ( SECONDS ). T HE FASTEST                         PAG AND k- MEANS AT NEARLY MATCHED R ECALL @100@100, WITH
+        REPORTED METHOD FOR EACH DATASET IS SHOWN IN BOLD .                               LSH SHOWN AT ITS AVAILABLE OPERATING POINT. E ACH CELL REPORTS
+                                                                                                             QPS / R ECALL @100@100.
+       Dataset             PLAID                IGP            MUVERA            SIMQ
+   300
+    NQ                          /           700    /             2,458            3,386                Dataset                    PAG         k-means         LSH
+    LoTTE-pooled                /                  /             2,936            5,271                SciDocs                121.6 / 0.787 105.0 / 0.794 106.4 / 0.480
+                                             600                                                       Quora                  532.7 / 0.834 516.2 / 0.840 504.0 / 0.421
+    Quora                   4,282           4,282.3                 264              68
+ QPS
+
+
+
+
+                                      QPS
+   200
+    SciDocs                 1,061           1,061.2
+                                             500                     21              33                LoTTE-pooled           163.4 / 0.710 160.6 / 0.684 148.1 / 0.314
+    HotpotQA                    /                  /              4,058          4,020                 NQ                     187.6 / 0.779 183.8 / 0.771 169.2 / 0.371
+   100                                      400                                                        HotpotQA               227.1 / 0.576 216.8 / 0.565 214.6 / 0.262
+      0.70     0.75 0.80 0.85      0.90             0.80        0.85 0.90 0.95
+                 Recall100@100                                 Recall100@100
+             α = 0.05              α = 0.08                        α = 0.1 (default)
+                        α = 0.15                          α = 0.20                                                             SIMQ                         SIMQ+
+       300                                               700
+                                                                                                       1.0                                                1.0
+
+
+
+
+                                                                                          Recall@100
+
+
+
+
+                                                                                                                                             Recall@100
+                                                         600                                           0.8                                                0.8
+ QPS
+
+
+
+
+                                                   QPS
+
+
+       200
+                                                         500                                           0.6                                                0.6
+                                                                                                       0.4                                                0.4
+       100                                               400
+          0.70   0.75 0.80 0.85    0.90                         0.80    0.85 0.90 0.95                 0.2                                                0.2
+                   Recall100@100                                       Recall100@100                         10        100       1000                           10       100     1000
+                                                                                                                         nc                                                nc
+   (a) NQ across sampling ratios                  (b) Quora across sampling ratios                                 (a) LoTTE                                          (b) NQ
+                 Fig. 7. QPS–Recall@100@100 curves for SIMQ.                                           1.0                                                1.0
+
+
+
+
+                                                                                          Recall@100
+
+
+
+
+                                                                                                                                             Recall@100
+                                                                                                       0.8                                                0.8
+                                                                                                       0.6                                                0.6
+consistent advantage on Quora. This trend is consistent with                                           0.4                                                0.4
+the effect of sparse sampling: fewer sampled centroids lead                                            0.2                                                0.2
+to larger clusters, whose greater radii can make approximate                                                 10        100
+                                                                                                                         nc
+                                                                                                                                 1000                           2        10
+                                                                                                                                                                           nc
+                                                                                                                                                                                 50 100
+
+scores less discriminative for identifying target documents.                                                      (c) HotpotQA                                       (d) Quora
+Overall, the results support α = 0.1 as a practical default
+                                                                                                       Fig. 8. SIMQ vs. SIMQ+ Recall@100@100 as a function of nc .
+and suggest avoiding overly small sampling ratios.
+      c) Index Construction Time.: Table II reports the total
+index construction time for each dataset and method. PLAID                                measured operating point because its recall range is lower
+uses 20 k-means iterations. SciDocs and Quora were small                                  and some datasets have only a single completed sweep point.
+enough to complete this construction on the CPU host; for                                 Its occupied-cell count and cluster sizes are data-dependent,
+the larger datasets, the k-means construction was completed                               which can lead to uneven partition utilization.
+on a separate GPU machine and no CPU construction time is                                    Across the five datasets, PAG achieves recall close to k-
+reported. GEM is omitted because its construction cost is not                             means and comparable or higher QPS at the selected operat-
+comparable under the present CPU setup.                                                   ing points. Its construction is more CPU-friendly by design:
+   The slash indicates that no CPU construction time is re-                               PAG samples aggregation points and assigns residual vectors
+ported; the corresponding PLAID indexes were completed                                    through graph-guided search instead of repeatedly applying
+using k-means on a separate GPU machine, so IGP total                                     global Lloyd iterations to all token vectors; only oversized
+time is also unavailable. IGP times include the corresponding                             clusters undergo local recursive two-way splitting. Table III
+PLAID construction and centroid-graph construction overhead.                              reports retrieval throughput and recall, not a direct measure-
+MUVERA times include FDE encoding, DiskANN construc-                                      ment of clustering construction time. LSH is included only at
+tion, and index serialization. GEM is not included in this table                          its available measured point, where its recall is substantially
+because its construction is substantially more expensive under                            lower, so it is not a recall-matched comparison.
+the CPU configuration. The fastest reported construction time                                3) RQ3: SIMQ vs. SIMQ+: We vary nc , the number
+in each row is bolded.                                                                    of nearest centroids retrieved per query token, to compare
+   2) RQ2: PAG vs. Alternative Clustering Methods: To com-                                SIMQ and SIMQ+ on LoTTE, NQ, HotpotQA, and Quora.
+pare the partitioning strategies, we evaluate PAG, k-means,                               SIMQ+ counts all documents in the retrieved clusters before
+and LSH on all five datasets using the same downstream                                    document selection, rather than applying basic SIMQ’s per-
+graph and query pipeline. k-means is a useful reference                                   token approximate-score truncation. It uses hit-count ranking
+because, with sufficiently many centroids, it directly optimizes                          and expands tied candidates at the dynamic boundary before
+a data-aware clustering objective. We test whether PAG’s                                  exact reranking.
+sampling- and graph-based construction can preserve retrieval                                SIMQ+’s gains stem from two design changes: a) Count-
+behavior while reducing the CPU burden of repeated global k-                              based scoring: replaces weak centroid inner-product scoring
+means iterations. For PAG and k-means, we select measured                                 with distinct query-token hit counts across the retrieved pool,
+operating points with nearly matched Recall@100@100; no                                   avoiding SIMQ’s per-token score truncation; b) Dynamic
+interpolated values are used. LSH is reported at its available                            candidate selection: gathers candidates by descending hit count
+
+
+# PDF 第 12 页
+
+                                                                                                    demonstrate that the backend can be replaced with-
+               SIMQ(HNSW)            SIMQ(NSG)                      SIMQ(DPG)
+                                                                                                    out changing partitioning, candidate generation, or exact
+        200                                      200
+                                                                                                    reranking; the recall–throughput trade-off varies with the
+                                                                                                    chosen backend.
+  QPS
+
+
+
+
+                                           QPS
+        100                                      100
+                                                                                                                   VII. R ELATED W ORK
+              0.6    0.7      0.8    0.9               0.3   0.4     0.5   0.6     0.7   0.8
+                     Recall100@100                                 Recall100@100
+        200                                                                                    Multi-Vector Retrieval Models. ColBERT [1] and Col-
+                    (a) NQ                                   (b) HotpotQA
+  QPS
+
+
+
+
+                                           QPS
+                                                                                               BERTv2 [2] use token-level MaxSim scoring, which is com-
+    Fig. 9. QPS–Recall@100@100 comparison across graph backends.                               putationally expensive. PLAID [3] accelerates this via k-
+        100
+                                                                                               means centroids and residual quantization (also adopted by
+until reaching
+        0.6              0.8 Nmin
+               0.7at least     0.9 documents,
+                                   0.3 0.4   0.5 retaining
+                                                    0.6  0.7 all tied
+                                                             0.8                               XTR [17] and WARP [18]), though it faces bottlenecks in ma-
+               Recall100@100               Recall100@100
+candidates at the boundary to prevent arbitrary exclusion.                                     trix granularity and GPU-dependent clustering. Alternatively,
+   4) RQ4: Flexibility across Graph Backends: SIMQ treats                                      MUVERA [5] compresses documents into fixed-dimensional
+the centroid graph as a replaceable ANNS backend: any graph-                                   encodings (FDEs) via LSH and random projections; however,
+based backend that indexes the cluster centroids and supports                                  its data-oblivious partitioning requires R hash repetitions to
+nearest-centroid search can provide the navigation stage of                                    stabilize recall.
+the framework. HNSW is the default implementation used in                                      Graph-based Multi-vector Retrieval. GEM [15] builds a
+the main experiments, rather than a requirement of SIMQ. To                                    dual proximity graph over document vector sets, decoupling
+demonstrate this flexibility, we evaluate three representative                                 Earth Mover’s Distance based construction from Chamfer
+backends: HNSW [7], NSG [9], and DPG [16], on NQ                                               scoring via semantic shortcuts, though its set-to-set compu-
+and HotpotQA. We retain the same PAG-based partitioning,                                       tations scale with token length. IGP [4] builds a proximity
+candidate generation, and exact MaxSim reranking pipeline,                                     graph over PLAID centroids using incremental probing for
+replacing only the graph construction and search algorithms.                                   candidate generation while retaining PLAID’s quantization.
+All backends use deferred recursive K = 2 partition refine-                                    VecFlow-Chamfer [19] is a GPU-optimized multi-vector re-
+ment after token assignment.                                                                   trieval method for high-throughput systems.
+   We keep the shared retrieval parameters fixed across back-
+ends, so the comparison examines substituting the centroid-                                    Data Partitioning for Retrieval. Partitioning approaches
+navigation backend within SIMQ.                                                                vary: PLAID uses data-aware yet GPU-heavy k-means clus-
+   Figure 9 shows that all three backends support SIMQ’s                                       tering, while MUVERA relies on fast but data-oblivious LSH.
+retrieval pipeline, demonstrating that its centroid navigation                                 DSANN [6] introduces the Point Aggregation Graph (PAG) via
+is not tied to HNSW. Their curves exhibit different recall–                                    sampling for data-aware partitions without iterative clustering.
+throughput trade-offs, so backend substitution preserves the                                   SIMQ adapts PAG for multi-vector retrieval, delivering fine-
+framework while allowing different performance characteris-                                    grained, stable clusters without GPU dependency.
+tics. HNSW, NSG, and DPG provide representative empirical                                      Graph-based ANNS Methods. Graph-based indices such
+validations of this modular design; the reported performance                                   as HNSW [7], Vamana [8], and NSG [9] are widely used
+comparisons concern the measured NQ and HotpotQA results.                                      graph-based methods for single-vector approximate nearest
+C. Summary of Experimental Findings                                                            neighbor search. SIMQ builds upon these single-vector graph
+                                                                                               methods by constructing a graph index over cluster centroids
+  The experimental results lead to the following conclusions:                                  and adapting per-token graph navigation to approximate multi-
+ 1) SIMQ and SIMQ+ provide competitive retrieval quality                                       vector MaxSim scoring.
+    and efficiency against PLAID, MUVERA, IGP, and GEM
+    across five diverse datasets; exact operating-point claims                                                      VIII. C ONCLUSION
+    are reported in the corresponding figures and tables.                                         We presented SIMQ, a multi-vector retrieval framework
+ 2) At nearly matched Recall@100@100, PAG achieves re-                                         that combines data-aware sampling-based clustering with per-
+    trieval quality close to k-means with comparable or                                        token graph navigation. By indexing cluster centroids refined
+    higher QPS. Its sampling and graph-guided assignment                                       after sampling-based initialization, SIMQ avoids materializing
+    provide a more CPU-friendly construction path than                                         a centroid interaction matrix and reduces reliance on GPU-
+    repeated global k-means iterations; Table III reports re-                                  based large-scale k-means. Under a manifold assumption and
+    trieval metrics, while LSH is shown only at its available                                  successful cell retrieval, our analysis shows that SIMQ has
+    lower-recall operating point.                                                              lower expected intra-cell approximation error than MUVERA’s
+ 3) SIMQ+’s count-based scoring and dynamic candidate set                                      data-oblivious LSH partitioning. SIMQ+ adds count-based
+    address ranking reversals caused by biased approximate                                     scoring and a dynamic candidate set to improve ranking
+    scores under fine-grained partitioning.                                                    robustness. Experiments on five benchmarks measure retrieval
+ 4) SIMQ separates its multi-vector retrieval pipeline from                                    quality, throughput, and construction-time trade-offs against
+    the underlying centroid-navigation backend. Experiments                                    PLAID, MUVERA, IGP, and GEM, and evaluate alternative
+    with HNSW, NSG, and DPG on NQ and HotpotQA                                                 graph backends on CPUs.
+
+
+# PDF 第 13 页
+
+                     ACKNOWLEDGMENT                                              [9] C. Fu, C. Xiang, C. Wang, and D. Cai, “Fast approximate nearest
+                                                                                     neighbor search with the navigating spreading-out graph,” Proceedings
+   During the preparation of this work, the authors used Ope-                        of the VLDB Endowment, vol. 12, no. 5, pp. 461–474, 2019.
+nAI Codex for coding assistance. The authors are responsible                    [10] J. B. Tenenbaum, V. de Silva, and J. C. Langford, “A global geometric
+for reviewing and validating all AI-assisted material and take                       framework for nonlinear dimensionality reduction,” Science, vol. 290,
+                                                                                     no. 5500, pp. 2319–2323, 2000.
+full responsibility for the final manuscript, implementation,                   [11] Y. Bengio, A. Courville, and P. Vincent, “Representation learning: A
+and reported results.                                                                review and new perspectives,” IEEE Transactions on Pattern Analysis
+                                                                                     and Machine Intelligence, vol. 35, no. 8, pp. 1798–1828, 2013.
+                             R EFERENCES                                        [12] X. Qin, K. M. Ting, Y. Zhu, and V. C. Lee, “Nearest-neighbour-
+[1] O. Khattab and M. Zaharia, “Colbert: Efficient and effective passage             induced isolation similarity and its impact on density-based clustering,”
+    search via contextualized late interaction over bert,” in Proceedings            in Proceedings of the AAAI Conference on Artificial Intelligence, vol. 33,
+    of the 43rd International ACM SIGIR Conference on Research and                   pp. 4555–4562, 2019.
+    Development in Information Retrieval, pp. 39–48, 2020.                      [13] M. S. Charikar, “Similarity estimation techniques from rounding algo-
+[2] K. Santhanam, O. Khattab, J. Saad-Falcon, C. Potts, and M. Zaharia,              rithms,” in Proceedings of the 34th Annual ACM Symposium on Theory
+    “Colbertv2: Effective and efficient retrieval via lightweight late inter-        of Computing, pp. 380–388, 2002.
+    action,” in Proceedings of the 2022 Conference of the North American        [14] N. Thakur, N. Reimers, A. Rücklé, A. Srivastava, and I. Gurevych, “Beir:
+    Chapter of the Association for Computational Linguistics, pp. 3715–              A heterogeneous benchmark for zero-shot evaluation of information
+    3734, 2022.                                                                      retrieval models,” in Proceedings of the Neural Information Processing
+[3] K. Santhanam, O. Khattab, C. Potts, and M. Zaharia, “Plaid: An efficient         Systems Track on Datasets and Benchmarks, vol. 1, 2021.
+    engine for late interaction retrieval,” in Proceedings of the 31st ACM      [15] Y. Tian, Z. Tian, X. Zhao, R. Zhang, and X. Zhou, “Gem: A native
+    International Conference on Information and Knowledge Management,                graph-based index for multi-vector retrieval,” Proceedings of the ACM
+    pp. 1747–1756, 2022.                                                             on Management of Data, vol. 4, no. 3, pp. 1–27, 2026.
+[4] Z. Bian, M. L. Yiu, and B. Tang, “Igp: Efficient multi-vector retrieval     [16] W. Li, Y. Zhang, Y. Sun, W. Wang, M. Li, W. Zhang, and X. Lin,
+    via proximity graph index,” in Proceedings of the 48th International             “Approximate nearest neighbor search on high dimensional data—
+    ACM SIGIR Conference on Research and Development in Information                  experiments, analyses, and improvement,” IEEE Transactions on Knowl-
+    Retrieval, 2025.                                                                 edge and Data Engineering, vol. 32, no. 8, pp. 1475–1488, 2020.
+[5] L. Dhulipala, R. Jayaram, T. Pham, Y. Sun, and D. P. Woodruff,              [17] J. Lee, Z. Dai, S. M. K. Duddu, T. Lei, I. Naim, M.-W. Chang, and V. Y.
+    “Muvera: Multi-vector retrieval via fixed dimensional encodings,” in             Zhao, “Rethinking the role of token retrieval in multi-vector retrieval,”
+    Advances in Neural Information Processing Systems, 2024.                         in Advances in Neural Information Processing Systems, 2023.
+                                                                                [18] J. L. Scheerer, M. Zaharia, C. Potts, G. Alonso, and O. Khattab, “Warp:
+[6] K. Yu, J. Jin, X. Zhong, P. Cheng, L. Chen, Z. Shen, J. Song, H. Shen,
+                                                                                     An efficient engine for multi-vector retrieval,” in Proceedings of the 48th
+    and X. Lin, “Approximate nearest neighbor search of large scale vectors
+                                                                                     International ACM SIGIR Conference on Research and Development in
+    on distributed storage,” arXiv preprint arXiv:2510.17326, 2025.
+                                                                                     Information Retrieval, 2025.
+[7] Y. A. Malkov and D. A. Yashunin, “Efficient and robust approxi-
+                                                                                [19] C. Mo, B. Karsin, P. Adams, and M. Zhang, “Vecflow-chamfer: A
+    mate nearest neighbor search using hierarchical navigable small world
+                                                                                     gpu-based data management system for high-performance multi-vector
+    graphs,” IEEE Transactions on Pattern Analysis and Machine Intelli-
+                                                                                     search on superchips,” in Proceedings of the 2026 International Con-
+    gence, vol. 42, no. 4, pp. 824–836, 2020.
+                                                                                     ference on Management of Data (SIGMOD), 2026.
+[8] S. J. Subramanya, F. Devvrit, R. Kadekodi, R. Krishnaswamy, and
+    H. V. Simhadri, “Diskann: Fast accurate billion-point nearest neighbor
+    search on a single node,” in Advances in Neural Information Processing
+    Systems, vol. 32, pp. 13197–13207, 2019.
