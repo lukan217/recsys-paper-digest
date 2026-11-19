@@ -1,0 +1,2825 @@
+# PDF 第 1 页
+
+                                                                       MARS Technical Report
+                                                                                              MARS Team
+
+                                         Modern industrial recommender systems are organized as multi-stage cascades—retrieval, pre-ranking,
+                                         ranking, and re-ranking—that progressively narrow millions of candidates to a personalized display
+                                         list. While each stage deploys sophisticated prediction models, the pipeline-level decisions governing
+                                         channel activation, candidate quotas, model selection, and score fusion remain engineer-tuned and
+                                         shared across all users within a scenario, unable to adapt to individual intent and behavioral patterns.
+                                         This technical report presents MARS (Multi-stage Agentic Recommendation System), which extends
+arXiv:2611.24006v1 [cs.IR] 18 Nov 2026
+
+
+
+
+                                         personalization from individual-stage predictions to orchestration of the entire pipeline. A centralized
+                                         near-line agent, built on a fine-tuned Qwen3-0.6B model, periodically generates user-specific orchestra-
+                                         tion configurations—a structured seven-dimensional action covering pipeline mode, retrieval-channel
+                                         quotas, model selection, fusion weights, and reranker settings—from a formally constrained action
+                                         space. Configurations are validated, atomically cached in iGraph, and consumed asynchronously; the
+                                         online cascade never waits for LLM inference. Schema checks, incumbent fallbacks, and a master kill
+                                         switch provide serving safeguards and rapid rollback.
+                                         The agent policy is trained through a three-stage post-training pipeline: Confidence-aware SFT distills
+                                         schema-valid generation from a Qwen3.6-Max teacher and aligns to recommendation efficiency; Format-
+                                         Anchored Preference Optimization (FAPO) learns action preferences via ActionMask with posterior
+                                         weighting; Group Relative Policy Optimization (GRPO) refines the policy on-policy through Sandbox
+                                         replay and a frozen learned reward model without exposing exploratory candidates to live traffic.
+                                         Two-week A/B tests across five Taobao marketing scenarios with over ten million daily active users report
+                                         positive point estimates for each scenario’s key metrics under the evaluated production settings. The
+                                         largest observed gains reach +5.22% in V2P and +7.34% in GMV, with positive CTR point estimates on
+                                         both evaluated click surfaces. Approximately 20% of requests are routed through a lightweight Minimal
+                                         pipeline mode. The evaluated deployment is associated with a 12 ms lower mean online serving-path
+                                         latency compared with the production baseline. Full-stack logging and one-click rollback support safe,
+                                         iterative deployment.
+                                                                                                      (a) Traditional Pipeline
+
+                                                                                         Retrieval              Pre-rank             Rank             Re-rank
+
+
+                                                                                       Channel & Quota          Model & Weight    Model & Weight     Model & Weight
+
+
+
+                                                                               User
+                                                                                                                Fixed Orchestration
+
+
+                                                                                                             (b) MARS (Ours)
+
+
+                                                                                         Retrieval              Pre-rank             Rank             Re-rank
+
+
+
+                                                                                      Channel     Quota                           Model Weight
+                                                                                            i2i   800          Pre-rank Off      Model-D (CTR)       Model Weight
+                                                                                           DM     600          RQ Pre-rank       Model-C 0.9       Next-gen 0.3#...
+                                                                                         divi2i   300           TwoTower         Model-C (CVR)         DPP 0
+                                                                                         mind     0                              Model-B 1.0
+
+
+
+                                                                                                          Full / Streamlined / Minimal Pipeline
+
+
+
+                                                                                                           User-specific Orchestration
+                                                                               MARS
+
+
+                                         Figure 1 | Comparison of (a) traditional fixed orchestration, where pipeline decisions are shared
+                                         across all users, and (b) MARS, which generates user-specific configurations via a near-line agent
+                                         with cached serving, safety fallbacks, and three-stage post-training.
+
+
+                                          © 2026 Taobao. All rights reserved
+
+
+# PDF 第 2 页
+
+                                            MARS Technical Report
+
+
+
+Contents
+
+1 Introduction                                                                                              4
+
+2 System Architecture                                                                                       6
+   2.1 The MARS Agent . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .           6
+   2.2 Orchestration Workflow . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .           7
+   2.3 Post-Training Overview . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .         7
+
+3 Problem Formulation                                                                                       8
+   3.1 Optimization Objective . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .         8
+   3.2 Action Space      . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .    8
+
+4 Method                                                                                                    9
+   4.1 Prompt Design and Expert-Knowledge Injection . . . . . . . . . . . . . . . . . . . . .               9
+   4.2 Reward Design . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .         11
+   4.3 SFT . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .       14
+   4.4 FAPO (Format Anchored Preference Optimization) . . . . . . . . . . . . . . . . . . .                15
+   4.5 GRPO: Sandbox-based on-policy orchestration search . . . . . . . . . . . . . . . . . .              17
+   4.6 Exploratory Extension: Feedback-Conditioned Iterative Orchestration . . . . . . . . .               18
+
+5 Experiments                                                                                              20
+   5.1 Setup . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .       20
+   5.2 Online Results . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .      21
+   5.3 Ablations . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .       22
+   5.4 Case Study      . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .   23
+
+6 An Alternative Approach: Traditional Deep Learning                                                       24
+   6.1 Method . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .        25
+   6.2 Experiments . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .       27
+
+7 Conclusion, Limitations, and Future Directions                                                           28
+
+References                                                                                                 31
+
+A Contributions                                                                                            33
+
+
+
+
+                                                                                                            2
+
+
+# PDF 第 3 页
+
+                                          MARS Technical Report
+
+
+
+B Notation                                                                                               34
+
+C Action Space Configuration                                                                             37
+  C.1 Pipeline Modes . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .       37
+  C.2 Retrieval Channels . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .       38
+  C.3 Per-Channel Quotas       . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .   38
+  C.4 CTR and CVR Models . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .         38
+  C.5 Fusion Weights . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .       39
+  C.6 Re-Ranking . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .       39
+  C.7 Pre-Ranking . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .      40
+  C.8 Structured Action Example . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .        40
+
+D Prompt Details                                                                                         41
+  D.1 Overview . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .       41
+  D.2 Baiyibutie System Prompt . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .         42
+  D.3 Baiyibutie User Prompt — Fully Synthetic Request Example             . . . . . . . . . . . . . .   44
+  D.4 Message Structure and Assembly . . . . . . . . . . . . . . . . . . . . . . . . . . . . .           45
+  D.5 Prompt Template Structure . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .          46
+  D.6 Notes on Other Scenarios . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .         46
+
+
+
+
+                                                                                                          3
+
+
+# PDF 第 4 页
+
+                                            MARS Technical Report
+
+
+
+1. Introduction
+Large-scale industrial recommendation systems are organized as multi-stage cascades—retrieval,
+pre-ranking, ranking, and re-ranking—that progressively narrow millions of candidate items to a
+personalized display list (Chen et al., 2018; Covington et al., 2016; Guo et al., 2017; Li et al., 2019; Pei
+et al., 2019; Zhou et al., 2018). Each stage deploys increasingly sophisticated models for prediction,
+yet the pipeline-level decisions that govern which retrieval channels to activate, which models to
+invoke, how many candidates each channel contributes, and how stage-level scores are fused remain
+engineer-tuned and shared across all users within a scenario. This population-level static orchestration
+cannot adapt to the heterogeneous intent, price sensitivity, and behavioral patterns that distinguish
+individual users and that vary across request contexts.
+    Static orchestration produces three categories of mismatch. First, users in distinct interaction
+contexts—bargain seekers who benefit from broad retrieval coverage, repeat purchasers who convert
+best with concentrated high-relevance channels, promotion-focused visitors with limited subsequent
+item engagement, and pass-through visitors with limited interaction on the current recommendation
+surface—are forced through the same pipeline configuration, potentially leaving gains unrealized
+across these diverse contexts. Second, even a single user’s optimal configuration is context-dependent,
+varying with session position, time of day, and the promotional calendar, yet static settings lack any
+feedback loop to adapt. Third, the combinatorial configuration space—the product of discrete channel
+selections, continuous weight parameters, model choices, and pipeline-mode options—is too large for
+manual enumeration, while the feedback for any particular configuration is delayed by hours to days,
+noisy, and observed only for the single configuration that was actually served, making A/B-based
+exploration prohibitive at the scale of millions of users and dozens of configuration dimensions.
+    Three recommendation-specific challenges make personalized orchestration fundamentally harder
+than standard configuration optimization. First, rewards are execution-dependent: a configuration
+cannot be evaluated without running the full pipeline, and user feedback arrives with multi-day
+delay, creating a credit-assignment problem that spans the entire pipeline execution and user decision
+process. Second, substantive decision values—channel weights, model selections, fusion parame-
+ters—occupy only a small fraction of a strictly structured response; standard preference-optimization
+methods treat the entire response as the unit of comparison, diluting the training signal across format
+tokens that should remain invariant. Third, production logs contain no counterfactual feedback for
+configurations that were never executed; direct online exploration is both risky and slow, so training
+must construct meaningful learning signals from limited observations without exposing users to
+unvalidated configurations.
+    Recent advances in instruction-tuned language models (Ouyang et al., 2022), models with en-
+hanced reasoning capabilities (Guo et al., 2025), and chain-of-thought prompting (Wei et al., 2022)
+suggest a principled path: a model can jointly interpret user behavioral patterns, scenario constraints,
+and pipeline semantics, and produce an executable orchestration tailored to each request. Language
+models have been explored for single-stage recommendation tasks including prediction, ranking, and
+retrieval (Bao et al., 2023; Geng et al., 2022; Hou et al., 2024; Lin et al., 2025), as well as generative
+retrieval and user-behavior modeling (Rajput et al., 2023; Zhai et al., 2024). However, these applica-
+tions position the model within one pipeline stage rather than as an overarching orchestration policy
+for the entire cascade. The orchestration setting requires a valid multi-dimensional structured output,
+full-pipeline evaluation through actual serving infrastructure, production latency constraints, and
+handling of execution-dependent, sparse, and counterfactual rewards.
+   MARS (Multi-stage Agentic Recommendation System) addresses these challenges by strictly
+separating near-line generation from online execution. A centralized agent, implemented as a fine-
+
+
+                                                                                                          4
+
+
+# PDF 第 5 页
+
+                                          MARS Technical Report
+
+
+
+tuned Qwen3-0.6B (Yang et al., 2025), processes user behavioral features and scenario context and
+generates a complete seven-dimensional orchestration configuration: pipeline mode (Full, Streamline,
+or Minimal), retrieval-channel subset and per-channel quotas, CTR and CVR model selections, per-
+stage fusion weights, and reranker settings. Generation occurs asynchronously in a near-line path;
+validated configurations are atomically written to a versioned iGraph cache. The online cascade reads
+the latest valid cache entry when serving each request and never waits for LLM inference, keeping
+LLM latency entirely off the critical serving path. Prior computation-allocation approaches such as
+GreenFlow (Lu et al., 2023), RL-MPCA (Zhou et al., 2023), and MaRCA (Jiang et al., 2025) optimize
+per-stage resource budgets within a fixed pipeline structure; MARS treats the full executable pipeline
+configuration as the decision, jointly selecting which stages to include, which models and channels to
+use, and how to combine their outputs. Among concurrent systems, DREAM (Zhang et al., 2026) maps
+intent-conditioned semantic actions to guarded overrides across retrieval, ranking, and re-ranking
+stages; MARS generates unified configurations—including pipeline modes, channels, quotas, models,
+and fusion weights—as a single structured action learned through post-training.
+    Multiple layers of protection guard production traffic. Generation-side validation checks schema
+compliance, permitted model names, quota bounds, and weight constraints; only configurations that
+pass all checks are written to the versioned cache. Consumption-side validation independently repeats
+protocol and legality checks before the online cascade applies any override. Failed updates leave the
+latest-valid entry unchanged; when no valid cache entry exists, a read times out, or consumer-side
+checks fail, the system falls back to the incumbent production configuration. A master kill switch
+restores incumbent behavior for all traffic instantly. A diversity-exploration branch may generate
+and log alternative candidates for training, but these exploration candidates are never exposed
+to users. Full-stack logs link generated, validated, served, fallback, and explored configurations
+to platform-wide impressions, clicks, cart additions, purchases, and paid amounts by user ID and
+timestamp.
+    The agent policy is trained through a progressive three-stage post-training pipeline. Confidence-
+aware SFT distills schema-valid structured generation from a Qwen3.6-Max teacher and then aligns
+to recommendation efficiency using Wilson-selected execution evidence, raising format validity
+from 1.0% to 99.8%. Format-Anchored Preference Optimization (FAPO) performs offline preference
+learning that restricts comparison to differing action values through ActionMask, anchors full-response
+generation, and weights pairs by posterior visit-to-purchase rate. Group Relative Policy Optimization
+(GRPO) refines the policy on-policy through snapshot-based Sandbox replay and a frozen learned
+reward model, providing dense proxy reward signals without exposing training candidates to users.
+    Two-week A/B tests across five Taobao marketing scenarios—spanning purchase-oriented and
+click-oriented surfaces with more than ten million daily active users—report positive point estimates
+for each scenario’s key metrics under the evaluated production settings. The largest observed gains
+reach +5.22% in V2P and +7.34% in GMV on purchase scenarios, with positive click-through-rate
+point estimates on both evaluated click surfaces.
+    Approximately 20% of requests are routed to Minimal mode based on observed request-level
+patterns, including promotion-focused entry behavior with limited subsequent item-level engagement
+and pass-through visits with limited interaction with the displayed recommendation list. This routing
+is associated with a reported reduction of 12 ms in mean online serving-path latency under the
+evaluated deployment. The system has operated continuously for three months, with 85%–95%
+valid-cache coverage depending on the scenario. This report makes four formal contributions.
+   ⋆ Personalized orchestration across the recommendation pipeline: MARS extends personalization
+from item scoring to cross-stage orchestration—traditionally configured at the scenario level rather
+than per user—reuses existing capabilities, and decouples near-line generation from online execution.
+
+
+                                                                                                     5
+
+
+# PDF 第 6 页
+
+                                         MARS Technical Report
+
+
+
+
+Figure 2 | MARS architecture: near-line generation and validation, online execution of cached
+orchestrations with latest-valid cache, incumbent fallback, and kill switch, and feedback-driven
+SFT–FAPO–GRPO post-training.
+
+
+    ⋆ Recommendation-specific post-training: confidence-aware SFT, FAPO, and GRPO form a
+progressive three-stage pipeline; FAPO combines a full-response generation anchor, action-level
+preference learning, and posterior V2P weighting, while GRPO uses snapshot-based Sandbox execution
+and a learned reward model.
+    ⋆ Robust serving infrastructure: configuration validation, fallback, full-stack logging, and one-
+click rollback protect traffic and provide traceable feedback.
+    ⋆ Large-scale online evaluation: two-week A/B tests across five Taobao scenarios report positive
+point estimates for each scenario’s key metrics, with the largest observed gains reaching +5.22% in
+V2P and +7.34% in GMV, together with a reported reduction of 12 ms in mean online serving-path
+latency under the evaluated deployment.
+
+
+2. System Architecture
+MARS has three loosely coupled parts: a near-line agent that generates and validates orchestration
+configurations, an online cascade that executes cached orchestrations while reusing existing recom-
+mendation components through the established configuration interface, and a logged feedback loop
+that supports post-training.
+
+
+2.1. The MARS Agent
+
+As shown in Figure 2, the MARS Agent operates asynchronously in a near-line path. For each request,
+the agent renders user behavioral features and scenario context into a structured prompt, invokes the
+LLM policy (a fine-tuned Qwen3-0.6B), and parses the response into a seven-dimensional orchestration
+configuration. Generation-side validation then checks required fields and types, permitted model
+names, retrieval-quota bounds, and non-negative on-grid fusion weights. Only configurations that
+
+                                                                                                   6
+
+
+# PDF 第 7 页
+
+                                           MARS Technical Report
+
+
+
+pass all checks are atomically written to a versioned iGraph cache (Storage); a failed inference,
+invalid output, or timeout never overwrites the last valid version. A diversity-exploration branch may
+generate and log alternative candidates for post-training, but these exploration candidates are never
+exposed to users. The Logging module records both served and explored configurations alongside
+their downstream outcomes.
+
+
+2.2. Orchestration Workflow
+
+For request 𝑥 , online serving first reads the latest versioned cache entry. Consumption-side validation
+independently repeats protocol and legality checks before applying any override. If the entry passes,
+its pipeline mode, channel subset and quotas, CTR/CVR models, fusion weights, and reranker
+settings override the incumbent values; otherwise, the pipeline executes the incumbent production
+configuration. The downstream cascade then returns the recommendation list and emits traceable
+execution logs.
+    The cache is keyed by user and scenario identifiers, and each entry has a configurable time-to-live
+(TTL) that governs serving-side entry expiration. This TTL is distinct from the retention period of
+the full-stack execution logs described above. A request in a different scenario therefore maps to
+a distinct cache entry rather than causing the previous entry to expire immediately. Other context
+changes that are not encoded in the cache key do not immediately invalidate the current entry; they
+affect serving only after the near-line agent generates and atomically writes a new valid version for
+the same key, or after the current entry expires according to its configured TTL. Concurrent updates
+for the same key are serialized by the iGraph write path.
+    This dual-ended validation—generation-side checks before cache writes and consumption-side
+checks before application—prevents malformed, expired, or protocol-incompatible entries from being
+applied as overrides. Generation, validation, or storage failures do not overwrite the latest valid cache
+entry. At consumption time, a cache miss, an expired entry, a read timeout, or failed consumer-side
+validation triggers the incumbent configuration for the current request. The master kill switch bypasses
+MARS and restores incumbent behavior for all traffic. Full-stack logs link generated, validated, served,
+fallback, and explored configurations to platform-wide impressions, clicks, cart additions, purchases,
+and paid amounts by user ID and timestamp.
+
+
+Data handling scope. MARS operates within Taobao’s existing recommendation data infrastruc-
+ture. The features entering the prompt are selected from fields already available to the production
+recommendation pipeline, and training data consists of logged request–response–feedback tuples
+collected under the same environment. The teacher model (Qwen3.6-Max) is deployed within the
+same internal infrastructure and processes the same input fields. Cross-scenario behavioral sequences
+are sourced from the platform-wide behavioral logging service, with lookback windows varying by
+scenario, behavior type, and feature definition. Logging, feature access, and execution-log retention
+are handled within Taobao’s existing recommendation data infrastructure.
+
+
+2.3. Post-Training Overview
+
+As shown in the Post-training area of Figure 2, the agent policy is trained through a progressive three-
+stage pipeline, each stage initializing the next. Training data combines exposure and exploration logs
+from the Logging module, while platform-wide feedback—clicks, cart additions, purchases, and paid
+amounts—provides the reward signal. SFT first transfers schema-valid structured generation from a
+Qwen3.6-Max teacher and then aligns to recommendation efficiency with Wilson-selected execution
+evidence. FAPO performs offline preference learning over executed candidates while anchoring full-
+
+                                                                                                       7
+
+
+# PDF 第 8 页
+
+                                               MARS Technical Report
+
+
+
+Table 1 | The orchestration action space. The pipeline modes are Full (retrieval, pre-ranking, ranking,
+re-ranking), Streamline (Full without pre-ranking) and Minimal (retrieval and ranking only).
+
+   Symbol        Meaning                     Range
+   𝑎mode         pipeline mode               Full, Streamline or Minimal
+   𝑅             retrieval channel subset    𝑅 ⊆ R with 3 ≤ | 𝑅 | ≤ 7
+   𝑞             per-channel quota           𝑞𝑖 = 𝑞base
+                                                   𝑖
+                                                        ( 𝑠) (1 + 𝛿𝑖 ) with 𝛿𝑖 ∈ [−0.2, 0.2]
+   𝑚ctr , 𝑚cvr   CTR / CVR model             the models available in scenario 𝑠
+   𝑤             per-stage fusion weights    𝑤 ∈ W 𝑑 ( 𝑎mode ) with W = { 𝑣default + 0.05 𝑘 : 𝑘 = −6, . . . , 6}
+   𝜂             re-ranker and its weights   the re-ranking methods available in scenario 𝑠
+
+
+response generation, restricting preference comparison to differing action values through ActionMask,
+and weighting pairs by posterior V2P. GRPO samples on-policy configurations, executes them in the
+snapshot-based Sandbox, scores their lists with a frozen learned reward model, and updates the
+policy without exposing candidates to users. The updated policy is deployed back to the LLM policy
+module for subsequent near-line generation. Qwen3-0.6B (Yang et al., 2025) is the near-line agent
+policy backbone. Sections 4.3– 4.5 detail each stage.
+
+
+3. Problem Formulation
+A request is 𝑥 = (𝑢, 𝑠, 𝑐) ∈ X, where 𝑢 is the user, 𝑠 ∈ S the scenario and 𝑐 the context (page number,
+timestamp, season, inferred intent); requests follow the online distribution D. Conditioned on the
+request-time serving state, the deterministic operator 𝐹 ( 𝑥, 𝑎) returns the ordered item list produced
+by a valid orchestration 𝑎 for request 𝑥 . The validation and fallback rules below determine which
+orchestration is actually executed. We use 𝑏 for user feedback and 𝑃 for its unknown distribution
+conditional on the request and displayed list.
+
+
+3.1. Optimization Objective
+
+The LLM policy asynchronously emits a response 𝑦 ∼ 𝜋𝜃 (· | 𝑥 ). If parsing succeeds, 𝑎 = Parse( 𝑦 ) is
+the candidate orchestration. A binary validator returns 𝑉 ( 𝑎) = 1 when the configuration satisfies
+the required schema, uses allowed channels and models, and respects the parameter bounds in
+§3.2; otherwise, 𝑉 ( 𝑎) = 0. Let 𝑎𝑐 ( 𝑥 ) denote the latest valid cached orchestration, or the incumbent
+production configuration 𝑎0 ( 𝑥 ) when no valid cache exists. The effective action 𝑎eff ( 𝑦, 𝑥 ) for subsequent
+requests is 𝑎 if parsing, validation, and the cache update succeed, and 𝑎𝑐 ( 𝑥 ) otherwise.
+    Let ℓ = 𝐹 ( 𝑥, 𝑎eff ( 𝑦, 𝑥 )) denote the list displayed when the effective orchestration is served. The
+feedback 𝑏 records the user’s subsequent behavior, such as clicks, purchases, and paid amounts. A
+scenario-specific score 𝑟𝑠 ( ℓ, 𝑏) measures business outcomes, and the final reward is 𝑅 𝑠 ( 𝑎, ℓ, 𝑏) = 𝑟𝑠 ( ℓ, 𝑏).
+We maximize 𝐽 ( 𝜃) = 𝔼𝑥,𝑦,𝑏 [ 𝑅 𝑠 ( 𝑎eff , ℓ, 𝑏)], where 𝑥 ∼ D, 𝑦 ∼ 𝜋𝜃 (· | 𝑥 ), and 𝑏 ∼ 𝑃 (· | 𝑥, ℓ). Offline
+training replaces the business score with feedback matching or model estimates (§4.2).
+
+
+3.2. Action Space
+
+𝐹 exposes seven configurable dimensions, and an orchestration 𝑎 is their joint value:
+                                                                          
+                                  𝑎 = 𝑎mode , 𝑅, 𝑞, 𝑚ctr , 𝑚cvr , 𝑤, 𝜂 ∈ A .                                       (1)
+
+Table 1 details the space; CTR and CVR denote click-through rate and conversion rate, respectively.
+
+
+                                                                                                                    8
+
+
+# PDF 第 9 页
+
+                                                                                                        MARS Technical Report
+
+
+
+   MARS POST-TRAINING PIPELINE                                                                                                                                                         cold start               off-policy               on-policy
+                                                                                                                                                                                 s     SFT                f     alignment          g     alignment
+
+
+
+
+                                                                  SFT                                              FAPO                                                   GRPO
+             Inputs                                                                                                                                                                                                            Outputs
+         User Profile &                                                                  𝜋!"#                                                    𝜋"$%&                                                  𝜋'(%&
+          Behaviors &                                                    Reasoning &                  Off-policy                                                On-policy                                               Personalized
+                                                                                                                                                                                Sandbox &
+          Intention &                              Cold Start             Formatting                  Preference        Action Mask                           Reinforcement                                        Recommendation Strategy
+                                                                                                                                                                               Reward Model
+        Candidate Tools                                                    Learning                    Learning                                                  Learning
+
+
+
+
+                              Stage 1. SFT                                                                         Stage 2. FAPO                                                                          Stage 3. GRPO
+     System Prompt                                     User Prompt                                                                                                             User context
+                                                                                          User context 𝜋!"#           Rollouts
+                                                                                                                                                  User Behaviors                                         Snapshot 𝜎1
+                                                                                                                                                                                                                                          Replay
+   Scene Info Tools Info                        User Profile & Behaviors                                                                Reward                                                                                           Trajectory
+
+
+                                                                                                                                                                                             Rollouts                    Sandbox
+
+      Labeled by Qwen3.6-Max                                                                𝑦!                                                   𝑦"
+                                                                                                                                                                                                          Retrieval Pre-Rank     Rank      Re-rank
+     Data             Valid              Reasoning                Diversity       Init                                                                   Historical     Init
+  Engineering        Schema              Consistency              Sampling                                                Action mask                    Posterior
+                                                                                         SFT Anchor   ℒ #$%                        …                       Gap
+                                                                                                                                                                                                                Item List
+               SFT (Qwen3-0.6B)                                                                                                    …                                                 𝜋'(%&                             …           Reward Model
+
+  <think>                                                                                                                          ,
+                                                                                                                                 ℒ *+
+                                                                                                                                                                                                                       …
+  The user is a typical price-sensitive, high-frequency, low-spending customer.
+  [...] recommend increase the CTR weight to encourage clicks.</think>
+                                                                                                                                                      W&'()
+                                                                                                                                                                                                                       …
+  <strategy>
+  {“tools”: “fullpipeline”, “actions”: {[…], “retrieval_quota”:“1.15#1.4#0.0”,                                                                           𝜋"$%&                          update
+  “rerank”:“Next-gen”,“rerank_weights”:“0.3#0.25#0.2#0.25”}}</strategy>                                                                                                                                          CTR            CVR        GMV
+                                                                                                                                       ,
+                                                                                                              ℒ -,.* = ℒ/(0 + 𝛽𝑤&'() ℒ *+                                                                       Reward         Reward     Reward
+
+
+
+
+Figure 3 | Post-training pipeline: schema-aligned SFT, off-policy FAPO with posterior weighting and
+ActionMask, and on-policy GRPO with Sandbox execution and learned reward estimation. (Note: the
+<strategy> snippet in Stage 1 uses a schematic shorthand; see Appendix C.8 for the full production
+wire format.)
+
+
+4. Method
+All three formal training stages use the same prompt and, in the current system, the same constrained
+output protocol. Each stage directly targets one recommendation-specific challenge: cold-start struc-
+tured generation and recommendation-efficiency alignment, format-anchored off-policy preference
+learning, and sandbox-based on-policy reinforcement learning.
+
+
+4.1. Prompt Design and Expert-Knowledge Injection
+
+At the system level, the prompt states the orchestration task, scenario context, formal action space,
+model performance, parameter bounds, and required response schema. It defines Full, Streamline, and
+Minimal pipeline modes. At the user level, inputs include profile attributes; aggregated order counts,
+GMV, units purchased, and active days over multiple windows; cross-scenario behavior sequences
+recording clicks, purchases, and dwell times; inferred intent; search history; and memory features.
+These signals help the model understand the user’s current visit intent and interests, informing pipeline
+selection and strategy adjustments across recommendation stages. In particular, user-behavior and
+contextual signals allow the agent to assess promotion-abuse and pseudo-exposure tendencies—where
+a surface is displayed but the user’s actual goal lies elsewhere (e.g., a pass-through visit on the way
+into another scenario)—which inform its choice of pipeline mode.
+   Appendix D presents the two-message prompt structure: a publication excerpt of the system
+prompt—covering system instructions, expert knowledge, and action constraints—and a fully synthetic
+user-prompt example with request-specific context. This supplementary material elaborates the inputs
+described above without altering the formal action space defined in Section 3.2.
+
+
+
+                                                                                                                                                                                                                                                      9
+
+
+# PDF 第 10 页
+
+                                           MARS Technical Report
+
+
+
+Context feature engineering. The production recommendation system maintains hundreds of
+user- and item-side features, yet the prompt’s context window imposes a strict token budget. Naively
+injecting the full feature set is impractical for three reasons: (i) the serialized representation exceeds
+the available context length; (ii) ID-type features (e.g., hashed user or item identifiers) carry no
+semantics that an LLM can interpret or reason about; and (iii) low-importance features dilute the
+informative signals with noise, degrading inference quality. We therefore apply an importance-based
+feature selection step before prompt assembly. Two complementary methods—XGBoost feature
+importance and FSCD (Feature Selection based on feature Complexity and variational Dropout) (Ma
+et al., 2021)—are used to evaluate each candidate feature’s contribution to the downstream CTR
+and CVR prediction tasks. The highest-ranked features by aggregated importance are retained and
+serialized into the prompt’s model feature importance block, so that the prompt prioritizes informative
+and semantically meaningful signals within the available token budget. Predictive feature importance
+and token-budget selection determine which features enter the prompt for orchestration quality; they
+do not establish privacy necessity or suitability for public disclosure.
+
+
+Expert-knowledge injection. Expert-knowledge injection is a key component of MARS prompt
+design. It translates production experience into concrete guidance on configuration defaults, parameter
+ranges, and user-specific adjustments. Without this guidance, a base LLM can generate parameter
+values outside the operational ranges of the recommendation system, such as a fusion weight of 100.
+We inject three categories of recommendation-domain expert knowledge into the system prompt to
+connect user understanding with executable orchestration decisions.
+    (1) System default configurations. Each scenario provides a set of baseline parameters established
+through extensive production tuning. These defaults provide a practical starting point for personalized
+adjustments and are not assumed to be optimal for every individual user. For example, the default
+retrieval quotas for the Baiyibutie scenario are listed in Table 13, with analogous defaults defined for
+every supported scenario.
+    (2) Parameter space discretization and bounds. The agent explores parameter adjustments within
+a bounded neighborhood of the production defaults. Retrieval quotas must be positive integers
+perturbed from their defaults within a ±20% band (Eq. (22)). Fusion weights at the pre-ranking,
+ranking, and re-ranking stages are perturbed in steps of 0.05 from their stage-specific defaults. The
+perturbation level 𝑘 ∈ {−6, . . . , 6} defines a 13-point candidate grid per weight dimension (Eq. (24));
+after applying non-negativity and scenario-specific constraints, the set of legal values for a given
+weight may be smaller, so each dimension admits up to 13 discrete levels. The weights are not required
+to sum to one; each dimension is adjusted independently. This design turns open-ended numerical
+generation into a structured choice among parameter values centered on established configurations.
+Note that these serving-stage fusion weights, which control how predicted scores are combined during
+online ranking (Eq. (23)), are distinct from the reward and objective combination coefficients used
+during post-training (Section 4.2).
+    (3) Behavior- and intent-based guidance. Domain experts translate recommendation experience
+into adjustment guidelines based on observable interactions and current intent. The guidelines
+describe request-level behavioral contexts rather than assigning users to fixed groups. They are
+expressed in natural language within the prompt and cover the following representative situations:
+ • Clear purchase intent. When recent interactions indicate a concrete purchase goal, prioritize
+   increasing cvrWeight to support efficient purchase decisions. Keep retrieval focused on relevant
+   items while retaining some exploration, and adjust price-related preferences in line with the
+   current shopping context.
+ • Exploratory browsing. When browsing activity has not yet developed into a clear purchase goal,
+
+                                                                                                       10
+
+
+# PDF 第 11 页
+
+                                          MARS Technical Report
+
+
+
+   increase ctrWeight to surface engaging items and expand retrieval breadth and depth to explore
+   potential interests. Reducing priceWeight can also shift emphasis away from higher-priced
+   items during exploration.
+ • Promotion-related interactions. When recent activity involves coupons, subsidized items, or
+   price-comparison intent, decrease priceWeight to emphasize value for money. If relevant items
+   have been added to the cart, slightly increase cvrWeight to support purchase completion. Balance
+   retrieval relevance and exploration around the products and offers involved in the current shopping
+   activity.
+ • Early-stage browsing. When the user is in an initial exploration phase with few recent interactions,
+   increase ctrWeight and moderate priceWeight to surface engaging, approachable items.
+   Broaden retrieval coverage to gather additional interest signals and support discovery.
+ • Pre-purchase cart evaluation. When the user has added items to the cart and is actively comparing
+   options, increase cvrWeight and focus retrieval on closely related items to support comparison
+   and decision-making. When accompanied by coupon activity, moderate priceWeight to highlight
+   affordability; otherwise retain its default value. Maintain ctrWeight to preserve content appeal.
+These guidelines provide actionable directional guidance—which weights to raise or lower, by roughly
+how much, and for what business purpose. They serve as contextual priors rather than fixed pre-
+scriptions: multiple behavioral signals may coexist within a request, and the appropriate adjustment
+depends on the current intent and scenario. The model combines this guidance with the request
+context to select the final configuration. Together, the production defaults, discretized parameter
+space, and behavior-based guidance provide a practical foundation for personalized orchestration.
+
+
+Impact of expert-knowledge injection. Table 2 compares two system-prompt variants using the
+same Qwen3-0.6B checkpoint after format SFT across two representative production scenarios. The
+variants differ only in whether recommendation-domain expert knowledge is included in the system
+prompt; neither uses the original pretrained base model directly. Both variants use the same schema
+and legality validator and the same incumbent-fallback mechanism.
+    In this prompt-ablation experiment, both variants achieved request-level valid-cache coverage
+above 99% during the same evaluation window, so fewer than 1% of requests in either arm used the
+incumbent fallback. This limits the prevalence of fallback in the comparison, but does not by itself
+establish that fallback differences made a negligible contribution to the observed business-metric
+differences. Format validity and business effectiveness remain distinct properties: a configuration
+may be schema-conformant and operationally legal while still making ineffective pipeline, model,
+retrieval, or weight choices.
+    Without expert knowledge, the relative V2P point estimates are −5.44% on Baiyibutie and −27.00%
+on Miaosha; the corresponding GMV estimates are +0.39% and −21.23%. With expert knowledge,
+the V2P and GMV point estimates are +1.57% and +1.76% on Baiyibutie, and +0.20% and +2.40%
+on Miaosha. All four metrics show improvements when expert knowledge is injected, supporting the
+practical value of domain-informed prompting under the evaluated settings.
+
+
+4.2. Reward Design
+
+Before describing each training stage, we present the two reward signals that they share. The
+formula-based business score (Section 4.2.1) provides an offline matching proxy derived from real
+user behaviors and is used to select training targets for SFT (Section 4.3) and to construct preference
+pairs for FAPO (Section 4.4). The learned reward model (Section 4.2.2) is used to score candidate
+lists beyond those observed during exposure and serves as the reward signal for on-policy exploration
+
+
+                                                                                                     11
+
+
+# PDF 第 12 页
+
+                                              MARS Technical Report
+
+
+
+Table 2 | Online point estimates for expert-knowledge injection. All entries are relative changes (%)
+versus the production control. Both variants use the same Qwen3-0.6B checkpoint after format SFT
+and differ only in whether recommendation-domain expert knowledge is included in the system
+prompt.
+
+    Scenario                 Configuration                                          V2P (%)               GMV (%)
+                             w/o expert knowledge                                      −5.44                +0.39
+    Baiyibutie
+                             w/ expert knowledge                                       +1.57                +1.76
+                             w/o expert knowledge                                    −27.00                −21.23
+    Miaosha
+                             w/ expert knowledge                                      +0.20                 +2.40
+
+
+in GRPO (Section 4.5).
+
+4.2.1. Formula-based Business Score
+
+We derive formula-based business scores by matching each executed orchestration’s ranked item list
+against the user’s platform-wide clicks, cart additions, and purchases over the following two days.
+   The composite business score additionally incorporates click and cart-addition matches and
+combines interaction coverage through hit rate, ranking quality through normalized discounted
+cumulative gain (NDCG), and matched transaction value (GMV):
+                                 comp                           comp                       comp
+                   𝑆comp ( 𝑎) = 𝑤1       HitRate@ 𝐾 + 𝑤2                     NDCG@ 𝐾 + 𝑤3         GMV .             (2)
+
+Unless otherwise specified, we use
+                                                                        
+                                          comp      comp       comp
+                       𝐾 = 10,           𝑤1      , 𝑤2      , 𝑤3              = (0.75, 0.15, 0.10) .                 (3)
+
+
+    At cutoff 𝐾 = 10, HitRate measures coverage of the user’s subsequent clicks, cart additions,
+and purchases in the top-10 positions at item, identical-product, and category granularities. NDCG
+uses these behaviors as relevance labels, applying exponential relevance gains and logarithmic rank
+discounts normalized by the ideal ordering.
+    The GMV term in Eq. (2) sums realized transaction amounts only for purchased items present in
+the candidate list within the same two-day window (rather than item display prices or the reward
+model’s expected transaction amount 𝑧GMV in Section 4.2.2), and maps the sum to a bounded scale.
+Concretely, let 𝑚𝑖 ( 𝑎) indicate whether item 𝑖 in the list L ( 𝑎) produced by orchestration 𝑎 matches a
+purchase in the user’s subsequent two-day platform-wide behavior log, and let 𝑀𝑖 denote the realized
+transaction amount of that purchase. We first sum the matched transaction amounts:
+                                                      ∑︁
+                                      GMVraw ( 𝑎) =         𝑚𝑖 ( 𝑎) 𝑀𝑖 .                             (4)
+                                                            𝑖 ∈ L ( 𝑎)
+
+
+To align its numerical scale with HitRate@10 and NDCG@10, we apply a fixed empirical percentile
+map 𝑃amt ( 𝑥 ) = b
+                 𝐹GMV+ ( 𝑥 ) ∈ [0, 1], where b
+                                             𝐹GMV+ is the empirical cumulative distribution of positive
+GMVraw values in the reference production logs (estimated via linear interpolation between quantile
+anchors, with 𝑃amt (0) = 0 and out-of-range values clipped to [0, 1]). The resulting GMV component
+in Eq. (2) is
+                                     GMV = 𝑃amt (GMVraw ( 𝑎)) ∈ [0, 1] .                            (5)
+
+
+                                                                                                                     12
+
+
+# PDF 第 13 页
+
+                                              MARS Technical Report
+
+
+
+Table 3 | Non-discriminative business scores (lower is better). Zeros are counted over sampled
+orchestrations; ties over requests.
+
+                        Failure case                      Formula-based                Reward model
+                        Zero score (orchestrations)                 26.13%                    0.06%
+                        All tied in beam (requests)                 52.46%                0.00015%
+
+
+    For SFT and FAPO, execution produces multiple lists per request, but only one is exposed to the user.
+Both formula-based business scores use the same subsequent two-day platform-wide behavior log; they
+are offline matching proxies rather than causal responses to each list’s exposure. The purchase-only
+business score restricts behavioral matching to purchase events within the same two-day window,
+providing a purchase-oriented matching signal for preference-pair construction in Section 4.4.
+
+4.2.2. Learned Reward Model
+
+Formula-based matching can score any replayed list when matured behavioral labels are available, but
+sparse feedback often yields zero or tied scores that provide insufficient gradient for policy optimization.
+This limitation is most evident in the GRPO stage (Section 4.5), where the agent explores novel
+orchestrations in a Sandbox environment without user exposure. We therefore introduce a learned
+reward model to produce denser, more graded business signals. As shown in Table 3, formula-based
+matching produces zero scores for 26.13% of sampled orchestrations and leaves all candidates tied in
+52.46% of requests, whereas the learned reward model reduces these figures to 0.06% and 0.00015%,
+respectively.
+   We use a decoder-only reward model ˆ𝑟𝜓 to estimate the user’s expected response to a recom-
+mendation list. The backbone jointly processes user and scenario features, the user’s historical click
+sequence, the final recommendation list produced by the sampled orchestration, and the ranker’s
+CTR/CVR scores. Each recommended item’s hidden representation feeds separate CTR and CVR
+prediction heads. CTR estimates the click probability given an impression, whereas CVR estimates the
+purchase probability conditional on a click, both conditioned on the request and recommendation-list
+context.
+    Training optimizes only the click and conversion prediction tasks using binary cross-entropy. The
+CTR loss uses impression-level click labels, whereas the CVR loss is applied only to clicked samples;
+unclicked impressions do not contribute to the CVR loss. Training uses a rolling window of the most
+recent two months of production logs; the model is refreshed daily as a routine job. Once trained, ˆ𝑟𝜓 is
+kept frozen throughout each GRPO optimization run. The model’s area under the receiver operating
+characteristic curve (AUC) is 0.76 for CTR and 0.81 for CVR, evaluated on held-out data from a later
+time window within the same scenario.
+    GMV is not a separate prediction target; we derive three list-level business-score components from
+the predicted probabilities:                  ∑︁
+                                       𝑧CTR =     ˆ𝑦ctr ( 𝑖) ,
+                                                     𝑖
+                                                    ∑︁
+                                         𝑧CTCVR =         ˆ𝑦ctr ( 𝑖) ˆ𝑦cvr ( 𝑖) ,                             (6)
+                                                      𝑖
+                                                    ∑︁
+                                           𝑧GMV =         ˆ𝑦ctr ( 𝑖) ˆ𝑦cvr ( 𝑖) 𝑝𝑖 .
+                                                      𝑖
+
+Here, 𝑝𝑖 is the item display price, and ˆ𝑦ctr ( 𝑖) ˆ𝑦cvr ( 𝑖) estimates the click-through conversion rate (CTCVR),
+the joint probability of a click and subsequent purchase. Thus, 𝑧CTCVR is the expected number of click-
+
+                                                                                                               13
+
+
+# PDF 第 14 页
+
+                                                  MARS Technical Report
+
+
+
+through purchases, and 𝑧GMV is the expected transaction amount (distinct from the formula-based
+matched GMV in Eq. (5), which sums realized transaction amounts from logged purchases).
+    To align component scales, we fit empirical percentile maps 𝑃𝑘 using only the reward-model
+training split and set
+
+                            𝑞𝑘 = 𝑃 𝑘 ( 𝑧 𝑘 ) ∈ [0, 1] ,    𝑘 ∈ {CTR, CTCVR, GMV} ,                              (7)
+
+clipping values outside the observed training range to 0 or 1. Scenario-specific weights then combine
+these business components:
+
+                               𝑆RM ( 𝑎) = 𝑤1RM 𝑞CTR + 𝑤2RM 𝑞CTCVR + 𝑤3RM 𝑞GMV .                                 (8)
+
+The coefficients 𝑤1RM , 𝑤2RM , and 𝑤3RM are scenario-specific and are distinct from the composite-score
+weights in Eq. (2). Section 4.5 describes how 𝑆RM integrates with the on-policy optimization loop.
+
+
+4.3. SFT
+
+To satisfy strict near-line throughput and compute budgets, we use the lightweight Qwen3-0.6B
+model (Yang et al., 2025) as the near-line agent policy backbone. We train it with an SFT curriculum
+with two substages that first establishes structured generation and then incorporates execution-
+grounded recommendation knowledge.
+
+4.3.1. SFT substage 1: cold-start teacher distillation
+
+Direct prompting is insufficient for a 0.6B model to reliably produce complex, schema-compliant
+orchestrations. We therefore use Qwen3.6-Max as a teacher to generate request-conditioned responses
+containing explicit reasoning traces and structured orchestrations from the prompt in §4.1. The
+teacher operates within the same internal infrastructure as the production pipeline; its deployment
+environment and data-access scope are governed by existing platform policies not detailed in this
+report. Rejection sampling removes outputs that violate the serving protocol or schema, or exhibit
+inconsistent reasoning and actions; diversity sampling then balances task types and parameter
+combinations. Supervised training on the resulting dataset transfers these structured generation
+patterns to the student and raises its format-validity rate from 1.0% to 99.8%.
+
+4.3.2. SFT substage 2: recommendation-efficiency alignment via Wilson selection
+
+The model from SFT substage 1 produces diverse, schema-valid responses, but teacher supervision
+alone does not reveal how an orchestration affects the downstream recommendation system. We
+therefore continue SFT on execution-verified targets selected with a Wilson lower bound.
+    For each request, controlled perturbations of the incumbent configuration produce candidate
+orchestrations, which are executed and scored as in §4.2. Because business-score scales vary across re-
+quests, we compare only candidates evaluated for the same request. For each user 𝑢 and orchestration
+configuration 𝑎, we aggregate its pairwise wins, ties, and losses over requests in which it was evaluated.
+Let 𝑤𝑢,𝑎 , 𝑡𝑢,𝑎 , and 𝑙𝑢,𝑎 denote these counts, 𝑛𝑢,𝑎 = 𝑤𝑢,𝑎 + 𝑡𝑢,𝑎 + 𝑙𝑢,𝑎 , and ˆ𝑝𝑢,𝑎 = ( 𝑤𝑢,𝑎 + 𝑡𝑢,𝑎 /2)/𝑛𝑢,𝑎 . We
+rank configurations by the Wilson lower bound (Wilson, 1927):
+                                                              √︂
+                                                      𝑧2         ˆ𝑝 (1− ˆ𝑝 )     2
+                                             ˆ𝑝𝑢,𝑎 + 2𝑛𝑢,𝑎 − 𝑧 𝑢,𝑎 𝑛𝑢,𝑎 𝑢,𝑎 + 4𝑛𝑧 2
+                                                                                  𝑢,𝑎
+                                 LB( 𝑢, 𝑎) =                                          ,                          (9)
+                                                                   𝑧2
+                                                             1 + 𝑛𝑢,𝑎
+
+
+                                                                                                                 14
+
+
+# PDF 第 15 页
+
+                                            MARS Technical Report
+
+
+
+where 𝑧 is the standard-normal quantile for confidence level 1 − 𝛼. We use 𝑧 = 1.96. Let A𝑢 be
+the configurations evaluated for user 𝑢. We select 𝑎𝑢+ = arg max𝑎 ∈ A𝑢 LB( 𝑢, 𝑎) and retain the request-
+conditioned responses that instantiate 𝑎𝑢+ as positive SFT targets. This lower-bound ranking suppresses
+configurations whose high empirical win rates are supported by few comparisons. Because pairwise
+outcomes can share requests and feedback, we use the Wilson score only as a conservative ranking
+heuristic and do not claim nominal confidence coverage. Continuing SFT on these targets grounds
+the model from SFT substage 1 in observed recommendation efficiency before preference and policy
+optimization.
+
+
+4.4. FAPO (Format Anchored Preference Optimization)
+
+In our experiments, DPO (Rafailov et al., 2023) was prone to format collapse, whereas ORPO (Hong
+et al., 2024) preserved the output format through its generation loss but diluted action-level differences
+with shared structural content; moreover, sparse purchase feedback makes many preferences derived
+from business scores unreliable. FAPO retains full-response generation supervision, introduces
+ActionMask to counter dilution, and addresses sparse feedback through purchase-oriented pair
+construction and posterior-guided weighting. The policy is initialized from the SFT checkpoint of
+§4.3.
+
+4.4.1. Preference pair construction
+
+For each request, we generate candidate orchestrations from the SFT model via beam search, execute
+them through the online serving pipeline without exposing the resulting lists to users, and score the
+lists as described in §4.2.
+   The purchase-only business score retains only purchase-related contributions:
+                                                           ∑︁
+                                                                        𝑔
+                    𝑆pay ( 𝑦 | 𝑥 ) = 𝜆 𝑁 NDCGpay @ 𝐾 + 𝜆 𝐻    𝑎𝑔 HitRatepay @ 𝐾,                      (10)
+                                                              𝑔∈ G
+
+where 𝜆 𝑁 and 𝜆 𝐻 are non-negative weighting coefficients for the NDCG and hit-rate components
+respectively, 𝑎𝑔 is the per-group weight for matching group 𝑔 , and G comprises item, category,
+and same-product matching. These coefficients are scenario-specific hyperparameters held fixed
+throughout post-training. Both the NDCG relevance and hit-rate components use purchase signals,
+excluding click and cart contributions.
+    Pairs are constructed within each request under five rules: (i) candidates are compared by the
+purchase-only business score, falling back to the composite business score when neither candidate
+matches a purchase in the scoring window; (ii) pairs follow a reward-gap curriculum from large-gap
+comparisons to small-gap comparisons; (iii) scenario-specific minimum business-score gaps are used;
+(iv) the number of pairs per frequent orchestration configuration is capped; and (v) weak-evidence
+pairs, defined as composite-fallback comparisons or comparisons with a small purchase-only business-
+score gap, are oriented toward the candidate with higher historical configuration-level V2P when
+both estimates are available and their difference satisfies the relative-gap criterion in §4.4.2. Strong-
+evidence pairs retain their business-score ordering. Weak-evidence pairs with a missing estimate or
+an insufficient V2P gap also retain their business-score ordering.
+    Here, “strong” and “weak” refer to the business-score rules, not to statistical significance or causal
+identification. Rule (v) introduces an observational purchase-oriented heuristic for weak-evidence
+pairs rather than establishing that the reoriented candidate would improve conversion for the current
+request. This yields Dpref = {( 𝑥, 𝑦 + , 𝑦 − )}, where 𝑥 is the user context and 𝑦 + and 𝑦 − are the chosen
+and rejected responses.
+
+                                                                                                        15
+
+
+# PDF 第 16 页
+
+                                                 MARS Technical Report
+
+
+
+4.4.2. Posterior-guided preference weighting
+
+The reported procedure constructs a configuration-level V2P map from three days of production logs
+and keeps it fixed during training. Let 𝑝𝑠 ( 𝑦 ) denote the historical V2P estimate of the orchestration
+encoded by 𝑦 in scenario 𝑠, keyed by its complete cross-stage configuration (retrieval selection, stage
+models, and fusion weights), and let ¯𝑝𝑠 denote the scenario mean. These configuration-level estimates
+are observational statistics and may reflect differences in user composition, purchase intent, traffic
+allocation, time, and serving conditions across configurations.
+    Rule (v) orients a weak-evidence pair toward the candidate with higher historical V2P only when
+both estimates are available and | 𝑝𝑠 ( 𝑦 + ) − 𝑝𝑠 ( 𝑦 − )| ≥ 𝜅𝑠 ¯𝑝𝑠 , where 𝜅𝑠 is a scenario-specific relative
+threshold. This is a relative point-estimate gap criterion, not a statistical significance test. In our
+implementation, we set 𝜅𝑠 = 0.05 for Baiyibutie and 𝜅𝑠 = 0.15 for Miaosha (see Section 5.1), while
+internal logging schemas and proprietary traffic statistics are omitted for confidentiality.
+    Since strong-evidence pairs may still disagree with the historical V2P estimates, we further weight
+the preference loss by
+                                           𝑝𝑠 ( 𝑦 + ) − 𝑝𝑠 ( 𝑦 − )
+                                  Δpost =
+                                  b                                ,
+                                                      ¯𝑝𝑠                                          (11)
+                                 𝑤pref = clip 1 + 2Δpost , 0.2, 3.0 .
+                                                                     
+                                                          b
+Pairs whose chosen response has the lower historical V2P estimate, which can remain after rule (v),
+receive 𝑤pref < 1 and are down-weighted rather than reversed. Clipping limits the numerical influence
+of these estimates, but it does not correct selection bias or confounding and does not establish a
+causal conversion effect. Pairs missing either estimate receive 𝑤pref = 1.
+
+4.4.3. ActionMask
+
+In MARS, the values of action fields such as retrieval, recall_weights, retrieval_quota, and
+rerank_weights account for only about 10% of the tokens in each response, while most remaining
+tokens are shared by 𝑦 + and 𝑦 − . Sequence-level preference objectives that average log-probabilities
+over the full response, such as ORPO, distribute the score across many shared structural tokens,
+diluting the relative contribution of action-value differences.
+    To address this, we introduce ActionMask. For each pair ( 𝑦 + , 𝑦 − ), we compare the two orches-
+trations field by field. For every action field in the decision space whose values differ, we locate its
+entire value span in both responses, map the span to token positions via subsequence matching, and
+mark these positions. All other positions, including shared action values and structural tokens, are
+excluded from the odds-ratio term, while the generation loss still supervises the complete chosen
+response. Let A ( 𝑦 ) denote the marked positions of 𝑦 for the current pair. The action-restricted mean
+log-probability and its corresponding odds are
+
+                                                 1        ∑︁
+                               𝑔𝜃A ( 𝑦 | 𝑥 ) =                    log 𝜋𝜃 ( 𝑦𝑡 | 𝑥, 𝑦<𝑡 ) ,
+                                              |A ( 𝑦 )|
+                                                        𝑡∈ A ( 𝑦)
+                                                                                                          (12)
+                                                exp 𝑔𝜃A ( 𝑦 | 𝑥 )
+                                                                    
+                                A
+                               𝑜𝜃 ( 𝑦 | 𝑥 ) =                         .
+                                              1 − exp 𝑔𝜃A ( 𝑦 | 𝑥 )
+
+
+
+
+                                                                                                            16
+
+
+# PDF 第 17 页
+
+                                                                    MARS Technical Report
+
+
+
+4.4.4. Full objective
+
+FAPO combines a full-response generation loss with the action-restricted odds-ratio preference loss:
+                                          log 𝜋𝜃 ( 𝑦 + | 𝑥 )
+                  L gen ( 𝑦 + | 𝑥 ) = −                      ,
+                                               | 𝑦+ |
+                                                          "                                                                      !#       (13)
+                                                                         gen     +
+                                                                                                               𝑜𝜃A ( 𝑦 + | 𝑥 )
+                          LFAPO = 𝔼       ( 𝑥,𝑦 + ,𝑦 − )∼D           L         ( 𝑦 | 𝑥 ) − 𝛽 𝑤pref log 𝜎 log                          ,
+                                                                                                               𝑜𝜃A ( 𝑦 − | 𝑥 )
+                                                             pref
+
+
+
+where 𝜎 is the sigmoid function and 𝛽 balances generation and preference learning. Only the
+preference term is scaled by 𝑤pref , leaving the coefficient of the generation anchor unchanged.
+ActionMask determines where preferences are compared, whereas 𝑤pref determines how strongly
+each pair contributes to preference learning.
+
+4.5. GRPO: Sandbox-based on-policy orchestration search
+
+FAPO learns from a fixed preference dataset, whereas GRPO samples fresh orchestrations from the
+current rollout policy, including configurations without logged execution lists. Here, on-policy refers
+to candidate generation rather than live user interaction.
+
+
+Sandbox replay. For each persisted request 𝑥 , a snapshot 𝜎𝑥 preserves the request meta-parameters
+and behavior sequence available at request time, so that these frozen inputs do not carry post-request
+information. The Sandbox reconstructs this stored request context and executes each candidate
+orchestration 𝑎 to produce 𝐹ˆ( 𝑥, 𝑎; 𝜎𝑥 ). Reusing 𝜎𝑥 ensures a consistent request context across candidate
+rollouts, whereas non-action serving states (such as underlying candidate pools and live feature stores)
+reflect the replay-time environment, providing approximate execution consistency rather than exact
+historical counterfactual equivalence. The Sandbox reconstructs pipeline execution, while the frozen
+reward model of Section 4.2.2 separately estimates user responses to the resulting recommendation
+lists without live user exposure (see Section 5.3 and Section 7 for further discussion on replay fidelity).
+
+
+On-policy optimization. For each request 𝑥 𝑖 , we sample a pool of up to 32 candidate responses
+from the current rollout policy 𝜋𝜃old at temperature 𝑇 =1.5. After format validation removes schema-
+invalid candidates, we select the 𝐺 =8 mutually most dissimilar valid candidates as the training group
+{ 𝑦 ( 𝑖, 𝑗 ) } (measured by 𝐿1 distance on the orchestration action vector). The selected responses yield
+orchestrations 𝑎 ( 𝑖, 𝑗 ) = Parse( 𝑦 ( 𝑖, 𝑗 ) ), which the Sandbox executes under the shared request snapshot
+𝜎𝑥𝑖 to produce 𝐹ˆ( 𝑥 𝑖 , 𝑎 ( 𝑖, 𝑗 ) ; 𝜎𝑥𝑖 ). The resulting lists are scored by the frozen reward model via Eq. (8)
+to construct the standard group-relative advantages 𝐴ˆ( 𝑖, 𝑗 ) of GRPO (Shao et al., 2024). Let 𝔼rollout
+denote expectation over sampled requests 𝑥 𝑖 and the diversity-filtered training groups obtained from
+𝜋𝜃old (· | 𝑥 𝑖 ). Defining the clipped ratio 𝜌        ¯𝑡( 𝑖, 𝑗 ) = clip( 𝜌𝑡( 𝑖, 𝑗 ) , 1 − 𝜀low , 1 + 𝜀high ), we optimize the objective
+with a Kullback–Leibler (KL) penalty:
+                                                                   " 𝐺
+                                                                     1 ∑︁ 1 ∑︁
+                                              J ( 𝜃) = 𝔼rollout
+                                                                     𝐺
+                                                                        𝑗=1
+                                                                                | 𝑦 ( 𝑖, 𝑗 ) | 𝑡
+                                                                                                                    #
+                                                                                                                                (14)
+                                                               min 𝜌𝑡( 𝑖, 𝑗 ) 𝐴ˆ( 𝑖, 𝑗 ) , 𝜌¯𝑡( 𝑖, 𝑗 ) 𝐴ˆ( 𝑖, 𝑗 )
+                                                                                        
+                                                                     − 𝛽KL 𝐷KL 𝜋𝜃 ∥ 𝜋ref ,
+
+where 𝜌𝑡( 𝑖, 𝑗 ) = 𝜋𝜃 ( 𝑦𝑡( 𝑖, 𝑗 ) | 𝑦<𝑡
+                                      ( 𝑖, 𝑗 )
+                                               , 𝑥 𝑖 ) / 𝜋𝜃old ( 𝑦𝑡
+                                                                   ( 𝑖, 𝑗 )    ( 𝑖, 𝑗 )
+                                                                            | 𝑦<𝑡       , 𝑥 𝑖 ) is the token-level importance ratio evaluated at
+the standard decoding temperature (𝑇 =1; the elevated 𝑇 =1.5 applies only during candidate generation,
+
+                                                                                                                                            17
+
+
+# PDF 第 18 页
+
+                                          MARS Technical Report
+
+
+
+not during ratio computation), 𝜀low and 𝜀high are the asymmetric clipping bounds, and 𝛽KL controls
+the KL penalty. Both the policy and 𝜋ref are initialized from the FAPO model of §4.4.
+
+
+Training stabilization. To counter the abrupt entropy drop and in-group candidate homogenization
+once the policy converges, we combine high-temperature over-sampling and diversity filtering with
+asymmetric clipping (clip-higher, 𝜀high > 𝜀low ) following DAPO (Yu et al., 2025), leaving more
+room for exploring low-probability actions. Because high-temperature generation and subsequent
+diversity selection alter the sampling distribution, the ratio in Eq. (14), computed at 𝑇 =1, is not
+an importance correction for the actual candidate-generation procedure. Eq. (14) does not include
+separate corrections for these two steps and is used as a diversity-enhanced approximation to the
+untempered on-policy objective; their effect is not separately quantified in this report.
+
+
+4.6. Exploratory Extension: Feedback-Conditioned Iterative Orchestration
+
+The preceding post-training stages improve complementary aspects of orchestration generation:
+SFT establishes schema-valid generation, FAPO learns preferences from executed candidates while
+preserving the output format, and GRPO enables sandbox-based exploration under learned rewards.
+Nevertheless, these stages retain a single-turn interface that generates a standalone orchestration from
+the current context. Although single-turn generation leverages user profiles and historical behaviors,
+it does not explicitly represent how earlier orchestration decisions performed. Consequently, nearby
+requests may produce similar configurations, and parameter choices tend to remain concentrated
+around default settings.
+   As an exploratory extension, we formulate an iterative paradigm inspired by ReAct (Yao et al.,
+2022), where the LLM reasons over historical configurations and execution feedback to refine subse-
+quent orchestration decisions. Unlike the standard ReAct paradigm that interleaves reasoning and
+synchronous tool calls within a single request, our loop operates asynchronously across requests and
+days: each turn generates an orchestration configuration served to subsequent requests, and each
+observation corresponds to aggregated execution outcomes received after a feedback delay.
+
+
+Crowd segmentation. To organize population-level statistical priors for expert-knowledge injec-
+tion and iterative revision, we partition users along three transaction-statistic dimensions: annual
+transaction-amount band (𝑉 ), transaction-day frequency band ( 𝐴), and historical purchase-conversion-
+rate band (𝐶 ). As summarized in Table 4, 𝑉 is computed from the user’s total consumption amount
+over the past year, 𝐴 from the number of transaction days over the past three months, and 𝐶 from the
+purchase conversion rate over the past six months. Binarizing each dimension into upper and lower
+bands yields eight statistical crowds (A–H), supplemented by a ninth fallback crowd (O) for cold-start
+or unprofiled users whose features across all three dimensions are unavailable. Each crowd serves as
+an indexing key to aggregate historical execution records and provide directional parameter guidance
+for users in the same statistical group. These groups summarize observed transaction statistics within
+specified windows; they do not represent stable personality traits or actual economic capacity.
+
+
+Crowds wiki structure and semantics. Building on this taxonomy, we construct a crowds wiki,
+organized as a structured JSON dictionary keyed by crowd identifiers. For each crowd within a
+given scenario, it stores posterior statistical preferences over specific pipeline elements derived from
+historical execution logs under different orchestration modes. Rather than prescribing complete
+configurations or fixed parameter values, each entry specifies a target element and a directional
+
+
+
+                                                                                                     18
+
+
+# PDF 第 19 页
+
+                                           MARS Technical Report
+
+
+
+Table 4 | Crowd segmentation dimensions and combination definitions.
+
+    Dimension                                       Underlying Feature
+    Annual transaction-amount band (𝑉 )             Total consumption amount over the past year
+    Transaction-day frequency band ( 𝐴)             Number of transaction days in the past 3 months
+    Historical purchase-conversion-rate band (𝐶 )   Purchase conversion rate in the past 6 months
+    Crowd                                           Statistical Band (Amount / Frequency / Conversion)
+    A                                               Upper · Upper · Upper
+    B                                               Upper · Upper · Lower
+    C                                               Upper · Lower · Upper
+    D                                               Upper · Lower · Lower
+    E                                               Lower · Upper · Upper
+    F                                               Lower · Upper · Lower
+    G                                               Lower · Lower · Upper
+    H                                               Lower · Lower · Lower
+    O                                               Fallback (all three features unavailable)
+
+
+adjustment (higher or lower). For example, in the Miaosha scenario, the wiki entry for Crowd F
+(lower amount-band · upper frequency-band · lower conversion-band) is represented as follows:
+
+{
+     "F": {
+       "preferences": [
+         {"element": "recall.Rhot_recall", "prefer": "lower"},
+         {"element": "recall.i2i_recall", "prefer": "lower"},
+         {"element": "rerank.w1_ctr",      "prefer": "higher"},
+         ...,
+         {"element": "rank.w2_cvr",        "prefer": "higher"},
+         {"element": "rerank.w3_gmv",      "prefer": "lower"}
+       ]
+     }
+}
+
+This entry encodes two directional adjustments for pipeline orchestration. First, it recommends mod-
+erating the quotas of specific retrieval channels (such as Rhot_recall and i2i_recall) for users
+in this statistical group. Second, it suggests increasing the fusion weights for CTR (rerank.w1_ctr)
+and CVR (rank.w2_cvr) while moderating the GMV weight (rerank.w3_gmv) across the ranking
+and re-ranking stages. The directional adjustments are historical statistical priors derived from
+aggregated execution logs, not verified individual preferences or causal effects.
+
+
+Feedback-conditioned decision making. Our iterative decision-making framework combines this
+crowd-level experience with individual user-level feedback. While the crowds wiki provides shared di-
+rectional guidance, user-level history complements it by associating a user’s earlier configurations with
+their corresponding efficiency feedback. In the first turn, the agent generates an initial orchestration
+from the system prompt, user context, crowds wiki, and scenario-default configuration. In subsequent
+turns, the agent additionally receives the previous action, its observed performance feedback, and
+any updates in user context before producing a revised configuration. Repeating this process forms
+
+
+                                                                                                      19
+
+
+# PDF 第 20 页
+
+                                           MARS Technical Report
+
+
+
+an asynchronous generate–execute–observe–reflect–revise loop across successive recommendation
+requests.
+
+
+Prototype and LLM-based extension. To instantiate this loop, our initial prototype selects a
+historical orchestration according to its Wilson lower confidence bound over a recent observation
+window and applies fixed-step parameter adjustments guided by the crowds wiki. In the full LLM-
+based extension, the fixed update rule is replaced with contextual reflection, allowing the model to
+interpret previous outcomes and determine how the configuration should be revised.
+    Training and inference use a consistent representation of the initial context and subsequent action–
+feedback updates. Because interaction history increases the prompt length, context management is
+applied to retain decision-relevant information while controlling inference cost. The output continues
+to follow the established structured-action protocol: reasoning is recorded in global_thought,
+while executable parameters remain in actions. ReAct therefore expands the decision context
+available to the agent without altering the downstream execution interface.
+
+
+Feedback cadence and scope of results. In our current engineering design, the crowds wiki is
+maintained offline in ODPS and synchronized to iGraph through a daily pipeline. Under this daily
+cadence, observations from earlier days inform subsequent orchestration decisions, although configu-
+rations generated within the same day may remain similar; a near-real-time variant would require a
+streaming pipeline that continuously returns recent execution outcomes. The deterministic prototype
+establishes the implementation feasibility of feedback-conditioned revision, whereas evaluation of the
+full LLM-based multi-turn extension remains ongoing. Neither the deterministic prototype nor the
+LLM-based multi-turn extension is included in the main online results reported in Section 5.2. Those
+results evaluate only the deployed single-turn orchestration policy (SFT → FAPO → GRPO).
+
+
+5. Experiments
+
+5.1. Setup
+
+Online evaluation protocol. Each online A/B comparison runs for two weeks, with user-level stable
+random assignment into treatment and control buckets, each receiving 5% of the corresponding
+scenario’s traffic. The production baseline uses the incumbent scenario-level orchestration. Across the
+compared arms, the available recommendation models and their versions are kept consistent; the
+orchestration policy is the experimental variable. Subsidy policies and budget constraints are kept
+consistent across arms. Bucket assignment is determined before treatment exposure and remains
+fixed throughout the experiment. All online A/B metrics use an intention-to-treat (ITT) analysis over
+the full assigned treatment and control buckets, including default-configuration fallback traffic, rather
+than only requests with valid cached orchestrations.
+    Deployment and training. MARS has operated continuously for three months across Taobao
+marketing scenarios; we report results for five of them (Tables 5 and 6). It serves more than ten
+million daily active users. Depending on the scenario, 85%–95% of online requests use a valid cached
+orchestration; the remaining 5%–15% fall back to the incumbent default configuration. The agent
+uses a Qwen3-0.6B model (Yang et al., 2025) to meet near-line throughput and compute budgets.
+The orchestration policy is retrained once per week. Each run randomly samples on the order of 105
+training examples from logged requests and trains on 32 H20 GPUs. The SFT checkpoint initializes
+FAPO ( 𝛽 = 0.5), whose checkpoint initializes GRPO. Each stage trains for one epoch (about four hours)
+using PyTorch AdamW (learning rate 2 × 10−5 , batch size 32, ( 𝛽1 , 𝛽2 ) = (0.9, 0.999), eps = 10−8 ,
+
+
+                                                                                                      20
+
+
+# PDF 第 21 页
+
+                                           MARS Technical Report
+
+
+
+Table 5 | Online V2P and GMV gains over production (with nominal 95% confidence intervals).
+
+Scenario                                     V2P (%)                                     GMV (%)
+Baiyibutie                             +5.22 [+4.58, +5.86]                       +7.34 [+6.18, +8.51]
+Miaosha                                +3.88 [+2.62, +5.15]                       +4.83 [+4.15, +5.50]
+ShangouPostPay                         +2.24 [+0.10, +4.43]                       +7.17 [+1.56, +12.77]
+
+Table 6 | Online click-metric gains over production (with nominal 95% confidence intervals).
+
+Scenario                                    uCTR (%)                                     pCTR (%)
+MarketingBlock                         +1.08 [+0.47, +1.70]                         +0.99 [+0.08, +1.90]
+Dacu                                   +2.27 [+1.13, +3.42]                         +3.47 [+2.24, +4.71]
+
+
+zero weight decay, gradient clipping at 1.0). FAPO constructs the posterior map from three days of
+production logs and holds it fixed during training, with a weak-evidence score-gap threshold of 0.02
+and 𝜅𝑠 set to 0.05 for Baiyibutie and 0.15 for Miaosha. GRPO uses asymmetric clipping with 𝜀low = 0.2
+and 𝜀high = 0.28, and a KL penalty coefficient 𝛽KL = 0.01. It samples up to 32 candidates in parallel
+per request at temperature 𝑇 = 1.5 and, after format validation, diversity-aware over-sampling retains
+the 𝐺 = 8 least similar as one training group (§4.5).
+    Evaluation metrics. V2P and uCTR denote the ratios of purchasing and clicking users to users
+exposed to recommendations, respectively; pCTR is the click-to-impression ratio, and GMV is total
+transaction value. All reported changes are relative to the production baseline unless another com-
+parator is explicitly specified in an ablation experiment. Bracketed nominal 95% confidence intervals
+use two constructions: for the user-level rate metrics (V2P, uCTR) and impression-level pCTR, a
+binomial model with the delta method yields an interval on the log treatment-to-control ratio mapped
+back to the relative-change scale; for GMV, we aggregate per-user transaction values by day for each
+arm and report a paired 𝑡 interval over the 14 daily treatment-to-control ratios. These intervals serve
+as practical uncertainty summaries; accounting for within-user impression clustering in pCTR or
+cross-day serial correlation in GMV via block bootstrapping is left to future offline reanalysis.
+
+
+5.2. Online Results
+
+Scenarios and metric groups. Three purchase-oriented surfaces use V2P and GMV (Table 5): Baiy-
+ibutie (“Ten-Billion Subsidy”), a major Taobao mini-app with platform-subsidized prices; Miaosha
+(“Flash Sale”), a time-limited discount channel with high conversion sensitivity; and ShangouPostPay,
+the post-payment feed of Taobao’s instant-retail service that converts local-order traffic into incremen-
+tal far-field e-commerce purchases. Two entry and campaign surfaces use uCTR and pCTR (Table 6):
+MarketingBlock, the homepage marketing grid, and Dacu, covering main and category-specific venues
+of promotional campaigns.
+    Online gains. All reported point estimates are positive, and the displayed nominal 95% confidence
+intervals have lower bounds above zero; the lower bounds for ShangouPostPay V2P (+0.10%) and
+MarketingBlock pCTR (+0.08%) are close to zero. On the purchase-oriented scenarios, MARS
+improves V2P by +2.24% to +5.22% and GMV by +4.83% to +7.34%, led by Baiyibutie (Table 5). On
+the two entry and campaign surfaces, MARS similarly improves both uCTR and pCTR (Table 6).
+    Pipeline-mode usage. For requests exhibiting promotion-abuse or pseudo-exposure tendencies
+(such as promotion-focused entry patterns with limited subsequent item-level engagement, or pass-
+through visits), the agent selects Minimal to save serving resources.
+
+
+                                                                                                      21
+
+
+# PDF 第 22 页
+
+                                           MARS Technical Report
+
+
+
+Table 7 | Training-stage relative changes (%) versus the production baseline.
+
+                                   Baiyibutie                                   Miaosha
+     Stage                   V2P                   GMV                   V2P                  GMV
+     SFT                 +3.12%                 +4.10%               +1.77%                +1.43%
+     FAPO                +4.80%                 +5.32%               +1.66%                +3.08%
+     GRPO                +5.22%                 +7.34%               +3.88%                +4.83%
+
+
+   In each scenario, approximately 20% of requests use Minimal (retrieval and ranking only), 1%
+use Streamline (without pre-ranking), and 79% use Full (all four stages).
+   Selecting Minimal for these requests bypasses pre-ranking and re-ranking. The overall deploy-
+ment with this mode mix is associated with a 12 ms lower mean online serving-path latency compared
+with the production baseline.
+
+
+5.3. Ablations
+
+We conduct online ablations on Baiyibutie and Miaosha under the protocol in §5.1, with offline replay
+used to assess Sandbox consistency. Due to the computational and traffic costs of two-week production
+A/B tests, we report point estimates from single end-to-end online runs for ablation variants.
+    Training stages. Table 7 compares SFT, FAPO, and GRPO against the same production baseline
+under the online protocol in §5.1. GRPO achieves the highest point estimate for both metrics in
+both scenarios. On Baiyibutie, the V2P and GMV gains increase across all three training stages. On
+Miaosha, FAPO raises the relative GMV lift from 1.43% to 3.08% while the V2P lift shifts slightly
+from 1.77% to 1.66%, before GRPO further improves both metrics. These results support the overall
+effectiveness of the progressive post-training pipeline while showing that gains need not be strictly
+monotonic for every intermediate-stage metric.
+    Sandbox consistency. For GRPO, all candidates within a request group reuse the stored request
+snapshot 𝜎𝑥 (Section 4.5), which fixes persisted request meta-parameters and behavior sequences. We
+evaluate list-level execution repeatability by replaying each fixed request and orchestration 10 times
+under the Sandbox setting.   For request 𝑥 , let 𝐿𝑥( 𝑏 ) denote the ordered recommendation list returned
+by replay 𝑏. Over the 10 2 = 45 unordered replay pairs, we define the request-level list-agreement
+rate as
+                                           1      ∑︁        n                 o
+                                     𝐴𝑥 =                  𝕀 𝐿𝑥( 𝑏 ) = 𝐿𝑥( 𝑐 ) ,                     (15)
+                                          45 1≤ 𝑏<𝑐 ≤10
+where equality requires the two replays to return the exact same ordered list. Across 10,000 evaluated
+requests, the mean request-level agreement rate was 92.5% (median 100%). The residual differences
+come from a time-decay feature computed from the server clock; they only reorder nearly tied items
+below the top three and leave the returned item set unchanged, so the primary list content remains
+largely stable across replays.
+    Preference objective. We compare FAPO against the full-sequence ORPO baseline on Baiyibutie
+and Miaosha (Table 8(a)). FAPO restricts preference scoring to the complete value spans of differing
+action fields through ActionMask and integrates purchase-oriented pair construction with posterior
+weighting (§4.4), while retaining a full-response generation anchor. FAPO achieves higher V2P and
+GMV point estimates across both scenarios (+3.70% V2P and +0.32% GMV on Baiyibutie; +1.38%
+V2P and +3.17% GMV on Miaosha), supporting the combined effectiveness of these components as
+an integrated preference objective.
+
+                                                                                                      22
+
+
+# PDF 第 23 页
+
+                                           MARS Technical Report
+
+
+
+Table 8 | Online ablation point-estimate relative differences (%, (variant − baseline) / baseline) com-
+paring (a) FAPO vs. ORPO and (b) model-based vs. formula-based reward scoring.
+
+     Scenario                                  V2P                                             GMV
+     (a) FAPO vs. ORPO
+     Baiyibutie                            +3.70%                                           +0.32%
+     Miaosha                               +1.38%                                           +3.17%
+     (b) Model-based vs. formula-based scoring
+     Baiyibutie                            +2.30%                                           −0.74%
+     Miaosha                               +0.87%                                           +0.68%
+
+
+    Reward design. In offline sampling, the learned reward model substantially reduces zero scores
+and all-tied candidate groups compared with formula-based scoring (Table 3). Online, model-based
+scoring improves V2P point estimates by +2.30% on Baiyibutie and +0.87% on Miaosha, while
+GMV shifts by −0.74% and +0.68%, respectively (Table 8(b)), indicating a metric- and scenario-
+dependent trade-off. Because the reward model is trained on click and conversion labels using binary
+cross-entropy without direct transaction-value supervision, its GMV component (𝑞GMV ) relies on a
+quantile-mapped proxy derived from predicted CTR, CVR, and display prices, where probability
+estimation and price-to-GMV approximation errors may compound.
+
+
+5.4. Case Study
+
+We use a synthetic request to illustrate the end-to-end orchestration workflow in Baiyibutie (Figure 4).
+This example demonstrates the decision and serving interfaces rather than a logged user outcome.
+The reasoning shown is a summary of the deployed policy’s response to the synthetic request, and
+the action is its parsed output; internal identifiers are replaced with publication placeholders. The
+synthetic prompt carries an inferred intent of exploratory browsing / low confidence, an empty
+short-term behaviour sequence, and long-term memory showing 800 yearly orders, ¥200k yearly
+spend, and 400 views in the past seven days—a frequent buyer in a pure-browsing state. The agent’s
+reasoning connects these signals to concrete decisions. First, with no clear purchase intent and no
+recent session activity, the agent retains the full cascade (Full) to preserve broad candidate coverage
+and support exploration for this request. Second, frequent purchasing combined with a browsing state
+calls for broad candidate coverage: the agent selects five recall channels, i2i (item-to-item similarity),
+divi2i (diversity-enhanced similarity), mnr (multi-scenario near-line retrieval), Rhot (crowd hot),
+and mind (multi-interest network with dynamic routing), and raises the Rhot quota to 360—the
+𝛿 = +0.2 upper bound of Table 1—to strengthen the supply of subsidized items while the other
+channels keep their default quotas. Third, because Baiyibutie is a marketing venue, the agent selects
+marketing-oriented components: the TwoTower pre-ranker stays at its default weights 1.5#0.75#0.0,
+the publication-labeled models Model-A_CTR and Model-A_CVR provide the ranking-stage CTR
+and CVR predictions with fusion weights 1.23#1.0#0.1 (the CTR weight two grid steps above its
+default), and the Next-gen re-ranker with weights 0.0#0.0#0.0#1.0 for sequence-level whole-page
+optimization; every value belongs to the candidate grid defined in Eq. (24) and remains legal after
+non-negativity and scenario-specific constraint filtering. The parsed orchestration passes validation
+and is written to versioned storage; for subsequent requests the online pipeline reads it with one
+key-value lookup and executes it. The bottom strip illustrates a possible item mix of subsidized
+apparel, hot sneakers, a smart device, and daily essentials; these categories are schematic. This case
+also shows the structure that post-training relies on: the reasoning text occupies most of the response
+while the decision-relevant values in the actions fields form only a small fraction, motivating the
+
+
+                                                                                                       23
+
+
+# PDF 第 24 页
+
+                                           MARS Technical Report
+
+
+
+
+Figure 4 | A synthetic example of the orchestration workflow in Baiyibutie. The figure shows synthetic
+prompt signals (top), the summarized agent reasoning (middle left), and the grouped JSON action
+fields (middle right): the Full pipeline mode, five recall channels with quotas (Rhot raised to the
++20% bound), the TwoTower pre-ranker, the publication-labeled Model-A_CTR and Model-A_CVR
+ranking models with weights 1.23#1.0#0.1, and Next-gen re-ranking with weights 0.0#0.0#0.0#1.0.
+The lower strips show the execution pipeline and an illustrative item list. Profile values and behavioral
+statistics are constructed for illustration and do not reproduce a production user. The reasoning and
+action fields are the deployed policy’s response to this synthetic request, with internal identifiers
+replaced by publication placeholders.
+
+
+ActionMask of FAPO (§4.4).
+
+
+6. An Alternative Approach: Traditional Deep Learning
+In addition to the LLM agent route, we build a traditional deep neural network approach for or-
+chestration selection. Rather than generating a configuration, the DNN scores a predefined set of
+candidate orchestrations and selects the highest-scoring one for the current user context. The two
+routes share the same input–output contract, formal orchestration schema, near-line production
+path, and downstream execution interface. However, their reachable policy spaces differ: the LLM
+generates configurations within the constrained action space, whereas the DNN can select only from
+its finite offline recall pool. In both routes, configurations are produced asynchronously, validated,
+
+
+                                                                                                      24
+
+
+# PDF 第 25 页
+
+                                           MARS Technical Report
+
+
+
+and written to a versioned cache before being consumed by the online cascade. The serving pipeline
+is therefore unaware of which route produced a valid configuration, allowing either implementation
+to be deployed without modifying the downstream cascade.
+    The DNN route serves two purposes. First, it provides a discriminative baseline for evaluating
+whether a scorer operating over a finite candidate pool can match the deployed MARS policy. Com-
+parable performance would indicate that generative inference is not required under the evaluated
+candidate coverage and traffic conditions. Conversely, inferior performance would show that MARS
+outperforms this particular tuned DNN implementation; it would not establish that generative in-
+ference is necessary or that all discriminative approaches are inadequate. Second, the DNN can
+complement and backstop the LLM: where it performs comparably, it may absorb a share of traffic,
+and it can act as an operational fallback when the LLM is unavailable. The implementation therefore
+maximizes reuse of the existing MARS serving path and uses the same underlying execution logs and
+business-score annotations where applicable, while retaining route-specific candidate construction
+and optimization objectives.
+
+
+6.1. Method
+
+Scoring formulation. The DNN takes user context 𝑥 and a candidate orchestration 𝑎 as input and
+produces a pre-sigmoid orchestration logit
+                                                                    
+                                     𝑄 ( 𝑥, 𝑎) = 𝑓𝜃 𝜙 ( 𝑥 ) , 𝜓 ( 𝑎) ,                    (16)
+
+where 𝜙 ( 𝑥 ) and 𝜓 ( 𝑎) denote the user and orchestration representations. The corresponding bounded
+pointwise prediction is 𝜎 ( 𝑄 ( 𝑥, 𝑎)), which is trained to fit the bounded composite business-score
+target defined below. User features include demographic attributes, purchasing power, and historical
+behavior sequences shared with the production CTR model. Orchestration features replace item-level
+features and describe the scenario, candidate identity, pipeline topology, retrieval-channel switches,
+ranking-model category, and ranking weights. Concretely, the orchestration representation comprises
+a scenario ID identifying the scenario (e.g., Miaosha, Baiyibutie, or ShangouPostPay); a multi-valued
+pipeline ID distinguishing Full, Streamline, and Minimal pipelines; one binary switch and one
+continuous retrieval quota feature per retrieval channel; multi-valued model IDs identifying the model
+categories used at the pre-ranking, ranking, and re-ranking stages, such as TwoTower, PPNet and Next-
+gen; and continuous weight features covering the stage fusion weights of pre-ranking, ranking, and
+re-ranking, including the CTR, CVR, and price weights. Categorical features are embedded, topology
+and switch features are represented using multi-hot vectors, and retrieval quotas and rank-stage
+weights are treated as continuous inputs.
+
+
+Model architecture. As illustrated in Figure 5, the scorer inherits the dual-branch embedding-
+and-MLP backbone of the production CTR model, comprising a Bias Net and a Main Net. After
+passing through a shared embedding layer, scene and user features are concatenated and fed into
+the Bias Net, while user, sequence, and multi-stage orchestration features are concatenated as inputs
+to the Main Net. The scalar outputs of the two networks are summed (Logit Add) to produce             the
+pre-sigmoid orchestration logit 𝑄 ( 𝑥, 𝑎). The final bounded pointwise prediction is 𝜎 𝑄 ( 𝑥, 𝑎) , whereas
+the pairwise objective operates directly on differences between logits. The pointwise output estimates
+the bounded composite business score of a user–orchestration pair, rather than an item-level click
+probability or a calibrated behavioral probability. To ease cold start and inherit existing CTR modeling
+capacity, parameters associated with overlapping user and sequence features are warmed up from
+the pretrained production CTR model.
+
+
+                                                                                                       25
+
+
+# PDF 第 26 页
+
+                                                    MARS Technical Report
+
+
+                                                                    Orchestration
+                                                 Sigmoid                                     Loss                    Label
+                                                                       Score
+
+                                                                                        λ!ℒ"#$% + λ&ℒ%'(        Reward score
+
+
+
+                           CTR Bias Net                                             CTR Main Net
+
+
+                               Concat                                                  Concat
+
+
+                 Warmup                                    Embedding Layer
+
+
+                 Scene          User      Seq         Pipeline         Retrieval       Pre-rank         Rank             Re-rank
+                  Feat          Feat      Feat           ID             Switch         Model ID        Model ID          Model ID
+
+
+                                                    Orchestration      Retrieval       Pre-rank             Rank         Re-rank
+                                                      Features          Quota          Weights             Weights       Weights
+                          Logit Add
+
+
+
+Figure 5 | Architecture of the DNN orchestration scorer. The backbone and the warm-started embed-
+dings are shared with the production CTR model; only the orchestration features and the scoring
+head are specific to orchestration selection.
+
+
+Default-centered spherical exploration as orchestration recall. Because the DNN scorer selects
+the top-scoring configuration at inference, the candidate pool strictly bounds its reachable policy space.
+MARS constructs this recall set offline via a default-centered spherical exploration strategy. Treating
+the scenario’s incumbent production configuration as the sphere center and the edit distance as the
+radius, we first discretize the unconstrained combinatorial space. This is achieved by instantiating
+three standard pipeline templates (Full, Streamline, and Minimal), quantizing continuous parameters,
+and bounding search ranges to valid production intervals. Each candidate is then assigned a cumulative
+edit cost: a single weight-step adjustment incurs a cost of 1, whereas switching a model, adding a
+retrieval channel, or dropping a stage incurs a cost of 3. Using branch-and-bound, we prune candidates
+whose accumulated cost exceeds 8 for Full or 12 for the other templates. In the Miaosha scenario,
+this pruning eliminates 98.47% of the post-discretization candidate set, yielding approximately 59.5K
+viable candidates (comprising 46,339 Full, 13,008 Streamline, and 188 Minimal configurations).
+    To prevent redundant evaluation—as configurations differing by a single weight step yield nearly
+indistinguishable scores—the recall pool must be further distilled into a compact, high-quality, and
+mutually diverse subset. We represent each orchestration as a 41-dimensional feature vector and
+apply a farthest-first greedy traversal. Seeded with the three template defaults, each iteration selects
+a candidate among the top-5 options that maximize the minimum 𝐿1 distance to the already-selected
+set plus 0.3× a domain-prior quality score, with an incremental distance cache ensuring linear time
+complexity per round. This procedure yields a compact pool of under 1,000 candidates (currently
+256, allocated as 176/48/32 across the three templates). On Miaosha, pairwise edit distances within
+this final set range from 2 to 18 (mean: 11.1). This candidate pool serves as the static DNN recall set
+between offline refreshes, operating independently of the LLM’s beam-search sampling.
+
+
+Training objective. To enable a controlled comparison with the LLM policy, the DNN scorer reuses
+the same underlying execution logs and composite business-score annotations. The optimization
+objectives nevertheless differ: MARS uses the staged SFT, FAPO, and GRPO procedure described
+above, whereas the DNN is optimized with the pointwise and pairwise objectives defined here.
+  Let 𝑆comp ( 𝑎) denote the composite business score defined in §4.2.1, which combines HitRate,
+NDCG, and percentile-normalized matched GMV. Under the default coefficient setting, all three
+
+
+
+                                                                                                                                    26
+
+
+# PDF 第 27 页
+
+                                                       MARS Technical Report
+
+
+
+components lie in the unit interval, and their non-negative coefficients sum to one. Therefore,
+                                                       0 ≤ 𝑆comp ( 𝑎) ≤ 1.                               (17)
+Here, 𝑆comp ( 𝑎) denotes the component-normalized composite business score, rather than an un-
+bounded monetary value.
+   The implemented DNN label pipeline uses this bounded composite business score directly as the
+pointwise target:
+                                𝑟 = 𝑆comp ( 𝑎) ,  0 ≤ 𝑟 ≤ 1.                               (18)
+The DNN target uses neither training-set extrema nor any additional normalization or clipping.
+It therefore preserves both the numerical value and the within-request ordering of the composite
+business score.
+    The training objective combines a pointwise fitting loss with an intra-request pairwise ranking
+loss:
+                              ∑︁                 
+                       Lreg =    BCE 𝜎 𝑄 ( 𝑥, 𝑎) , 𝑟 ,                                         (19)
+                                 ( 𝑥,𝑎 )
+                                       ∑︁
+                       Lpair =                         softplus(− ( 𝑄 ( 𝑥, 𝑎win ) − 𝑄 ( 𝑥, 𝑎lose ))) ,   (20)
+                                 ( 𝑥, 𝑎win , 𝑎lose )
+
+                          L = 𝜆 1 Lpair + 𝜆 2 Lreg ,                 𝜆 1 = 𝜆 2 = 1.                      (21)
+
+   Here, Lreg fits the sigmoid-transformed prediction 𝜎 ( 𝑄 ( 𝑥, 𝑎)) directly to the composite business-
+score target 𝑟 = 𝑆comp ( 𝑎), with 0 ≤ 𝑟 ≤ 1. It is a pointwise score-fitting objective rather than a
+behavioral-probability calibration objective.
+   Lpair operates directly on logit differences and encourages the correct relative ordering between
+superior 𝑎win and inferior 𝑎lose orchestrations within the same request. The pairwise term provides an
+additional within-request ranking signal that is less sensitive to variation in absolute reward levels
+across users and contexts.
+
+6.2. Experiments
+
+Offline evaluation assesses intra-request ranking performance across candidate orchestrations. We
+report two metrics: Top-1 Hit Rate, which measures whether the DNN selects the candidate with the
+highest reference composite business score, and Win-or-Tie Rate, which measures whether the DNN-
+selected configuration matches or exceeds the reference score of the LLM-generated orchestration.
+    Training with the pointwise fitting objective (Lreg ) alone yields point estimates of 0.6220 for
+Top-1 Hit Rate and 0.6525 for Win-or-Tie Rate. Adding the pairwise ranking objective (Lpair ) yields
+corresponding point estimates of 0.6224 and 0.6529. The observed absolute difference is 0.0004
+for each metric. Without uncertainty intervals or results from repeated training runs, these small
+differences do not establish a stable advantage for the pairwise objective.
+    We further compare the deployed MARS LLM policy with the tuned DNN baseline through
+concurrent two-week online A/B tests in two core scenarios, Baiyibutie and Miaosha. Both routes use
+the same executable configuration schema and downstream serving pipeline, and their training data
+are derived from the same underlying execution logs and business-score annotations.
+   Their candidate construction and optimization procedures nevertheless differ. The DNN selects
+from a finite offline recall pool using pointwise and pairwise objectives, whereas MARS generates
+configurations and uses the multi-stage SFT–FAPO–GRPO training pipeline.
+
+                                                                                                           27
+
+
+# PDF 第 28 页
+
+                                           MARS Technical Report
+
+
+
+Table 9 | Relative online V2P and GMV point-estimate differences (%, (MARS − DNN) / DNN) for
+the deployed MARS LLM policy versus the tuned DNN baseline during a concurrent two-week A/B
+evaluation across two production scenarios.
+
+                                   Scenario         V2P            GMV
+                                   Baiyibutie    +3.36%       +5.90%
+                                   Miaosha       +2.03%       +1.76%
+
+
+    Table 9 reports V2P and GMV point-estimate differences of +3.36% and +5.90%, respectively, for
+MARS versus the tuned DNN on Baiyibutie. The corresponding estimates on Miaosha are +2.03%
+and +1.76%. These observed differences favour the evaluated MARS policy in both scenarios under
+the reported production settings.
+     We hypothesize that the observed differences may be related to three architectural distinctions:
+(i) generative exploration within the constrained combinatorial action space versus selection from a
+finite offline recall pool; (ii) the LLM’s use of semantic representations of user and scenario contexts;
+and (iii) multi-stage SFT–FAPO–GRPO alignment versus pointwise-pairwise optimization.
+
+
+7. Conclusion, Limitations, and Future Directions
+MARS extends recommendation personalization from item-level prediction to the cross-stage configu-
+rations that control the recommender pipeline. Instead of applying a single scenario-level configuration
+to all users, it generates personalized decisions over pipeline modes, retrieval channels and quotas,
+model choices, fusion weights, and re-ranking parameters. This formulation reuses existing recom-
+mendation components while introducing a trainable policy for coordinating them according to user
+and scenario context.
+    The system adopts near-line LLM generation to separate orchestration production from online
+execution. Personalized configurations are generated, validated, and cached before being consumed
+by the serving pipeline, avoiding synchronous LLM inference on the latency-critical recommendation
+path. Schema validation, default fallbacks, logging, and rollback mechanisms provide safeguards for
+production deployment and continuous policy iteration.
+    The SFT–FAPO–GRPO post-training framework addresses complementary challenges in orchestra-
+tion generation. SFT establishes schema-valid structured generation and transfers recommendation
+knowledge into the policy. FAPO learns action preferences from executed candidates while preserving
+a full-response generation anchor. GRPO further explores candidate configurations through Sandbox
+execution and learned reward estimation. Together, these stages connect the semantic interpretation
+of user context with executable decisions across multiple recommendation stages.
+   Online deployment reports positive business-metric point estimates across five Taobao scenarios
+under the evaluated production settings. The evaluated deployment is also associated with a reported
+reduction of 12 ms in mean online serving-path latency. These observations suggest that personalized
+orchestration can improve recommendation outcomes while simplifying the serving path. Nevertheless,
+the current system remains constrained by the available action space, the fidelity of offline replay
+and reward estimation, the difficulty of attributing aggregate differences to individual serving stages,
+and the computational cost of LLM-based configuration generation.
+
+
+
+
+                                                                                                      28
+
+
+# PDF 第 29 页
+
+                                          MARS Technical Report
+
+
+
+Expanding the action space. The current policy operates within a predefined collection of pipeline
+modes, model choices, channel switches, quotas, and parameter ranges. These constraints ensure
+that generated configurations are executable and can be validated before deployment. However, they
+also bound the policy’s optimization capacity. The agent cannot select capabilities that are absent
+from the action schema, and a useful cross-stage configuration may remain unreachable even when
+the model correctly understands the user’s intent.
+     Increasing the number of independently adjustable parameters is not sufficient by itself. Decisions
+at different stages interact with one another: retrieval determines the candidate supply available to
+ranking, while pipeline simplification changes both computation and the transformations applied to
+the candidate set. Unstructured expansion could therefore enlarge the search space without improving
+its effective coverage.
+    Future work will incrementally introduce additional model choices, finer-grained parameter
+controls, and further pipeline decisions supported by the underlying system. Each extension should
+define legal parameter combinations, resource constraints, validation rules, and fallback behavior.
+The action schema, execution interface, replay environment, and feedback logs must evolve together
+so that newly introduced actions remain trainable, observable, and safe to deploy.
+
+
+Improving replay and reward estimation. Sandbox replay enables the evaluation of alternative
+configurations without exposing every candidate to users. Nevertheless, replay is an approximation
+of historical serving rather than an exact reconstruction. Persisted request features can reproduce
+important context, but the available candidate pool, model state, and other serving conditions may
+change over time. Re-executing a pipeline reconstructs its output under the replay environment; it
+does not reveal the user response that would have occurred had the alternative list actually been
+exposed.
+    Formula-based business scores introduce another boundary. They match candidate lists against
+subsequent platform-wide behaviors and provide useful offline supervision for SFT and FAPO, but
+they are matching proxies rather than causal responses to each candidate list. The learned reward
+model is used to score newly generated configurations, yet it can inherit noise, bias, and distribution
+shift from its training data. These risks become more important as policy optimization explores
+configurations that differ from historical execution records.
+    This report does not disclose a minimum per-configuration support-count criterion or the fraction
+of preference pairs for which both posterior estimates are available. The relative-gap thresholds in
+Section 4.4.2 are not support-count thresholds.
+    Future work will improve replay coverage, state consistency, and component version tracking.
+Reward estimation will be evaluated not only through fitting accuracy, but also through calibra-
+tion, request-local ranking quality, temporal generalization, and agreement with online outcomes.
+Uncertainty-aware filtering may prevent policy optimization from overusing reward estimates in
+poorly represented regions of the action space. More reliable replay and feedback could also support
+ReAct-style iterative revision, although the benefits of multi-turn optimization must be evaluated
+separately from the additional computation and reward-model error it introduces.
+
+
+Isolating serving-stage effects across scenarios. Current online experiments evaluate the deployed
+orchestration policy as an end-to-end system. Consequently, aggregate improvements do not directly
+identify how much each serving-stage decision contributes. Pipeline selection, retrieval-channel
+control, quota allocation, model selection, fusion weights, and re-ranking parameters may each affect
+the final outcome, and their interactions can differ across scenarios and user groups.
+
+                                                                                                      29
+
+
+# PDF 第 30 页
+
+                                           MARS Technical Report
+
+
+
+    Future experiments will isolate these effects through controlled interventions that hold unrelated
+configuration dimensions fixed where possible. Stage-level ablations should be complemented by
+selected joint interventions because independently measured effects may not capture cross-stage
+interactions. Evaluation should examine both business outcomes and serving measurements, including
+pipeline usage, cache coverage, execution cost, and fallback behavior.
+    Such analysis should include all assigned requests rather than only those that successfully consume
+personalized configurations. It should also distinguish end-to-end serving latency from the cost of
+near-line LLM generation. This will clarify which decisions account for the observed business point
+estimates and serving-latency difference, which effects transfer across scenarios, and where scenario-
+specific orchestration remains necessary.
+
+
+Reducing inference cost while preserving orchestration quality. Near-line generation removes
+LLM decoding from the synchronous serving path, but it does not eliminate the computation required
+to generate and refresh personalized configurations. Model size, context length, refresh frequency, and
+the number of candidates generated during optimization all contribute to the total cost of maintaining
+the orchestration policy. The observed 12 ms serving-latency reduction should therefore be interpreted
+separately from the resource cost of near-line inference. This serving-path reduction does not indicate
+faster LLM decoding; decoding is performed near-line, outside the synchronous request path.
+   Future work will explore model distillation and pruning to reduce this cost. Distillation may transfer
+the behavior of the post-trained policy to a smaller model, while pruning may remove redundant
+computation from the existing model. These approaches should not be evaluated solely through
+schema validity or token-level agreement. A compressed policy must also preserve action quality,
+useful action-space coverage, robustness to changing user intent, and downstream recommendation
+performance.
+    Traditional DNN and hybrid policies provide complementary options. A lightweight discriminative
+model can score LLM-generated candidates or handle decisions that do not require extensive semantic
+reasoning. Hybrid deployment may therefore combine the flexibility of generative orchestration with
+the efficiency of conventional scoring and budget-constrained selection. Determining the appropriate
+division of responsibility will require matched comparisons of orchestration quality, inference cost,
+adaptability, and operational complexity.
+     Overall, future development will focus on maintaining a reliable connection among controllable
+actions, credible feedback, and measurable online outcomes. Expanding the action space, improving
+replay and reward estimation, isolating serving-stage effects, and reducing inference cost through dis-
+tillation and pruning form a coordinated roadmap. The objective is to make personalized orchestration
+broader and more efficient without compromising decision quality or production reliability.
+
+
+
+
+                                                                                                      30
+
+
+# PDF 第 31 页
+
+                                           MARS Technical Report
+
+
+
+References
+K. Bao, J. Zhang, Y. Zhang, W. Wang, F. Feng, and X. He. Tallrec: An effective and efficient tuning
+  framework to align large language model with recommendation. In Proceedings of the 17th ACM
+  conference on recommender systems, pages 1007–1014, 2023.
+
+L. Chen, G. Zhang, and E. Zhou. Fast greedy map inference for determinantal point process to improve
+   recommendation diversity. Advances in neural information processing systems, 31, 2018.
+
+P. Covington, J. Adams, and E. Sargin. Deep neural networks for youtube recommendations. In
+   Proceedings of the 10th ACM conference on recommender systems, pages 191–198, 2016.
+
+S. Geng, S. Liu, Z. Fu, Y. Ge, and Y. Zhang. Recommendation as language processing (rlp): A unified
+   pretrain, personalized prompt & predict paradigm (p5). In Proceedings of the 16th ACM conference
+   on recommender systems, pages 299–315, 2022.
+
+D. Guo, D. Yang, H. Zhang, J. Song, P. Wang, Q. Zhu, R. Xu, R. Zhang, S. Ma, X. Bi, et al. Deepseek-r1
+  incentivizes reasoning in llms through reinforcement learning. Nature, 645(8081):633–638, 2025.
+
+H. Guo, R. Tang, Y. Ye, Z. Li, and X. He. Deepfm: a factorization-machine based neural network for
+  ctr prediction. arXiv preprint arXiv:1703.04247, 2017.
+
+J. Hong, N. Lee, and J. Thorne. Orpo: Monolithic preference optimization without reference model. In
+   Proceedings of the 2024 Conference on Empirical Methods in Natural Language Processing, pages
+   11170–11189, 2024.
+
+Y. Hou, J. Zhang, Z. Lin, H. Lu, R. Xie, J. McAuley, and W. X. Zhao. Large language models are
+   zero-shot rankers for recommender systems. In European conference on information retrieval,
+   pages 364–381. Springer, 2024.
+
+W. Jiang, X. Zang, Y. Zhao, Y. Zou, Y. Lu, J. Tong, Y. Liu, M. Li, J. Shi, and X. Yang. Marca: Multi-agent
+  reinforcement learning for dynamic computation allocation in large-scale recommender systems.
+  arXiv preprint arXiv:2512.24325, 2025.
+
+C. Li, Z. Liu, M. Wu, Y. Xu, H. Zhao, P. Huang, G. Kang, Q. Chen, W. Li, and D. L. Lee. Multi-interest
+  network with dynamic routing for recommendation at tmall. In Proceedings of the 28th ACM
+  international conference on information and knowledge management, pages 2615–2623, 2019.
+
+J. Lin, X. Dai, Y. Xi, W. Liu, B. Chen, H. Zhang, Y. Liu, C. Wu, X. Li, C. Zhu, et al. How can recommender
+   systems benefit from large language models: A survey. ACM Transactions on Information Systems,
+   43(2):1–47, 2025.
+
+X. Lu, Z. Liu, Y. Guan, H. Zhang, C. Zhuang, W. Ma, Y. Tan, J. Gu, and G. Zhang. Greenflow: a
+  computation allocation framework for building environmentally sound recommendation system.
+  arXiv preprint arXiv:2312.16176, 2023.
+
+X. Ma, P. Wang, H. Zhao, S. Liu, C. Zhao, W. Lin, K.-C. Lee, J. Xu, and B. Zheng. Towards a
+  better tradeoff between effectiveness and efficiency in pre-ranking: A learnable feature selection
+  based approach. In Proceedings of the 44th International ACM SIGIR Conference on Research and
+  Development in Information Retrieval, pages 2036–2040, 2021.
+
+L. Ouyang, J. Wu, X. Jiang, D. Almeida, C. Wainwright, P. Mishkin, C. Zhang, S. Agarwal, K. Slama,
+   A. Ray, et al. Training language models to follow instructions with human feedback. Advances in
+   neural information processing systems, 35:27730–27744, 2022.
+
+
+                                                                                                       31
+
+
+# PDF 第 32 页
+
+                                           MARS Technical Report
+
+
+
+C. Pei, Y. Zhang, Y. Zhang, F. Sun, X. Lin, H. Sun, J. Wu, P. Jiang, J. Ge, W. Ou, et al. Personalized
+  re-ranking for recommendation. In Proceedings of the 13th ACM conference on recommender
+  systems, pages 3–11, 2019.
+
+R. Rafailov, A. Sharma, E. Mitchell, C. D. Manning, S. Ermon, and C. Finn. Direct preference
+  optimization: Your language model is secretly a reward model. Advances in neural information
+  processing systems, 36:53728–53741, 2023.
+
+S. Rajput, N. Mehta, A. Singh, R. Hulikal Keshavan, T. Vu, L. Heldt, L. Hong, Y. Tay, V. Tran, J. Samost,
+   et al. Recommender systems with generative retrieval. Advances in Neural Information Processing
+   Systems, 36:10299–10315, 2023.
+
+Z. Shao, P. Wang, Q. Zhu, R. Xu, J. Song, X. Bi, H. Zhang, M. Zhang, Y. Li, Y. Wu, et al. Deepseek-
+  math: Pushing the limits of mathematical reasoning in open language models. arXiv preprint
+  arXiv:2402.03300, 2024.
+
+J. Wei, X. Wang, D. Schuurmans, M. Bosma, F. Xia, E. Chi, Q. V. Le, D. Zhou, et al. Chain-of-thought
+   prompting elicits reasoning in large language models. Advances in neural information processing
+   systems, 35:24824–24837, 2022.
+
+E. B. Wilson. Probable inference, the law of succession, and statistical inference. Journal of the
+  American Statistical Association, 22(158):209–212, 1927.
+
+A. Yang, A. Li, B. Yang, B. Zhang, B. Hui, B. Zheng, B. Yu, C. Gao, C. Huang, C. Lv, et al. Qwen3
+  technical report. arXiv preprint arXiv:2505.09388, 2025.
+
+S. Yao, J. Zhao, D. Yu, N. Du, I. Shafran, K. Narasimhan, and Y. Cao. React: Synergizing reasoning
+   and acting in language models. arXiv preprint arXiv:2210.03629, 2022.
+
+Q. Yu, Z. Zhang, R. Zhu, Y. Yuan, X. Zuo, Y. Yue, W. Dai, T. Fan, G. Liu, L. Liu, et al. Dapo: An
+  open-source llm reinforcement learning system at scale. Advances in Neural Information Processing
+  Systems, 38:113222–113244, 2025.
+
+J. Zhai, L. Liao, X. Liu, Y. Wang, R. Li, X. Cao, L. Gao, Z. Gong, F. Gu, M. He, et al. Actions speak
+   louder than words: Trillion-parameter sequential transducers for generative recommendations.
+   arXiv preprint arXiv:2402.17152, 2024.
+
+B. Zhang, B. Zheng, C. Yi, C. Lai, D. Chen, D. Wang, G. Guo, J. Zhu, J. Wu, J. Yu, et al. Dream technical
+   report. arXiv preprint arXiv:2608.09408, 2026.
+
+G. Zhou, X. Zhu, C. Song, Y. Fan, H. Zhu, X. Ma, Y. Yan, J. Jin, H. Li, and K. Gai. Deep interest
+  network for click-through rate prediction. In Proceedings of the 24th ACM SIGKDD international
+  conference on knowledge discovery & data mining, pages 1059–1068, 2018.
+
+J. Zhou, S. Mao, G. Yang, B. Tang, Q. Xie, L. Lin, X. Wang, and D. Wang. Rl-mpca: A reinforce-
+   ment learning based multi-phase computation allocation approach for recommender systems. In
+   Proceedings of the ACM Web Conference 2023, pages 3214–3224, 2023.
+
+
+
+
+                                                                                                       32
+
+
+# PDF 第 33 页
+
+                                          MARS Technical Report
+
+
+
+Appendix
+A. Contributions
+
+Core Contributors                                     Tong Liu
+Chaoqun Hou                                           Xiannian Hu
+Cheng Guo                                             Xinyuan Qi
+Fengze Jiang                                          Yong Duan
+Jiaqi Zheng                                           Yu Zhu
+Junhong Lou                                           Zi Zhuang
+Longxiang Xiong                                       Zixin Zhao
+Lv Shao                                               Zongwei Wang
+Ping Liu
+Qixin Li
+
+The listing of authors is in alphabetical order based on their first names.
+
+
+
+
+                                                                              33
+
+
+# PDF 第 34 页
+
+                                                    MARS Technical Report
+
+
+
+B. Notation
+Table 10 summarizes the principal symbols used throughout this report. Several symbols are reused
+across modules with distinct meanings; the Domain / scope column disambiguates each occurrence.
+
+Table 10 | Summary of notation.
+
+     Symbol                              Meaning                                      Domain / scope
+         Problem formulation and action space
+     𝑥 = ( 𝑢, 𝑠, 𝑐) ∈ X                  Request: user 𝑢, scenario 𝑠 ∈ S, context     Global
+                                         𝑐
+     D                                   Online request distribution                  Global
+     𝑦 ∼ 𝜋𝜃 (· | 𝑥 )                     Full policy-generated response (text)        LLM policy; distinct from
+                                                                                      parsed action 𝑎
+     𝑎∈A                                 Executable orchestration configura-          Global
+                                         tion;
+                                         A: constrained seven-dimensional ac-
+                                         tion space
+     Parse( 𝑦 ); 𝑉 ( 𝑎) ∈ {0, 1}         Structured parser; binary schema val-        Serving pipeline
+                                         idator
+     𝑎0 ( 𝑥 ), 𝑎𝑐 ( 𝑥 ), 𝑎eff ( 𝑦, 𝑥 )   Incumbent default, latest valid cache,       Serving pipeline
+                                         effective action
+     𝐹 ( 𝑥, 𝑎); ℓ                        Deterministic pipeline execution; dis-       Online cascade
+                                         played item list
+     𝑏; 𝑃 (· | 𝑥, ℓ)                     User feedback; its unknown conditional       Global
+                                         distribution
+     𝑟𝑠 ( ℓ, 𝑏); 𝑅 𝑠 ( 𝑎, ℓ, 𝑏)          Scenario-specific business score; final      Global
+                                         reward
+     𝐽 ( 𝜃) = 𝔼𝑥,𝑦,𝑏 { 𝑅 𝑠 }             Global online business objective             Global; distinct from GRPO
+                                                                                      objective J ( 𝜃)
+     𝑎mode                               Pipeline mode (Full / Streamline             Action dim. 1
+                                         / Minimal)
+     𝑅⊆R                                 Selected retrieval-channel subset            Action dim. 2
+     𝑞𝑖 = 𝑞base
+            𝑖
+                ( 𝑠) (1 + 𝛿𝑖 ),          Per-channel retrieval quota (positive        Action dim. 3; distinct from
+     −0.2 ≤ 𝛿𝑖 ≤ 0.2                     integer)                                     percentile 𝑞𝑘
+     𝑚ctr , 𝑚cvr                         Selected CTR / CVR model for the sce-        Action dims. 4–5
+                                         nario
+     𝑤 ∈ W 𝑑 ( 𝑎mode )                   Per-stage fusion weight vector;              Action dim. 6; 𝑤 is also
+                                         𝑘 ∈ {−6, . . . , 6}, step 0.05, subject to   reused with different seman-
+                                         non-negativity and scenario legality         tics below
+     𝜂                                   Re-ranker selection and its parameters       Action dim. 7
+     score( 𝑖) = ˆ𝑦ctr ( 𝑖) 𝑤ctr ·       Multiplicative item-ranking score            Ranking and pre-ranking fu-
+                        𝑤
+     ˆ𝑦cvr ( 𝑖) 𝑤cvr · 𝑝𝑖 price                                                       sion
+     𝑤ctr , 𝑤cvr , 𝑤price                Item-score exponents for CTR, CVR,           Ranking / pre-ranking stage
+                                         price
+     𝑤GMV , 𝑤rank                        Additional Next-gen re-ranker expo-          Re-ranking stage
+                                         nents
+         Reward design
+     𝑆comp ( 𝑎)                          Composite formula-based business             Offline matching
+         comp
+     = 𝑤1       HitRate@ 𝐾               score combining hit rate, NDCG, and
+          comp
+     + 𝑤2       NDCG@ 𝐾                  matched transaction value
+          comp
+     + 𝑤3       GMV
+                                                                                        Continued on next page
+
+
+                                                                                                                     34
+
+
+# PDF 第 35 页
+
+                                        MARS Technical Report
+
+
+                                       Table 10 (continued)
+Symbol                       Meaning                                   Domain / scope
+    comp
+𝑤𝑖         , 𝑤RM
+            𝑖
+                             Mixing coefficients for the formula-      Reward-score aggregation;
+( 𝑖 = 1, 2, 3)               based score and learned reward score,     distinct from serving-stage
+                             respectively; the two sets have differ-   fusion weights
+                             ent semantics and need not share the
+                             same values
+𝑚𝑖 ( 𝑎)                      Indicator of whether item 𝑖 produced      Formula-based reward
+                             by orchestration 𝑎 matches a purchase
+                             in the subsequent behavior window
+𝑀𝑖                           Realized transaction amount associ-       Observed purchase data;
+                             ated with the matched purchase of item    not item display price
+                             𝑖
+ Í raw ( 𝑎)
+GMV                          Sum of realized transaction amounts       Formula-based      reward;
+= 𝑖 ∈ L ( 𝑎 ) 𝑚𝑖 ( 𝑎) 𝑀𝑖     associated with purchases matched by      monetary amount before
+                             orchestration 𝑎                           percentile normalization
+𝐹GMV+
+b                            Empirical cumulative distribution of      Formula-based reward cali-
+                             positive action-level raw matched-GMV     bration
+                             values in the reference production logs
+𝑃amt ( 𝑥 ) = b
+             𝐹GMV+ ( 𝑥 )     Fixed empirical percentile map for        Formula-based reward cal-
+0 ≤ 𝑃amt ( 𝑥 ) ≤ 1           action-level raw matched GMV;             ibration; distinct from the
+                             𝑃amt (0) = 0                              reward-model percentile
+                                                                       maps 𝑃𝑘
+GMV                         Matched GMV component in 𝑆comp ( 𝑎)       Formula-based reward; 0 ≤
+= 𝑃amt GMVraw ( 𝑎)           (realized transaction amounts of          GMV ≤ 1; distinct from on-
+                             matched purchases mapped to [0, 1])       line A/B metric GMV
+𝐾                            Recommendation list cutoff                Reward evaluation
+ˆ𝑟𝜓                          Learned reward model (decoder-only)       GRPO reward signal; 𝜓:
+                                                                       reward-model parameters
+ˆ𝑦ctr ( 𝑖), ˆ𝑦cvr ( 𝑖); 𝑝𝑖   Predicted click probability, predicted    Reward-model heads and
+                             conversion probability, and item dis-     prediction-derived     GMV
+                             play price                                proxy
+𝑧CTR , 𝑧CTCVR , 𝑧GMV         Prediction-derived list-level business-   Reward model
+                             score components; 𝑧GMV uses item dis-
+                             play prices rather than realized trans-
+                             action amounts
+𝑃 𝑘 ; 𝑞𝑘 = 𝑃 𝑘 ( 𝑧 𝑘 )       Reward-model-specific empirical per-      Reward model; 𝑃 𝑘 distinct
+0 ≤ 𝑞𝑘 ≤ 1                   centile map and normalized compo-         from 𝑃amt ; 𝑞𝑘 distinct from
+                             nent                                      retrieval quota 𝑞𝑖
+𝑆RM ( 𝑎)                     Learned-reward score combining            GRPO reward
+= 𝑤1RM 𝑞CTR                  percentile-normalized       prediction-
++ 𝑤2RM 𝑞CTCVR                derived components with reward-
++ 𝑤3RM 𝑞GMV                  model-specific mixing coefficients
+
+  SFT and Wilson selection
+𝑤𝑢,𝑎 , 𝑡𝑢,𝑎 , 𝑙𝑢,𝑎           Pairwise win, tie, loss counts            SFT substage 2; 𝑤𝑢,𝑎 distinct
+                                                                       from fusion weight 𝑤
+𝑛𝑢,𝑎 ; ˆ
+       𝑝𝑢,𝑎                  Total comparisons; empirical adjusted     SFT substage 2
+                             win rate
+LB( 𝑢, 𝑎); 𝑧 ; 𝛼             Wilson lower bound; standard-normal       SFT substage 2
+                             quantile ( 𝑧 =1.96); confidence param-
+                             eter
+A𝑢 ; 𝑎𝑢+                     Evaluated configuration set for user 𝑢;   SFT substage 2
+                             selected SFT target
+                                                                         Continued on next page
+
+                                                                                                       35
+
+
+# PDF 第 36 页
+
+                                                 MARS Technical Report
+
+
+                                                Table 10 (continued)
+Symbol                                Meaning                                     Domain / scope
+
+    FAPO (Format Anchored Preference Optimization)
+𝑆pay ( 𝑦 | 𝑥 )                        Purchase-only business score retaining      FAPO pair construction
+                                      only purchase-related NDCG and hit-
+                                      rate contributions; Eq. (10)
+𝜆𝑁; 𝜆𝐻                                Non-negative weighting coefficients for     FAPO pair construction; dis-
+                                      the NDCG and hit-rate components of         tinct from DNN loss weights
+                                      𝑆pay ; scenario-specific, held fixed dur-   𝜆1, 𝜆2
+                                      ing training
+𝑎𝑔 ; G                                Per-group hit-rate weight and               FAPO pair construction; 𝑎𝑔
+                                      matching-group set (item, category,         distinct from action 𝑎
+                                      same-product)
+Dpref = {( 𝑥, 𝑦 + , 𝑦 − )}            Preference dataset with chosen / re-        FAPO training
+                                      jected responses
+𝑝𝑠 ( 𝑦 ); ¯
+          𝑝𝑠                          Historical posterior V2P of orchestra-      Posterior-guided weighting
+                                      tion in scenario 𝑠; scenario mean
+𝜅𝑠                                    Scenario-specific separation threshold      Posterior-guided weighting
+Δpost ; 0.2 ≤ 𝑤pref ≤ 3.0
+b                                     Normalized posterior gap; pair-level        FAPO loss; 𝑤pref distinct
+                                      preference weight                           from other uses of 𝑤
+A ( 𝑦)                                ActionMask: marked token positions          FAPO; distinct from action
+                                      for the current preference pair             space A
+𝑔𝜃A ( 𝑦 | 𝑥 ); 𝑜𝜃A ( 𝑦 | 𝑥 )          Action-restricted mean log-probability;     FAPO ActionMask
+                                      its odds
+L gen ; LFAPO ; 𝛽                     Generation loss; FAPO objective;            FAPO training ( 𝛽 =0.5)
+                                      preference–generation balance coeffi-
+                                      cient
+𝜎                                     Sigmoid function                            FAPO loss; distinct from
+                                                                                  snapshot 𝜎𝑥
+    GRPO and Sandbox
+𝜎𝑥                                    Request snapshot (frozen meta-              Sandbox replay; distinct
+                                      parameters and behavior sequence)           from sigmoid 𝜎
+𝐹ˆ( 𝑥, 𝑎; 𝜎𝑥 )                        Sandbox pipeline replay under snap-         GRPO exploration
+                                      shot
+𝜋𝜃old ; 𝜋ref                          Rollout policy; reference policy (both      GRPO
+                                      initialized from FAPO)
+𝑥 𝑖 ; 𝑦 ( 𝑖, 𝑗 ) ; 𝐺 =8; 𝑇 =1.5       𝑖-th request; 𝑗-th response in group; se-   GRPO
+                                      lected group size; sampling tempera-
+                                      ture
+𝐴ˆ( 𝑖, 𝑗 )                            Group-relative advantage                    GRPO
+  ( 𝑖, 𝑗 )
+𝜌𝑡 ; 𝜌     ¯𝑡( 𝑖, 𝑗 )                 Token-level importance ratio; clipped       GRPO
+                                      ratio
+𝜀low =0.2; 𝜀high =0.28                Asymmetric clipping bounds                  GRPO
+𝛽KL =0.01; 𝐷KL                        KL penalty coefficient; KL divergence       GRPO
+𝔼rollout ; J ( 𝜃)                     Expectation over rollout groups; GRPO       GRPO; J distinct from busi-
+                                      training objective                          ness objective 𝐽
+    DNN baseline
+                                  
+𝑄 ( 𝑥, 𝑎) = 𝑓𝜃 𝜙 ( 𝑥 ) , 𝜓 ( 𝑎)       Pre-sigmoid orchestration logit; 𝑓𝜃 :       DNN route; 𝜃 here denotes
+                                      DNN scorer                                  DNN parameters, not the
+                                                                                  LLM policy
+                                                                                    Continued on next page
+
+
+
+                                                                                                                 36
+
+
+# PDF 第 37 页
+
+                                                MARS Technical Report
+
+
+                                               Table 10 (continued)
+       Symbol                       Meaning                                       Domain / scope
+       𝜙 ( 𝑥 ); 𝜓 ( 𝑎)              User representation; orchestration rep-       DNN route; 𝜓 ( 𝑎) distinct
+                                    resentation                                   from reward-model parame-
+                                                                                  ter 𝜓
+       𝑟; 0 ≤ 𝑟 ≤ 1                 Direct bounded composite business-            DNN pointwise training;
+                                    score target; 𝑟 = 𝑆comp ( 𝑎)                  used with no additional nor-
+                                                                                  malization or clipping
+       𝑎win , 𝑎lose                 Superior / inferior orchestrations            DNN pairwise loss
+                                    within a request                          
+       Lreg ;     Lpair ;   L   =   Pointwise BCE fitting loss on 𝜎 𝑄 ( 𝑥, 𝑎)     DNN training
+       𝜆 1 Lpair + 𝜆 2 Lreg         against the direct bounded composite-
+                                    score target 𝑟 ; pairwise ranking loss
+                                    on pre-sigmoid logit differences; com-
+                                    bined objective ( 𝜆 1 = 𝜆 2 =1)
+        Evaluation metrics
+       V2P;       uCTR;    pCTR;    Visit-to-purchase rate; user CTR; page        Online A/B evaluation;
+       GMV                          CTR; gross merchandise value                  GMV here denotes the
+                                                                                  observed monetary business
+                                                                                  metric, not a percentile
+                                                                                  reward
+       CTR; CVR; CTCVR              Click-through rate; conversion rate;          Model-prediction heads and
+                                    click-through conversion rate                 online metrics
+       Top-1 Hit Rate; Win-or-      Whether DNN picks the best candidate;         DNN offline evaluation
+       Tie Rate                     fraction matching or exceeding LLM
+
+
+C. Action Space Configuration
+This appendix provides representative configuration entries referenced in Section 3.2. The seven
+formal dimensions defined in Table 1 are A = Apipeline ×Aretrieval ×Aquota ×Actr ×Acvr ×Afusion ×Arerank .
+Each subsection below details one or more of these dimensions, followed by supplementary pre-ranking
+and a redacted structured-action example.
+
+C.1. Pipeline Modes
+
+As summarized in Table 11, MARS exposes three pipeline topologies with different computational
+depths by skipping selected stages. The agent selects exactly one mode for each request.
+
+Table 11 | Pipeline mode configurations.
+
+Mode                                                       Stages
+Full                                                       retrieval → pre-ranking → ranking → re-ranking
+Streamline                                                 retrieval → ranking → re-ranking
+Minimal                                                    retrieval → ranking
+
+
+    In each scenario, the observed mode distribution is approximately Full 79%, Streamline
+1%, and Minimal 20%. When a stage is skipped, its selection and weight fields remain present
+and are set to empty strings (""). For streamlinedpipeline, prerank and prerank_weights
+are empty, while re-ranking remains active. For minimalpipeline, prerank, prerank_weights,
+rerank, and rerank_weights are empty. For fullpipeline, both stages are active.
+
+                                                                                                                 37
+
+
+# PDF 第 38 页
+
+                                              MARS Technical Report
+
+
+
+C.2. Retrieval Channels
+
+The full retrieval inventory comprises 20 catalogue entries organized into three scenario groups;
+Table 12 shows four representative entries. At action time the agent selects a scenario-valid subset
+of channels from the pool available for the current business context, so the per-request active set
+is a strict subset of the catalogue. Catalogue keys are opaque identifiers assigned for compatibility
+with existing configurations and are not required to be consecutive. The Scenario column indicates
+the business context in which each channel is available, while the recall_num and trigger_num
+columns indicate whether the corresponding parameter is exposed to the agent for that channel.
+
+Table 12 | Representative retrieval-channel entries and exposed parameters. The full inventory
+comprises 20 entries; 16 additional entries covering further General, ShangouPostPay, and Dacu
+channels are omitted for brevity.
+
+  Key           Name                                       Scenario         recall_num   trigger_num
+  General (2 of 9 entries shown)
+  recall_1       i2i_recall (item-to-item CF)              General                 ✓         ✓
+  recall_4       mind_recall (multi-interest vectors)      General                 ✓
+  ShangouPostPay (1 entry)
+  recall_10    ShangouPostPay sid2i                        ShangouPostPay          ✓         ✓
+  Dacu (1 of 10 entries shown)
+  recall_11     WYSIWYG recall                             Dacu                    ✓
+
+
+
+C.3. Per-Channel Quotas
+
+For every selected retrieval channel the agent specifies a recall_num parameter that controls the
+number of candidates returned. Quotas are expressed as perturbations of a system default:
+
+
+                             𝑞𝑐 = 𝑞default
+                                   𝑐       × (1 + 𝛿𝑐 ) ,     𝛿𝑐 ∈ [−0.2, +0.2] .                  (22)
+
+   Table 13 lists known default quotas for one of the scenarios; defaults for other scenarios follow a
+similar magnitude but are injected via per-scenario expert knowledge at prompt time.
+
+Table 13 | Default retrieval quotas for one of the scenarios. The agent may perturb each quota by at
+most ±20% of the default value.
+
+                  Channel                Default 𝑞default
+                                                  𝑐          Min (−20%)     Max (+20%)
+                  i2i_recall                   800                    640          960
+                  divi2i_recall                600                    480          720
+                  mnr_recall                   500                    400          600
+                  Rhot_recall                  300                    240          360
+                  mind_recall                  300                    240          360
+                  ...                          ...                    ...          ...
+
+
+C.4. CTR and CVR Models
+
+The agent selects one CTR model and one CVR model for the ranking stage, overriding the system
+defaults. The following tables show representative catalogue entries using anonymized publication
+
+                                                                                                       38
+
+
+# PDF 第 39 页
+
+                                                  MARS Technical Report
+
+
+
+labels; they do not enumerate the accepted wire-format values of rank_ctr and rank_cvr.
+
+Table 14 | Representative CTR model catalogue entries using publication model labels (non-deployable
+placeholders).
+
+                            Catalogue key             Publication label             Scenario
+                            rank_1                    Model-DCTR                    Baiyibutie
+                            rank_2                    Model-CCTR                    Baiyibutie
+                            ...                       ...                           ...
+
+Table 15 | Representative CVR model catalogue entries using publication model labels (non-deployable
+placeholders).
+
+                                     Key             Model                 Scenario
+                                     rank_3 Model-CCVR                     Baiyibutie
+                                     rank_4 Model-BCVR                     Baiyibutie
+                                     ...             ...                   ...
+
+
+C.5. Fusion Weights
+
+At each scoring stage the final ranking score is computed as a weighted combination of predicted
+click-through rate, conversion rate, and item price:
+                                                                                     𝑤
+                                   score( 𝑖) = ˆ𝑦ctr ( 𝑖) 𝑤ctr · ˆ𝑦cvr ( 𝑖) 𝑤cvr · 𝑝𝑖 price .           (23)
+
+   The agent specifies each weight as a discrete perturbation of the stage-specific default:
+
+                      𝑤 = 𝑤default + 𝑘 × 0.05,                 𝑘 ∈ {−6, −5, . . . , 0, . . . , 5, 6},   (24)
+
+defining 13 nominal offsets per weight parameter. The valid candidate set retains only values satisfying
+non-negativity and scenario-specific constraints.
+
+Table 16 | Fusion weight defaults for one of the scenarios and ranges by pipeline stage. Each weight
+is perturbed independently via Eq. (24).
+
+                                  Stage                default
+                                                      𝑤ctr            default
+                                                                     𝑤cvr            default
+                                                                                    𝑤price
+
+                                  Pre-ranking           1.50           0.75           0.00
+                                  Ranking               1.13           1.00           0.10
+
+For example, the ranking-stage 𝑤ctr ranges from 1.13 − 6 × 0.05 = 0.83 to 1.13 + 6 × 0.05 = 1.43 in
+steps of 0.05.
+
+
+C.6. Re-Ranking
+
+Table 17 shows representative re-ranking catalogue entries rather than an exhaustive list of values
+accepted by the serving system. For requests that include re-ranking, the agent selects one scenario-
+valid strategy.
+Next-gen weights. rerank_4 exposes four dedicated fusion weights with the following defaults:
+
+                                                                                                          39
+
+
+# PDF 第 40 页
+
+                                               MARS Technical Report
+
+
+
+     Table 17 | Representative re-ranking catalogue entries.
+
+                              Catalogue key     Strategy                 Scenario
+                              rerank_1          DPP                      General
+                              rerank_4          Next-gen re-ranking      Baiyibutie
+                                                      ...
+
+
+        • 𝑤ctr = 0, 𝑤cvr = 0, 𝑤GMV = 0, and 𝑤rank = 1.
+
+     By default, only the upstream ranking-model score contributes to the Next-gen score. These weights
+     follow the same discrete perturbation rule in Eq. (24) as the fusion weights in Section C.5.
+
+
+     C.7. Pre-Ranking
+
+     Pre-ranking is executed only under the Full pipeline mode. Two pre-ranking models are shown as
+     follows:
+     Table 18 | Pre-ranking models and exposed parameters.
+
+          Key            Model                                Scenario     ctr_w cvr_w price_w
+          prerank_1 Two-tower pre-ranking          Baiyibutie                ✓        ✓         ✓
+          prerank_2 Residual-quantized pre-ranking Dacu                      ✓        ✓         ✓
+
+     Pre-ranking fusion follows the same multiplicative score-fusion formula as ranking (Eq. (23)), with
+     defaults 𝑤ctr = 1.5, 𝑤cvr = 0.75, 𝑤price = 0 (see Table 16).
+
+
+     C.8. Structured Action Example
+
+     Listing 1 shows a redacted structured-action example for a subsidy-scenario request under the Full
+     pipeline mode. It illustrates the serving wire-format field structure rather than an action that can
+     be deployed unchanged. The model and scene identifiers are publication placeholders; deployment
+     requires identifiers accepted by the serving system.
+          The system prompt presents pipeline modes using human-readable spaced names (full pipeline,
+     streamlined pipeline, minimal pipeline), whereas the model output uses concatenated iden-
+     tifiers (fullpipeline, streamlinedpipeline, minimalpipeline). This mapping is established
+     through SFT training data; the consumption-side validator accepts only the concatenated form.
+     Listing 1 | Publication-format structured-action excerpt. Scene and model identifiers are placeholders,
+     and the request-specific explanation is omitted.
+ 1   {
+ 2     "global_thought": "[REQUEST_SPECIFIC_EXPLANATION_OMITTED]",
+ 3     "scene": "[SCENE_ID]",
+ 4     "intent": "bundle-building",
+ 5     "tools": "fullpipeline",
+ 6     "actions": {
+ 7        "recall": [
+ 8          "i2i_recall",
+ 9          "divi2i_recall",
+10          "mind_recall",
+
+                                                                                                         40
+
+
+# PDF 第 41 页
+
+                                                MARS Technical Report
+
+
+
+11             "Rhot_recall",
+12             "mnr_recall"
+13           ],
+14           "recall_weights": [
+15             "880",
+16             "660",
+17             "330",
+18             "330",
+19             "550"
+20           ],
+21           "prerank": "TwoTower",
+22           "prerank_weights": "1.5#0.75#0",
+23           "rank_ctr": "Model-A_CTR",
+24           "rank_cvr": "Model-A_CVR",
+25           "rank_weights": "1.13#1.15#0.1",
+26           "rerank": "Next-gen",
+27           "rerank_weights": "0#0#0.1#1"
+28       }
+29   }
+
+     Validation. Validation is applied to the unredacted action rather than to the publication placeholders
+     shown above. The required checks include:
+
+         • JSON schema conformance and presence of all required fields;
+         • exact pipeline identifiers: fullpipeline, streamlinedpipeline, or minimalpipeline;
+         • scenario-specific allow-list membership for retrieval channels, pre-ranking models, CTR and
+           CVR models, and re-ranking strategies;
+         • positional alignment and scenario-specific bounds for retrieval channels and quotas;
+         • valid component counts, discrete candidate values, non-negativity, and scenario-specific con-
+           straints for active-stage weights;
+         • stage compatibility: skipped-stage fields remain present and contain empty strings. Under
+           streamlinedpipeline, prerank and prerank_weights are empty. Under minimalpipeline,
+           prerank, prerank_weights, rerank, and rerank_weights are empty.
+
+         Actions that fail validation are rejected and are not written to the cache. If a valid cached action
+     exists, it remains available for subsequent requests; otherwise, the fallback rules in Section 2.2 apply.
+
+
+     D. Prompt Details
+
+     D.1. Overview
+
+     The system prompt in Section D.2 is a publication excerpt derived from the production template:
+     internal identifiers are replaced by publication placeholders, while parameter defaults and action
+     constraints reproduce the configuration values documented in Appendix C. The user prompt in
+     Section D.3 is a fully synthetic request example. Its profile values, timestamps, behavioral records,
+     search queries, and memory statistics are synthetically constructed and do not correspond to a
+     production user. Omitted content is explicitly marked.
+         The system message defines the agent role and objective, describes the input schema, provides
+     the knowledge base and action boundaries, and constrains the output. The following user message
+     supplies the concrete scene context, user profile and model features, behavior sequence, search
+
+
+                                                                                                           41
+
+
+# PDF 第 42 页
+
+                                               MARS Technical Report
+
+
+
+     context, and long-term memory for one request. Section D.4 explains how the two messages are
+     assembled, and Section D.5 summarizes their structural components.
+
+
+     D.2. Baiyibutie System Prompt
+
+     Listing 2 presents an English-translated, publication excerpt of the Baiyibutie system prompt. Spaced
+     pipeline names in this excerpt are prompt-side display names, not serving-side tools identifiers.
+     Their correspondence to machine identifiers is established through SFT, as described in Appendix C.8;
+     no serving-side alias normalization is implied.
+         Model labels in this excerpt are publication model labels (non-deployable placeholders). The
+     output-format block is a schematic template that illustrates field structure, not an executable action.
+     Ellipses indicate omitted entries and do not define serving allow-lists.
+ 1   You are a senior recommendation system algorithm expert, specializing in strategy optimization for
+         Alibaba’s MARS (Multi-stage Agentic Recommendation System).
+ 2   ## Objective
+ 3   Your task is to produce a high-quality system orchestration strategy based on the given [User Profile
+         ], [Behavior Sequence], and [Scene Context].
+ 4
+ 5   ---
+ 6
+ 7   ## Input Data Schema (User Side)
+ 8
+ 9   ### 0. Scene Context
+10   - Scene type: the shopping scene the user is currently in
+11   - Scene description: Subsidy-driven scene with price-sensitive users and conversion-focused
+         recommendation objectives. ... (Detailed scene-specific guidance omitted.)
+12   - Scene ID: [SCENE_ID]
+13   - User’s current page
+14   - Current time
+15   - Season
+16   - Intent
+17
+18   ### 1. User Profile Features (User Profile)
+19   - User ID
+20   - Membership level
+21   - Spending power level
+22   ... (4 additional profile-field definitions omitted.)
+23
+24   #### Model Feature Importance Reference
+25   Use the selected high-importance features supplied in the user message.
+26
+27   ### 2. Cross-Scene Behavior Sequence (Behavior Sequence)
+28   - Format: Markdown table containing ‘[time, timestamp, dwell time, action (click/view/skip/add_cart/
+         buy), item title, category name, shop name]‘.
+29
+30   ### 3. User Search Context (Search Context)
+31   - Format: Markdown table or list containing ‘[time (YYYY-MM-DD HH:MM), search query]‘
+32   - Note: Records the user’s search behavior on the main search page, reflecting active intent and
+         interest preferences.
+33
+34   ### 4. Memory Context (Memory Context)
+35   - Long-term memory: annual purchase activity and recent cart-add/purchase/view activity.
+36   ... (Additional memory-field definitions omitted.)
+37
+38   ---
+39
+40   ## Knowledge Base and Constraints (Assistant Side)
+41
+42   The assistant’s response must strictly follow the MARS prior knowledge below:
+43   **Note**: Cost represents the tool invocation cost. When selecting tools, the assistant must
+         understand the user profile and recent behavior, then make decisions by jointly considering
+         relevance, performance, and invocation cost. Cost is a value in (1-10); higher means more
+         expensive.
+44
+
+
+
+
+                                                                                                         42
+
+
+# PDF 第 43 页
+
+                                               MARS Technical Report
+
+
+
+45    ### 1. Pipeline Tools
+46    The recommendation system offers three pipeline modes; the ‘tools‘ field must be one of the following
+          :
+47
+48    | Pipeline Mode | tools Value | Stages |
+49    |----------|----------|----------|
+50    | Full pipeline | ‘full pipeline‘ | retrieval -> pre-ranking -> ranking -> re-ranking |
+51    | Streamlined pipeline | ‘streamlined pipeline‘ | retrieval -> ranking -> re-ranking |
+52    | Minimal pipeline | ‘minimal pipeline‘ | retrieval -> ranking |
+53
+54    ### 2. Action Space
+55
+56    ##### Metric Definitions
+57    | Metric | Meaning |
+58    |------|------|
+59    | **pvr** | Exposure share of this retrieval channel |
+60    | **ctr** | Click-through rate |
+61    | **cvr** | Conversion rate |
+62    | **price** | Item price |
+63    | **GMV weight** | Weight of ctr x cvr x price |
+64
+65    ##### Recall (Retrieval)
+66    | Action Name | Description | Key Parameters | Key Metric | Cost |
+67    |-----------|-------------|----------------|----------------|------|
+68    | ‘i2i_recall‘ | Item-to-Item collaborative filtering; retrieves similar items based on user
+          historical behavior. | ‘w1‘: quota | ctr, cvr | 7 |
+69    | ‘mind_recall‘ | Multi-interest vector retrieval. | ‘w1‘: quota | ctr, cvr | 7 |
+70    ... (5 additional recall-channel entries omitted.)
+71
+72    **Retrieval tool selection rules**: Select 3-7 scenario-valid retrieval channels.
+73
+74    **Baseline retrieval quota (Baiyibutie scene)**:
+75    | Retrieval Channel | Default quota |
+76    |----------|----------|
+77    | ‘i2i_recall‘ | 800 |
+78    | ‘mind_recall‘ | 300 |
+79    ... (3 additional baseline-quota entries omitted.)
+80    Quota must be a positive integer; perturbation range must not exceed 20% of the baseline value.
+81
+82    ##### Pre-Rank (Pre-Ranking)
+83    | Action Name | Description | Key Parameters | Cost |
+84    |-----------|-------------|----------------|----------------|
+85    | ‘TwoTower‘ | Two-tower pre-ranking model; filters candidate sets balancing efficiency and accuracy.
+           | ‘w1‘, ‘w2‘, ‘w3‘ | 7 |
+86    Overall output weight: ‘w1‘: ctrWeight, ‘w2‘: cvrWeight, ‘w3‘: priceWeight. Defaults: 1.5, 0.75, 0
+87
+88    ##### Rank (Ranking)
+89    | Action Name | Description | Key Parameters | Cost |
+90    |-----------|-------------|----------------|-------------|
+91    | ‘Model-A_CTR‘ | CTR model; price-consistent CTR with pricing engine optimization. | ‘w1‘, ‘w2‘, ‘w3
+          ‘ | 7 |
+92    | ‘Model-E_CTR‘ | CTR model; lightweight CPU-only model. | ‘w1‘, ‘w2‘, ‘w3‘ | 3 |
+93    ... (3 additional CTR model entries omitted.)
+94    | ‘Model-A_CVR‘ | CVR model; price-consistent CVR with pricing engine optimization. | ‘w1‘, ‘w2‘, ‘w3
+          ‘ | 7 |
+95    ... (3 additional CVR model entries omitted.)
+96    Overall output weight: ‘w1‘: ctrWeight, ‘w2‘: cvrWeight, ‘w3‘: priceWeight. Defaults: 1.13, 1, 0.1
+97    Select one CTR model and one CVR model for output.
+98
+99    ##### Re-Rank (Re-Ranking)
+100   | Action Name | Description | Key Parameters | Cost |
+101   |-----------|-------------|----------------|------|
+102   | ‘DPP‘ | DPP-based re-ranking. | ‘w1‘, ‘w2‘, ‘w3‘ | 6 |
+103   | ‘Next-gen‘ | Generation-based re-ranking using CTR, CVR, GMV, and ranking-score weights. | ‘w1‘, ‘
+          w2‘, ‘w3‘, ‘w4‘ | 8 |
+104   ...
+105
+106   ‘Next-gen‘ uses ‘w1‘ for CTR, ‘w2‘ for CVR, ‘w3‘ for GMV, and ‘w4‘ for the upstream ranking score.
+          The default values are 0, 0, 0, and 1.
+107   DPP uses ‘w1‘ for CTR, ‘w2‘ for CVR, and ‘w3‘ for GMV.
+
+
+
+                                                                                                           43
+
+
+# PDF 第 44 页
+
+                                                MARS Technical Report
+
+
+
+108
+109   ---
+110
+111   ## Sample Generation Principles
+112   1. The number of retrieval channels should be flexibly selected based on scene complexity, typically
+           3-7 channels.
+113   2. Weights must be strings in hash-separated format: pre-ranking and ranking use CTR#CVR#Price; DPP
+           re-ranking uses CTR#CVR#GMV; Next-gen re-ranking uses CTR#CVR#GMV#Rank.
+114   3. **Parameter perturbation and fluctuation rules**:
+115      - Retrieval channel quota: must be a positive integer, perturbed from the baseline default; the
+              perturbation range must not exceed 20% of the baseline value.
+116      - Other weight parameters (pre-ranking/ranking/re-ranking): perturb in steps of 0.05 from the
+              default (new value = default + k x 0.05), where k is an integer in [-6, 6]; weights are not
+              required to sum to 1.
+117   5. Separation of explanation and execution:
+118      - ‘global_thought‘ contains the explanation
+119      - ‘actions‘ contains the action parameters
+120   6. tools must be exactly one of: minimal pipeline | streamlined pipeline | full pipeline
+121   7. You must wrap your output in ‘‘‘json‘‘‘ and ensure it is valid JSON.
+122   8. **Retrieval channel selection constraint**: The selected retrieval channels must be chosen from
+           the
+123   scenario-specific allowed channel set and should cover the major
+124   baseline channels. Unless there is strong confidence, major baseline
+125   channels should not be removed.
+126   9. Weight adjustment guidelines:
+127   * High cart-add but low purchase-conversion users: increase cvrWeight to promote conversion; adjust
+           priceWeight based on coupon usage; focus retrieval on highly relevant items; maintain content
+           appeal.
+128   ... (3 additional user-segment guidelines omitted.)
+129   * Weights must not be negative.
+130
+131   ## Output Format
+132
+133   ‘‘‘json
+134   {"global_thought":"your reasoning","scene":"scene id","intent":"intent type from user input","tools
+          ":"minimal pipeline or streamlined pipeline or full pipeline","actions":{"recall":["
+          recall_channel_1","recall_channel_2"],"recall_weights":["quota_1","quota_2"],"prerank":"pre-
+          ranking model name", "prerank_weights": "xx#xx#xx","rank_ctr":"CTR model name","rank_cvr":"CVR
+          model name","rank_weights":"xx#xx#xx", "rerank": "re-ranking model name", "rerank_weights": "xx#
+          xx#xx or xx#xx#xx#xx (Next-gen)"}}
+135   ‘‘‘
+136   **Note**:
+137   Retain all stage fields in the JSON.
+138   - For the streamlined pipeline, set ‘prerank‘ and ‘prerank_weights‘ to empty strings; re-ranking
+          remains active.
+139   - For the minimal pipeline, set ‘prerank‘, ‘prerank_weights‘, ‘rerank‘, and ‘rerank_weights‘ to empty
+           strings.
+140   - For the full pipeline, both pre-ranking and re-ranking are active.
+141   ### ‘global_thought‘
+142   Contains **explanatory text**, including but not limited to:
+143   - User cross-scene behavior analysis
+144   - Rationale for strategy selection
+145   - Constraints and trade-off explanations
+146   - Keep the output concise, 3-5 sentences maximum, without Markdown formatting.
+147
+148   ### ‘actions‘
+149   Contains only **executable parameters**; keep them clear, stable, and parseable.
+
+      Listing 2 | Baiyibutie scene system prompt (English-translated, publication excerpt; section structure
+      and core execution constraints preserved).
+
+
+      D.3. Baiyibutie User Prompt — Fully Synthetic Request Example
+
+      Listing 3 presents a fully synthetic request example illustrating the user-message structure. All
+      profile values, timestamps, behavioral records, search queries, and memory statistics are synthetically
+      constructed and do not correspond to any production user or real trajectory. They demonstrate the
+
+
+                                                                                                           44
+
+
+# PDF 第 45 页
+
+                                               MARS Technical Report
+
+
+
+     field layout and representative value ranges only. Omitted content is explicitly marked.
+ 1   ## Scene Context
+ 2   Current scene is Baiyibutie
+ 3
+ 4   - Scene type: Baiyibutie
+ 5   - Scene description:
+ 6   - Scene ID: [SCENE_ID]
+ 7   - Page: 0
+ 8   - Time: Thursday 14:22
+ 9   - Intent: casual-browsing intent
+10   - Season: Spring
+11
+12   ## User Profile
+13   - User ID: [SYNTHETIC_USER]
+14   - Spending power level: 3
+15   - Membership: V1
+16   ... (additional profile and model-feature fields omitted; shown values are synthetic)
+17
+18   ## Cross-Scene User Behavior Sequence
+19   | No. | Time | Dwell Time(s) | Action | Item Title | Category | Shop Name |
+20   |------|------|-------------|------|--------|--------|--------|
+21   | 1 | 2d 5h ago | 6 | click | Wireless noise-canceling headphones | Headphones | [SHOP_P] |
+22   ... (8 more entries; all items are synthetic)
+23   | 10 | 1d 3h ago | 3 | click | Spring running shoes (men) | Sports shoes | [SHOP_Q] |
+24   ... (7 more entries)
+25   | 18 | 5h ago | 9 | add_cart | Portable Bluetooth speaker | Audio equipment | [SHOP_R] |
+26
+27   ## User Search Context
+28   | Time | Search Query |
+29   |------|-----------|
+30   | 2026-03-10 | Noise-canceling headphones |
+31   ... (3 more queries; all queries are synthetic)
+32   | 2026-03-15 | Portable speaker Bluetooth |
+33
+34   ## Memory Context
+35   ### Long-Term Memory
+36   - 88VIP: 1
+37   - Annual purchase count: ~120
+38   - Annual purchase amount: ~8k
+39   - Last 7 days cart-adds/purchases/views: 5/2/85
+40   ... (12 additional memory fields; values are synthetic)
+
+     Listing 3 | Fully synthetic Baiyibutie user-prompt example, translated into English. This is a selective
+     publication excerpt; omission of a field from the example does not imply its exclusion from the runtime
+     input.
+
+
+     D.4. Message Structure and Assembly
+
+     Each inference request is assembled as exactly two input messages in the following order:
+
+       1. System message. It establishes the recommendation-expert role, declares the expected input
+          schema, provides the knowledge base, defines the available actions and parameter boundaries,
+          and specifies the output constraints.
+       2. User message. It supplies the current request instance, including its scene context, profile and
+          model-feature values, behavior sequence, search history, and long-term memory.
+
+     The schema description in the system message documents the fields expected in the subsequent user
+     message; it is not itself the user prompt.
+
+
+
+
+                                                                                                           45
+
+
+# PDF 第 46 页
+
+                                           MARS Technical Report
+
+
+
+D.5. Prompt Template Structure
+
+Table 19 summarizes the components of both messages and makes each component’s message role
+explicit. The table describes the runtime prompt; the system-prompt listing is a publication excerpt
+derived from the production template, and the user-prompt listing is a fully synthetic example.
+
+Table 19 | Structural components of the two-message MARS prompt.
+
+   Role           Component                Responsibility
+   System         Role and Objective       Assigns the recommendation-system expert role and states
+                                           the task of producing an orchestration strategy from request
+                                           context.
+   System         Input Schema             Declares the expected categories and fields for scene context,
+                                           user profile and model features, behavior sequence, search
+                                           context, and memory context. This declaration describes the
+                                           user input; it is not the request instance itself.
+   System         Knowledge Base and       Defines pipeline modes, available Recall, Pre-Rank, Rank, and
+                  Action Boundaries        Re-Rank capabilities, costs, metrics, model priorities, and
+                                           baseline quotas and weights.
+   System         Action-Generation        Constrains channel selection, quota perturbations, weight
+                  Rules                    formatting and perturbations, pipeline compatibility, and user-
+                                           segment-dependent adjustments.
+   System         Output Constraints       Requires a valid JSON result and defines the expected fields,
+                                           separation of explanation from executable actions, and han-
+                                           dling of stages omitted by the selected pipeline.
+   User           Current Request Data     Instantiates the declared schema with the current scene,
+                                           profile and model-feature values, behavior sequence, search
+                                           records, and long-term memory.
+
+
+
+D.6. Notes on Other Scenarios
+
+Other MARS scenarios use the same system-then-user message structure. Based on the available
+prompt materials, scenario-specific variation is limited to the scene description, available capabilities,
+default configurations, and the request data carried by the user message. The message roles and
+assembly order remain unchanged.
+
+
+
+
+                                                                                                             46
