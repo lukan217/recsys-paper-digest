@@ -1,0 +1,958 @@
+# PDF 第 1 页
+
+                                                    Learning Generative Ranking Policies for Whole-Page
+                                                                       Optimization
+                                                    Chen Qiu†          Zhigang Hua†             Qi Xu       Jizhe Zhang           Sha Hua         Ren Mao          Luke Simon†
+                                                                                                     Meta Platforms, Inc.
+                                                                                                       United States
+                                         Abstract                                                                    many queries for every request. A common approach is to train a
+                                         A recommendation page is consumed as a whole: the items on it               generator against a page evaluator and use the learned generator
+                                         compete for attention and complement one another, so the best               for serving [26, 38]. We take the evaluator as given and focus on
+                                         page is not simply the individually best items placed side by side.         generator training. Generative re-ranking methods either learn
+arXiv:2611.25527v1 [cs.IR] 19 Nov 2026
+
+
+
+
+                                         We study whole-page optimization, which selects and orders the              from scores of sampled pages, which give one page-level signal to
+                                         items on a page jointly to maximize the score of the page. The              every choice on the page, or fit target lists built by an evaluator,
+                                         number of possible pages grows combinatorially, so good pages               which remain largely fixed as the generator improves [15, 26, 30, 38].
+                                         must be generated rather than enumerated. Some generative re-               The training challenge is to compare next-item alternatives at the
+                                         ranking methods use the same page-level training signal for every           same partial page by the complete pages they lead to, and to keep
+                                         choice in a sampled page. Others imitate target pages built before          these comparisons current as the generator changes.
+                                         training, which remain largely fixed as the generator improves. We             We propose whole-page policy improvement, a training procedure
+                                         address both limitations with one local page-level objective, which         that alternates search guided by the current generator with learning
+                                         repeatedly moves the current generator toward pages with higher             from complete-page scores. We turn those scores into per-position
+                                         score. This objective splits exactly into one training target per           targets, so each choice is trained according to the whole page it
+                                         position, and each target compares candidates at the same partial           leads to. The updated generator guides the next round, allowing
+                                         page by the scores of the complete pages they lead to. Every position       both the search and the targets to adapt as training progresses. We
+                                         therefore learns to choose the item that is better for the whole            derive this procedure from a local page-score objective and prove
+                                         page, rather than the item that looks best on its own. We call this         improvement for exact updates and convergence to the optimal
+                                         procedure whole-page policy improvement. On two public datasets,            page score for repeated exact full updates. At serving time, the
+                                         KuaiRand-1K and RL4RS-SeqSlate, which cover multi-objective item            trained generator produces pages without evaluator search.
+                                         selection and constrained ordering, and on an industrial dataset of            Our method outperforms generative recommendation baselines
+                                         logged pages, our method outperforms the evaluated generative               and representative RL algorithms at every length setting of two
+                                         re-ranking baselines. On a synthetic benchmark with a known                 public datasets and on an industrial dataset of logged pages. Com-
+                                         optimal page, it also comes closest to the optimum, showing that            pared with prefix-score beam search, the trained generator achieves
+                                         its improvements come from better whole-page decisions.                     better page quality at every tested width and setting, with much
+                                                                                                                     lower measured average generation time and no evaluator queries.
+                                         CCS Concepts                                                                On a synthetic benchmark with known page scores, it also comes
+                                                                                                                     closest to the optimum without a learned referee. Ablations on the
+                                         • Information systems → Recommender systems; Learning
+                                                                                                                     public datasets show that the improvements come from scoring
+                                         to rank.
+                                                                                                                     candidates through complete pages and from constructing training
+                                                                                                                     data with the updated generator. Our contributions are:
+                                         Keywords
+                                         whole-page optimization, generative re-ranking, recommendation
+                                                                                                                     • We introduce whole-page policy improvement, which evaluates
+                                         1   Introduction                                                              next-item alternatives through pages completed by the current
+                                                                                                                       generator and turns the resulting scores into per-position super-
+                                         Web platforms such as content feeds, e-commerce sites and video               vision for generative re-ranking.
+                                         services serve recommendations as pages of items that users browse          • We derive closed-form per-position targets from a local page-
+                                         together. The contribution of a recommendation item depends on                score objective, including a partial-scoring update that redis-
+                                         the page around it. An early selection affects both the candidates            tributes probability among scored candidates, and prove that
+                                         that remain feasible and the context of later recommendations.                exact updates improve expected page score and that repeated
+                                         A recommendation system must therefore select and order items                 exact full updates converge to the optimal page score.
+                                         jointly, while balancing engagement objectives and satisfying page          • We demonstrate consistent improvements on two public datasets
+                                         constraints. Whole-page optimization seeks to maximize page score             and an industrial dataset, with better page quality at much lower
+                                         through this joint selection and ordering decision [32, 40].                  measured generation time than prefix-score beam search. On
+                                            The space of feasible pages grows combinatorially, so pages                a synthetic benchmark, our method also comes closest to the
+                                         cannot be enumerated, and evaluator search at serving time requires           optimum under known page scores, and ablations show that the
+                                         † Corresponding author: Chen Qiu (chenqiu@meta.com),   Zhigang   Hua          improvements come from complete-page candidate scoring and
+                                         (zhua@meta.com), Luke Simon (lukesimon@meta.com)                              from constructing training data with the updated generator.
+                                                                                                                 1
+
+
+# PDF 第 2 页
+
+            1 Sample a page with πk                              2 Score each candidate's completed page                               3 Re-weight into a target
+                                                                 at s2 : place each candidate, πk fills the rest
+                                                                                                                   score            current                        target
+       s1                       empty page
+                                                           { A     B   }                  { A       B     D   }    0.58                                        B .17
+                                                                                        same as sampled page                        B .45
+       s2              { A }                               { A     C   }                  { A       C     B   }    0.74
+                                                                                                                                                               C .56
+
+       s3           { A            }                       { A         }                  { A                 }    0.69             C .30
+                               B                                   D                                D     C
+
+                                                                                                                                    D .15                      D .17
+     page       { A        B       D      }                { A     E   }                            not scored                      E .10                          E .10
+             partial pages s1 , s2 , s3                      each candidate is scored by its completed page                          target ∝ current ×exp(score/τ)
+
+
+                                              next round
+                                                                             new generator πk + 1                                         fit π by cross-entropy
+
+
+
+
+Figure 1: One round of whole-page policy improvement on a toy request. At the partial page containing A, each scored candidate
+is placed next and 𝜋𝑘 samples the remaining item (dotted circles). The resulting complete-page scores redistribute probability
+within the scored set, preserving its total mass and all unscored probabilities. Cross-entropy fitting produces 𝜋𝑘+1 , which
+constructs the next round’s data and targets.
+
+
+2   Related Work                                                                               DCDR [13] uses discrete diffusion. Multi-generator re-ranking [35]
+   Listwise and whole-page recommendation. Beyond Ranking [32]                                 learns complementary list proposals. SORT-Gen [17] combines
+studies whole-page presentation optimization. Listwise recommen-                               sub-list value estimation with efficient generation for multiple
+dation models account for dependencies among items shown to-                                   objectives. GReF [14] combines Rerank-DPO with ordered multi-
+gether. PRM [19] models personalized list context, while Seq2Slate [2]                         token prediction. NLGR [30] fits one-item neighbor edits by reward-
+conditions each choice on the items already selected. LIGE-GR [27]                             weighted likelihood with the other items fixed; we re-complete the
+uses a context-aware predictor and a listwise value model for greedy                           remaining page with the current generator. DeGRe [26] distills
+or beam decoding at serving time. DeepPage [40] jointly gener-                                 fixed targets constructed by offline beam search and GoalRank [38]
+ates complementary items and their two-dimensional display. Pag-                               trains with groups of whole lists; we rebuild per-position targets
+eLLM [31] combines page-level and item-level rewards to train                                  from pages completed by the updated generator.
+a page-generating language model. SlateQ [9] decomposes slate
+values under user-choice assumptions; we derive next-item targets                              3     Methodology
+from pages completed by the current generator.                                                 We first formulate whole-page optimization and outline the training
+                                                                                               procedure. We then derive the per-position targets, describe the
+   Generative recommendation. Generative recommenders produce                                  learning algorithm, and analyze the improvement and convergence.
+item sequences or slates in several ways. TIGER [20] predicts the
+next item’s semantic identifier, while HSTU [37] formulates rec-
+                                                                                               3.1       Problem formulation
+ommendation as sequential transduction. List-CVAE [10] models
+a joint slate distribution conditioned on user responses. Prompt-                              Given a request 𝑐 with user context and candidate pool C, we
+to-Slate [28] uses diffusion to generate slates conditioned on text                            generate an ordered page 𝑥 = (𝑎 1, . . . , 𝑎𝐿 ) by selecting 𝐿 candidates
+prompts. GFN4Rec [15] aligns list-generation probabilities with                                without replacement. The page must satisfy the task’s selection and
+rewards, and HAC [16] generates lists through latent hyper-actions.                            placement constraints.
+OneRec [3] combines session-wise list generation with iterative                                    The generator builds the page one item at a time. At position 𝑡,
+DPO alignment. HiGR [18] combines hierarchical slate decoding                                  the generator observes the partial page 𝑠𝑡 = (𝑐, 𝑎 1, . . . , 𝑎𝑡 −1 ). The
+with ORPO-based listwise alignment. OneRec and HiGR use list-                                  legal set A (𝑠𝑡 ) contains unused candidates that permit a feasible
+level preference alignment, while RGD [36] reweights token proba-                              full-page completion. The generator defines a distribution 𝜋 (· | 𝑠𝑡 )
+bilities with a learned reward during decoding; we construct per-                              over these legal candidates. The probability of a complete page is
+                                                                                                                      Î
+position training targets from complete-page comparisons.                                      therefore 𝜋 (𝑥 | 𝑐) = 𝑡𝐿=1 𝜋 (𝑎𝑡 | 𝑠𝑡 ).
+                                                                                                   A page evaluator assigns a score 𝑟 (𝑥) to each complete page for
+   Generative re-ranking. Earlier evaluator–generator frameworks                               its request. We call 𝑟 (𝑥) the page score; expectations of 𝑟 are called
+train list generators against contextual value estimates [4, 8, 33].                           expected scores. We omit 𝑐 from the evaluator notation. We take
+PIER [25] learns permutation selection and contextual evaluation                               the evaluator as given and keep it fixed during generator training.
+jointly. NAR4Rec [21] uses non-autoregressive generation, while                                For recommendation logs, the evaluator is learned before generator
+                                                                                         2
+
+
+# PDF 第 3 页
+
+training. Our objective is to maximize the expected page score,                            Write KL𝑠 (𝜋 ∥𝜋𝑘 ) = KL(𝜋 (· | 𝑠)∥𝜋𝑘 (· | 𝑠)). The local objective is
+𝐽 (𝜋) = E𝑐 E𝑥∼𝜋 (· |𝑐 ) [𝑟 (𝑥)].                                                                                     ∑︁𝐿          h ∑︁
+                                                                                                  L𝑘 (𝜋) = 𝐽 (𝜋𝑘 ) +      E𝑠∼𝑑 𝜋𝑘       𝜋 (𝑎 | 𝑠)𝑄 𝜋𝑘 (𝑠, 𝑎)
+3.2    Whole-page policy improvement                                                                                 𝑡 =1
+                                                                                                                              𝑡
+                                                                                                                                     𝑎
+                                                                                                                                                 i
+                                                                                                                                                                (2)
+                                                                                                                          𝜋𝑘
+Whole-page policy improvement trains each next-item choice by                                                        − 𝑉 (𝑠) − 𝜏 KL𝑠 (𝜋 ∥𝜋𝑘 ) .
+comparing the complete pages that alternative candidates lead to
+(Figure 1). Training proceeds in rounds. In round 𝑘, we hold the                           At 𝜋 = 𝜋𝑘 , L𝑘 and 𝐽 coincide, as do their gradients (Appendix A.2).
+current generator 𝜋𝑘 fixed while constructing targets.                                     A small change from 𝜋𝑘 therefore has the same first-order effect
+    First, 𝜋𝑘 samples pages to obtain partial pages. At each partial                       under both objectives. The target temperature 𝜏 > 0 controls how
+page, we place each scored candidate next, use 𝜋𝑘 to sample the re-                        strongly the KL term penalizes changes from 𝜋𝑘 .
+maining items, and score the resulting complete page. These scores                            Per-position targets. With the partial-page weights and candidate
+reweight 𝜋𝑘 ’s next-item probabilities into a position-specific tar-                       scores fixed, L𝑘 separates into one optimization for each next-
+get. Each scored candidate is evaluated through the complete page                          item distribution. The terms 𝐽 (𝜋𝑘 ) and 𝑉 𝜋𝑘 (𝑠) are constant, and
+that follows its selection. The score accounts for the candidate’s                         each conditional distribution 𝜋 (· | 𝑠) enters only the term for 𝑠,
+                                                                                                                                       𝜋
+placement and the resulting continuation. In Figure 1, 𝜋𝑘 favors B                         weighted by its visitation probability 𝑑𝑡 𝑘 (𝑠). Over free conditional
+after A, but the completed page ACB through C scores higher than                           distributions, we can therefore solve each term separately. The
+the sampled page ABD. The target shifts probability from B to C.                           target is position-specific, but its candidate scores still account for
+We fit the generator to these targets by cross-entropy, then use the                       the complete page. At a partial page 𝑠, the problem is
+fitted generator to construct the next round’s data and targets.                                              ∑︁
+                                                                                                      max           𝜋 (𝑎 | 𝑠)𝑄 𝜋𝑘 (𝑠, 𝑎) − 𝜏 KL𝑠 (𝜋 ∥𝜋𝑘 ).      (3)
+                                                                                                      𝜋 (· |𝑠 )
+                                                                                                                  𝑎∈ A (𝑠 )
+3.3    Target construction
+                                                                                           This problem has a closed-form solution, also used in MPO [1]. The
+We derive a training target for each position from the expected
+                                                                                           solution re-weights the current probabilities by exp(𝑄 𝜋𝑘 (𝑠, 𝑎)/𝜏),
+score of the complete page.
+                                                                                           then normalizes the weights across legal candidates. We denote the
+   Candidate scores and page improvement. To compare candidates                            resulting target distribution by 𝑞𝑘 (· | 𝑠).
+at the same partial page 𝑠, we hold the prefix fixed, place can-                              Proposition 3.1 (Per-position target). The unique solution
+didate 𝑎 next, and let 𝜋𝑘 generate the remaining items. Write                              of (3) is
+𝜋𝑘 (· | 𝑠, 𝑎) for the resulting distribution of complete pages. The
+                                                                                                                       𝜋𝑘 (𝑎 | 𝑠) exp(𝑄 𝜋𝑘 (𝑠, 𝑎)/𝜏)
+candidate score is the expected evaluator score of these pages:                                      𝑞𝑘 (𝑎 | 𝑠) = Í                                        . (4)
+                                                                                                                   𝑏 ∈ A (𝑠 ) 𝜋𝑘 (𝑏 | 𝑠) exp(𝑄 𝑘 (𝑠, 𝑏)/𝜏)
+                                                                                                                                              𝜋
+𝑄 𝜋𝑘 (𝑠, 𝑎) = E𝑥∼𝜋𝑘 (· |𝑠,𝑎) [𝑟 (𝑥)]. The evaluator scores the entire com-
+pleted page, including the fixed prefix, the candidate, and the sam-                       Choosing 𝑞𝑘 (· | 𝑠) at every partial page maximizes L𝑘 .
+pled continuation. Thus, each candidate is scored by the whole page
+                                                                                              The proof is in Appendix A.3.
+produced after choosing it.
+                                                                                              Candidates with higher 𝑄 𝜋𝑘 (𝑠, 𝑎) receive larger multiplicative
+   If 𝜋𝑘 also chooses the next item, its expected page score from 𝑠
+               Í                                                                           weights. Candidates with equal 𝑄 𝜋𝑘 (𝑠, 𝑎) retain their current proba-
+is 𝑉 𝜋𝑘 (𝑠) = 𝑎 𝜋𝑘 (𝑎 | 𝑠)𝑄 𝜋𝑘 (𝑠, 𝑎). We use 𝑉 𝜋𝑘 (𝑠) as the baseline
+                                                                                           bility ratio. These comparisons account for the complete page, with
+for comparing candidate choices. Choosing 𝑎 next changes this
+                                                                                           the remaining items generated by 𝜋𝑘 .
+expected score by 𝑄 𝜋𝑘 (𝑠, 𝑎) − 𝑉 𝜋𝑘 (𝑠), the advantage of 𝑎, with the
+remaining items still generated by 𝜋𝑘 .                                                       Round after round. The targets are defined with respect to the
+   Let 𝜋 be a possible update to 𝜋𝑘 . At 𝑠, we let 𝜋 choose the next                       current generator 𝜋𝑘 . After the generator is updated, the next round
+item and keep 𝜋𝑘 for the remaining items. The expected advantage                           re-evaluates it, recomputing candidate scores from its continuations,
+             Í
+of 𝜋 at 𝑠 is 𝑎 𝜋 (𝑎 | 𝑠)𝑄 𝜋𝑘 (𝑠, 𝑎) − 𝑉 𝜋𝑘 (𝑠). Updating the generator                     and builds targets at the partial pages it now visits, so the targets
+also changes the probabilities of reaching different partial pages.                        keep pace with the generator. Section 3.5 proves that exact target
+Let 𝑑𝑡𝜋 denote the distribution of partial pages before selecting the                      updates improve expected page score and that repeated exact full
+item at position 𝑡 under 𝜋. The performance difference identity [11]                       updates converge to the optimal page score.
+says that the expected advantages at each position sum to the total
+change in 𝐽 :                                                                              3.4    Learning algorithm
+                       𝐿
+                      ∑︁              h ∑︁                                  i              We now turn the target construction into a training procedure
+  𝐽 (𝜋) − 𝐽 (𝜋𝑘 ) =          E𝑠∼𝑑𝑡𝜋          𝜋 (𝑎 | 𝑠)𝑄 𝜋𝑘 (𝑠, 𝑎) − 𝑉 𝜋𝑘 (𝑠) .             (Algorithm 1). Each round forms Monte Carlo estimates of 𝑄 𝜋𝑘
+                      𝑡 =1              𝑎                                                  from sampled completions, constructs target distributions, and fits
+                                                                                 (1)       the generator by cross-entropy.
+Appendix A gives the finite-horizon proof (Lemma A.1).
+                                                                                              Sampling and scoring. Each round selects a batch of training
+    A local training objective. In (1), the partial-page distribution 𝑑𝑡𝜋                  requests. For each selected request, 𝜋𝑘 samples one page of length
+changes with the proposed generator 𝜋. Our training data, however,                         𝐿. We collect the partial page before each of the 𝐿 item choices.
+are sampled from the reference generator 𝜋𝑘 . We replace 𝑑𝑡𝜋 with                          These are 𝑠 1, . . . , 𝑠𝐿 ; 𝑠 1 contains only the request, before any item
+  𝜋
+𝑑𝑡 𝑘 so the partial-page weights remain fixed during target construc-                      is placed. Scoring every legal candidate can be resource intensive.
+tion. We also add a KL penalty to discourage large changes from 𝜋𝑘 .                       At each partial page 𝑠, we choose a scored set 𝑆 (𝑠) before querying
+                                                                                       3
+
+
+# PDF 第 4 页
+
+Algorithm 1 Whole-page policy improvement                                                  Exact target updates improve page score. Applying the exact tar-
+    Require: initial generator 𝜋 0 ; evaluator 𝑟 ;                                      gets at every partial page defines an updated generator 𝑞𝑘 . The next
+                 training requests D; temperature 𝜏                                     result shows this update never decreases expected page score.
+ 1: for 𝑘 = 0, 1, 2, . . . do
+                                                                                            Proposition 3.2 (Improvement). For any 𝜏 > 0,
+ 2:     select a batch of requests from D
+ 3:     sample one page per selected request from 𝜋𝑘                                                                   𝐿
+                                                                                                                      ∑︁        h
+ 4:     collect partial pages from the sampled pages                                            𝐽 (𝑞𝑘 ) − 𝐽 (𝜋𝑘 ) = 𝜏    E𝑠∼𝑑 𝑞𝑘 KL𝑠 (𝑞𝑘 ∥𝜋𝑘 )
+                                                                                                                              𝑡
+ 5:     for all collected partial pages 𝑠 do                                                                         𝑡 =1                                    (7)
+                                                                                                                                                 i
+ 6:          choose the scored set 𝑆 (𝑠 )                                                                                         + KL𝑠 (𝜋𝑘 ∥𝑞𝑘 ) ≥ 0.
+ 7:          𝑄ˆ (𝑠, 𝑎) ← 𝑟 (𝑥 ′ ), 𝑥 ′ ∼ 𝜋𝑘 (· | 𝑠, 𝑎), for 𝑎 ∈ 𝑆 (𝑠 )
+ 8:          construct 𝑞ˆ𝑘 (· | 𝑠 ) using (5)                                              The proof is in Appendix A.4. At each partial page, 𝑞𝑘 improves
+ 9:     end for                                                                         the expected page score obtained by drawing the next item from 𝑞𝑘
+10:     fit 𝜋𝑘+1 by (6), starting from 𝜋𝑘
+                                                                                        and the remaining items from 𝜋𝑘 , since keeping 𝜋𝑘 is feasible in (3).
+11: end for
+                                                                                        Since this holds at every partial page, the sum in (1) remains non-
+                                                                                        negative under the updated generator’s partial-page distribution,
+                                                                                                                              𝜋
+the evaluator. The set contains the top 𝜅 candidates by 𝜋𝑘 , plus 𝜅 r                   which closes the gap left by fixing 𝑑𝑡 𝑘 in L𝑘 . The improvement
+candidates drawn uniformly from the remaining legal candidates.                         equals 𝜏 times a symmetric KL divergence, so it is positive whenever
+We score all legal candidates when their number is at most 𝜅 + 𝜅 r .                    the target differs from 𝜋𝑘 . The guarantee holds at every positive
+   For each scored candidate 𝑎, we place 𝑎 next and let 𝜋𝑘 sample                       temperature and requires no small-step assumption.
+one completion 𝑥 ′ . We set 𝑄ˆ (𝑠, 𝑎) = 𝑟 (𝑥 ′ ). In the rollout model,                   Partial scoring preserves improvement. Keeping the unscored
+E[𝑄ˆ (𝑠, 𝑎)] = 𝑄 𝜋𝑘 (𝑠, 𝑎). These rollout scores are unbiased Monte                     probabilities fixed makes partial scoring a constrained version of (3).
+Carlo estimates of 𝑄 𝜋𝑘 ; no critic is learned.                                         Let 𝑞𝑘𝑆 denote (5) with 𝑄 𝜋𝑘 in place of 𝑄.
+                                                                                                                                 ˆ
+   Constructing targets. We apply the score-based reweighting within                        Proposition 3.3 (Partial scoring). For any fixed scored sets
+the scored set 𝑆 (𝑠), while keeping every unscored candidate’s prob-                    𝑆 (𝑠), 𝑞𝑘𝑆 (· | 𝑠) maximizes (3) subject to keeping every unscored prob-
+ability unchanged. This fixes the total scored probability mass at
+        Í                                                                               ability fixed as under 𝜋𝑘 . Moreover,
+𝑚(𝑠) = 𝑎∈𝑆 (𝑠 ) 𝜋𝑘 (𝑎 | 𝑠). We redistribute that mass among scored
+                                                                                                                 𝐽 (𝑞𝑘𝑆 ) − 𝐽 (𝜋𝑘 ) ≥ 0.                     (8)
+candidates using their estimated complete-page scores:
+                                                                                            The proof is in Appendix A.5. With exact 𝑄 𝜋𝑘 , reweighting only
+                      
+                      
+                       𝜋𝑘 (𝑎 | 𝑠),                          𝑎 ∉ 𝑆 (𝑠),
+                      
+                      
+                                                                                       the scored set retains policy improvement because the unscored
+        𝑞ˆ𝑘 (𝑎 | 𝑠) =     𝑚(𝑠)𝜋𝑘 (𝑎 | 𝑠)𝑒 𝑄 (𝑠,𝑎)/𝜏
+                                             ˆ                          (5)             probabilities stay fixed and the scored set’s expected score does
+                      
+                                                          , 𝑎 ∈ 𝑆 (𝑠).
+                       Í𝑏 ∈𝑆 (𝑠 ) 𝜋𝑘 (𝑏 | 𝑠)𝑒 𝑄ˆ (𝑠,𝑏 )/𝜏
+                                                                                       not decrease. The guarantee holds for any choice of scored sets;
+                      
+                                                                                        scoring fewer candidates can only make each round’s step smaller,
+If 𝑚(𝑠) = 0, we define 𝑞ˆ𝑘 (· | 𝑠) = 𝜋𝑘 (· | 𝑠). When all legal candidates              not reverse its direction.
+are scored, (5) is (4) with 𝑄ˆ in place of 𝑄 𝜋𝑘 .
+                                                                                           Repeated exact updates converge to the optimal page score. The
+   Fitting the generator. We fit a parametric generator 𝜋𝜃 to the                       previous results establish improvement within a round. Repeating
+targets using the sampled partial pages. The per-position cross-                        the full target update also connects these local decisions to the best
+entropy objective is                                                                    complete page. The exact iteration is an instance of policy mirror
+                           𝐿
+                          ∑︁               ∑︁                                           descent [7, 23].
+            ℓ𝑘 (𝜃 ) = −          E𝑠∼𝑑 𝜋𝑘        𝑞ˆ𝑘 (𝑎 | 𝑠) log 𝜋𝜃 (𝑎 | 𝑠).   (6)
+                          𝑡 =1
+                                     𝑡
+                                           𝑎                                               Proposition 3.4 (Convergence). Assume that each request has
+                                                                                        finitely many feasible pages and that evaluator scores are bounded.
+Cross-entropy fits the parametric generator by minimizing KL(𝑞ˆ𝑘 ∥𝜋𝜃 ).
+                                                                                        Let 𝜋𝑘+1 = 𝑞𝑘 at every round, with a fixed 𝜏 > 0. For each request,
+The exact local objective instead minimizes KL(𝜋 ∥𝑞𝑘 ). With full ex-
+                                                                                        the expected page score converges to the best page score within the
+act targets and free conditional distributions, both are minimized by
+                                                                                        initial generator’s support. If 𝜋0 assigns positive probability to every
+matching 𝑞𝑘 . For the parametric generator, we use the cross-entropy
+                                                                                        legal choice, the limit is the global optimum under the evaluator.
+fit as the projection onto the target distributions. We initialize the
+fit with 𝜋𝑘 and make a small number of passes over the fixed targets.                       The proof is in Appendix A.6. Repeated exact full updates thus
+The fitted generator becomes 𝜋𝑘+1 and starts the next round. At                         improve expected page score toward the best supported page. Our
+serving time, it selects the highest-probability legal candidate at                     𝜋 0 is a softmax over legal candidates and supports every legal choice,
+each position, without evaluator queries or sampled completions.                        so this limit is the global optimum under the evaluator; the gap to
+                                                                                        any supported page shrinks at rate 𝑂 (1/𝐾).
+3.5     Properties of the update
+An exact update uses 𝑄 𝜋𝑘 and sets the generator to the target dis-                     4    Experiments
+tributions at every partial page. A full update scores every legal                      We evaluate whole-page policy improvement in four parts. On
+candidate; a partial update keeps unscored probabilities fixed. Algo-                   two public datasets with six length settings, we compare it with
+rithm 1 uses sampled 𝑄ˆ and a finite cross-entropy fit to approximate                   generator-training baselines (§4.2) and with prefix-score beam
+these updates.                                                                          search at serving time (§4.3); an industrial dataset of logged pages
+                                                                                    4
+
+
+# PDF 第 5 页
+
+tests the same two comparisons. Because scores on the public and               Table 1: Dataset sizes and feasible-page counts (median dis-
+industrial datasets come from a learned referee, a synthetic bench-            tinct item-ID sequences per request). Length is the position
+mark with known page scores and exact optima evaluates the meth-               capacity for KuaiRand-1K and the industrial dataset; other
+ods without a learned referee, and allows a decomposition of page              datasets use real page length.
+score that these datasets cannot provide (§4.4). Finally, ablations on
+the public datasets identify the components behind the improve-                Length              Train               Test            Feasible pages
+ments (§4.5).
+                                                                               KuaiRand-1K
+                                                                               ≤ 15              606,723            110,235                ∼ 1010
+                                                                               ≤ 28              278,651             50,766                ∼ 1026
+4.1    Setup                                                                   ≤ 54              119,888             21,932                ∼ 1062
+                                                                               RL4RS-SeqSlate
+Datasets. We use two public datasets, an industrial dataset and a
+                                                                                18               279,396            224,340                ∼ 108
+synthetic benchmark with exact optimal pages. Table 1 lists the                 27                32,396             25,756                ∼ 1015
+data used and the feasible-page space at each length setting.                   36                 8,691              6,860                ∼ 1021
+KuaiRand-1K [6]. We use its feed logs for multi-objective item                 Industrial
+selection and ordering from expanded candidate pools. A page                   ≤ 20              194,885            239,674             ≤ 2.4 × 1018
+joins 2, 4 or 8 consecutive requests from one user within a session,
+                                                                               Synthetic
+with sessions separated by gaps of 30 minutes. The reported 𝐿 ∈
+                                                                                10                  6,000              3,000             ≈ 3.6 × 106
+{15, 28, 54} denotes the model position capacity; pages contain
+about 9, 18 and 36 real items on average. For a page containing 𝑛
+logged items, the candidate pool includes those items and up to 𝑛
+additional items shown to the user in the next 24 hours. The pools             without clicks. Methods train against this ground-truth evaluator
+contain about 17, 35 and 70 candidates on average; the generator fills         on 6,000 training requests and are tested on 3,000 (Appendix B.4).
+𝑛 ≤ 𝐿 real positions, with padding masked. Using items from future
+                                                                                  Evaluators. On each public dataset, all methods train and se-
+exposures makes this a retrospective offline benchmark, with the
+                                                                               lect checkpoints using a fixed main evaluator trained only on the
+same candidate pools for every method. Page score sums predicted
+                                                                               training split. A separately trained referee, a learned model of user
+clicks, long views and likes, with weights 1, 1 and 10. Training and
+                                                                               responses, scores the generated test pages. To model responses in
+test use the full date splits.
+                                                                               the test period, the referee is also trained on test-period logs, with
+RL4RS-SeqSlate [29]. We use its purchase logs for constrained re-              validation sessions held out. No method queries the referee or sees
+ordering of fixed candidate pools. A page joins 2, 3 or 4 of a session’s       test logs during training or checkpoint selection, so there is no test-
+9-item slates, giving 𝐿 ∈ {18, 27, 36}. The generator reorders all 𝐿           set leakage. This follows simulator-based evaluation: HAC evaluates
+logged pool entries. Each entry can occupy its assigned row type               with a user response model pretrained on the full dataset [16], and
+(top, middle or bottom) in any slate; item IDs cannot repeat within            KuaiSim uses response models pretrained on KuaiRand logs [39].
+a slate, and each slate holds at most one special item (Appendix B.3).         On held-out sessions, the main evaluator and referee reach click
+Page score sums predicted purchase probability times an item-level             AUCs of 0.777 and 0.778 on KuaiRand-1K and purchase AUCs of
+weight. Training and test use the full valid folds.                            0.912 and 0.919 on RL4RS-SeqSlate (Appendix B.2). On the industrial
+Industrial dataset. We use logs from a large-scale content feed. A             dataset, the main evaluator is a listwise page-score model trained
+page is one served request of up to 𝐿 = 20 items, mixing organic               on the training day, and the referee for each test day is a version of
+and sponsored items. The generator reorders the page’s own served              the same model trained only on that day; neither is trained by us,
+items without adding candidates. Sponsored items must satisfy the              and no method queries the referee.
+page’s spacing rule: a minimum number of organic items before
+the first sponsored item and between consecutive sponsored items,                 Baselines. We compare with generative recommendation meth-
+except for a limited number of adjacent pairs. Page score sums pre-            ods GoalRank [38], DeGRe [26], GFN4Rec [15] and HAC [16], and
+dicted outcomes from sponsored items and predicted engagement                  RL algorithms PPO [22], TD3N [5] and GRPO [24]. TD3N denotes
+from organic items. Training and validation use 199,885 pages sam-             our adaptation of TD3 following the RL4RS benchmark code; con-
+pled from one day (5,000 for validation); test uses pages sampled              tinuous actor outputs are mapped to legal discrete candidates by a
+from each of the following three days (about 80,000 per day), and              masked argmax. Each baseline is adapted from its paper and official
+results average the three test days.                                           code, with implementation choices disclosed in Appendix C.
+
+Synthetic. Synthetic data are regenerated for each seed, and all                  Evaluation. All trained generators share the architecture and
+methods share the resulting item catalog and requests. Every method            initial weights for a given seed, and results average three seeds
+orders the same 10 candidates for each request. There are 10! ≈ 3.6M           unless reported separately. Each run keeps the first checkpoint
+feasible pages, so enumeration gives the exact optimum. Ground-                attaining its highest validation score, measured by greedy decoding
+truth page score is the expected total utility of clicked items. Click         with the evaluator used for training. The trained generators are
+probabilities depend on position and preceding items through format-           also decoded greedily on the same test requests. On the public
+by-position fit, topic redundancy and complementarity, and same-               and industrial datasets, quality is improvement over logged pages:
+format fatigue. Browsing can stop after a satisfying click or a screen         100 (𝑉method /𝑉logged − 1), where both are mean test-page scores
+                                                                           5
+
+
+# PDF 第 6 页
+
+Table 2: Referee improvement over logged pages (%), mean±std over three seeds; Avg: unweighted mean across lengths. Bold:
+best mean; ∗ : higher than every baseline on each seed.
+
+                                                                KuaiRand-1K                                  RL4RS-SeqSlate                 Industrial
+                             Method               𝐿 ≤ 15        𝐿 ≤ 28       𝐿 ≤ 54      Avg      𝐿 = 18      𝐿 = 27      𝐿 = 36     Avg     𝐿 ≤ 20
+                             Generative recommendation baselines
+                             GoalRank [38] 23.67±0.33 25.48±0.40            25.02±1.35   24.73   4.11±0.05   4.80±0.06   2.28±0.23   3.73   12.30±0.23
+                             DeGRe [26]      24.66±0.42 27.04±0.16          28.38±0.57   26.69   3.55±0.08   4.65±0.09   2.58±0.10   3.59   12.75±0.13
+                             GFN4Rec [15] 23.49±0.20 28.86±0.32             31.40±0.58   27.92   4.44±0.10   5.13±0.37   2.51±0.20   4.03   11.01±0.24
+                             HAC [16]        13.89±0.99 15.11±0.44          18.46±0.79   15.82   0.63±0.19   1.88±0.41   1.21±0.64   1.24    1.61±0.89
+                             RL baselines
+                             PPO [22]           26.42±0.11 32.98±0.36 38.85±0.47 32.75 3.78±0.13 6.14±0.43 4.10±0.05 4.67 10.44±0.29
+                             TD3N [5]           11.07±1.34 12.34±4.96 9.89±4.25 11.10 0.87±0.63 2.21±1.31 1.03±0.40 1.37 0.72±0.30
+                             GRPO [24]          25.91±0.22 33.03±0.45 39.28±0.42 32.74 5.74±0.05 7.86±0.08 5.69±0.05 6.43 12.68±0.65
+                             Ours               27.59∗±0.30 34.49∗±0.22 40.96∗±0.28 34.35 6.82∗±0.03 8.36∗±0.04 6.09∗±0.02 7.09 13.92∗±0.01
+Referee score of the logged pages, per session: KuaiRand-1K 𝐿 ≤ 15: 8.23; KuaiRand-1K 𝐿 ≤ 28: 16.22; KuaiRand-1K 𝐿 ≤ 54: 31.31; RL4RS-SeqSlate 𝐿 = 18: 178.67; RL4RS-SeqSlate
+                                                 𝐿 = 27: 331.28; RL4RS-SeqSlate 𝐿 = 36: 515.39. Industrial: absolute scores withheld.
+
+
+under the reported evaluator. 1 Improvement is computed separately                             0.72 on the public datasets and 0.51 on the industrial dataset. This
+for each seed. On synthetic data, quality is normalized ground-                                follows from the target construction: each round reweights the
+truth score, 100 𝑁 −1 𝑖=1  𝑟 (𝑥𝑖 )/𝑟 (𝑥𝑖∗ ), where 𝑁 is the number of
+                      Í𝑁
+                                                                                               current next-item probabilities instead of replacing them, so candi-
+test requests, 𝑥𝑖 the generated page and 𝑥𝑖∗ an optimal page for                               dates that look worse now keep some probability and can still be
+request 𝑖; 100 is optimal.                                                                     promoted in later rounds. GRPO’s next-item distributions become
+                                                                                               nearly deterministic early in training despite its entropy bonus
+   Our hyperparameters. The temperature is 𝜏 = 1 on both public                                (coefficient 0.01), ending at entropy 0.06 or below.
+datasets, 𝜏 = 0.01 on the industrial dataset, where page scores are
+normalized by the mean logged score, and 𝜏 = 10−4 on synthetic
+data. Each target batch is fitted with two epochs on the public and
+industrial datasets or two Adam steps on synthetic data. Appen-
+dix B.1 gives the full settings.
+                                                                                               4.3     Generation versus prefix-score beam search
+4.2      Main results                                                                          We compare greedy decoding from the trained generator with
+Whole-page policy improvement achieves the highest test-page                                   prefix-score beam search on the same test requests, candidate pools
+quality at every length setting of both public datasets (Table 2).                             and page constraints (Table 3). Prefix-score beam search retains the
+Across lengths, its mean improvement over logged pages is 34.35%                               best 𝑊 prefixes by their main-evaluator score, with 𝑊 ∈ {1, 8, 32};
+on KuaiRand-1K and 7.09% on RL4RS-SeqSlate, compared with the                                  width 1 is greedy search. Final pages are scored by the referee.
+strongest baseline averages of 32.75% and 6.43%.                                               Generator results average three seeds; each search width is one
+   The larger-length setting of each dataset has the larger feasible-                          deterministic run. Computational costs are evaluator calls per page
+page space (Table 1). On KuaiRand-1K, PPO and GRPO pull ahead                                  and average batched generation time per page.
+of methods (e.g., DeGRe) that train toward fixed targets as capacity                               Our greedily decoded generator achieves a higher mean page
+grows, and our lead persists against these stronger baselines at                               score under the referee than prefix-score beam search at every
+every capacity. On RL4RS-SeqSlate, our lead also persists at the                               tested width and setting, without evaluator queries during genera-
+longest page length, where improvement over logged pages falls                                 tion; on the industrial dataset, it reaches 13.92% versus 13.65% for
+for all compared methods.                                                                      width 32. Wider beams improve search quality with diminishing
+   On the industrial dataset, our method improves served pages by                              returns: quadrupling the width from 8 to 32 adds at most 1.29 points
+13.92%, compared with 12.75% for the strongest baseline (DeGRe),                               while roughly quadrupling evaluator calls, and our generator re-
+and leads every baseline on each seed. The margin is about nine                                mains ahead even at width 32. The measured average generation
+times DeGRe’s seed standard deviation, and the lead holds on each                              time is also lower for our generator at every setting.
+of the three test days (14.03%, 14.82% and 12.91%, versus 12.69%,                                  Increasing beam width retains more alternatives, but each prefix
+13.55% and 12.02% for DeGRe).                                                                  is still ranked by the score of its placed items. Our training instead
+   Figure 2 tracks validation score and next-item entropy, normal-                             compares next-item choices through complete pages sampled from
+ized by the log of the legal-set size, along greedy validation pages.                          the current generator. The candidate-scoring ablation in §4.5 di-
+Our method reaches the highest validation score in every setting                               rectly examines the benefit of including the remaining page in this
+while retaining next-item entropy at the end of training: 0.67 and                             supervision. Scoring and timing protocols are detailed in Appen-
+                                                                                               dix D.3; measured computational costs are compared within each
+1 These are offline estimates on fixed candidate pools, not expected online benefits.          dataset.
+                                                                                          6
+
+
+# PDF 第 7 页
+
+                                                                  Ours              PPO                        DeGRe                     HAC                TD3N
+                                                                  GRPO              GoalRank                   GFN4Rec
+
+                                         KuaiRand-1K, L ≤ 28                 RL4RS-SeqSlate, L = 27                           Industrial, L ≤ 20                         Synthetic
+                                                                                                                                                             3.0
+                                22                                     360                                       1.1
+           Validation score
+
+
+
+
+                                                                                                                                                             2.5
+                                                                       350
+                                20                                                                               1.0                                         2.0
+                                                                       340
+                                18                                                                                                                           1.5
+                                                                       330                                       0.9
+                                                                                                                                                             1.0
+                                16                                     320
+      Norm. next-item entropy
+
+
+
+
+                                1.0                                    1.0                                       1.0                                         1.0
+
+                                0.8                                    0.8                                       0.8                                         0.8
+
+                                0.6                                    0.6                                       0.6                                         0.6
+
+                                0.4                                    0.4                                       0.4                                         0.4
+
+                                0.2                                    0.2                                       0.2                                         0.2
+
+                                0.0                                    0.0                                       0.0                                         0.0
+                                  0.00     0.25   0.50   0.75   1.00     0.00   0.25     0.50   0.75    1.00       0.00       0.25   0.50    0.75    1.00      0.00   0.25   0.50   0.75   1.00
+                                          Training progress                     Training progress                             Training progress                       Training progress
+
+
+
+Figure 2: Validation page score (top) and normalized next-item entropy (bottom) during training. Progress is each run’s step
+divided by its final step; lines are means over three seeds, and bands show our seed range. Validation score is the main-evaluator
+score on the public and industrial datasets, normalized by the mean logged score on the industrial dataset, and the ground-truth
+score on synthetic data. HAC/TD3N entropy measures action scores, not executed behavior.
+
+Table 3: Generator versus prefix-score beam search. Score lift: referee improvement over logged pages (%); evaluator calls
+and time are per page; time is the average batched generation time on one A100 80GB GPU, not online latency. Generator:
+three-seed mean (it makes no evaluator calls at generation time); search: one deterministic run per width (1: greedy). Bold:
+highest improvement.
+
+                                                                                       KuaiRand-1K                       RL4RS-SeqSlate              Industrial
+                                                            Method              𝐿 ≤ 15 𝐿 ≤ 28          𝐿 ≤ 54 𝐿 = 18 𝐿 = 27                 𝐿 = 36      𝐿 ≤ 20
+                                                            Score lift (%)
+                                                            Our generator        27.59      34.49       40.96          6.82       8.36        6.09          13.92
+                                                            Search width 1       24.20      26.46       28.45          3.44       4.99        3.11           9.94
+                                                            Search width 8       26.37      28.65       30.49          3.66       5.14        3.15          12.85
+                                                            Search width 32      27.38      29.94       31.73          3.96       5.31        3.26          13.65
+                                                            Evaluator calls per page
+                                                            Search width 1         137        518        2007            60        128        219            129
+                                                            Search width 8         974       3897       15564           432        957       1664            939
+                                                            Search width 32       3633      15431       62042          1616       3625       6404           3473
+                                                            Time (ms/page)
+                                                            Our generator        0.045      0.083        0.164      0.136        0.217     0.281         0.075
+                                                            Search width 1       0.801      1.750        6.736      2.183        3.894     6.752         1.543
+                                                            Search width 8       1.702      7.326       41.751      6.326       13.906    31.962         8.838
+                                                            Search width 32      4.822     26.626      162.505     19.804       47.756   116.550        30.801
+
+
+4.4                      Synthetic benchmark with known scores                                                    lets us measure quality against the optimum and separate where
+Scores on the public and industrial datasets are estimates from a                                                 the score comes from.
+learned referee, so they cannot show how close a generated page is
+to the best possible page. On the synthetic benchmark, page scores
+are known exactly and optimal pages can be enumerated, which                                                        Score decomposition. Our method reaches 97.16% of the optimum,
+                                                                                                                  compared with PPO’s 94.64%, and leads every baseline on each seed.
+                                                                                                           7
+
+
+# PDF 第 8 页
+
+Table 4: Synthetic score and decomposition (% of each re-                                                         Candidate's own score             Complete-page score
+quest’s optimal full-page score). The individual-item contri-
+                                                                                                    KuaiRand-1K
+bution re-scores the same order without context-dependent                                                (L ≤ 54)
+click and browsing effects; page context is the remaining
+                                                                                                                            0         10        20           30       40
+score. Bold: largest Score and page-context contribution; ∗ :
+exceeds every baseline on each seed.                                                RL4RS-SeqSlate
+                                                                                           (L = 27)
+                                                                                                                            0         2         4        6       8         10
+                                     Contribution Contribution                                                                     Referee lift over logged pages (%)
+                                   from individual from page
+         Method        Score            items        context
+         Generative recommendation baselines                                   Figure 3: Own score evaluates the candidate’s slot given the
+         GoalRank 92.70±3.74        80.78            11.92                     prefix, without completion. Three-seed means of referee lift
+         DeGRe       93.20±3.34     77.90            15.29                     over logged pages (%).
+         GFN4Rec 93.59±3.42         79.31            14.28
+         HAC         67.87±3.44     63.60             4.27
+                                                                                                                            Mean      Seed 0        Seed 1   Seed 2
+         RL baselines
+         PPO         94.64±1.77        75.16         19.48
+                                                                                                                                    KuaiRand-1K (L ≤ 54)
+         TD3N        81.54±9.75        76.36          5.17
+
+
+
+
+                                                                                         Referee lift (%)
+         GRPO        88.92±5.60        76.06         12.85                                                  40
+
+         Ours        97.16∗±1.28       75.01         22.15∗                                                 20
+
+                                                                                                             0
+Its higher page score comes from a larger page-context contribu-
+tion, not a larger contribution from individual items (Table 4). To                  Referee lift (%)
+                                                                                                                                   RL4RS-SeqSlate (L = 27)
+decompose these scores, we re-score the same generated orders                                               8.5
+with context-dependent click and browsing effects removed, retain-                                          8.0
+ing base click probabilities, item utilities and fixed position weights.
+                                                                                                            7.5
+This item-separable score gives the contribution from individual
+items; subtracting it from the original page score gives the contri-                                               0 5 10       25             50                        100
+                                                                                                                  (π0)                                                  (Ours)
+bution from page context (Appendix B.4). Both contributions use
+                                                                                                                        Freeze point (% of computational budget)
+the same full-simulator optimal-page denominator: ours has an
+individual-item contribution of 75.01% versus PPO’s 75.16%, but a
+page-context contribution of 22.15% versus 19.48%. An order that is            Figure 4: Referee lift over logged pages (%) versus freeze point.
+optimal in the item-separable reference reaches only 75.9% of the              Colored points show individual seeds; diamonds show three-
+optimum in the full simulator, illustrating how the order preferred            seed means. At 0%, data construction uses 𝜋0 ; 100% is Ours.
+by individual-item scores can differ from the best whole-page order.
+
+4.5    Ablations                                                               The frozen generator supplies partial pages, candidate selection,
+We ablate two components on the public datasets: scoring candi-                completions and target-prior probabilities; Appendix D.2 reports
+dates through complete pages, and constructing training data with              the protocol.
+the updated generator in each round.
+   Scoring candidates through complete pages. We replace complete-             5    Conclusion
+page candidate scoring with the candidate’s own slot score given               Whole-page policy improvement compares next-item alternatives
+the prefix. On both public datasets, this yields clearly worse pages           through complete pages and refreshes these comparisons with the
+(Figure 3; Appendix D.1). A candidate’s own score ignores how the              updated generator. Exact per-position updates improve page score;
+candidate changes the contributions of the items placed after it,              repeated exact full updates converge. On two public datasets, an
+such as redundancy with or complementarity to later items. The                 industrial dataset of logged pages and a synthetic benchmark with
+remaining page therefore matters for each next-item choice.                    known page scores, it outperforms generative recommendation and
+                                                                               representative RL baselines, while its trained generator beats tested
+   Data construction with the updated generator. We ablate the use
+                                                                               prefix-score beam search without serving-time evaluator queries.
+of the updated generator for data construction on RL4RS-SeqSlate
+                                                                               Ablations on the public datasets support complete-page scoring
+at 𝐿 = 27 and KuaiRand-1K at 𝐿 ≤ 54 under matched computational
+                                                                               and data construction with the updated generator.
+budgets. We freeze the data-construction generator after a chosen
+fraction of the computational budget, while the trained generator
+keeps fitting fresh targets to the full budget; 100% denotes Ours
+                                                                               References
+                                                                                [1] Abbas Abdolmaleki, Jost Tobias Springenberg, Yuval Tassa, Remi Munos, Nicolas
+(Figure 4). Keeping the construction generator at 𝜋 0 lowers mean                   Heess, and Martin Riedmiller. 2018. Maximum a Posteriori Policy Optimisation.
+page quality, while the later freeze points yield means close to Ours.              In International Conference on Learning Representations (ICLR).
+                                                                           8
+
+
+# PDF 第 9 页
+
+ [2] Irwan Bello, Sayali Kulkarni, Sagar Jain, Craig Boutilier, Ed Chi, Elad Eban,                  In Proceedings of the 30th ACM SIGKDD Conference on Knowledge Discovery and
+     Xiyang Luo, Alan Mackey, and Ofer Meshi. 2018. Seq2Slate: Re-ranking and                       Data Mining. doi:10.1145/3637528.3671645
+     Slate Optimization with RNNs. arXiv preprint arXiv:1810.02019 (2018). https:              [22] John Schulman, Filip Wolski, Prafulla Dhariwal, Alec Radford, and Oleg Klimov.
+     //arxiv.org/abs/1810.02019                                                                     2017. Proximal Policy Optimization Algorithms. arXiv preprint arXiv:1707.06347
+ [3] Jiaxin Deng, Shiyao Wang, Kuo Cai, Lejian Ren, Qigen Hu, Weifeng Ding,                         (2017).
+     Qiang Luo, and Guorui Zhou. 2025. OneRec: Unifying Retrieve and Rank with                 [23] Lior Shani, Yonathan Efroni, and Shie Mannor. 2020. Adaptive Trust Region
+     Generative Recommender and Iterative Preference Alignment. arXiv preprint                      Policy Optimization: Global Convergence and Faster Rates for Regularized MDPs.
+     arXiv:2502.18965 (2025). https://arxiv.org/abs/2502.18965                                      In Proceedings of the AAAI Conference on Artificial Intelligence, Vol. 34. 5668–5675.
+ [4] Yufei Feng, Binbin Hu, Yu Gong, Fei Sun, Qingwen Liu, and Wenwu Ou. 2021.                 [24] Zhihong Shao, Peiyi Wang, Qihao Zhu, Runxin Xu, Junxiao Song, Xiao Bi, Haowei
+     GRN: Generative Rerank Network for Context-wise Recommendation. arXiv                          Zhang, Mingchuan Zhang, Y. K. Li, Y. Wu, and Daya Guo. 2024. DeepSeekMath:
+     preprint arXiv:2104.00860 (2021). https://arxiv.org/abs/2104.00860                             Pushing the Limits of Mathematical Reasoning in Open Language Models. arXiv
+ [5] Scott Fujimoto, Herke van Hoof, and David Meger. 2018. Addressing Function                     preprint arXiv:2402.03300 (2024).
+     Approximation Error in Actor-Critic Methods. In Proceedings of the 35th Interna-          [25] Xiaowen Shi, Fan Yang, Ze Wang, Xiaoxu Wu, Muzhi Guan, Guogang Liao,
+     tional Conference on Machine Learning (ICML) (Proceedings of Machine Learning                  Yongkang Wang, Xingxing Wang, and Dong Wang. 2023. PIER: Permutation-
+     Research, Vol. 80). 1587–1596.                                                                 Level Interest-Based End-to-End Re-ranking Framework in E-commerce. In
+ [6] Chongming Gao, Shijun Li, Yuan Zhang, Jiawei Chen, Biao Li, Wenqiang Lei,                      Proceedings of the 29th ACM SIGKDD Conference on Knowledge Discovery and
+     Peng Jiang, and Xiangnan He. 2022. KuaiRand: An Unbiased Sequential Rec-                       Data Mining. doi:10.1145/3580305.3599886
+     ommendation Dataset with Randomly Exposed Videos. In Proceedings of the                   [26] Chaotian Song, Jingyao Zhang, Chenghao Chen, Zisen Sang, Dehai Zhao,
+     31st ACM International Conference on Information and Knowledge Management.                     Guodong Cao, Boxi Wu, Deng Cai, and Jia Jia. 2026. DeGRe: Dense-supervised
+     doi:10.1145/3511808.3557624                                                                    Generative Reranking for Recommendation. In Proceedings of the 32nd ACM
+ [7] Matthieu Geist, Bruno Scherrer, and Olivier Pietquin. 2019. A Theory of Reg-                   SIGKDD Conference on Knowledge Discovery and Data Mining V.2. doi:10.1145/
+     ularized Markov Decision Processes. In Proceedings of the 36th International                   3770855.3818363
+     Conference on Machine Learning (ICML) (Proceedings of Machine Learning Re-                [27] Venkat Srinivas, Chenzhang He, Sam Woodmansee, Shawn Lian, Wenjie Hu,
+     search, Vol. 97). 2160–2169.                                                                   Renjie Jiang, Ziheng Huang, Xinyuan Zhang, Zhihao Zheng, Zhuoran Yu, Rui
+ [8] Guangda Huzhang, Zhen-Jia Pang, Yongqing Gao, Yawen Liu, Weijie Shen, Wen-                     Li, Lei Yuan, Ziwei Li, Jimmy Jia, Mert Terzihan, Ekrem Kocaguneli, Yiming
+     Ji Zhou, Qing Da, An-Xiang Zeng, Han Yu, Yang Yu, and Zhi-Hua Zhou. 2020.                      Liao, Zhichen Zhao, Yue Yin, Yue Weng, Wanli Ma, Xufeng Cai, Weimiao Wu,
+     AliExpress Learning-To-Rank: Maximizing Online Model Performance without                       Yezhou Huang, Du Zhang, Yukun Ding, Aaron Johnston, Yueming Wang, Zhaojie
+     Going Online. arXiv preprint arXiv:2003.11941 (2020). https://arxiv.org/abs/2003.              Gong, Yuting Zhang, Serena Li, Adithya Ganesh, Boying Liu, Haichuan Yang,
+     11941                                                                                          Xialu Li, Matt Ma, Qunshu Zhang, Andrew Ton, Nathan Berrebbi, Neel Pawar,
+ [9] Eugene Ie, Vihan Jain, Jing Wang, Sanmit Narvekar, Ritesh Agarwal, Rui Wu,                     John Joshua Miller, Jayant Subramanian, Praveen Rathinavelu, Cheng Huang,
+     Heng-Tze Cheng, Tushar Chandra, and Craig Boutilier. 2019. SlateQ: A Tractable                 Aadhar Sachdeva, Josh Karns, Andres Aaron Gutierrez, Neil Agarwal, Gus-
+     Decomposition for Reinforcement Learning with Recommendation Sets. In Pro-                     tas Pladis, Vladimir Batygin, Gopal Ray, Aditya Priyadarshi, Shantanu Patil,
+     ceedings of the Twenty-Eighth International Joint Conference on Artificial Intelli-            Zhe Wang, Penny Pan, Yiping Han, Arun Singh, Guangdeng Liao, Bi Xue,
+     gence (IJCAI). 2592–2599. doi:10.24963/ijcai.2019/360                                          Xinyao Hu, Yang Song, Yisong Song, Meihong Wang, Haotian Wu, Deepak
+[10] Ray Jiang, Sven Gowal, Timothy A. Mann, and Danilo J. Rezende. 2019. Beyond                    Agarwal, and Ji Liu. 2026. LIGE-GR: A Smooth Leap from Ranking to Genera-
+     Greedy Ranking: Slate Optimization via List-CVAE. In International Conference                  tive Recommendation in the LLM Era. arXiv preprint arXiv:2609.18148 (2026).
+     on Learning Representations (ICLR).                                                            https://arxiv.org/abs/2609.18148
+[11] Sham Kakade and John Langford. 2002. Approximately Optimal Approximate                    [28] Federico Tomasi, Francesco Fabbri, Justin Carter, Elias Kalomiris, Mounia Lal-
+     Reinforcement Learning. In Proceedings of the 19th International Conference on                 mas, and Zhenwen Dai. 2025. Prompt-to-Slate: Diffusion Models for Prompt-
+     Machine Learning (ICML). 267–274.                                                              Conditioned Slate Generation. In Proceedings of the ACM Conference on Recom-
+[12] Guanghui Lan. 2023. Policy Mirror Descent for Reinforcement Learning: Linear                   mender Systems. doi:10.1145/3705328.3748072
+     Convergence, New Sampling Complexity, and Generalized Problem Classes.                    [29] Kai Wang, Zhene Zou, Minghao Zhao, Qilin Deng, Yue Shang, Yile Liang, Runze
+     Mathematical Programming 198 (2023), 1059–1106.                                                Wu, Xudong Shen, Tangjie Lyu, and Changjie Fan. 2023. RL4RS: A Real-World
+[13] Xiao Lin, Xiaokai Chen, Chenyang Wang, Hantao Shu, Linfeng Song, Biao Li, and                  Dataset for Reinforcement Learning based Recommender System. In Proceedings
+     Peng Jiang. 2023. Discrete Conditional Diffusion for Reranking in Recommenda-                  of the 46th International ACM SIGIR Conference on Research and Development in
+     tion. arXiv preprint arXiv:2308.06982 (2023). https://arxiv.org/abs/2308.06982                 Information Retrieval. doi:10.1145/3539618.3591899
+[14] Zhijie Lin, Zhuofeng Li, Chenglei Dai, Wentian Bao, Shuai Lin, Enyun Yu, Haox-            [30] Shuli Wang, Xue Wei, Senjie Kou, Chi Wang, Wenshuai Chen, Qi Tang, Yinhua
+     iang Zhang, and Liang Zhao. 2025. GReF: A Unified Generative Framework                         Zhu, Xiong Xiao, and Xingxing Wang. 2025. NLGR: Utilizing Neighbor Lists for
+     for Efficient Reranking via Ordered Multi-token Prediction. arXiv preprint                     Generative Rerank in Personalized Recommendation Systems. In Companion
+     arXiv:2510.25220 (2025). https://arxiv.org/abs/2510.25220                                      Proceedings of the ACM Web Conference 2025. doi:10.1145/3701716.3715251
+[15] Shuchang Liu, Qingpeng Cai, Zhankui He, Bowen Sun, Julian McAuley, Dong                   [31] Xinyuan Wang, Liang Wu, Dongjie Wang, and Yanjie Fu. 2025. PageLLM: A Multi-
+     Zheng, Peng Jiang, and Kun Gai. 2023. Generative Flow Network for Listwise Rec-                Grained Reward Framework for Whole-Page Optimization with Large Language
+     ommendation. In Proceedings of the 29th ACM SIGKDD Conference on Knowledge                     Models. arXiv preprint arXiv:2506.09084 (2025). https://arxiv.org/abs/2506.09084
+     Discovery and Data Mining. doi:10.1145/3580305.3599364                                    [32] Yue Wang, Dawei Yin, Luo Jie, Pengyuan Wang, Makoto Yamada, Yi Chang, and
+[16] Shuchang Liu, Qingpeng Cai, Bowen Sun, Yuhao Wang, Ji Jiang, Dong Zheng,                       Qiaozhu Mei. 2016. Beyond Ranking: Optimizing Whole-Page Presentation. In
+     Kun Gai, Peng Jiang, Xiangyu Zhao, and Yongfeng Zhang. 2023. Exploration and                   Proceedings of the Ninth ACM International Conference on Web Search and Data
+     Regularization of the Latent Action Space in Recommendation. In Proceedings of                 Mining. 103–112. doi:10.1145/2835776.2835824
+     the ACM Web Conference 2023. doi:10.1145/3543507.3583244                                  [33] Jianxiong Wei, Anxiang Zeng, Yueqiu Wu, Peng Guo, Qingsong Hua, and Qing-
+[17] Yue Meng, Cheng Guo, Yi Cao, Tong Liu, and Bo Zheng. 2025. A Genera-                           peng Cai. 2020. Generator and Critic: A Deep Reinforcement Learning Approach
+     tive Re-ranking Model for List-level Multi-objective Optimization at Taobao.                   for Slate Re-ranking in E-commerce. arXiv preprint arXiv:2005.12206 (2020).
+     In Proceedings of the 48th International ACM SIGIR Conference on Research and                  https://arxiv.org/abs/2005.12206
+     Development in Information Retrieval. doi:10.1145/3726302.3731935                         [34] Lin Xiao. 2022. On the Convergence Rates of Policy Gradient Methods. Journal
+[18] Yunsheng Pang, Zijian Liu, Yudong Li, Shaojie Zhu, Zijian Luo, Chenyun Yu, Sikai               of Machine Learning Research 23, 282 (2022), 1–36.
+     Wu, Shichen Shen, Cong Xu, Bin Wang, Kai Jiang, Chengxiang Zhuo, and Zang                 [35] Hailan Yang, Zhenyu Qi, Shuchang Liu, Xiaoyu Yang, Xiaobei Wang, Xiang Li,
+     Li. 2025. HiGR: Industrial-Scale Hierarchical Generative Slate Recommendation                  Lantao Hu, Han Li, and Kun Gai. 2025. Comprehensive List Generation for
+     Framework in Tencent. arXiv preprint arXiv:2512.24787 (2025). https://arxiv.org/               Multi-Generator Reranking. In Proceedings of the 48th International ACM SIGIR
+     abs/2512.24787                                                                                 Conference on Research and Development in Information Retrieval. doi:10.1145/
+[19] Changhua Pei, Yi Zhang, Yongfeng Zhang, Fei Sun, Xiao Lin, Hanxiao Sun, Jian                   3726302.3729933
+     Wu, Peng Jiang, Junfeng Ge, Wenwu Ou, and Dan Pei. 2019. Personalized Re-                 [36] Ruochen Yang, Yusheng Huang, Youfeng Zheng, Shuang Wen, Liangliang Chen,
+     ranking for Recommendation. In Proceedings of the 13th ACM Conference on                       Pengbo Xu, Xiaoyu Zhang, Shijun Wang, Shuang Yang, Zhaojie Liu, Lantao Hu,
+     Recommender Systems. doi:10.1145/3298689.3347000                                               Wenwu Ou, Jiawei Sheng, and Tingwen Liu. 2026. Reward Guided Decoding
+[20] Shashank Rajput, Nikhil Mehta, Anima Singh, Raghunandan H. Keshavan, Trung                     for Generative Recommendation. arXiv preprint arXiv:2607.25344 (2026). https:
+     Vu, Lukasz Heldt, Lichan Hong, Yi Tay, Vinh Q. Tran, Jonah Samost, Maciej                      //arxiv.org/abs/2607.25344
+     Kula, Ed H. Chi, and Maheswaran Sathiamoorthy. 2023. Recommender Systems                  [37] Jiaqi Zhai, Lucy Liao, Xing Liu, Yueming Wang, Rui Li, Xuan Cao, Leon Gao,
+     with Generative Retrieval. In Advances in Neural Information Processing Systems,               Zhaojie Gong, Fangda Gu, Michael He, Yinghai Lu, and Yu Shi. 2024. Actions
+     Vol. 36.                                                                                       Speak Louder than Words: Trillion-Parameter Sequential Transducers for Gener-
+[21] Yuxin Ren, Qiya Yang, Yichun Wu, Wei Xu, Yalong Wang, and Zhiqiang Zhang.                      ative Recommendations. In Proceedings of the 41st International Conference on
+     2024. Non-autoregressive Generative Models for Reranking Recommendation.                       Machine Learning (ICML) (PMLR, Vol. 235).
+                                                                                           9
+
+
+# PDF 第 10 页
+
+                                                                                                                                                            𝜋
+[38] Kaike Zhang, Xiaobei Wang, Shuchang Liu, Hailan Yang, Xiang Li, Lantao Hu,            so each conditional 𝜋 (· | 𝑠) enters one term, with weight 𝑑𝑡 𝑘 (𝑠) ≥ 0.
+     Han Li, Qi Cao, Fei Sun, and Kun Gai. 2026. GoalRank: Group-Relative Opti-            Lemma A.2 with 𝜇 = 𝜋𝑘 (· | 𝑠) and 𝑓 = 𝑄 𝜋𝑘 (𝑠, ·) gives 𝐹𝑠 (𝑝) =
+     mization for a Large Ranking Model. In International Conference on Learning
+     Representations (ICLR).                                                               𝜏 log 𝑍𝑘 (𝑠) − 𝜏KL(𝑝 ∥𝑞𝑘 (· | 𝑠)), uniquely maximized by 𝑞𝑘 (· | 𝑠). At
+[39] Kesen Zhao, Shuchang Liu, Qingpeng Cai, Xiangyu Zhao, Ziru Liu, Dong Zheng,           states that 𝜋𝑘 does not reach we define 𝑞𝑘 by (4) as well. Summing
+     Peng Jiang, and Kun Gai. 2023. KuaiSim: A Comprehensive Simulator for Recom-
+     mender Systems. In Advances in Neural Information Processing Systems, Vol. 36.
+                                                                                           over states also gives the exact surrogate gap
+     doi:10.52202/075280-1945
+                                                                                                                       ∑︁                                   
+[40] Xiangyu Zhao, Long Xia, Liang Zhang, Zhuoye Ding, Dawei Yin, and Jiliang                   L𝑘 (𝑞𝑘 ) − L𝑘 (𝜋) = 𝜏      E𝑠∼𝑑 𝜋𝑘 KL 𝜋 (· | 𝑠) ∥ 𝑞𝑘 (· | 𝑠) , (10)
+                                                                                                                                   𝑡
+     Tang. 2018. Deep Reinforcement Learning for Page-wise Recommendations. In                                           𝑡
+     Proceedings of the 12th ACM Conference on Recommender Systems. doi:10.1145/
+     3240323.3240374
+                                                                                           so maximizing L𝑘 is minimizing a reverse KL to 𝑞𝑘 on the current
+                                                                                           generator’s states. Note also that 𝑞𝑘 (· | 𝑠) and 𝜋𝑘 (· | 𝑠) have the
+                                                                                           same support.                                                       □
+A Proofs for Section 3
+A.1 Basic identities                                                                       A.4     Proof of Proposition 3.2
+All statements hold per request; expectations over requests are                               Proof. Apply (9) at each state with 𝜇 = 𝜋𝑘 (· | 𝑠) and 𝑓 =
+dropped. We use two standard tools.                                                        𝑄 𝜋𝑘 (𝑠, ·):
+   We call partial pages states. We write 𝑟 (𝑥) for the complete-page                                  𝐺𝑘 (𝑠) := E𝑎∼𝑞𝑘 (· |𝑠 ) 𝑄 𝜋𝑘 (𝑠, 𝑎) − 𝑉 𝜋𝑘 (𝑠)
+evaluator score. For a generator 𝑞, 𝑉 𝑞 (𝑠) is the expected evaluator                                                                               
+score when 𝑞 completes the page from state 𝑠, so 𝑉 𝑞 (𝑠) = 𝑎 𝑞(𝑎 |
+                                                                  Í                                           = 𝜏 KL𝑠 (𝑞𝑘 ∥𝜋𝑘 ) + KL𝑠 (𝜋𝑘 ∥𝑞𝑘 ) ≥ 0.
+𝑠)𝑄 𝑞 (𝑠, 𝑎), and 𝑄 𝑞 (𝑠, 𝑎) is 𝑉 𝑞 at the state (𝑠, 𝑎) that appends 𝑎 to 𝑠.               Lemma A.1 with 𝑝 = 𝑞𝑘 and 𝑞 = 𝜋𝑘 gives 𝐽 (𝑞𝑘 )−𝐽 (𝜋𝑘 ) =
+                                                                                                                                                            Í
+                                                                                                                                                            𝑡 E𝑠∼𝑑 𝑞𝑘 𝐺𝑘 (𝑠),
+                                                                                                                                                                  𝑡
+   Lemma A.1 (Performance difference Í     [11]). For any generators
+                                                                   
+                                                                                           which is (7).                                                              □
+                        Í
+𝑝 and 𝑞, 𝐽 (𝑝) − 𝐽 (𝑞) = 𝑡𝐿=1 E𝑠∼𝑑 𝑝   𝑎 𝑝 (𝑎 | 𝑠) 𝑄 (𝑠, 𝑎) − 𝑉 (𝑠) .
+                                                    𝑞          𝑞
+                                        𝑡
+                                                                                           A.5     Proof of Proposition 3.3
+    Proof. Sample a page from 𝑝 with states 𝑠 1, . . . , 𝑠𝐿+1 , where
+                                                             Í                             Let 𝑞𝑘𝑆 be (5) with 𝑄 𝜋𝑘 , as in Section 3.5. Write 𝑈 (𝑠) = A (𝑠) \ 𝑆 (𝑠)
+𝑠𝐿+1 = 𝑥 and 𝑉 𝑞 (𝑥) = 𝑟 (𝑥). Telescoping, 𝑟 (𝑥)−𝑉 𝑞 (𝑠 1 ) = 𝑡 𝑉 𝑞 (𝑠𝑡 +1 )−                              Í
+                                                                                           and 𝑚(𝑠) = 𝑎∈𝑆 (𝑠 ) 𝜋𝑘 (𝑎 | 𝑠). For 𝑚(𝑠) > 0, let 𝜌𝑠 and 𝑝˜𝑠 be
+         
+𝑉 𝑞 (𝑠𝑡 ) . Since 𝑠𝑡 +1 = (𝑠𝑡 , 𝑎𝑡 ) with 𝑎𝑡 ∼ 𝑝 (· | 𝑠𝑡 ), E[𝑉 𝑞 (𝑠𝑡 +1 ) |               𝜋𝑘 (· | 𝑠) and 𝑞𝑘𝑆 (· | 𝑠) restricted to 𝑆 (𝑠) and renormalized.
+        Í
+𝑠𝑡 ] = 𝑎 𝑝 (𝑎 | 𝑠𝑡 )𝑄 𝑞 (𝑠𝑡 , 𝑎). Taking expectations under 𝑝 gives the
+claim.                                                                    □                    Proof. Fix 𝑠 and write 𝑆 = 𝑆 (𝑠), 𝑈 = 𝑈 (𝑠), 𝑚 = 𝑚(𝑠), 𝑄 𝑎 =
+                                                                                           𝑄 𝜋𝑘 (𝑠, 𝑎). If 𝑚 = 0, normalization and the fixed unscored prob-
+  Lemma A.2 (Gibbs variational identity). Let 𝜇 be a distri-                               abilities force every feasible 𝑝 to equal 𝜋𝑘 (· | 𝑠). Consequently,
+bution on a finite set, 𝑓 a function on it, 𝜏 > 0, 𝑞 ∝ 𝜇 exp(𝑓 /𝜏)                         𝑞𝑘𝑆 (· | 𝑠) = 𝜋𝑘 (· | 𝑠) and the one-position advantage is zero. As-
+         Í
+and 𝑍 = 𝑎 𝜇 (𝑎) exp(𝑓 (𝑎)/𝜏). For every 𝑝 with support in that of                          sume 𝑚 > 0 below. Every feasible 𝑝 puts mass 𝑚 on 𝑆, so we
+  Í
+𝜇, 𝑎 𝑝 (𝑎) 𝑓 (𝑎) − 𝜏KL(𝑝 ∥𝜇) = 𝜏 log 𝑍 − 𝜏KL(𝑝 ∥𝑞). Hence 𝑞 is the                         can write 𝑝 = 𝑚 𝑝˜ and 𝜋𝑘 (· | 𝑠) = 𝑚 𝜌 on 𝑆, with 𝑝˜ and 𝜌 dis-
+unique maximizer of the left side, and                                                                                                Í
+                                                                                           tributions on 𝑆. On 𝑈 , 𝑝 = 𝜋𝑘 , so 𝑎∈𝑈 𝑝 (𝑎)𝑄 𝑎 is a constant and
+                                                                                                                            Í                𝑝 (𝑎)
+             E𝑞 𝑓 − E𝜇 𝑓 = 𝜏 KL(𝑞∥𝜇) + KL(𝜇 ∥𝑞) ≥ 0,            (9)                        the KL terms vanish. On 𝑆, 𝑎∈𝑆 𝑝 (𝑎) log 𝜋 (𝑎 |𝑠 ) = 𝑚KL(𝑝˜ ∥𝜌) and
+                                                                                           Í                                                   𝑘             
+with equality if and only if 𝑓 is constant on the support of 𝜇.                               𝑎∈𝑆 𝑝 (𝑎)𝑄 𝑎 = 𝑚 E𝑝˜ 𝑄. Hence 𝐹𝑠 (𝑝) = const+𝑚 E𝑝˜ 𝑄 −𝜏KL(𝑝˜ ∥𝜌) .
+                                                                                           By Lemma A.2 on 𝑆, this is maximized by 𝑝˜ ∝ 𝜌 exp(𝑄/𝜏), which
+   Proof. log 𝑞 = log 𝜇 + 𝑓 /𝜏 − log 𝑍 , so 𝜏KL(𝑝 ∥𝑞) = 𝜏KL(𝑝 ∥𝜇) −                        is (5). For the improvement, the terms on 𝑈 cancel, and (9) on 𝑆
+E𝑝 𝑓 + 𝜏 log 𝑍 . Evaluating the identity at 𝑝 = 𝑞 and at 𝑝 = 𝜇 and                         with 𝜇 = 𝜌 gives
+subtracting gives (9). Equality holds iff 𝑞 = 𝜇, i.e. iff 𝑓 is constant                                𝐺𝑘𝑆 (𝑠) := E𝑞𝑆 (· |𝑠 ) 𝑄 − 𝑉 𝜋𝑘 (𝑠) = 𝑚 E𝑝˜ 𝑄 − E𝜌 𝑄
+                                                                                                                                                            
+on the support of 𝜇.                                                 □                                              𝑘
+                                                                                                                                               
+                                                                                                               = 𝑚 𝜏 KL(𝑝˜ ∥𝜌) + KL(𝜌 ∥𝑝)     ˜ ≥ 0.
+A.2      First-order agreement of the local objective
+                                                                                           Lemma A.1 with 𝑝 = 𝑞𝑘𝑆 and 𝑞 = 𝜋𝑘 gives (8).                               □
+         with 𝐽
+             Í
+At 𝜋 = 𝜋𝑘 , 𝑎 𝜋𝑘 (𝑎 | 𝑠)𝑄 𝜋𝑘 (𝑠, 𝑎) − 𝑉 𝜋𝑘 (𝑠) = 0 and the KL term is                      A.6     Convergence of exact target updates
+zero, so L𝑘 (𝜋𝑘 ) = 𝐽 (𝜋𝑘 ). For a smooth, support-preserving param-                       We prove Proposition 3.4 for the exact full-scoring update (4). The
+eterization 𝜋𝜃 with 𝜋𝜃𝑘 = 𝜋𝑘 , Lemma A.1 gives 𝐽 (𝜋𝜃 ) − 𝐽 (𝜋𝑘 ) =                       argument adapts the constant-step policy mirror descent analyses
+Í            Í
+               𝑎 𝜋𝜃 (𝑎 | 𝑠)𝑄 (𝑠, 𝑎) − 𝑉
+                             𝜋𝑘           𝜋𝑘 (𝑠) . Differentiating at 𝜃 ,
+  𝑡 E𝑠∼𝑑 𝜋𝜃                                                             𝑘                  for discounted problems [12, 34] to our finite-horizon page con-
+         𝑡
+                  𝜋𝜃              Í
+                                    𝑎 𝜋𝑘 (𝑎 | 𝑠)𝑄 (𝑠, 𝑎) − 𝑉     (𝑠) = 0.
+the term from 𝑑𝑡 multiplies                       𝜋𝑘          𝜋 𝑘                          struction. As elsewhere in this appendix, we fix a request and omit
+               Í           Í
+So ∇𝐽 (𝜃 𝑘 ) = 𝑡 E𝑠∼𝑑 𝜋𝑘      𝑎 ∇𝜋𝜃 (𝑎 | 𝑠)𝑄 (𝑠, 𝑎) , the gradient of
+                                              𝜋𝑘                                           the expectation over requests.
+                        𝑡
+the first term in the bracket of (2). The KL term is minimized at 𝜋𝑘                         Proposition A.3 (Exact-update rate). Let 𝑅 = max𝑥 𝑟 (𝑥) −
+and has zero gradient there. Hence ∇L𝑘 = ∇𝐽 at 𝜋𝑘 .                                        min𝑥 𝑟 (𝑥) be the evaluator’s score range over the request’s feasible
+                                                                                           pages. Suppose 𝜋 𝑗+1 = 𝑞 𝑗 for all 𝑗, with a fixed 𝜏 > 0. For any feasible
+A.3      Proof of Proposition 3.1                                                          page 𝑥 ∗ with 𝜋0 (𝑥 ∗ ) > 0 and any integer 𝐾 ≥ 1,
+  Proof. Let 𝐹𝑠 (𝑝) be the objective    of (3). Then L𝑘 (𝜋) = 𝐽 (𝜋𝑘 ) +                                                        𝜏 log(1/𝜋0 (𝑥 ∗ )) + 𝐿𝑅
+                                                                                                         𝑟 (𝑥 ∗ ) − 𝐽 (𝜋𝐾 ) ≤
+Í                                   
+ 𝑡 E𝑠∼𝑑 𝜋𝑘 𝐹𝑠 (𝜋 (· | 𝑠)) − 𝑉
+                              𝜋𝑘 (𝑠) . A state determines its position 𝑡,                                                                               .         (11)
+         𝑡                                                                                                                               𝐾
+                                                                                      10
+
+
+# PDF 第 11 页
+
+   Proof. First, the improvement proof applies from any partial
+                                                        Í
+                                                                                          B.2     Evaluators
+page. At every 𝑠, the one-position advantage 𝑎 𝜋 𝑗+1 (𝑎 | 𝑠)𝑄 𝜋 𝑗 (𝑠, 𝑎)−                 Both evaluators are Transformer page scorers: on KuaiRand-1K,
+𝑉 𝜋 𝑗 (𝑠) is nonnegative by (9). Lemma A.1, started from 𝑠, therefore                     causal with a history encoder, predicting click, long view and like
+gives 𝑉 𝜋 𝑗 +1 (𝑠) ≥ 𝑉 𝜋 𝑗 (𝑠). The same argument includes the root, so                   with page weights 1, 1 and 10; on RL4RS-SeqSlate, causal across
+𝐽 (𝜋 𝑗 ) is nondecreasing. The target update also preserves support.                      slates and bidirectional within a slate, predicting purchase proba-
+   Write 𝑥 ∗ = (𝑎 ∗1, . . . , 𝑎𝐿∗ ) and let 𝑠𝑡∗ be its partial page at position 𝑡.        bility times an item-level weight.
+Fix one such partial page 𝑠 = 𝑠𝑡∗ and its next item 𝑎 ∗ = 𝑎𝑡∗ . Define
+                                Í
+the normalizer 𝑍 𝑗 (𝑠) = 𝑎 𝜋 𝑗 (𝑎 | 𝑠) exp(𝑄 𝜋 𝑗 (𝑠, 𝑎)/𝜏). Equation (4)                  B.3     Data partitions and constraints
+gives
+                                                                                             KuaiRand-1K. A page joins 𝑘 ∈ {2, 4, 8} consecutive requests
+  𝜋𝑗      ∗          𝜋𝑗        𝜋 𝑗+1 (𝑎 ∗ | 𝑠)                                            within a session (30-minute gaps), excluding pages above the 99.5th
+𝑄 (𝑠, 𝑎 ) − 𝑉 (𝑠) = 𝜏 log                       + 𝜏 log 𝑍 𝑗 (𝑠) − 𝑉 𝜋 𝑗 (𝑠).
+                                𝜋 𝑗 (𝑎 ∗ | 𝑠)                                             length percentile or with fewer than two items. Training, validation
+                                                                           (12)           and test pages start through May 1, on May 2–4 and on May 5–8,
+All probabilities in this ratio are positive because 𝜋0 (𝑥 ∗ ) > 0 and                    2022. Extra candidates are up to 𝑛 items the user saw within the next
+support is preserved.                                                                     24 hours, excluding items already on the page or in the evaluator’s
+   By Lemma A.2,                                                                          history, sampled with a page-ID seed so that all methods and seeds
+                      ∑︁                                                                  share the pools.
+      𝜏 log 𝑍 𝑗 (𝑠) =    𝜋 𝑗+1 (𝑎 | 𝑠)𝑄 𝜋 𝑗 (𝑠, 𝑎) − 𝜏KL𝑠 (𝜋 𝑗+1 ∥𝜋 𝑗 )
+                              𝑎
+                              ∑︁                                                             RL4RS-SeqSlate. Session ID modulo 10 assigns dataset-B sessions
+                          ≤        𝜋 𝑗+1 (𝑎 | 𝑠)𝑄 𝜋 𝑗 (𝑠, 𝑎) ≤ 𝑉 𝜋 𝑗 +1 (𝑠).              to training (0–4), validation (5) and test (6–9); each 𝐿 keeps sessions
+                              𝑎                                                           with exactly 𝐿/9 slates and a legal logged order. Following the
+The last inequality follows from 𝑄 𝜋 𝑗 (𝑠, 𝑎) = 𝑉 𝜋 𝑗 ((𝑠, 𝑎)) ≤ 𝑉 𝜋 𝑗 +1 ((𝑠, 𝑎)).       official code, each entry keeps its row eligibility, item IDs cannot
+Substitute this inequality into (12) and sum over 𝑗 = 0, . . . , 𝐾 − 1.                   repeat within a slate, and each slate holds at most one special item.
+Both the log ratios and the 𝑉 𝜋 𝑗 differences telescope:
+              ∑︁                                                                         B.4     Synthetic simulator
+                   𝑄 𝜋 𝑗 (𝑠, 𝑎 ∗ ) − 𝑉 𝜋 𝑗 (𝑠)
+                                               
+                                                                                          Each seed defines a world with 5,000 items, 30,000 requests, four
+                 𝑗 <𝐾                                                                     item formats and ten topics, split 80/10/10; runs use 6,000 training,
+                              𝜋𝐾 (𝑎 ∗ | 𝑠)                                                500 validation and all 3,000 test requests. Items have a topic vector
+                      ≤ 𝜏 log               + 𝑉 𝜋𝐾 (𝑠) − 𝑉 𝜋0 (𝑠)
+                              𝜋0 (𝑎 ∗ | 𝑠)                                                𝜃 𝑖 (one or two topics), an embedding 𝐸𝑖 near their topic centers,
+                      ≤ 𝜏 log(1/𝜋 0 (𝑎 ∗ | 𝑠)) + 𝑅.                                       a bias 𝑏𝑖 , a utility parameter 𝑤𝑖 and a satisfaction parameter ℎ𝑖 .
+                                                                                          A request has an embedding 𝑈 and format preferences 𝑈 𝑓 , and
+    Apply Lemma A.1 with the deterministic generator that follows                         keeps the top ten of 40 sampled items by noisy relevance. For a
+𝑥 ∗ and the generator 𝜋 𝑗 :                                                               page (𝑖 1, . . . , 𝑖 10 ), with position bucket 𝑏 (𝑡) = ⌊4(𝑡 − 1)/10⌋ and
+                                         𝐿
+                                        ∑︁                                                𝛿 (𝑑) = 𝑒 − (𝑑 −1)/2 , the click logit is
+              𝑟 (𝑥 ∗ ) − 𝐽 (𝜋 𝑗 ) =
+                                            𝜋 ∗ ∗
+                                            𝑄 𝑗 (𝑠𝑡 , 𝑎𝑡 ) − 𝑉 𝜋 𝑗 (𝑠𝑡∗ ) .
+                                                                         
+                                        𝑡 =1
+                                                                                          𝑧𝑡 = 𝑈 ⊤ 𝐸𝑖𝑡 + 𝑈 𝑓 [𝑓𝑖𝑡 ] + 𝑏𝑖𝑡 − 0.5𝑤𝑖𝑡 + 𝐴[𝑓𝑖𝑡 , 𝑏 (𝑡)]
+                                                                                               − 2 𝑘 𝜃 𝑖𝑡 𝑘 log 1 + 𝑗 <𝑡 𝜃 𝑖 𝑗 𝑘 + 2 𝑗 <𝑡 𝛿 (𝑡 − 𝑗)𝜃 𝑖⊤𝑗 𝑀𝜃 𝑖𝑡 − run𝑡 ,
+                                                                                                    Í                  Í             Í
+Summing over 𝑗 < 𝐾 and over the 𝐿 partial pages gives
+         ∑︁ 
+              𝑟 (𝑥 ∗ ) − 𝐽 (𝜋 𝑗 ) ≤ 𝜏 log(1/𝜋 0 (𝑥 ∗ )) + 𝐿𝑅,
+                                 
+                                                                                          where 𝐴 is a random format-by-position matrix, 𝑀 pairs comple-
+              𝑗 <𝐾                                                                        mentary topics and run𝑡 counts preceding consecutive items of
+                                                                                          the same format. The click probability at a reached position is
+using 𝜋0 (𝑥 ∗ ) = 𝑡 𝜋0 (𝑎𝑡∗ | 𝑠𝑡∗ ). Monotonicity of 𝐽 (𝜋 𝑗 ) bounds the
+                 Î
+                                                                                          𝑐𝑡 = 𝑡 −1/2 𝜎 (𝑧𝑡 ), a clicked item has utility 𝑣𝑖 = exp(𝑤𝑖 − 1/2), and
+left side below by 𝐾 [𝑟 (𝑥 ∗ ) − 𝐽 (𝜋𝐾 )], proving (11).                                           Í
+                                                                                          𝑟 (𝑥) = 𝑡 𝑒𝑡 𝑐𝑡 𝑣𝑖𝑡 , where 𝑒𝑡 is the probability of reaching position
+   Choose 𝑥 ∗ to maximize 𝑟 among pages supported by 𝜋0 . Support                         𝑡. Users stop after a click with probability (1 − 𝑒 −0.5 )𝜎 (ℎ𝑖 ), after a
+preservation also gives 𝐽 (𝜋𝐾 ) ≤ 𝑟 (𝑥 ∗ ). The gap therefore tends to                    non-click with probability 0.05(1−𝑒 −0.5 ), and abandon after a three-
+zero. Full support over legal choices includes every feasible page                        slot screen without clicks with probability 1 − 𝑒 −2 ; 𝑒𝑡 is computed
+and yields the global optimum.                                         □                  exactly by a two-state recursion. The exact optimum enumerates
+                                                                                          all 10! orders. The item-separable reference removes the four page-
+B Experimental details                                                                    context terms and replaces 𝑒𝑡 by its average 𝑒¯𝑡 over logged pages:
+                                                                                          𝑟 sep (𝑥) = 𝑡 𝑒¯𝑡 𝑡 −1/2 𝜎 (𝑧 0 (𝑖𝑡 ))𝑣𝑖𝑡 with the base logit 𝑧 0 . The page-
+                                                                                                      Í
+B.1 Training configuration
+All methods share a Transformer pointer generator (hidden size                            context contribution is 𝑟 (𝑥) − 𝑟 sep (𝑥); both parts are normalized by
+64, four heads, two encoder and two decoder layers, about 250K                            the optimal-page score.
+parameters), randomly initialized for each seed without pretraining.
+Table 6 lists our settings; 𝜏 is selected on validation data. Each round                  C     Baseline implementations
+draws 6,000 training requests on the public datasets (30,000 on the                       Baselines use the shared generator, masks, initialization and eval-
+industrial dataset) and fits two epochs at batch size 32 (256); the                       uator, which replaces each method’s own reward model; Table 5
+synthetic benchmark takes 2 Adam steps per 32-page target batch.                          lists their settings. Table 7 reports training-time evaluator calls; a
+                                                                                     11
+
+
+# PDF 第 12 页
+
+Table 5: Reported baseline configurations. † : selected on seed-0 validation. “as KR”: the KuaiRand-1K configuration at 𝐿 ≤ 28.
+Industrial: settings that differ from the shared ones; all industrial runs use batch 256.
+
+    Method          Shared settings                                     KuaiRand-1K              RL4RS-SeqSlate               Synthetic           Industrial
+    GoalRank        page loss over 16 auxiliary lists and the cur- —                             —                            32 epochs           16 fixed evaluator-guided lists with-
+                    rent greedy list, weights softmax(𝑧 (𝑟 )/1) ;                                                                                 out the current greedy list; weights
+                    Adam 10 −3 , batch 256                                                                                                        softmax(𝑧 (𝑟 )/0.3)
+    DeGRe           beam 8, all beams weighted by softmax(𝑟 /1) , —                              —                            32 epochs           beam 32; hard label from the best
+                    soft label 0.0099; Adam 10 −3 , batch 256                                                                                     beam
+    GFN4Rec         trajectory balance, list-average reward, 𝑏𝑟 = lr 10 −4                       lr 3 · 10 −4 †               lr 3 · 10 −4 †      lr 3·10 −4 ; 𝑏𝑟 = 0.5, reward (𝑟 +𝑏𝑟 ) 10 ;
+                    0.1, 𝑏 𝑓 = 1, 𝑏𝑧 = 1, batch 128, replay 50K                                                                                   no replay
+    HAC             official three-optimizer structure; critic 10 −3 , actor 10 −5 / 3 · 10 −4 / actor 10 −5 †                actor 3 · 10 −4 †   actor 3·10 −4 , with behavior and align-
+                    behavior 10 −4 , alignment weight 0.1 (lr 10 −5 †                                                                             ment losses in the actor optimizer;
+                    10 −4 ), Gaussian noise 0.1, 𝜖 = 0.01                                                                                         alignment weight 1.0; noise 0.3; no 𝜖
+    PPO             entropy 0.01                                       clip 0.2, GAE 0.95, lr RL4RS PPO: clip 0.3,            as KR               as KR, lr 3 · 10 −4 , entropy 0.001
+                                                                       10 −4 / 10−4 / 3 · 10 −4  GAE 1.0, adaptive KL, lr
+                                                                                                 10 −4
+    TD3N            twin critics, smoothing 0.2 (clip 0.5), delay 2, actor 10 −3                 actor 10 −3 †                actor 10 −4 †       actor 10 −4 , critic 3 · 10 −4 ; noise 0.3;
+                    critic 10 −3 , Gaussian noise 0.1, 10K random                                                                                 no warm-up
+                    warm-up steps
+    GRPO            8 pages per request, group-normalized advan- lr 3 · 10 −4                    lr 5 · 10 −4 / 3 · 10 −4 /   lr 3 · 10 −4        lr 10 −4 ; dual-clipped ratio
+                    tage, clip 0.2, 2 epochs, entropy 0.01                                       3 · 10 −4
+
+
+Table 6: Per-dataset settings for whole-page policy improve-                                     D Ablation and search protocols
+ment; legal items are counted per state.
+                                                                                                 D.1 Candidate-scoring protocol
+                                                                                                 The own-score arm keeps our hyperparameters, scored-set rule,
+          Dataset              𝜅, 𝜅 r     𝜏     Legal items         Fit
+                                                                                                 target formula, fitting recipe, seeds, computational budgets and
+          KuaiRand-1K     6, 2   1  15 / 29 / 56 2 epochs                                        request schedule and removes the completion rollouts. On RL4RS-
+          RL4RS-SeqSlate 6, 2    1  ≤6 / 9 / 12   2 epochs                                       SeqSlate, the own score is the candidate slot’s predicted score with
+          Industrial     16, 2 0.01     ≤20       2 epochs
+                                                                                                 a padded tail.
+          Synthetic       6, 2 10−4   11 − 𝑡     𝑈 = 2 steps
+
+                                                                                                 D.2       Data construction with updated generator
+                                                                                                 Figure 4 reports the comparisons. The ablated variant uses 𝜋0 , or
+      Table 7: Training-time evaluator calls (millions).                                         a frozen 𝜋𝑚 , wherever data construction draws on the generator:
+                                                                                                 sampled partial pages, scored-candidate selection, completions and
+      Method            KuaiRand-1K              RL4RS-SeqSlate         Industrial               prior probabilities in the target weights. It still constructs fresh
+                𝐿 ≤ 15 𝐿 ≤ 28 𝐿 ≤ 54 𝐿 = 18 𝐿 = 27 𝐿 = 36                 𝐿 ≤ 20                 targets throughout training, and the trained generator is never reset.
+                                                                                                 We reuse the reported runs and fix each ablated run’s computational
+      GoalRank 432.9 741.5 1242.5                89.3    21.3     9.5       127.5
+      DeGRe    1302.5 2333.4 3960.8             256.7    64.0    29.4       697.8                budget to the matching reported run’s number of rounds, with the
+      GFN4Rec     3.2    3.4    2.6               3.3     3.5     2.1         3.8                same per-round request sets, Adam steps per round and checkpoint-
+      HAC         2.7    2.7    2.7               3.1     3.6     2.7         3.1
+      PPO        11.3   17.7   13.1               8.9     6.1     4.0         3.1
+                                                                                                 selection rule; evaluator-call totals match, within 0.2% on RL4RS-
+      TD3N        3.7    2.8    3.6               2.7     3.4     2.7         4.0                SeqSlate.
+      GRPO       13.4   21.3   20.7              10.9    28.0    17.7        14.2                   For a freeze point 𝑓 and computational budget 𝑇 , the data-
+      Ours           66.6    168.9      397.1    62.1   155.3   159.9       396.1                construction generator is fixed to 𝜋𝑚 , 𝑚 = round(𝑓 𝑇 /100), from
+                                                                                                 the reference trajectory, and the trained generator continues from
+                                                                                                 that trajectory’s state for the remaining 𝑇 −𝑚 rounds; 100% is the re-
+                                                                                                 ported method. A few ablated runs select checkpoints near the end
+                                                                                                 of the budget, so these are comparisons at a matched computational
+call scores one complete or partial page, and GoalRank and DeGRe
+                                                                                                 budget, not asymptotic limits.
+include their offline target construction.
+                                                                                                 D.3       Prefix-score beam search at serving time
+C.1    Implementation choices                                                                    Search uses the candidate pools, legality masks and test requests
+(1) GoalRank’s official recipe uses learning rate 10−4 , batch 512                               of Table 2; widths {1, 8, 32} were fixed in advance, and each width
+    and 200 epochs.                                                                              runs once per setting. At each position, it extends every retained
+(2) HAC uses alignment learning rate 10−4 instead of the unstable                                prefix with each legal next item and keeps the top 𝑊 by the main
+    official 0.1; HAC and TD3N use Gaussian noise instead of the                                 evaluator’s score of the placed items; unfilled slots are masked, and
+    official codes’ uniform and Ornstein–Uhlenbeck noise.                                        no estimate of the remaining score is used. On KuaiRand-1K the
+(3) On the industrial dataset, GRPO uses a dual-clipped ratio and a                              evaluator is causal, so this score is exactly the sum of the placed
+    learning rate of 10−4 to avoid training divergence.                                          slots’ contributions; on RL4RS-SeqSlate it is causal across slates but
+                                                                                            12
+
+
+# PDF 第 13 页
+
+bidirectional within a slate. Final pages are scored by the referee;        around generation; they include candidate generation and feature
+infeasible search outputs, at most 0.63% on RL4RS-SeqSlate, are             construction and exclude data and model loading. These are batch-
+replaced by logged pages. Times are average batched generation              amortized per-page times rather than single-request latencies, and
+times per page on one A100 80GB GPU, with CUDA synchronization              are compared only within each dataset.
+
+
+
+
+                                                                       13
