@@ -1,0 +1,64 @@
+# 20261120 来源覆盖与筛选记录
+
+- 来源覆盖：covered
+- 历史未补齐缺口：7
+- 挂起待核实：5
+- Skill：3.5.5
+
+- `2610.15285v2`｜pending｜精确版本 PDF 下载仍失败，保留待补查
+  - 后续处理：automatic
+- `2611.25229v1`｜excluded｜§IV 实验仅为 WebQSP、WikiMovies、MetaQA 公开问答数据集与离线消融，没有生产流量对照；IBM Research 机构已确认
+  - 证据位置：PDF第5–8页§IV
+- `2611.25247v1`｜excluded｜首页作者机构仅TH Köln、University Zurich，未满足大型科技平台作者门槛；A/B未检查
+  - 证据位置：PDF第1页作者机构
+- `2611.25256v1`｜excluded｜§VI 实验仅Amazon Review三类目与Yelp公开离线benchmark，未报告生产A/B
+  - 证据位置：PDF第6–10页§VI
+- `2611.25527v1`｜excluded｜Meta作者；§4采用公共数据、工业日志固定候选池和合成评估，脚注明确这些是offline estimates而非expected online benefits
+  - 证据位置：PDF第5–8页§4，特别第6页脚注1
+- `2611.25606v1`｜excluded｜§III–V用2023年1月新闻日志进行生成/记忆/分布离线分析，未在生产流量测试，论文明确讨论if deployed
+  - 证据位置：PDF第3–6页§III–V
+- `2611.25659v1`｜selected｜阿里作者与淘宝搜索DNA-4生产A/B已核实
+  - 机构：首页作者列出Alibaba Group及公司邮箱
+  - 线上实验：§5淘宝搜索部署DNA-4，以生产CrossAttn-2对照，CTR+0.8%、GMV+0.5%；周期、流量和统计显著性未报告
+- `2611.25691v1`｜excluded｜首页机构为Aalborg、Verona、TU Wien大学，无大型科技平台作者；A/B未检查
+  - 证据位置：PDF第1页作者机构脚注
+- `2611.25733v1`｜excluded｜作者仅Telepathy Labs GmbH，非所要求的大型成熟科技平台；A/B未检查
+  - 证据位置：PDF第1页作者机构
+- `2611.25738v1`｜excluded｜§5.1–5.3（PDF6–7页）为八个公开数据集及24个时间分区的内部工业日志离线训练/测试，§6（PDF10页）结论仍限定于这些数据集，没有生产随机分流A/B及业务收益。
+  - 证据位置：PDF第6–7页§5.1–5.3及第10页§6
+- `2611.25845v1`｜excluded｜PDF首页四位作者机构均为香港理工大学计算学系，无大型科技平台作者。
+  - 证据位置：PDF第1页作者机构
+- `2611.26019v1`｜excluded｜PDF首页机构为马尔堡大学、TIB莱布尼茨信息中心、L3S/汉诺威大学、歌德大学图书馆及hessian.AI，无大型科技平台作者。
+  - 证据位置：PDF第1页作者机构
+- `2611.26096v1`｜selected｜Autodesk作者，autodesk.com生产推荐50/50随机分流A/B及转化收益已核验；注意该A/B未开启LLM语义特征。
+  - 机构：PDF第1页全部作者署名Autodesk；§5说明autodesk.com生产服务每天数百万请求，为成熟的大型科技平台。
+  - 线上实验：§4.2及Table 2：autodesk.com生产流量50/50随机分配，初始LSER替换规则推荐引擎，产品试用启动+17.1%、安装+10.5%、订单提交+14.8%，p<0.05；LLM语义特征未在该A/B开启。
+- `2611.26398v1`｜excluded｜PDF首页作者均隶属Eurecat加泰罗尼亚技术中心，无大型科技平台作者。
+  - 证据位置：PDF第1页作者机构
+- `2611.26531v1`｜selected｜Meta作者，广告排序模型特征优化系统已多次上线，原文报告生产A/B主指标+0.20%，指标未命名。
+  - 机构：PDF第1页全部作者署名Meta, Inc.及meta.com邮箱，符合大型科技平台作者要求。
+  - 线上实验：PDF第4页§5 Results/Online：系统优化生产模型超过六个月并多次上线，online A/B tests报告未命名的primary online metric提高0.20%；随机化、实验周期及显著性未报告。
+- `2611.25071v1`｜excluded｜PDF首页作者均隶属San Jose State University，无大型科技平台作者。
+  - 证据位置：PDF第1页作者机构
+- `2611.25377v1`｜excluded｜有Adobe Research作者，但§6–7为16名哈佛招募参与者的受控用户研究，每人Zoom一小时比较VideoTrail与YouTube，§9结论亦仅引用N=16研究；不是生产流量A/B。
+  - 证据位置：PDF第7–8页§6及第11页§9
+- `2611.25582v1`｜excluded｜有新浪微博作者，但§V–VI在隔离容器/单H800上按六小时开发预算测试九个RAG任务及五个回答模型，§VIII结论为基准评测；没有生产线上分流或业务A/B收益。
+  - 证据位置：PDF第7–8页§V–VI及第13页§VIII
+- `2611.25627v1`｜excluded｜首页作者机构为浙江财经大学、上海外国语大学，无大型科技平台作者；线上实验未继续检查。
+  - 证据位置：PDF第1页作者机构
+- `2611.25705v1`｜selected｜Amazon作者；§7报告供应商谈判助手8周生产A/B，200个vendor配对三元组、600笔真实谈判，memory-on相对memory-off轮数−18%、周期−15%。
+  - 机构：PDF首页四名作者所属机构明确为RBS Tech Sciences, Amazon，并列Amazon邮箱。
+  - 线上实验：§7生产供应商谈判助手8周live A/B：40位客户经理各5个vendor，每个vendor有memory-on、transfer-off、memory-off三笔独立谈判且顺序随机，总200组600笔；相对memory-off，轮数−18%、周期−15%（paired t-test n=200，两项p<0.05），达到目标的成交比例+9个百分点。
+- `2611.26521v1`｜excluded｜Amazon作者；§4.1明确评估固定客户事件导出、客户和时间切分训练/验证/测试集及离线预测R²；正文引用生产排序收益属于相关工作，没有本方法生产流量control/treatment业务实验。
+  - 证据位置：PDF第31–32页§4.1 Cohorts, extracts, and splits及§4–6实验
+- `2611.26609v1`｜excluded｜Microsoft Research作者；§6.1采用SIFT100M、DEEP100M、MSSpaceV100M离线基准与固定硬件评估ANN召回、延迟和SSD访问，查询集随机训练测试切分不是生产流量A/B，未报告线上业务指标。
+  - 证据位置：PDF第11–12页§6 Experiments、§6.1 Setup
+- `2502.16759v4`｜excluded｜含Google作者；§5为公开Google Maps数据80/20用户时间切分离线实验，§6.2.2的566人研究在Prolific上对给定历史与候选解释进行问卷评价，不是实际产品生产推荐流量A/B；没有生产业务收益。
+  - 证据位置：PDF第14–15页§5–5.1；第17–18页§6.2.2 Experimental design
+- `2603.29519v2`｜excluded｜Microsoft Research作者；§4在LIMIT及其变体、MS MARCO和HotpotQA上离线训练/测量Recall@K与灾难性遗忘，没有生产流量分组或线上业务指标。
+  - 证据位置：PDF第5–7页§4 Experiments、§4.1 Setup、§4.2 Datasets及§4.5
+- `2609.20050v3`｜excluded｜首页四位作者均属University of California San Diego电气与计算机工程系，无大型科技平台作者；线上实验未继续检查。
+  - 证据位置：PDF第1页作者机构
+- `2607.24542v2`｜excluded｜首页唯一作者机构为Institut des Sources Chrétiennes / HiSoMA / CNRS，非大型科技平台；线上实验未继续检查。
+  - 证据位置：PDF第1页作者机构
+- `2609.19153v3`｜excluded｜研究法律文本量化中的停用词预处理对意识形态预测、法律类型分类等文本分类结果的影响；采用TF-IDF与线性模型做预处理消融，不研究搜索召回、相关性排序、推荐或广告任务。
