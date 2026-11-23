@@ -1,0 +1,31 @@
+# 20261123 来源覆盖与筛选记录
+
+- 来源覆盖：covered
+- 历史未补齐缺口：7
+- 挂起待核实：5
+- Skill：3.5.5
+
+- `2610.15285v2`｜pending｜本轮精确版本PDF在arxiv.org与export.arxiv.org仍返回404，无法核验当前版本作者与实验；保留候选等待原文。
+  - 后续处理：automatic
+- `2611.26919v1`｜excluded｜Google作者已核实；实验是5个BEIR公开数据集的离线检索、路由评测，以及JAX组件计时和真实API往返计时推算端到端延迟，没有生产流量control/treatment业务A/B。
+  - 证据位置：§4.1–4.5、表5、§5
+- `2611.26921v1`｜excluded｜两名作者均为Shahid Beheshti University，无大型科技平台作者；线上门槛未继续检查。
+  - 证据位置：PDF第1页作者机构，已目视核对
+- `2611.27514v1`｜selected｜首页作者隶属AI VK；正文§6.3核实生产用户随机14天A/B，§6.4说明千万DAU和万级ranking QPS。
+  - 机构：首页五名作者均标AI VK；§6.4生产产品千万DAU、排序万级QPS，满足成熟大型内容平台规模。
+  - 线上实验：§6.3：14天生产用户随机A/B，DCNv2全特征对照vs DCDN移除工程ratio特征；CUPED用户级聚合双侧t检验，表6全部p<.01。TVT +0.33%、likes +3.25%、shares +16.26%、fullscreen +0.38%、shows −0.24%。
+- `2611.27910v1`｜excluded｜Microsoft作者已核实；实验为WDC Products实体匹配与STaRK-Amazon固定候选池检索，另有离线向量回填学生和消融，未报告生产流量A/B。
+  - 证据位置：§3–8及结论；附录实验
+- `2611.27211v1`｜excluded｜首页有Adobe Research、Amazon等机构；实验为LongLaMP三个公开任务完整测试集的生成指标、LLM judge及消融，不是生产流量A/B。
+  - 证据位置：§4–8、表1–3
+- `2611.27490v1`｜excluded｜首页唯一作者Turhan Can Kargın仅列个人邮箱和项目页，未标注大型科技平台任职；当前版本作者机构不满足门槛，线上门槛未继续检查。
+  - 证据位置：PDF第1页完整作者区，已目视核对
+- `2611.27743v1`｜excluded｜比较固定日期收集的2550万URL上启发式系统与LightGBM系统，指标为score lift、spam URL和clean rate；没有生产流量分组或业务A/B，真实HTTP/CDX请求是特征计算而非线上对照实验。
+  - 证据位置：§IV、表I、§V（PDF第3–4页）
+- `2611.27931v1`｜excluded｜作者机构为University of Central Florida和Kaunas University of Technology，无大型科技平台作者；线上门槛未继续检查。
+  - 证据位置：PDF第1页作者机构，已目视核对
+- `2508.07595v3`｜excluded｜首页含Kuaishou作者；实验在MovieLens、Video Games、Movies and TV公开数据上评测Recall/NDCG、冷启动、消融、推理效率及生成质量；online inference指部署推理路径，没有生产流量A/B或业务指标。
+  - 证据位置：§5.1–5.5、§6
+- `2607.24865v2`｜selected｜首页明确YouTube及Google DeepMind机构；§4.2表1生产A/B在已有协同SID基线新增SiDec内容重建，报告满意互动增量及置信区间。
+  - 机构：PDF首页作者分别隶属YouTube、Google DeepMind。
+  - 线上实验：§4.2表1生产A/B：基线已有Semantic ID协同表示，新增SiDec内容重建；观看页排序、首页排序和召回分别报告全站满意互动+0.09%、+0.08%、+0.06%，附区间；周期、分流比例和样本量未报告。
