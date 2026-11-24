@@ -8,6 +8,7 @@
 
 每日检查，有符合标准的新内容才出刊。
 
+- [2026-11-24｜Pinterest Weight Coding：让Agent直接编辑推荐模型权重 · 阿里 PROSPER：保留字面约束的LLM稀疏召回（2 篇）](digests/2026-11-24/README.md)
 - [2026-11-23｜VK DCDN：给 DCNv2 加除法，移除人工比率特征 · YouTube SiDec：用语义ID在图内重建内容向量（2 篇）](digests/2026-11-23/README.md)
 - [2026-11-20｜淘宝 DNA：用请求更新历史，继续加深精排模型 · Autodesk LSER：近线会话表示增强双塔召回 等（4 篇）](digests/2026-11-20/README.md)
 - [2026-11-19｜阿里 MARS：让近线智能体编排整条推荐链路 · Yandex X-split ARGUS：从双塔打分到可复用历史交互 等（3 篇）](digests/2026-11-19/README.md)
