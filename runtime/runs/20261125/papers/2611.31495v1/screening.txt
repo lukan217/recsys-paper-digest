@@ -1,0 +1,1542 @@
+# PDF 第 1 页
+
+                                             M ODERN ELECTRA: R EPLACED -T OKEN D ETECTION WITH
+                                              B OUNDARY-W INDOW R ECONSTRUCTION FOR C OMPACT
+                                                     E NCODERS THAT C LASSIFY AND E MBED
+
+
+                                                        Mykhailo Shtopko1 , Ihor Stepanov1 , Dmytro Vodianytskyi1 , Oleksandr Lukashov1
+                                                                            1
+                                                                              Knowledgator Engineering, Kyiv, Ukraine
+arXiv:2611.31495v1 [cs.CL] 23 Nov 2026
+
+
+
+
+                                                                   Correspondence: mykhailoshtopko@knowledgator.com
+
+
+
+
+                                                                                              A BSTRACT
+                                                  ELECTRA-style replaced-token detection (RTD) is a sample-efficient objective for pre-training text
+                                                  encoders, and RTD-trained models such as DeBERTaV3 are strong on classification benchmarks.
+                                                  The same models, however, are known to be poor backbones for embedding tasks such as retrieval
+                                                  and semantic similarity: the binary “original vs. replaced” signal does not ask the final layer to retain
+                                                  the token identity and contextual content that dense representations rely on. We introduce Moder-
+                                                  nELECTRA, a pre-training recipe that keeps RTD as the main objective and adds a lightweight
+                                                  auxiliary task, boundary-window reconstruction. For every token, we sample a window of 3–12
+                                                  tokens that strictly contains it and reconstruct the token’s original identity only from the discrimina-
+                                                  tor’s hidden states at the two window boundaries. The task costs one small FFN at training time and
+                                                  is discarded afterwards, yet it forces every final-layer state to carry information about its neighbour-
+                                                  hood. Combined with a frozen, separately pre-trained generator, a temperature curriculum for hard
+                                                  negatives and a 512→8192 length curriculum, we train two compact encoders: EdgeCoder-31M, an
+                                                  8-layer English model, and EdgeCoder-Multilingual-61M, a 16-layer model covering 46 languages,
+                                                  each on about 1T tokens. They reach 86.0 and 85.1 on GLUE. The English model outperforms
+                                                  Ettin-Enc-32m (83.5) and MiniLM-L12 (84.6) on GLUE while matching them on MTEB English
+                                                  v2 (51.1), and the multilingual model outperforms the 2.3× larger mmBERT-small on GLUE and
+                                                  Multilingual MiniLM and mDistilBERT on XTREME over the languages it covers. We also de-
+                                                  scribe FlashDeBERTa, our open-source fused implementation of DeBERTa’s disentangled attention
+                                                  that stores no n × n score matrix: at 4096 tokens it is 10× faster and uses 93% less memory than
+                                                  the reference implementation, and it loads existing DeBERTa checkpoints unchanged.
+
+                                         Keywords ELECTRA · FlashDeBERTa · Replaced-Token Detection · DeBERTa · Encoder Pre-training · Text
+                                         Embeddings · MTEB · Multilingual
+
+
+                                         1   Introduction
+
+                                         Bidirectional encoders remain the workhorse of production NLP: they power classification, named-entity recognition,
+                                         re-ranking, and the embedding models [Reimers and Gurevych, 2019] behind retrieval-augmented generation [Lewis
+                                         et al., 2020]. They are also the backbones of lightweight zero-shot models for information extraction and classification
+                                         such as GLiNER [Zaratiana et al., 2024, Stepanov and Shtopko, 2024] and GLiClass [Stepanov et al., 2025], which
+                                         typically build on DeBERTaV3. In these settings the encoder is called on every document and every query, so small
+                                         models with long context are worth far more than their benchmark position alone would suggest.
+                                         Two pre-training families dominate. Masked language modelling (MLM), used by BERT [Devlin et al., 2019],
+                                         RoBERTa [Liu et al., 2019], the first DeBERTa models [He et al., 2021], ModernBERT [Warner et al., 2025] and
+                                         mmBERT [Marone et al., 2025], trains on the 15–30% of positions that are masked [Wettig et al., 2023]. Replaced-
+                                         token detection (RTD), introduced by ELECTRA [Clark et al., 2020] and adopted by DeBERTaV3 [He et al., 2023],
+                                         trains a discriminator to decide for every token whether a small generator replaced it. RTD is markedly more sample-
+
+
+# PDF 第 2 页
+
+Knowledgator Engineering © 2026
+
+
+efficient [Clark et al., 2020], and RTD models remain among the strongest encoders on classification: DeBERTaV3-
+base reaches 88.1 GLUE, ahead of BERT-base (84.7) and RoBERTa-base (86.4) [Warner et al., 2025].
+
+
+The RTD embedding gap. It is well established that RTD encoders transfer poorly to embedding tasks, and to
+retrieval in particular. In the controlled comparison of Warner et al. [2025], in which every backbone is fine-tuned
+on MS MARCO with the same recipe as a dense retriever that encodes each text into one embedding (DPR-style),
+DeBERTaV3-base reaches only 20.2 nDCG@10 on BEIR, about half of BERT-base (38.9) and ModernBERT-base
+(41.6). DeBERTaV3-large reaches 25.6, against 44.0 for ModernBERT-large. The authors explicitly note DeBER-
+TaV3’s “strong results . . . on classification tasks but weak ones on retrieval”. Rep et al. [2024] make the same ob-
+servation for semantic textual similarity: ELECTRA’s sentence embeddings are weak enough that the community
+“tacitly stopped” using them, and the drop is concentrated in the discriminator’s last layer, which underperforms ear-
+lier layers. The gap also appears on MTEB. After the same contrastive fine-tuning for all models, Le Breton et al.
+[2025] report an average of 26.9 for DeBERTaV3-base and 27.1 for DeBERTaV3-large on MTEB English, against
+45.0–49.1 for BERT, RoBERTa and ModernBERT of the same sizes. Antoun et al. [2025] compare French encoders
+pre-trained on the same corpus: the RTD-trained CamemBERTaV2 averages 31.2 on MTEB-French, against 51.7 for
+the MLM-trained CamemBERTv2, although it is the best of the compared models on classification, NER and question
+answering.
+The cause is the objective itself. The generator proposes plausible replacements, often tokens that are semantically
+close to the original, so the discriminator has to tell near-synonyms apart in context. This is what makes RTD encoders
+strong on classification. But RTD asks the final layer for only one bit per token. Nothing in the loss requires the
+final hidden state of a token to encode which token it is or what its neighbours are, so the discriminator can discard
+everything that it does not need to detect a replacement. MLM, in contrast, must reconstruct the identity of each
+masked token from its context, which keeps lexical and contextual content in the final layer. Mean-pooled sentence
+embeddings and token-level matching rely on exactly this content.
+Antoun et al. [2025] instead attribute the failure to the architecture, and hypothesise that DeBERTa lacks the mech-
+anisms to build a document representation by pooling token states. The available evidence does not support this.
+DeBERTa models pre-trained with MLM show no such gap when they are fine-tuned as embedding models [Weller
+et al., 2026], and the models in this paper use the same disentangled attention and match MLM encoders of their size
+on embedding tasks (§6).
+
+
+This work. We keep RTD as the main training signal and add a small auxiliary task that restores the missing infor-
+mation: boundary-window reconstruction (§3.4). For every token we sample a window of 3–12 tokens that strictly
+contains it, and reconstruct the token’s original identity only from the final hidden states at the two window bound-
+aries. Every token is reconstructed in this way, and every token also serves as a boundary of the windows around its
+neighbours. Each final-layer state is therefore trained to carry information about the tokens up to ten positions to its
+left and right. The reconstruction is decoded through the frozen generator’s LM transform against the discriminator’s
+own token-embedding table, so the auxiliary task adds only one FFN at training time and nothing at inference.
+With this recipe, which we call ModernELECTRA, we train two compact encoders: EdgeCoder-31M, an 8-layer
+English model, and EdgeCoder-Multilingual-61M, a 16-layer model for 46 languages (§3–5). Both are strong on clas-
+sification for their size and, unlike earlier RTD models, match MLM encoders of the same size on English embedding
+tasks (§6).
+We focus on compact models on purpose. The quality of an encoder saturates as it grows: in the Ettin suite, where
+all sizes are trained on the same data, each doubling of the model adds about four GLUE points between 17M and
+68M parameters, while going from 400M to 1B parameters adds 0.8 [Weller et al., 2026]. Small models are therefore
+the range where quality is furthest from saturation and where a better pre-training recipe has the largest effect. They
+are also the models that run on CPUs and edge devices, and interest in this range is growing: recent encoder families
+ship small variants [Weller et al., 2026, Marone et al., 2025], and recent embedding models are designed for on-device
+use [Schechter Vera et al., 2025]. For RTD encoders this range also has a specific gap: to our knowledge, there was no
+compact model that keeps the classification quality of RTD and can also be used for embeddings.
+Training a DeBERTa model on 8192-token inputs also requires an efficient implementation of its attention, because the
+reference implementation stores several n × n matrices per head and cannot use standard fused kernels. We therefore
+describe FlashDeBERTa (§7), our open-source set of fused GPU kernels for disentangled attention with support for
+batches without padding. It is several times faster and far more memory-efficient on long inputs, and it works with
+existing DeBERTa-v2 and DeBERTa-v3 checkpoints.
+
+
+                                                           2
+
+
+# PDF 第 3 页
+
+Knowledgator Engineering © 2026
+
+
+2     Related Work
+Encoder pre-training objectives. BERT [Devlin et al., 2019] introduced masked language modelling, and
+RoBERTa [Liu et al., 2019] showed that more data, larger batches and dynamic masking improve it substantially.
+ELECTRA [Clark et al., 2020] replaced MLM with replaced-token detection against a jointly trained small generator
+and reported large gains in sample efficiency, especially for small models. DeBERTa [He et al., 2021] introduced disen-
+tangled content/position attention, and DeBERTaV3 [He et al., 2023] combined it with RTD and gradient-disentangled
+embedding sharing. Span-oriented objectives are closely related to our auxiliary task. SpanBERT [Joshi et al., 2020]
+predicts every token of a masked span from the representations of the span’s two boundary tokens and a position
+embedding (the span-boundary objective, SBO). Boundary-window reconstruction borrows this boundary-only bottle-
+neck but differs in three ways: it runs on the discriminator’s representations of a corrupted, unmasked sequence; it
+samples a window for every token rather than for masked spans; and it uses linear interpolation of the two boundary
+states by relative offset instead of a learned position embedding.
+
+Replacement sampling in ELECTRA. Several works improve how ELECTRA’s replacements are produced. Hao
+et al. [2021] observe that the jointly trained generator becomes over-confident and add a hardness-prediction head that
+samples replacements in proportion to the expected discriminator loss, together with a focal loss for the generator.
+Fast-ELECTRA [Dong et al., 2024] removes the cost of training the generator by using an existing language model
+as the auxiliary model, and finds that its replacements are too hard unless its output distribution is smoothed by a
+temperature that is decreased over pre-training. We adopt the same two ideas, a fixed pre-trained generator and a
+descending temperature schedule, and use a logarithmic schedule that spends only a short phase on easy replacements.
+
+Modern encoders. ModernBERT [Warner et al., 2025] revisited the encoder recipe with trillions of training to-
+kens, 8192-token context, rotary embeddings, alternating local/global attention and unpadding. Ettin [Weller et al.,
+2026] trained paired encoder and decoder suites on the same data, and mmBERT [Marone et al., 2025] extended the
+ModernBERT recipe to more than 1800 languages with an annealed language schedule. These models use MLM.
+Our models instead use DeBERTa’s disentangled relative attention and an RTD objective, implemented with custom
+FlashAttention-style kernels [Dao et al., 2022, Dao, 2024], which we describe in §7.
+
+RTD and embeddings. The weakness of RTD encoders on embedding tasks (§1) was measured on BEIR [Thakur
+et al., 2021] by Warner et al. [2025]. Rep et al. [2024] trace the poor STS performance of ELECTRA sentence
+embeddings to the discriminator’s last layer and repair it by truncating the model before fine-tuning. We address the
+problem during pre-training instead: the full depth of the discriminator is kept and its last layer is trained to preserve
+contextual token content.
+
+Combining MLM and RTD. The complementary strengths of the two objectives have motivated attempts to com-
+bine them, but the combination is not straightforward. He et al. [2023] show that when the generator (trained with
+MLM) and the discriminator (trained with RTD) share token embeddings, the two losses pull the embeddings in differ-
+ent directions, which they call tug-of-war dynamics. Their remedy, gradient-disentangled embedding sharing, stops
+the MLM gradient from reaching the discriminator’s embeddings, i.e. it resolves the conflict by separating the two ob-
+jectives rather than combining them. Clark et al. [2020] study hybrids of MLM and RTD as ablations, none of which
+surpasses pure RTD on GLUE. Conversely, after observing DeBERTaV3’s “strong results . . . on classification tasks
+but weak ones on retrieval”, Warner et al. [2025] name training that leverages both MLM and RTD as a promising
+direction. ModernELECTRA is such a combination, designed so that the two signals do not compete for the same
+representation (§3.4).
+
+3     Method
+ModernELECTRA trains a discriminator encoder Dθ against a frozen, separately pre-trained MLM generator G. Only
+the discriminator encoder is released. Figure 1 gives an overview of one training step.
+
+3.1   Backbone
+
+Both networks are DeBERTa-v2/v3 encoders [He et al., 2021, 2023] with disentangled relative attention (content-to-
+position and position-to-content terms, shared key projections, 512 logarithmic position buckets, LayerNorm on the
+relative embeddings) and no absolute position embeddings. All models use a factorized token embedding [Lan et al.,
+2020]: a 128-dimensional token table followed by a linear projection to the hidden size. With large vocabularies,
+this keeps the embedding matrix small (16.4M parameters for the English and 32.1M for the multilingual model) and
+
+
+                                                            3
+
+
+# PDF 第 4 页
+
+Knowledgator Engineering © 2026
+
+
+
+      clean x         the       chef      cooked       the       meal        for         us
+                                                                                                     frozen generator G
+                                                                                                         sample at T (s)
+
+ corrupted x   c
+                      the       chef        ate        the       meal        for         us
+
+
+
+                                       discriminator Dθ (FlashDeBERTa)
+
+
+
+                      h1         h2         h3         h4         h5         h6         h7
+
+  RTD LRTD           y =0       y =0       y =1       y =0       y =0      y =0         y =0
+                                                                                                                 (              )
+                                                                                                          b3 = LN 34 h2 + 41 h6
+
+                            window w = 5, target i = 3 (its own state unused), α = 14
+                                                                                                                          ⊤
+                                                                                                         ϕ → frozen τG → ED +β
+
+                                      L = LRTD + λ Lwin ,        λ = 0.003                           predict clean x3 = “cooked”   Lwin
+
+Figure 1: One ModernELECTRA training step. The frozen generator replaces masked positions by sampling at
+temperature T (s). The discriminator reads the corrupted sequence and is trained with token-level RTD on every
+position. In addition, every token is reconstructed (as its clean identity) from only the two boundary states of a
+randomly sampled window that strictly contains it, linearly interpolated by its relative offset. The two losses are
+summed, with weight λ = 0.003 on the window loss (Eq. 7).
+
+
+
+leaves most of the parameter budget for the Transformer layers. We reuse the tokenizers of DeBERTaV3 (English) and
+mDeBERTa-v3 (multilingual). Table 1 lists the configurations.
+
+
+Table 1: Model configurations. Only the discriminator encoder is released; the generator and the training heads are
+discarded after pre-training.
+                                                         EdgeCoder-31M                   EdgeCoder-Multilingual-61M
+                                                    Discriminator        Generator            Discriminator        Generator
+               Layers                                        8                4                 16               8
+               Hidden / FFN / heads                                           384 / 1536 / 6
+               Token embedding                              factorized: 128-d table + linear projection to 384
+               Relative attention                    c2p + p2c, shared keys, 512 log buckets, LN on rel. embeddings
+               Absolute positions                                                 none
+               Max. relative distance                      2048 (longer distances share the outermost buckets)
+               Dropout (hidden / attn.)                                         0.1 / 0.1
+               Tokenizer                              DeBERTa-v3 (128,100)                 mDeBERTa-v3 (251,000)
+               Parameters, total                        31.0M              24.2M                 61.0M              46.8M
+                 non-embedding                          14.2M                –                   28.4M                –
+               RTD head (training only)                 0.15M                                  0.15M
+               Window head (training only)        1.18M + 0.13M bias                     1.18M + 0.25M bias
+
+
+
+
+FlashDeBERTa. Both networks run on FlashDeBERTa (§7), our fused implementation of disentangled attention.
+The attention formulation is unchanged; FlashDeBERTa only avoids the dense n × n score matrices, which is what
+makes 8192-token pre-training of a DeBERTa model practical.
+
+
+                                                                    4
+
+
+# PDF 第 5 页
+
+Knowledgator Engineering © 2026
+
+
+Embedding initialisation. The discriminator encoder is initialised from scratch, except that its token table and
+embedding projection are copied from the pre-trained generator. The two tables are not tied afterwards: the generator
+stays frozen, and the discriminator’s table is trained by both losses.
+
+3.2   Corruption with a frozen generator
+
+Let x = (x1 , . . . , xn ) be a sequence of non-padding tokens. As in BERT, a set M of positions is selected with
+probability p (special tokens are never selected); 80% of them are replaced by [MASK], 10% by a random token and
+10% are left unchanged, giving x̃. The frozen generator predicts every selected position, and a replacement is sampled
+at temperature T :                                                     
+                                                                        x̂i , i ∈ M,
+                                                                 xci =                                             (1)
+                                                        
+                                 x̂i ∼ softmax G(x̃)i /T ,
+                                                                         xi , otherwise.
+A sample that equals the original token counts as original, so the RTD target is yi = ⊮[xci ̸= xi ].
+Unlike the original ELECTRA, where generator and discriminator are trained jointly, we pre-train the generator first
+and freeze it, similarly to Fast-ELECTRA [Dong et al., 2024], which replaces the jointly trained generator with an
+existing language model. This has three practical advantages at our scale. (i) The difficulty of the replacements
+is controlled explicitly by T instead of by the generator’s training dynamics. (ii) The generator forward pass runs
+without gradients on a large “superbatch”, so it costs a fraction of a discriminator step. (iii) The generator’s size can
+be chosen independently: we use half the discriminator’s depth (4 vs. 8 layers in English, 8 vs. 16 in the multilingual
+model), within the 1/4–1/2 range recommended by Clark et al. [2020].
+
+Hard-negative temperature curriculum. Early in training, the discriminator benefits from easy, noisy replace-
+ments; later, it needs plausible ones. As in Fast-ELECTRA [Dong et al., 2024] (§2), we lower the sampling tempera-
+ture logarithmically during Phase 1 (§5.2):
+                                                         
+                                                       s
+                                T (s) = T0 − c ln 1 +       ,     T0 = 1.5, c = 0.1,                               (2)
+                                                       s0
+where s is the optimizer step and s0 sets how fast the temperature falls (s0 ≈ 460 steps for the English model and
+≈ 660 for the multilingual one). Most of the decrease happens in the first few percent of training. For the English
+model, T = 1.39 after 1k steps, 1.03 after 50k and 0.90 at the end of Phase 1 (185k steps); for the multilingual model,
+T = 1.41, 1.07 and 0.93 at the end of Phase 1 (200k steps). Replacements are thus increasingly drawn from the
+generator’s high-probability region. In Phase 2, the temperature stays at its final Phase-1 value: 0.9 for the English
+model and 0.93 for the multilingual one. To keep the curves comparable while T changes, all RTD diagnostics are
+computed on an independently corrupted copy of the batch at a fixed T = 1.
+
+3.3   Replaced-token detection
+
+The discriminator reads the corrupted sequence, h = Dθ (xc ) ∈ Rn×d , and a small RTD head (LayerNorm, Linear
+d → d, GELU, Linear d → 1; 0.15M parameters) predicts yi for every non-padding token:
+                                                   n
+                                                1X
+                                                                                                          (3)
+                                                                        
+                                       LRTD =         BCE σ(r(hi )), yi .
+                                                n i=1
+
+3.4   Boundary-window reconstruction
+
+LRTD alone gives the final layer no reason to keep the identity of a token or the content of its neighbourhood (§1).
+A token-level reconstruction objective such as MLM would supply this information, but adding MLM directly to
+the discriminator is problematic. Apart from the tug-of-war on shared representations (§2), the two objectives make
+conflicting demands on the same position in a single forward pass: RTD needs the state of a replaced token to signal
+that it is implausible, whereas MLM needs the same state to reconstruct the original token, and MLM needs [MASK]
+inputs that the RTD input does not contain.
+The window task avoids both conflicts. A token is never reconstructed from its own state, but only from the final-layer
+states of two other tokens, the boundaries of a window around it, and the task runs on the same corrupted input in the
+same forward pass as RTD. Every token is a target and also a boundary of the windows around its neighbours, so a
+final-layer state only minimises the loss if it encodes the identities of the tokens around it, in order. This is the content
+that a mean-pooled sentence embedding aggregates. The target is always the clean token, also at replaced positions,
+so the boundaries must “see through” corruptions, which is complementary to RTD’s task of detecting them. The
+remaining tension between the two objectives is controlled by a single weight λ (Eq. 7).
+
+
+                                                             5
+
+
+# PDF 第 6 页
+
+Knowledgator Engineering © 2026
+
+
+Window sampling. For every position i that is neither padding nor a special token, we sample a width w uniformly
+from the feasible widths in [wmin , wmax ] = [3, 12], and then a left boundary l uniformly such that i lies strictly inside
+the window:
+                                  l ∈ { i − w + 2, . . . , i − 1 },     r = l + w − 1,                                  (4)
+where a width or offset is feasible only if the whole window [l, r] consists of real tokens of the same sequence.
+Boundaries may be replaced tokens. The target i itself is never visible to the reconstruction, and its own hidden state
+is not used.
+The width range was chosen empirically. Very short windows make the task too easy: it is learned quickly and the
+window head even begins to overfit. Very long windows make it too hard to provide a useful signal. A single fixed
+width does not work either: reconstruction quality drops sharply as soon as the distance between the target and the
+boundaries differs from the one seen in training. We therefore sample the width (and the offset of the target inside
+the window) for every token, so that each boundary state is trained to encode its neighbours over the whole range of
+distances from 1 to wmax − 2 = 10 tokens.
+
+Boundary interpolation.      The two boundary states are linearly interpolated by the relative offset of the target inside
+the window,
+                                           i−l
+                                                                                                                   (5)
+                                                                                   
+                                  αi =           ,     bi = LN (1 − αi ) hl + αi hr ,
+                                          w−1
+so a target next to the left boundary is reconstructed mostly from hl and vice versa. No position embedding is added:
+the relative position enters only through αi , so the boundary states themselves must encode which tokens lie at which
+distance.
+
+Decoding through the generator. bi passes through a trainable FFN ϕ(b) = W2 GELU(W1 b + c1 ) + c2 with the
+backbone’s dimensions (d → 4d → d), and is then decoded with the frozen generator’s LM transform τG (a dense
+layer into the 128-dimensional factorized embedding space, GELU, LayerNorm) against the discriminator’s trainable
+token table ED ∈ R|V |×128 and a trainable vocabulary bias β (initialised from the generator’s output bias):
+                                                                            1 X
+                                                                                                              (6)
+                                                    
+                 pθ (· | bi ) = softmax ED τG ϕ(bi ) + β ,        Lwin = −            log pθ (xi | bi ),
+                                                                             |W |
+                                                                                     i∈W
+
+where W is the set of positions with a feasible window (> 99.5% of tokens in practice), and xi is the clean original
+token, also at positions that were replaced. Reusing the generator’s transform keeps the head tiny (1.18M parameters
+for ϕ and 0.13–0.25M for β), and decoding against ED couples the auxiliary task to the input embeddings that the
+released model keeps.
+
+Total loss.
+                                        L = LRTD + λ Lwin ,      λ = 0.003.                                       (7)
+The weight λ was chosen empirically, because the two objectives pull in opposite directions. Increasing λ weakens the
+RTD task and lowers GLUE scores, but improves MTEB; decreasing it has the opposite effect. We selected λ = 0.003
+as the operating point that keeps most of the GLUE advantage of RTD while avoiding the poor embedding quality
+typical of pure RTD discriminators. At this weight, RTD remains the dominant signal and the window loss acts as
+a regulariser on the content of the final layer. The RTD head, ϕ, the window LayerNorm and β are dropped after
+pre-training.
+
+4     Pre-training Data
+We build two corpora with the same pipeline. The English corpus has ≈1.0T tokens from fourteen sources, and the
+English model reads all of it once. The multilingual corpus covers 46 languages and contains the English corpus as
+its English portion; the multilingual model reads ≈1.1T tokens of it. Both are split into three disjoint, length-stratified
+stages for a 512→2048→8192 length curriculum.
+
+4.1   Three length stages
+
+Length-based routing.      Documents are routed by an estimated token length ℓ̂ = ⌊|d|char /3⌋:
+                                                   
+                                                   3 ℓ̂ > 4096,
+                                                   
+                                       stage(d) = 2 1024 < ℓ̂ ≤ 4096,                                                   (8)
+                                                   
+                                                   1 ℓ̂ ≤ 1024.
+
+
+                                                            6
+
+
+# PDF 第 7 页
+
+Knowledgator Engineering © 2026
+
+
+The ratio of 3 characters per token intentionally over-estimates length (SentencePiece reaches 4–5 characters per token
+on typical English), so that dense text such as code, mathematics or legal boilerplate is not routed into a stage where it
+would be truncated. Character-based routing avoids a full tokenization pass over the raw corpus solely for routing.
+
+Overflow cascade. Each stage has a per-source token budget. When a stage’s budget is exhausted, further documents
+routed to it are split into non-overlapping chunks for the next shorter stage (at most 2048 tokens for Stage 2, 512 for
+Stage 1); a chunk is kept only if it is longer than half the target length, ℓchunk > Lmax /2. Long documents therefore
+still contribute to short-context training once the long-context budget is full. The stages are disjoint at the document
+level. Sources with mostly short documents get little or no Stage 3 budget, so Stage 3 is dominated by sources with
+naturally long documents: legal text, full papers, PDFs and books.
+
+Shuffling and storage. Within each source the order of raw shards is shuffled before tokenization, so budgets are
+filled with a representative sample rather than a chronological prefix. All shards of a stage are then merged and globally
+shuffled with a two-pass sliding-window procedure (windows of 500 shards, row-level shuffling within each window,
+a second pass over the already shuffled output). Each row holds one document (or chunk), stored right-padded to the
+stage length.
+
+4.2        English corpus
+
+The corpus is designed to cover a broad range of registers, domains and document lengths. Table 2 lists the contribution
+of each source to each stage.
+
+Table 2: Composition of the English corpus by source and stage (DeBERTa-v3 tokens, budgeted). Percentages sum to
+100 within each stage.
+                                                  Stage 1 (L = 512)   Stage 2 (L = 2048)   Stage 3 (L = 8192)
+                 Category     Source                %         B tok     %          B tok     %          B tok
+                 Web          FineWeb-Edu         79.0       711.2    24.6         19.70    5.8          1.75
+                 News         CC-News              0.8         7.0     3.8          3.00    0.0          0.00
+                 Sci. PDFs    FinePDFs-Edu         4.1        36.5    14.4         11.50   20.0          6.00
+                 Reference    Wikipedia EN         0.1         1.1     2.2          1.80    3.4          1.02
+                 Books        Project Gutenberg    0.2         2.2     2.5          2.00    6.7          2.00
+                 Legal        Pile of Law          1.3        12.0     7.5          6.00   13.3          4.00
+                 Code         StarCoderData        4.1        36.5     8.4          6.75    4.2          1.25
+                 Code         SciCode              0.4         4.0     1.9          1.50    0.8          0.25
+                 Math         AutoMathText         1.7        15.0     3.8          3.00    4.1          1.23
+                 Math         Open-Web-Math        0.4         3.6     5.6          4.50    5.0          1.50
+                 Scientific   peS2o                2.8        25.0    11.3          9.00   16.7          5.00
+                 Social/Q&A   Stack Exchange       2.6        23.7     1.9          1.50    0.8          0.25
+                 Scientific   arXiv (TeX)          1.5        13.1     7.5          6.00   13.3          4.00
+                 Biomedical   PubMed Central       1.0         9.1     4.7          3.75    6.7          2.00
+                 Total                            100        900.0    100          80.00   100          30.00
+
+
+Web and news. FineWeb-Edu [Penedo et al., 2024], web text filtered from CommonCrawl by a classifier trained
+on educational-quality annotations, is the dominant source of Stage 1 (79% of tokens) and is sharply reduced in later
+stages. CC-News [Hamborg et al., 2017] adds contemporary factual prose with a high density of named entities.
+
+Long-form documents. FinePDFs-Edu [Kydlíček et al., 2025] provides text extracted from educational and tech-
+nical PDFs; because PDF text is dense and long, its share grows from 4% in Stage 1 to 20% in Stage 3. English
+Wikipedia contributes structured encyclopaedic prose at all stages. Project Gutenberg1 supplies public-domain books,
+which are chunked by the overflow cascade (§4.1) and are most valuable at Stage 3. Pile of Law [Henderson et al.,
+2022] adds court opinions, contracts, statutes and regulatory filings; contracts are particularly long (median ≈24K
+characters), making this the most concentrated source of naturally long documents.
+
+Code and mathematics. StarCoderData [Li et al., 2023] provides source code in more than 80 programming lan-
+guages, and SciCode adds scientific code from open-access repositories. Open-Web-Math [Paster et al., 2023] and
+AutoMathText [Zhang et al., 2025] cover mathematical web text and self-contained mathematical exposition.
+      1
+          https://www.gutenberg.org
+
+
+                                                              7
+
+
+# PDF 第 8 页
+
+Knowledgator Engineering © 2026
+
+
+Scientific and biomedical text. peS2o [Soldaini and Lo, 2023] (v3) contributes open-access papers and abstracts
+from Semantic Scholar. arXiv preprints are included in their native LATEX source, preserving notation and structural
+markup. PubMed Central Open Access articles are parsed from JATS XML into a structured representation that keeps
+the section hierarchy, abstract, figure captions and inline citation markers and drops reference lists. Stack Exchange
+threads add informal technical question–answer text.
+
+Licences of scientific papers. We use only papers that are openly available for reuse. peS2o contains open-access
+papers only, and from PubMed Central we take only the Open Access subset (its commercial and non-commercial
+licence tiers), not the full archive.
+
+4.3   Multilingual corpus
+
+The multilingual corpus combines the whole English corpus as its English portion with three multilingual sources:
+FineWeb-2 [Penedo et al., 2025] for 45 non-English languages, and FinePDFs-Edu and the full FinePDFs [Kydlíček
+et al., 2025] for 41 and 32 languages, respectively (Table 3). Web text dominates the short stage: FineWeb-2 provides
+half of the Stage 1 tokens and the two PDF sources only 2.5%. In the long stages the balance shifts towards PDFs,
+which reach 38% of Stage 3, because long documents in most languages come mainly from PDFs. All text is tokenized
+with the mDeBERTa-v3 SentencePiece tokenizer.
+
+Table 3: Multilingual data read by the discriminator, by source and stage (mDeBERTa-v3 tokens; expected values,
+since the training shards are shuffled). Percentages sum to 100 within each stage. The per-language breakdown is in
+Appendix B.
+                                                  Stage 1 (L = 512)     Stage 2 (L = 2048)   Stage 3 (L = 8192)
+            Source                        Lang.     %           B tok     %          B tok     %          B tok
+            English corpus (14 sources)      1    47.5       488.5      39.7          14.8   29.8           5.9
+            FineWeb-2                       45    50.0       513.6      44.9          16.7   31.9           6.3
+            FinePDFs-Edu                    41     2.3        24.0      12.0           4.5   26.9           5.3
+            FinePDFs (full)                 32     0.2         2.0       3.4           1.3   11.4           2.3
+            Total                           46    100       1028.1      100           37.2   100           19.8
+
+
+Language selection. The model is aimed at English, the official languages of the European Union and their neigh-
+bours (with particular attention to Slavic languages), and the largest global markets: 46 languages in 10 scripts in total
+(Appendix B). The set includes all 24 official EU languages and 12 Slavic languages. We also deliberately include
+Latin: it is no longer spoken, but it remains the source of much scientific, medical and legal vocabulary in European
+languages. Its text comes mostly from long PDF documents, so its share is small in Stage 1 and grows in the long
+stages.
+
+Language balance. English is kept as the largest single language (47.5% of Stage 1) as the main source of scientific
+and technical knowledge and of code; its share falls to 39.7% in Stage 2 and 29.8% in Stage 3. The non-English budget
+is distributed by temperature sampling, with each language’s share proportional to the square root of its available
+tokens, separately for web and PDF sources. This reduces the gap between large and small languages: in Stage 1 the
+largest non-English language, Russian, has 4.7% of the tokens and the smallest, Yiddish, 0.05%. FinePDFs-Edu is
+used first, and the full FinePDFs only where the educational subset runs out.
+
+Repetition and routing. Repetition is limited: documents may be repeated only in Stage 1, at most five times for
+the smallest languages (Irish, Maltese, Swahili, Yiddish) and at most twice for a few mid-sized ones; most languages
+are read only once, and Stages 2 and 3 never repeat a document within a stage. Stage routing uses a per-language
+characters-per-token estimate instead of the fixed English ratio of §4.1, since this ratio differs widely between scripts.
+The English shards are decoded and re-encoded with the mDeBERTa-v3 tokenizer.
+
+4.4   Resulting stages
+
+Table 4 summarises the three stages for both models. Padding grows with length: 22.5%, 27.5% and 35.0% of token
+slots in the English Stages 1–3. For this reason, we report all budgets in real (non-padding) tokens.
+
+
+
+
+                                                            8
+
+
+# PDF 第 9 页
+
+Knowledgator Engineering © 2026
+
+
+
+Table 4: The three length stages after tokenization. The English columns describe the whole corpus, which the
+English model reads once. The multilingual columns give the data read by the multilingual discriminator (for Phase 2,
+the expected draw from the shuffled decay mix). “Real tokens” exclude padding; “Mean len.” is the mean number of
+real tokens per row.
+                                                 English                            Multilingual
+                       Stage   Lmax     Rows    Real tok.   Mean len.       Rows     Real tok.    Mean len.
+                       1        512    2,268M    900.1B             397   2,492M    1,028.1B           413
+                       2       2048     53.8M     79.8B           1,485    23.7M       37.2B         1,572
+                       3       8192     5.66M     30.2B           5,325      3.3M      19.8B         6,052
+                       Total           2,328M   1,010.1B                  2,519M    1,085.1B
+
+
+5     Training
+Both models follow the same two-phase recipe. In Phase 1, the generator and then the discriminator are pre-trained on
+the short-context Stage 1 data (512 tokens), which accounts for roughly 90% of the discriminator’s tokens. In Phase 2,
+the discriminator is continued on the long-document Stages 2 and 3 (up to 8192 tokens) and its learning rate is decayed.
+The two models differ only in how Phase 2 is organised (§5.3). Tables 5 and 6 list all runs.
+
+Table 5: Training runs of EdgeCoder-31M. Each discriminator run continues from the previous one; in Phase 2,
+Stage 2 and Stage 3 are trained one after the other against the frozen generator with 512-token chunked attention.
+“Real tok./step” excludes padding. WSD fractions are warmup / stable / decay in % of steps; the arrow gives the final
+learning rate relative to the peak. ×3: learning-rate multiplier for the relative-position embeddings and the RTD and
+window heads.
+ Phase Run                Data       L     p Real tok./step      Steps Peak LR            Schedule (WSD) Real tokens
+         generator     Stage 1        512 0.3          4.88M 18,500 6 × 10−4                     5/85/10 → 0.1×     90.2B
+ 1
+         discriminator Stage 1        512 0.3          4.88M 185,000 6 × 10−4                    5/85/10 → 0.1×    902.0B
+         discriminator Stage 2 2048 0.3                4.56M       17,500 6 × 10−5 , ×3 5/80/15 → 0.5×              79.8B
+ 2
+         discriminator Stage 3 8192 0.3                4.09M        7,370 3 × 10−5 , ×3 2/48/50 → 0                 30.1B
+ Discriminator total                                                                                               1,012B
+
+
+
+Table 6: Training runs of EdgeCoder-Multilingual-61M, in the format of Table 5. The Phase-1 discriminator has no
+decay; Phase 2 supplies it. ∗ Decay mix: Stage-2 and Stage-3 rows plus Stage-1 rows not read in Phase 1 (20% of the
+tokens).
+ Phase Run             Data              L     p Real tok./step    Steps Peak LR Schedule (WSD) Real tokens
+         generator     Stage 1            512 0.3            5.07M 39,490 6 × 10−4 5/85/10 → 0.1×                   200.2B
+ 1
+         discriminator Stage 1            512 0.3            5.07M 200,000 6 × 10−4 7/93/0                        1,013.9B
+ 2       discriminator decay mix* ≤8192 0.3                  7.12M        10,000 6 × 10−4 6/44/50 → 0               71.2B
+ Discriminator total                                                                                               1,085B
+
+
+5.1   Common setup
+
+All runs use PyTorch with Accelerate and FSDP2 on a single node with eight GPUs: 8× NVIDIA RTX PRO 6000
+Blackwell (96 GB) for the English model and 8× NVIDIA H100 (80 GB) for the multilingual model. The whole
+model is one FSDP unit (no auto-wrap, no CPU offload, no resharding after the forward pass). We train in bf16 mixed
+precision with TF32 matrix multiplications and fp32 master weights.
+
+Unpadded computation. In all runs, generator and discriminator, the encoders run on real tokens only (§7), and
+outputs and gradients match the padded computation exactly. The padding in the stored stages (§4.4) thus affects only
+the number of real tokens per batch, not the compute spent per real token.
+
+
+                                                              9
+
+
+# PDF 第 10 页
+
+Knowledgator Engineering © 2026
+
+
+Optimisation. We use StableAdamW [Wortsman et al., 2023] with β = (0.9, 0.98), ϵ = 10−6 , decoupled weight
+decay 0.01 and no gradient clipping, and a warmup–stable–decay
+                                                 √             (WSD) schedule [Hu et al., 2024, Hägele et al.,
+2024]: linear warmup, a constant phase, and a 1 − · decay,
+                                
+                                t/Tw ,
+                                                                   t < Tw ,
+                   η(t) = ηmax · 1,                               Tw ≤ t < Tw + Ts ,                               (9)
+                                r + (1 − r) 1 − p(t − T − T )/T , otherwise,
+                                
+                                                        w   s   d
+
+
+where r is the final-to-peak learning-rate ratio. Every run starts from a fresh optimizer state.
+
+Batch. Every Phase-1 run (generator and discriminator, both languages) processes 8 GPUs × 4 accumulation steps ×
+384 rows × 512 = 6,291,456 token slots per optimizer step, of which 4.88M (English) and 5.07M (multilingual) are
+real tokens. Since the vocabulary projection of a 250K-token vocabulary is the largest activation in the model, all
+vocabulary projections (generator, window head) are computed in chunks of 8192 tokens, so logits never grow with
+the batch.
+
+5.2   Phase 1: short-context pre-training
+
+The generator is trained from scratch with MLM at masking rate p = 0.3 on Stage-1 data (90B real tokens for the
+4-layer English generator, 200B for the 8-layer multilingual one) and then frozen. The discriminator is trained against
+the frozen generator at p = 0.3, peak learning rate 6 × 10−4 and the logarithmic temperature schedule of Eq. (2).
+                                                                                                                     √
+The English discriminator makes one full pass over Stage 1 (185,000 steps, 902B real tokens) and ends with a 1 − ·
+decay to 0.1× the peak rate over the last 10% of steps. The multilingual discriminator is trained for 200,000 steps
+(1.01T real tokens) at a constant learning rate after warmup, so that its only decay happens in Phase 2, on long-context
+data.
+
+5.3   Phase 2: long-context training and decay
+
+Phase 2 continues the discriminator on long documents and anneals it, at a generator temperature of 0.9 (English) or
+0.93 (multilingual; §3.2). The English model reads all of its long-document data (Stages 2 and 3) once; the multilingual
+model reads 71.2B tokens of a mix dominated by long documents. In both models, the generator is not trained further:
+the frozen Phase-1 generator is reused with chunked attention.
+
+Chunked generator attention. The frozen generator is trained only on rows of at most 512 tokens, and its predic-
+tions degrade sharply on much longer rows. Instead of continuing the generator on long documents, we run it with
+block-diagonal attention over independent 512-token segments in a single forward pass (cheaper than full attention),
+while the discriminator attends over the full row. Corruption only needs plausible local replacements, so a 512-token
+context is sufficient for the generator; in our preliminary experiments, continuing the generator on long-context data
+made no noticeable difference for the discriminator, and dropping it removes one training run per long-context stage.
+
+English model: two consecutive sub-stages. For the English model, Phase 2 runs over Stage 2 (2048 tokens, 79.8B
+real tokens) and then Stage 3 (8192 tokens, 30.1B), each in one pass and without Stage-1 replay, against the same
+frozen Phase-1 generator; the masking rate stays at p = 0.3. Since the Phase-1 checkpoint has already been decayed
+to 6 × 10−5 , the Stage-2 run continues at that learning rate instead of re-warming. The relative-position embeddings,
+whose far buckets were never trained at 512 tokens, and the RTD and window heads receive a 3× learning-rate
+multiplier. The Stage-3 run starts from the Stage-2 discriminator, continues at 3 × 10−5 and decays to zero over its
+second half.
+
+Multilingual model: a single mixed decay run. The decay mix combines Stage 2 and Stage 3 with Stage-1 rows
+taken only from shards that Phase 1 never reached, so no data is repeated. By tokens it is 20.0% / 52.3% / 27.8% from
+Stages 1/2/3, with a mean row length of 1159, stored without padding and globally shuffled. Phase 2 starts from all
+Phase-1 weights with a fresh optimizer, re-warms over 580 steps to the peak learning rate, and decays it to zero over
+the last 5,000 of 10,000 steps (6,144 rows and ≈7.1M real tokens per step, 71.2B tokens in total). The masking rate
+stays at p = 0.3.
+
+
+                                                           10
+
+
+# PDF 第 11 页
+
+Knowledgator Engineering © 2026
+
+
+6         Results
+We evaluate the released discriminators on natural-language understanding (GLUE [Wang et al., 2019]), embedding
+tasks (MTEB English v2, MTEB Multilingual) and zero-shot cross-lingual transfer (XTREME). Unless noted other-
+wise, results are single runs with hyperparameters chosen on development data.
+
+6.1       GLUE
+
+Protocol. We follow the Ettin protocol [Weller et al., 2026]: learning rate {1, 3, 5, 8, 10}×10−5 , batch size {16, 32},
+epochs {1, 2, 3, 4} for large tasks and {2, 5, 10, 12} for small ones, weight decay 10−6 , no warmup, maximum length
+512, bf16. We report the best dev score of the sweep. All runs use a single seed (42). MRPC, STS-B and RTE
+start from an MNLI-adapted checkpoint: the model is fine-tuned on MNLI and interpolated back into the pre-trained
+weights, as in WiSE-FT [Wortsman et al., 2022] (MNLI share 0.9 for the body and word embeddings and 1.0 for the
+relative-position buckets).
+
+Table 7: GLUE dev results. Our rows: best of the hyperparameter sweep with a single seed (§6.1). Baseline rows are
+copied from the cited papers: English baselines from Ettin [Weller et al., 2026] (same protocol as ours), multilingual
+baselines from mmBERT [Marone et al., 2025] (learning rate and epochs swept, best per task), and DeBERTaV3-base
+from ModernBERT [Warner et al., 2025] (average only). CoLA: Matthews correlation; STS-B: Spearman; MRPC:
+mean of accuracy and F1 for our models; other tasks: accuracy. Params: total parameters.
+ Model                                     Params CoLA SST-2 MRPC STS-B QQP MNLI QNLI RTE                          Avg
+ English encoders, ≤35M parameters
+ BERT-small [Turc et al., 2019]            28.8M     44.8        90.1   83.1   87.6   90.1    79.2   88.2   69.3   79.0
+ MiniLM-L12 [Wang et al., 2020]            33.4M     59.1        93.3   91.2   89.2   91.5    85.6   91.9   74.7   84.6
+ Ettin-Enc-32m [Weller et al., 2026]       31.9M     57.4        92.0   89.7   89.5   91.0    83.4   90.7   74.7   83.5
+ EdgeCoder-31M                             31.0M     64.9        92.2   91.8   90.2   91.1    84.5   90.3   82.7   86.0
+ Larger English encoders (reference)
+ DistilBERT [Sanh et al., 2019]            66.4M     56.9        92.2   86.8   87.4   90.8    82.7   89.5 66.1 81.5
+ Ettin-Enc-68m [Weller et al., 2026]       68.1M     64.8        94.4   92.2   91.1   91.9    87.0   92.9 83.8 87.2
+ BERT-base [Devlin et al., 2019]          109.5M     59.0        93.1   89.5   89.4   91.4    85.4   91.6 78.2 84.7
+ DeBERTaV3-base [He et al., 2023]           184M                                                               88.1
+ ModernBERT-base [Warner et al., 2025]    149.0M     65.1        96.0   92.2   91.8   92.1    89.1   93.9 87.4 88.4
+ Multilingual encoders
+ mDistilBERT [Sanh et al., 2019]         134.7M      34.7        89.4   90.5   87.5   86.6    79.0   87.5   73.3   77.5
+ Multilingual MiniLM [Wang et al., 2020] 117.7M      25.4        91.6   91.3   88.6   87.7    82.1   89.7   75.8   78.3
+ mmBERT-small [Marone et al., 2025]      140.5M      61.8        93.1   91.6   90.3   88.6    85.8   91.9   81.9   84.7
+ EdgeCoder-Multilingual-61M               61.0M      58.3        91.4   92.1   90.2   91.5    84.8   91.2   81.6   85.1
+
+
+Results. Among English encoders of comparable size (Table 7), EdgeCoder-31M reaches 86.0 GLUE, ahead of Ettin-
+Enc-32m (83.5), evaluated with the same protocol, MiniLM-L12 (84.6) and BERT-small (79.0). It is also ahead of
+BERT-base (84.7) and DistilBERT (81.5), and 1.2 points behind Ettin-Enc-68m (87.2), which has twice its parameters.
+The largest gains are on CoLA (+7.5 over Ettin-Enc-32m) and RTE (+8.0), where RTD encoders are known to be
+strong. EdgeCoder-Multilingual-61M reaches 85.1, ahead of the 2.3× larger mmBERT-small (84.7) and far ahead of
+Multilingual MiniLM (78.3) and mDistilBERT (77.5). Despite spending more than half of its pre-training on other
+languages, it is only 0.9 points behind our English model, with the gap concentrated in CoLA (−6.6).
+
+6.2       Embedding tasks: MTEB
+
+Protocol. Following mmBERT [Marone et al., 2025], each backbone is fine-tuned once into a sentence embed-
+ding model on MS MARCO [Bajaj et al., 2016] (query, positive, mined hard negative) triplets2 with Sentence-
+Transformers [Reimers and Gurevych, 2019]. Training is contrastive: we use the multiple-negatives ranking (In-
+foNCE) loss [Henderson et al., 2017, van den Oord et al., 2018] with in-batch negatives plus the hard negative of each
+triplet, scale 20, computed with gradient caching [Gao et al., 2021] over an effective batch of 1024 triplets. We train
+for one epoch on 1M triplets with mean pooling, 5% warmup, bf16, and learning rate 5 × 10−4 (English model) or
+      2
+   https://huggingface.co/datasets/sentence-transformers/msmarco-co-condenser-margin-mse-sym-mnrl-
+mean-v1, subset triplet-hard.
+
+
+                                                            11
+
+
+# PDF 第 12 页
+
+Knowledgator Engineering © 2026
+
+
+3 × 10−4 (multilingual model). We report the main metric of each task, in percent, on the test split, averaged over the
+subsets of each task, for MTEB English v2 (41 tasks) [Muennighoff et al., 2023, Enevoldsen et al., 2025] and MTEB
+Multilingual (131 tasks) [Enevoldsen et al., 2025].
+
+Table 8: MTEB English v2 (41 tasks), main metric of each task in percent, per category. Every backbone is fine-
+tuned once on MS MARCO before evaluation. Baseline rows are copied from Ettin [Weller et al., 2026] and mm-
+BERT [Marone et al., 2025]; our fine-tuning follows the mmBERT protocol. Mean (Type) is the mean over the seven
+categories, Mean (Task) over the 41 tasks (not reported by mmBERT).
+ Model                                   Params Class. Clust. PairCl. Rerank. Retr. STS Summ. Mean (Type) Mean (Task)
+ English encoders, ≤35M parameters
+ BERT-small [Turc et al., 2019]          28.8M    64.7     39.6        79.4     41.7    38.1   73.0   21.6        51.1          54.0
+ MiniLM-L12 [Wang et al., 2020]          33.4M    64.9     37.8        79.8     43.5    38.4   73.2   21.4        51.3          53.9
+ Ettin-Enc-32m [Weller et al., 2026]     31.9M    64.2     39.6        77.1     42.6    39.7   73.2   19.9        50.9          54.2
+ EdgeCoder-31M                           31.0M    65.3     39.7        78.0     42.3    38.6   73.1   20.9        51.1          54.2
+ Larger English encoders (reference)
+ Ettin-Enc-68m [Weller et al., 2026]      68.1M   66.6     40.1        79.3     43.3    43.1 74.2     21.7        52.6          56.1
+ BERT-base [Devlin et al., 2019]         109.5M   67.2     40.4        80.5     43.1    41.2 74.8     23.1        52.9          56.0
+ ModernBERT-base [Warner et al., 2025]   149.0M   67.5     41.3        80.4     44.7    43.9 75.3     25.2        54.0          57.1
+ Multilingual encoders
+ Multilingual MiniLM [Wang et al., 2020] 117.7M   59.3     36.9        77.3     42.4    35.0   71.9   19.3        48.9             –
+ mDistilBERT [Sanh et al., 2019]         134.7M   59.0     38.3        75.9     42.7    38.4   72.4   19.4        49.4             –
+ mmBERT-small [Marone et al., 2025]      140.5M   62.1     40.8        78.9     44.1    40.7   74.1   23.6        52.1             –
+ EdgeCoder-Multilingual-61M               61.0M   63.8     38.6        76.8     43.0    37.9   72.1   20.6        50.4          53.3
+
+
+English. After a single MS MARCO pass, EdgeCoder-31M reaches 51.1 MTEB English v2 (Table 8), on par with
+the MLM encoders of its size: Ettin-Enc-32m (50.9), BERT-small (51.1) and MiniLM-L12 (51.3). Its retrieval score
+(38.6 nDCG@10) is in the same range (38.1–39.7). This is the category where RTD backbones are known to fail
+under the same kind of fine-tuning (§1). The ModernELECTRA discriminator does not show this collapse: its em-
+beddings match MLM encoders of the same size while it is clearly stronger on GLUE. EdgeCoder-Multilingual-61M
+reaches 50.4 on English MTEB, ahead of Multilingual MiniLM (48.9) and mDistilBERT (49.4) and 1.7 points behind
+mmBERT-small (52.1), which is 2.3× larger.
+
+Table 9: MTEB Multilingual v2 (131 tasks), main metric of each task in percent, per category, after one MS MARCO
+fine-tuning epoch. Baseline rows are copied from mmBERT [Marone et al., 2025]. Avg is the mean over the eight
+categories shown, as in mmBERT; our model additionally scores −3.3 on the three instruction-reranking tasks (mean
+over all nine categories: 38.5; mean over tasks: 44.5). MTEB Multilingual covers far more languages than the 46 of
+our pre-training corpus.
+ Model                                      Params Bitext PairCl. Class. STS Retr. MultiLab. Clust. Rerank.                     Avg
+ mDistilBERT [Sanh et al., 2019]         134.7M          37.2      76.6       50.3     62.1    36.7     14.6   37.5      62.2   47.1
+ Multilingual MiniLM [Wang et al., 2020] 117.7M          46.6      76.7       51.0     64.6    35.6     14.0   34.9      64.1   48.4
+ mmBERT-small [Marone et al., 2025]      140.5M          50.5      77.4       50.4     64.8    41.9     15.5   38.7      66.1   50.7
+ EdgeCoder-Multilingual-61M               61.0M          25.0      71.9       48.3     58.5    41.3     15.3   35.4      54.5   43.8
+
+
+Multilingual. On MTEB Multilingual (Table 9), EdgeCoder-Multilingual-61M is competitive on retrieval (41.3, vs.
+41.9 for mmBERT-small and 35.6–36.7 for Multilingual MiniLM and mDistilBERT) and multilabel classification, but
+behind all three baselines on average (43.8 vs. 47.1–50.7). The gap comes mostly from bitext mining (25.0 vs. 37.2–
+50.5) and reranking (54.5 vs. 62.2–66.1). Both categories include many languages outside our 46-language corpus,
+which the baselines (100+ and 1800+ languages) cover; bitext mining in addition depends on cross-lingual alignment
+that the English-only MS MARCO fine-tuning does not provide.
+
+6.3   Zero-shot cross-lingual transfer: XTREME
+
+Protocol. Models are fine-tuned on English and evaluated on all languages: XNLI (trained on MNLI), PAWS-X,
+XCOPA (trained on SIQA, then COPA), XQuAD, MLQA and TyDiQA-GoldP (one SQuAD v1.1 model), WikiANN
+and UDPOS (Hu et al., 2020). We compare with Multilingual MiniLM [Wang et al., 2020], mmBERT-small [Marone
+et al., 2025] and multilingual DistilBERT [Sanh et al., 2019], all run through the same pipeline with identical hyper-
+parameters: learning rate {1, 2, 3, 5, 8} × 10−5 , batch size 32 (16 for XCOPA), maximum length 128 (384 for QA),
+
+
+                                                                  12
+
+
+# PDF 第 13 页
+
+Knowledgator Engineering © 2026
+
+
+warmup 10%, no weight decay, bf16; 3 epochs for XNLI and QA, 5 for PAWS-X, 10 for WikiANN and UDPOS, 3 on
+SIQA followed by 10 on COPA at 10−5 for XCOPA. The learning rate and the checkpoint are selected on the English
+dev set only; test scores are never used for selection. We use a single seed (42), so differences of about one point
+are within noise, in particular on XCOPA (500 test examples per language). MLQA is evaluated on same-language
+question–context pairs, and tagging labels the first subword of each word.
+
+
+Table 10: XTREME zero-shot cross-lingual transfer (fine-tuned on English). XNLI, PAWS-X, XCOPA: accuracy;
+XQuAD, MLQA, TyDiQA-GoldP: F1; WikiANN: entity F1; UDPOS: token accuracy. Top: the 26 XTREME lan-
+guages covered by our pre-training corpus. Bottom: all languages. Single seed; learning rate and checkpoint selected
+on English dev data.
+ Model                          Params XNLI PAWS-X XCOPA XQuAD MLQA TyDiQA WikiANN UDPOS                             Avg
+ Languages covered by our pre-training (26)
+ EdgeCoder-Multilingual-61M 61.0M           71.5   83.5      59.1     69.4     62.0      62.0        57.4     77.9   67.8
+ Multilingual MiniLM            117.7M      71.1   83.2      58.8     67.2     61.1      58.5        58.9     79.4   67.3
+ mmBERT-small                   140.5M      73.8   85.4      62.8     73.0     66.2      66.8        59.4     72.4   70.0
+ mDistilBERT                    134.7M      60.8   79.6      53.5     50.1     45.5      40.3        59.7     72.5   57.7
+ All XTREME languages
+ EdgeCoder-Multilingual-61M 61.0M          69.0    83.5      55.6     64.7     62.0      57.3        45.5     64.3   62.7
+ Multilingual MiniLM        117.7M         70.9    83.2      58.3     66.3     61.1      58.3        55.2     77.8   66.4
+ mmBERT-small               140.5M         73.6    85.4      60.3     71.6     66.2      66.3        52.0     69.5   68.1
+ mDistilBERT                134.7M         59.3    79.6      52.7     47.4     45.5      39.3        53.9     68.8   55.8
+
+
+
+Results. EdgeCoder-Multilingual-61M covers 46 languages, 26 of which appear in XTREME. On these languages
+(Table 10, top), it averages 67.8, ahead of Multilingual MiniLM (67.3) and mDistilBERT (57.7), and 2.2 points behind
+mmBERT-small (70.0), despite being 1.9–2.3× smaller than all three baselines. It is ahead of Multilingual MiniLM
+on six of the eight tasks (all but WikiANN and UDPOS) and ahead of mmBERT-small on UDPOS. Over all XTREME
+languages (bottom), the average drops to 62.7, because the model has never seen 16 of them (Thai, Tamil, Telugu,
+Malayalam, Burmese, Georgian, Kazakh, Marathi, Basque, Persian, Afrikaans, Tagalog, Javanese, Yoruba, Haitian
+and Quechua), several in scripts that are absent from its pre-training corpus; on token-level tasks in these languages
+(WikiANN, UDPOS) it falls far behind models pre-trained on ≈100 languages or more. Selecting the learning rate
+on the test set instead gives the same ranking (covered languages: 68.7 vs. 68.1 MiniLM, 70.8 mmBERT-small, 58.4
+mDistilBERT). Per-language results are in Appendix C.
+
+
+7   FlashDeBERTa
+
+All models in this paper are trained and evaluated with FlashDeBERTa, our implementation of DeBERTa’s disentan-
+gled attention as fused GPU kernels. The library has been open source since 2025, and this paper is its first description.
+It loads existing DeBERTa-v2 and DeBERTa-v3 checkpoints without retraining and reproduces the outputs of the
+reference implementation.
+
+Why standard kernels do not apply. In DeBERTa, the attention score of a query token i and a key token j has three
+terms:
+                      sij = q⊤
+                             i kj + Ci, σ(i,j) + Pj, σ(i,j) , C = QRk⊤ , P = KRq⊤ .                          (10)
+Here Rk and Rq are the projected relative-position embeddings, with one row per position slot, and σ(i, j) is the slot
+of the bucketed relative distance between i and j. C is the content-to-position term and P the position-to-content term.
+The reference implementation gathers C and P into two dense n × n matrices and adds them to a dense n × n content
+matrix, for every head. Fused kernels such as FlashAttention [Dao et al., 2022, Dao, 2024] avoid the n × n matrix, but
+they accept only queries, keys and values, so the two position terms cannot be passed to them.
+
+Forward kernel. FlashDeBERTa computes C and P as two ordinary matrix products. Each has one row per token
+and one column per position slot, so their size grows linearly with the sequence length. A Triton kernel [Tillet et al.,
+2019] then processes the attention in tiles of queries and keys. For each tile it computes the content scores, reads the
+matching entries of C and P , and updates a running softmax and the weighted sum of values, as in FlashAttention.
+The slot σ(i, j) is read from a small table indexed by the distance, so the logarithmic bucket is not recomputed for
+every pair. No n × n tensor is stored at any point.
+
+
+                                                           13
+
+
+# PDF 第 14 页
+
+Knowledgator Engineering © 2026
+
+
+                               Forward Pass - Speed Improvement                                                                           Forward Pass - Memory Savings
+
+                                                                                                                           100
+                                                                        10.24×                                                                                                    93.3%
+                  10                                                                                                                                                     87.0%
+
+                                                                                                                            80                                 76.0%
+
+
+
+
+                                                                                                    Memory Reduction (%)
+                   8
+ Speedup Factor
+
+
+
+
+                                                                                                                                                  58.6%
+                                                               6.21×                                                        60
+                   6
+
+                                                                                                                                         41.4%
+                                                     4.06×                                                                  40
+                   4
+                                                                                                                                 25.8%
+                                         2.27×                                    reference:                                                                                               reference:
+                                                                                    out of                                                                                                   out of
+                   2                                                                                                        20
+                       1.41×   1.43×                                               memory                                                                                                   memory
+
+
+
+
+                   0                                                                                                         0
+                       128      256      512         1024       2048     4096       8192                                          128     256      512         1024       2048     4096      8192
+                                           Sequence Length                                                                                          Sequence Length
+
+
+
+                       Forward + Backward Pass - Speed Improvement                                                                 Forward + Backward Pass - Memory Savings
+
+                                                                                                                           100
+                                                                       9.79×
+                  10
+
+
+                                                                                                    Memory Reduction (%)    80                                                   74.6%
+                   8
+ Speedup Factor
+
+
+
+
+                                                                                                                                                                      63.5%
+                                                                                                                            60
+                   6                                                                                                                      51.8%      53.6%
+
+                                                            4.79×
+
+                                                                                                                            40
+                   4
+
+                                                                                 reference:
+                                                                                   out of                                                                                                 reference:
+                   2                        1.61×                                                                           20                                                              out of
+                                                                                  memory
+                       0.99×     1.00×                                                                                           10.3%                                                     memory
+
+
+
+                   0                                                                                                         0
+                        128       256          512           1024      2048        4096                                           128       256          512           1024      2048       4096
+                                           Sequence Length                                                                                          Sequence Length
+
+
+
+Figure 2: FlashDeBERTa against the reference implementation in transformers on DeBERTa-v3-base at batch size
+4 in BF16, on an NVIDIA L4 GPU: speed-up (left) and reduction of activation memory (right) for the forward pass
+(top) and for the forward and backward pass (bottom). At the last length of each row the reference implementation
+runs out of memory.
+
+
+Backward kernels. Two further kernels compute the gradients of keys and values and of queries. They recompute
+the scores tile by tile, so the attention matrix is not kept from the forward pass either. The gradients of the position
+scores are accumulated per distance: every (token, distance) cell has a single writer, so no atomic operations are
+needed, and a one-hot matrix then maps distances back to position slots, which turns the gradients of Rk and Rq into
+a few batched matrix products. The kernel structure is derived from FlagAttention [BAAI, 2023], and the distance
+lookup and the banded gradient accumulation are adapted from DisentangledFlash [Boychev, 2026].
+
+Batches without padding. When a batch contains padding, the encoder removes it once and keeps the real tokens
+of all sequences end to end. Projections, LayerNorms, feed-forward blocks and attention then run only on real tokens,
+and the padded shape is restored at the output. The attention kernel takes the sequence boundaries, and the mapping
+from kernel tiles to sequences is built on the GPU, so no synchronisation with the host is needed. On a half-padded
+batch this is about twice as fast.
+
+Other features. The kernels are registered as custom operators, so the models run under torch.compile and
+CUDA graphs in both inference and training. The attention products can optionally run in FP8. Token positions can
+be given explicitly, which allows layouts other than a sequence, such as a 2-D grid of image patches. Tile sizes that do
+not fit the shared memory of a GPU are reduced automatically.
+
+
+                                                                                               14
+
+
+# PDF 第 15 页
+
+Knowledgator Engineering © 2026
+
+
+Benchmarks. Figure 2 compares FlashDeBERTa with the reference implementation on DeBERTa-v3-base at batch
+size 4 in BF16. In the forward pass the speed-up grows from 1.4× at 128 tokens to 2.3× at 512 and 10.2× at 4096,
+and the memory saving from 26% to 59% and 93%. The reference implementation runs out of memory at 8192 tokens,
+while FlashDeBERTa processes 8192 tokens in 0.87 s with 1.2 GB and 16384 tokens in 2.9 s with 2.4 GB. For the
+forward and backward pass together, the two implementations are equally fast up to 256 tokens; the speed-up is 1.6×
+at 512 tokens and 9.8× at 2048, with 54% and 75% less memory. The reference implementation runs out of memory
+at 4096 tokens, and FlashDeBERTa trains at 8192 tokens with 12 GB.
+
+Availability. FlashDeBERTa is available under the Apache 2.0 licence at https://github.com/Knowledgator/
+FlashDeBERTa and as the flashdeberta package. It provides the base model and heads for masked language
+modelling, sequence and token classification, question answering and multiple choice.
+
+
+8       Discussion and Limitations
+
+No controlled ablation. While choosing the window-loss weight we observed a consistent trade-off between GLUE
+and MTEB (§3.4), but we report no systematic ablation: training a discriminator without the window loss on the same
+data was beyond our budget. Our evidence that ModernELECTRA avoids the RTD embedding gap is therefore indirect:
+the documented failure of RTD backbones on retrieval and STS [Warner et al., 2025, Rep et al., 2024, Le Breton et al.,
+2025, Antoun et al., 2025] against the MTEB results of our two models. A small-scale controlled ablation (window
+weight, width range, interpolation vs. concatenation of the boundaries) is the most important follow-up.
+
+Evaluation. MTEB follows the backbone protocol of ModernBERT, Ettin and mmBERT: a single contrastive fine-
+tuning pass on MS MARCO. The scores therefore measure the backbone, not a fully trained embedding model.
+XTREME uses a single seed. The GLUE and MTEB baseline numbers are copied from the Ettin and mmBERT
+papers, whose protocols we follow, but learning-rate selection and minor details differ, so differences of a few tenths
+of a point should not be over-interpreted.
+
+Language coverage. EdgeCoder-Multilingual-61M targets 46 languages. Languages outside this set, and in partic-
+ular scripts absent from pre-training (e.g. Thai, Tamil, Telugu, Malayalam, Burmese, Georgian), are not supported, as
+the all-language XTREME results show.
+
+Phase-2 variants. The two models organise Phase 2 differently (§5.3). The single mixed decay run of the multilin-
+gual model is simpler and needs one fewer run, but our evaluation does not isolate its effect from that of model size
+and data.
+
+
+9       Conclusion
+
+We presented ModernELECTRA, an ELECTRA-style pre-training recipe that keeps replaced-token detection as its
+main objective and adds boundary-window reconstruction, a lightweight auxiliary task that makes every final-layer
+state encode its neighbourhood. Together with a frozen, separately trained generator, a hard-negative temperature
+curriculum, FlashDeBERTa kernels and a 512→8192 length curriculum, it produces compact encoders that are strong
+on classification, embedding and cross-lingual tasks: the English EdgeCoder-31M and the 46-language EdgeCoder-
+Multilingual-61M. We release both models.3 This report also serves as the reference for FlashDeBERTa, the open-
+source fused implementation of disentangled attention used to train them (https://github.com/Knowledgator/
+FlashDeBERTa).
+
+
+Acknowledgements
+
+The computing resources for training the models in this work were provided through a grant from Google for Startups.
+We thank Tymon Kokoszka of Google for Startups for his support throughout the programme. Our pre-training frame-
+work grew out of earlier experiments that were run on the NVIDIA Brev platform with credits provided by NVIDIA.
+We thank Stefan Schweter for valuable discussions and feedback, which helped us choose the direction of this work.
+    3
+   https://huggingface.co/knowledgator/EdgeCoder-31M               and     https://huggingface.co/knowledgator/
+EdgeCoder-Multilingual-61M.
+
+
+                                                         15
+
+
+# PDF 第 16 页
+
+Knowledgator Engineering © 2026
+
+
+References
+Wissam Antoun, Benoît Sagot, and Djamé Seddah. ModernBERT or DeBERTaV3? examining architecture and data
+  influence on transformer encoder models performance. In Proceedings of IJCNLP-AACL, 2025.
+BAAI. FlagAttention: Memory efficient attention operators implemented in Triton. https://github.com/
+  FlagOpen/FlagAttention, 2023.
+Payal Bajaj, Daniel Campos, Nick Craswell, Li Deng, Jianfeng Gao, Xiaodong Liu, Rangan Majumder, Andrew
+  McNamara, Bhaskar Mitra, Tri Nguyen, Mir Rosenberg, Xia Song, Alina Stoica, Saurabh Tiwary, and Tong Wang.
+  MS MARCO: A human generated MAchine reading COmprehension dataset. arXiv preprint arXiv:1611.09268,
+  2016.
+Delyan Boychev. DisentangledFlash. https://github.com/delyan-boychev/disentangled-flash, 2026.
+Kevin Clark, Minh-Thang Luong, Quoc V. Le, and Christopher D. Manning. ELECTRA: Pre-training text encoders
+  as discriminators rather than generators. In International Conference on Learning Representations (ICLR), 2020.
+Tri Dao. FlashAttention-2: Faster attention with better parallelism and work partitioning. In International Conference
+  on Learning Representations (ICLR), 2024.
+Tri Dao, Daniel Y. Fu, Stefano Ermon, Atri Rudra, and Christopher Ré. FlashAttention: Fast and memory-efficient
+  exact attention with IO-awareness. In Advances in Neural Information Processing Systems (NeurIPS), 2022.
+Jacob Devlin, Ming-Wei Chang, Kenton Lee, and Kristina Toutanova. BERT: Pre-training of deep bidirectional
+  transformers for language understanding. In Proceedings of NAACL-HLT, 2019.
+Chengyu Dong, Liyuan Liu, Hao Cheng, Jingbo Shang, Jianfeng Gao, and Xiaodong Liu. Fast-ELECTRA for efficient
+  pre-training. In International Conference on Learning Representations (ICLR), 2024.
+Kenneth Enevoldsen et al. MMTEB: Massive multilingual text embedding benchmark. In International Conference
+  on Learning Representations (ICLR), 2025.
+Luyu Gao, Yunyi Zhang, Jiawei Han, and Jamie Callan. Scaling deep contrastive learning batch size under memory
+  limited setup. In Proceedings of the 6th Workshop on Representation Learning for NLP (RepL4NLP), 2021.
+Alexander Hägele, Elie Bakouch, Atli Kosson, Loubna Ben Allal, Leandro Von Werra, and Martin Jaggi. Scaling
+  laws and compute-optimal training beyond fixed training durations. In Advances in Neural Information Processing
+  Systems (NeurIPS), 2024.
+Felix Hamborg, Norman Meuschke, Corinna Breitinger, and Bela Gipp. news-please: A generic news crawler and
+  extractor. In Proceedings of the 15th International Symposium of Information Science, 2017.
+Yaru Hao, Li Dong, Hangbo Bao, Ke Xu, and Furu Wei. Learning to sample replacements for ELECTRA pre-training.
+  In Findings of the Association for Computational Linguistics: ACL-IJCNLP 2021, 2021.
+Pengcheng He, Xiaodong Liu, Jianfeng Gao, and Weizhu Chen. DeBERTa: Decoding-enhanced BERT with disentan-
+  gled attention. In International Conference on Learning Representations (ICLR), 2021.
+Pengcheng He, Jianfeng Gao, and Weizhu Chen. DeBERTaV3: Improving DeBERTa using ELECTRA-style pre-
+  training with gradient-disentangled embedding sharing. In International Conference on Learning Representations
+  (ICLR), 2023.
+Matthew Henderson, Rami Al-Rfou, Brian Strope, Yun-Hsuan Sung, László Lukács, Ruiqi Guo, Sanjiv Kumar,
+  Balint Miklos, and Ray Kurzweil. Efficient natural language response suggestion for smart reply. arXiv preprint
+  arXiv:1705.00652, 2017.
+Peter Henderson, Mark S. Krass, Lucia Zheng, Neel Guha, Christopher D. Manning, Dan Jurafsky, and Daniel E. Ho.
+  Pile of law: Learning responsible data filtering from the law and a 256GB open-source legal dataset. In NeurIPS
+  Datasets and Benchmarks Track, 2022.
+Junjie Hu, Sebastian Ruder, Aditya Siddhant, Graham Neubig, Orhan Firat, and Melvin Johnson. XTREME: A mas-
+  sively multilingual multi-task benchmark for evaluating cross-lingual generalization. In International Conference
+  on Machine Learning (ICML), 2020.
+Shengding Hu et al. MiniCPM: Unveiling the potential of small language models with scalable training strategies.
+  arXiv preprint arXiv:2404.06395, 2024.
+Mandar Joshi, Danqi Chen, Yinhan Liu, Daniel S. Weld, Luke Zettlemoyer, and Omer Levy. SpanBERT: Improving
+  pre-training by representing and predicting spans. Transactions of the Association for Computational Linguistics, 8:
+  64–77, 2020.
+Hynek Kydlíček, Guilherme Penedo, et al. FinePDFs. https://huggingface.co/datasets/HuggingFaceFW/
+  finepdfs, 2025.
+
+
+                                                         16
+
+
+# PDF 第 17 页
+
+Knowledgator Engineering © 2026
+
+
+Zhenzhong Lan, Mingda Chen, Sebastian Goodman, Kevin Gimpel, Piyush Sharma, and Radu Soricut. ALBERT:
+  A lite BERT for self-supervised learning of language representations. In International Conference on Learning
+  Representations (ICLR), 2020.
+Lola Le Breton, Quentin Fournier, Mariam El Mezouar, John X. Morris, and Sarath Chandar. NeoBERT: A next-
+  generation BERT. Transactions on Machine Learning Research, 2025.
+Patrick Lewis, Ethan Perez, Aleksandra Piktus, Fabio Petroni, Vladimir Karpukhin, Naman Goyal, Heinrich Küttler,
+  Mike Lewis, Wen-tau Yih, Tim Rocktäschel, Sebastian Riedel, and Douwe Kiela. Retrieval-augmented generation
+  for knowledge-intensive NLP tasks. In Advances in Neural Information Processing Systems (NeurIPS), 2020.
+Raymond Li et al. StarCoder: may the source be with you! arXiv preprint arXiv:2305.06161, 2023.
+Yinhan Liu, Myle Ott, Naman Goyal, Jingfei Du, Mandar Joshi, Danqi Chen, Omer Levy, Mike Lewis, Luke Zettle-
+  moyer, and Veselin Stoyanov. RoBERTa: A robustly optimized BERT pretraining approach. arXiv preprint
+  arXiv:1907.11692, 2019.
+Marc Marone, Orion Weller, William Fleshman, Eugene Yang, Dawn Lawrie, and Benjamin Van Durme. mmBERT:
+ A modern multilingual encoder with annealed language learning. arXiv preprint arXiv:2509.06888, 2025.
+Niklas Muennighoff, Nouamane Tazi, Loïc Magne, and Nils Reimers. MTEB: Massive text embedding benchmark.
+  In Proceedings of EACL, 2023.
+Keiran Paster, Marco Dos Santos, Zhangir Azerbayev, and Jimmy Ba. OpenWebMath: An open dataset of high-quality
+  mathematical web text. arXiv preprint arXiv:2310.06786, 2023.
+Guilherme Penedo, Hynek Kydlíček, Loubna Ben Allal, Anton Lozhkov, Margaret Mitchell, Colin Raffel, Leandro
+ Von Werra, and Thomas Wolf. The FineWeb datasets: Decanting the web for the finest text data at scale. In NeurIPS
+ Datasets and Benchmarks Track, 2024.
+Guilherme Penedo et al. FineWeb2: One pipeline to scale them all – adapting pre-training data processing to every
+  language. arXiv preprint arXiv:2506.20920, 2025.
+Nils Reimers and Iryna Gurevych. Sentence-BERT: Sentence embeddings using Siamese BERT-networks. In Pro-
+  ceedings of EMNLP-IJCNLP, 2019.
+Ivan Rep, David Dukić, and Jan Šnajder. Are ELECTRA’s sentence embeddings beyond repair? the case of semantic
+  textual similarity. In Findings of the Association for Computational Linguistics: EMNLP 2024, 2024.
+Victor Sanh, Lysandre Debut, Julien Chaumond, and Thomas Wolf. DistilBERT, a distilled version of BERT: smaller,
+  faster, cheaper and lighter. arXiv preprint arXiv:1910.01108, 2019.
+Henrique Schechter Vera, Sahil Dua, Biao Zhang, Daniel Salz, Ryan Mullins, et al. EmbeddingGemma: Powerful and
+  lightweight text representations. arXiv preprint arXiv:2509.20354, 2025.
+Luca Soldaini and Kyle Lo. peS2o (Pretraining Efficiently on S2ORC) dataset. Technical report, Allen Institute for
+  AI, 2023. ODC-By, https://github.com/allenai/pes2o.
+Ihor Stepanov and Mykhailo Shtopko. GLiNER multi-task: Generalist lightweight model for various information
+  extraction tasks. arXiv preprint arXiv:2406.12925, 2024.
+Ihor Stepanov, Mykhailo Shtopko, Dmytro Vodianytskyi, Oleksandr Lukashov, Alexander Yavorskyi, and Mykyta
+  Yaroshenko. GLiClass: Generalist lightweight model for sequence classification tasks. arXiv preprint
+  arXiv:2508.07662, 2025.
+Nandan Thakur, Nils Reimers, Andreas Rücklé, Abhishek Srivastava, and Iryna Gurevych. BEIR: A heterogeneous
+  benchmark for zero-shot evaluation of information retrieval models. In NeurIPS Datasets and Benchmarks Track,
+  2021.
+Philippe Tillet, H. T. Kung, and David Cox. Triton: An intermediate language and compiler for tiled neural net-
+  work computations. In Proceedings of the 3rd ACM SIGPLAN International Workshop on Machine Learning and
+  Programming Languages (MAPL), 2019.
+Iulia Turc, Ming-Wei Chang, Kenton Lee, and Kristina Toutanova. Well-read students learn better: On the importance
+   of pre-training compact models. arXiv preprint arXiv:1908.08962, 2019.
+Aaron van den Oord, Yazhe Li, and Oriol Vinyals. Representation learning with contrastive predictive coding. arXiv
+  preprint arXiv:1807.03748, 2018.
+Alex Wang, Amanpreet Singh, Julian Michael, Felix Hill, Omer Levy, and Samuel R. Bowman. GLUE: A multi-task
+  benchmark and analysis platform for natural language understanding. In International Conference on Learning
+  Representations (ICLR), 2019.
+
+
+                                                       17
+
+
+# PDF 第 18 页
+
+Knowledgator Engineering © 2026
+
+
+Wenhui Wang, Furu Wei, Li Dong, Hangbo Bao, Nan Yang, and Ming Zhou. MiniLM: Deep self-attention distillation
+  for task-agnostic compression of pre-trained transformers. In Advances in Neural Information Processing Systems
+  (NeurIPS), 2020.
+Benjamin Warner, Antoine Chaffin, Benjamin Clavié, Orion Weller, Oskar Hallström, Said Taghadouini, Alexis Gal-
+  lagher, Raja Biswas, Faisal Ladhak, Tom Aarsen, Nathan Cooper, Griffin Adams, Jeremy Howard, and Iacopo Poli.
+  Smarter, better, faster, longer: A modern bidirectional encoder for fast, memory efficient, and long context finetun-
+  ing and inference. In Proceedings of the 63rd Annual Meeting of the Association for Computational Linguistics
+  (ACL), 2025.
+Orion Weller, Kathryn Ricci, Marc Marone, Antoine Chaffin, Dawn Lawrie, and Benjamin Van Durme. Seq vs seq:
+  An open suite of paired encoders and decoders. In International Conference on Learning Representations (ICLR),
+  2026.
+Alexander Wettig, Tianyu Gao, Zexuan Zhong, and Danqi Chen. Should you mask 15% in masked language modeling?
+  In Proceedings of EACL, 2023.
+Mitchell Wortsman, Gabriel Ilharco, Jong Wook Kim, Mike Li, Simon Kornblith, Rebecca Roelofs, Raphael Gontijo-
+  Lopes, Hannaneh Hajishirzi, Ali Farhadi, Hongseok Namkoong, and Ludwig Schmidt. Robust fine-tuning of zero-
+  shot models. In IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR), 2022.
+Mitchell Wortsman, Tim Dettmers, Luke Zettlemoyer, Ari Morcos, Ali Farhadi, and Ludwig Schmidt. Stable and low-
+  precision training for large-scale vision-language models. In Advances in Neural Information Processing Systems
+  (NeurIPS), 2023.
+Urchade Zaratiana, Nadi Tomeh, Pierre Holat, and Thierry Charnois. GLiNER: Generalist model for named entity
+  recognition using bidirectional transformer. In Proceedings of NAACL-HLT, 2024.
+Yifan Zhang, Yifan Luo, Yang Yuan, and Andrew Chi-Chih Yao. Autonomous data selection with zero-shot generative
+  classifiers for mathematical texts. In Findings of the Association for Computational Linguistics: ACL 2025, 2025.
+
+
+
+
+                                                         18
+
+
+# PDF 第 19 页
+
+Knowledgator Engineering © 2026
+
+
+A    Pre-training hyperparameters
+
+
+Table 11: Hyperparameters shared by all discriminator runs unless stated otherwise in Tables 5 and 6. The generator
+temperature schedule is given in §3.2 (Eq. 2).
+          Component                 Value
+          Objective                 LRTD + 0.003 Lwin (RTD weight 1.0)
+          Masking                   p = 0.3 in all runs (generators and discriminators); 80/10/10
+          Window widths             w ∈ [3, 12], uniform over feasible widths; target strictly inside
+          Window decoding           LN → FFN (384 → 1536 → 384) → frozen generator transform → ED + bias
+          Logit chunk size          8192 targets, activation checkpointing
+          Diagnostic temperature    1.0 (independent corruption)
+          Embedding init.           token table and projection copied from the frozen generator
+          Optimizer                 StableAdamW, β = (0.9, 0.98), ϵ = 10−6 , weight decay 0.01
+          Gradient clipping         none            √
+          Schedule                  WSD with 1 − · decay (Eq. 9)
+                                           −4
+          Peak LR (Phase 1)         6 × 10
+          Batch (Phase 1)           8 × 4 × 384 rows of 512 tokens = 6.29M token slots
+          Precision                 bf16 autocast, TF32 matmuls, fp32 master weights
+          Parallelism               FSDP2, single unit, no offload, no reshard after forward
+          Data loading              16 shards prefetched per rank, rows shuffled across them; exact resume
+          Seeds                     42 (discriminators), 43 (multilingual generator)
+
+
+
+B    Language coverage of EdgeCoder-Multilingual-61M
+Table 12 lists the 46 pre-training languages with their share of Stage 1 and of the decay mix, and the expected number
+of tokens of each language read by the multilingual discriminator in Phase 1 and Phase 2 (share × real tokens per step
+× steps). Languages are sorted by their share of the decay mix.
+
+       Table 12: Pre-training languages of EdgeCoder-Multilingual-61M (mDeBERTa-v3 tokens, B = 109 ).
+
+                                                                   Stage 1 / Phase 1 Decay mix / Phase 2
+                    # ISO Language                 Script          Share % Disc. B Share %        Disc. B
+                    1   eng   English              Latin             47.51    481.8    38.50        27.41
+                    2   rus   Russian              Cyrillic           4.68     47.5     4.99         3.56
+                    3   cmn   Chinese (Mandarin)   Han                3.76     38.1     3.72         2.65
+                    4   spa   Spanish              Latin              2.96     30.1     3.70         2.63
+                    5   deu   German               Latin              3.05     31.0     3.65         2.60
+                    6   fra   French               Latin              2.79     28.3     3.49         2.48
+                    7   jpn   Japanese             Japanese           2.55     25.8     2.97         2.12
+                    8   ita   Italian              Latin              2.24     22.7     2.72         1.94
+                    9   por   Portuguese           Latin              1.99     20.1     2.52         1.79
+                   10   pol   Polish               Latin              1.72     17.5     2.04         1.46
+                   11   nld   Dutch                Latin              1.57     15.9     1.88         1.34
+                   12   vie   Vietnamese           Latin              1.59     16.1     1.66         1.18
+                   13   ind   Indonesian           Latin              1.41     14.3     1.56         1.11
+                   14   arb   Arabic               Arabic             1.21     12.3     1.49         1.06
+                   15   ces   Czech                Latin              1.20     12.2     1.48         1.05
+                   16   tur   Turkish              Latin              1.32     13.4     1.46         1.04
+                   17   hun   Hungarian            Latin              1.16     11.7     1.43         1.02
+                   18   swe   Swedish              Latin              1.15     11.7     1.37         0.98
+                   19   ron   Romanian             Latin              1.13     11.5     1.35         0.96
+                   20   ukr   Ukrainian            Cyrillic           1.04     10.5     1.30         0.92
+                   21   kor   Korean               Hangul             1.15     11.6     1.27         0.90
+                   22   ell   Greek                Greek              1.00     10.2     1.17         0.84
+                   23   nob   Norwegian Bokmål     Latin              1.04     10.6     1.16         0.82
+                   24   dan   Danish               Latin              0.99     10.0     1.13         0.80
+                   25   fin   Finnish              Latin              0.97      9.8     1.12         0.80
+
+
+
+                                                              19
+
+
+# PDF 第 20 页
+
+Knowledgator Engineering © 2026
+
+
+                      # ISO Language                Script        Share % Disc. B Share %     Disc. B
+                    26   slk   Slovak               Latin            0.78     7.9    0.95       0.67
+                    27   bul   Bulgarian            Cyrillic         0.77     7.8    0.89       0.63
+                    28   hin   Hindi                Devanagari       0.66     6.7    0.78       0.56
+                    29   hrv   Croatian             Latin            0.55     5.6    0.74       0.53
+                    30   bos   Bosnian              Latin            0.61     6.2    0.73       0.52
+                    31   lit   Lithuanian           Latin            0.62     6.3    0.72       0.52
+                    32   slv   Slovenian            Latin            0.56     5.6    0.70       0.50
+                    33   heb   Hebrew               Hebrew           0.60     6.1    0.68       0.49
+                    34   ben   Bengali              Bengali          0.55     5.6    0.62       0.44
+                    35   srp   Serbian              Cyrillic         0.39     3.9    0.58       0.41
+                    36   lvs   Latvian              Latin            0.48     4.9    0.56       0.40
+                    37   ekk   Estonian             Latin            0.52     5.2    0.55       0.39
+                    38   zsm   Malay                Latin            0.44     4.5    0.52       0.37
+                    39   urd   Urdu                 Arabic           0.32     3.3    0.42       0.30
+                    40   mkd   Macedonian           Cyrillic         0.25     2.5    0.30       0.21
+                    41   lat   Latin                Latin            0.05     0.5    0.28       0.20
+                    42   bel   Belarusian           Cyrillic         0.23     2.3    0.26       0.19
+                    43   mlt   Maltese              Latin            0.12     1.2    0.18       0.13
+                    44   swh   Swahili              Latin            0.15     1.5    0.18       0.13
+                    45   gle   Irish                Latin            0.13     1.3    0.16       0.12
+                    46   ydd   Yiddish              Hebrew           0.05     0.5    0.07       0.05
+                               Total                                 100 1,013.9      100       71.2
+
+
+
+C    XTREME per-language results
+
+Per-language zero-shot transfer results. † : language not in our pre-training corpus. QA tasks are given as F1 / EM.
+
+
+                                       Table 13: XTREME per-language results: XNLI.
+              Lang.      EdgeCoder-Multilingual-61M     Multiling. MiniLM    mmBERT-small    mDistilBERT
+              ar                                 67.3                 68.8            71.7              59.3
+              bg                                 74.8                 74.2            75.9              62.3
+              de                                 74.4                 73.0            77.4              65.8
+              el                                 72.7                 73.0            73.1              58.1
+              en                                 84.7                 81.5            85.7              79.0
+              es                                 77.1                 75.3            79.4              69.7
+              fr                                 76.8                 74.2            79.1              68.9
+              hi                                 65.2                 66.5            69.0              50.0
+              ru                                 74.2                 72.0            75.0              63.1
+              sw                                 60.1                 63.4            62.7              45.3
+              th†                                33.9                 67.8            70.7              37.9
+              tr                                 70.1                 68.5            72.3              53.8
+              ur                                 61.7                 63.4            62.6              52.6
+              vi                                 69.6                 71.6            75.8              58.4
+              zh                                 72.6                 69.8            73.9              64.8
+
+
+
+
+                                  Table 14: XTREME per-language results: PAWS-X.
+              Lang.      EdgeCoder-Multilingual-61M     Multiling. MiniLM    mmBERT-small    mDistilBERT
+              de                                 87.8                 85.8            88.8              82.3
+              en                                 94.8                 94.1            95.1              91.6
+              es                                 87.5                 87.4            88.5              83.3
+              fr                                 89.6                 87.4            90.3              83.3
+              ja                                 75.6                 75.5            79.2              72.5
+              ko                                 70.1                 73.1            73.9              68.2
+              zh                                 78.7                 79.5            81.6              76.0
+
+
+                                                             20
+
+
+# PDF 第 21 页
+
+Knowledgator Engineering © 2026
+
+
+
+                             Table 15: XTREME per-language results: XCOPA.
+            Lang.   EdgeCoder-Multilingual-61M     Multiling. MiniLM      mmBERT-small      mDistilBERT
+            et                             55.2                   56.8              57.0            51.6
+            ht†                            52.4                   54.8              52.4            47.4
+            id                             62.4                   57.8              67.2            54.2
+            it                             57.0                   59.0              68.2            53.6
+            qu†                            47.8                   53.4              52.6            49.4
+            sw                             56.2                   56.4              52.6            52.6
+            ta†                            50.4                   60.4              56.2            52.4
+            th†                            47.4                   60.8              62.4            56.2
+            tr                             57.4                   59.4              59.8            50.4
+            vi                             60.0                   59.0              64.6            53.8
+            zh                             65.6                   63.2              70.2            58.0
+
+
+
+
+                        Table 16: XTREME per-language results: XQuAD (F1 / EM).
+            Lang.   EdgeCoder-Multilingual-61M     Multiling. MiniLM      mmBERT-small      mDistilBERT
+            ar                       62.4 / 45.9            61.9 / 43.5       67.1 / 49.7     44.0 / 28.8
+            de                       74.2 / 58.1            71.3 / 56.1       77.5 / 61.2     55.6 / 39.3
+            el                       68.2 / 51.8            64.3 / 45.0       68.4 / 51.7     40.8 / 24.8
+            en                       84.6 / 73.6            80.7 / 69.5       85.6 / 74.4     78.9 / 66.7
+            es                       75.1 / 57.9            71.2 / 52.7       80.1 / 61.7     61.0 / 41.3
+            hi                       61.6 / 45.7            61.6 / 45.2       67.3 / 51.3     34.5 / 20.8
+            ru                       74.0 / 57.0            71.5 / 54.8       74.2 / 56.5     59.2 / 42.0
+            th†                       17.9 / 8.7            57.5 / 43.7       57.4 / 44.0     20.3 / 14.6
+            tr                       63.2 / 46.7            60.0 / 43.6       67.9 / 51.1     36.2 / 20.0
+            vi                       66.8 / 46.7            67.9 / 49.6       76.2 / 57.3     47.0 / 28.4
+            zh                       63.7 / 55.8            61.1 / 51.8       65.5 / 54.4     43.6 / 30.9
+
+
+
+
+                         Table 17: XTREME per-language results: MLQA (F1 / EM).
+            Lang.   EdgeCoder-Multilingual-61M     Multiling. MiniLM      mmBERT-small      mDistilBERT
+            ar                       51.1 / 33.3            52.4 / 32.6       56.9 / 37.5     34.1 / 18.3
+            de                       60.9 / 45.7            61.0 / 46.2       65.1 / 50.2     45.9 / 31.6
+            en                       80.7 / 67.9            79.1 / 66.1       81.6 / 68.2     75.7 / 62.6
+            es                       66.9 / 49.3            62.8 / 44.5       70.6 / 52.2     51.0 / 32.9
+            hi                       53.9 / 37.6            55.1 / 38.5       58.1 / 40.8     28.3 / 14.8
+            vi                       58.7 / 39.1            60.4 / 40.3       66.0 / 45.0     37.6 / 20.1
+            zh                       61.7 / 39.7            57.1 / 34.9       65.1 / 40.5     46.1 / 25.3
+
+
+
+
+                        Table 18: XTREME per-language results: TyDiQA (F1 / EM).
+            Lang.   EdgeCoder-Multilingual-61M     Multiling. MiniLM      mmBERT-small      mDistilBERT
+            ar                       59.4 / 42.6            61.1 / 43.2       66.5 / 49.3     38.4 / 22.5
+            bn                       57.7 / 42.5            39.1 / 23.9       53.3 / 38.9     31.3 / 18.6
+            en                       71.7 / 63.0            70.8 / 60.2       75.4 / 66.8     68.5 / 58.9
+            fi                       63.6 / 50.1            59.3 / 46.7       69.2 / 57.2     33.2 / 19.6
+            id                       69.1 / 54.9            58.1 / 41.4       70.7 / 56.1     39.1 / 23.9
+            ko                       50.0 / 39.1            53.2 / 40.6       60.8 / 49.6      18.3 / 9.8
+            ru                       64.2 / 45.6            62.6 / 43.3       68.8 / 47.4     56.4 / 40.8
+            sw                       60.1 / 47.7            63.7 / 54.3       69.5 / 56.1     37.3 / 24.4
+            te†                      20.2 / 13.3            57.2 / 43.6       62.8 / 45.3     30.8 / 23.9
+
+
+                                                       21
+
+
+# PDF 第 22 页
+
+Knowledgator Engineering © 2026
+
+
+
+                            Table 19: XTREME per-language results: WikiANN.
+            Lang.   EdgeCoder-Multilingual-61M   Multiling. MiniLM   mmBERT-small   mDistilBERT
+              †
+            af                            64.4                71.9           69.1          72.5
+            ar                            38.1                37.7           34.7          36.8
+            bg                            70.5                72.7           69.3          73.0
+            bn                            51.6                61.6           55.4          54.2
+            de                            70.5                69.8           75.4          75.1
+            el                            61.6                65.7           58.2          59.4
+            en                            82.1                81.6           82.7          82.8
+            es                            72.8                65.2           80.1          65.7
+            et                            66.4                69.4           64.8          70.4
+            eu†                           30.5                52.5           44.7          54.2
+            fa†                           18.6                41.4           38.1          33.1
+            fi                            69.9                72.0           71.9          73.0
+            fr                            73.6                74.8           76.0          75.6
+            he                            34.0                43.4           37.8          47.3
+            hi                            48.0                58.8           56.1          53.9
+            hu                            67.0                70.6           69.7          69.3
+            id                            50.3                47.9           49.0          51.2
+            it                            73.5                74.7           76.3          78.4
+            ja                            23.7                20.4           20.5          23.6
+            jv†                           39.7                47.4           50.9          54.5
+            ka†                           12.0                56.3           38.2          54.5
+            kk†                           22.5                41.5           35.0          42.3
+            ko                            31.9                38.2           41.3          28.0
+            ml†                            0.9                51.4           30.5          32.6
+            mr†                           22.4                47.5           37.1          42.6
+            ms                            51.6                51.8           68.0          66.5
+            my†                            0.0                54.7           30.1          31.5
+            nl                            76.4                77.0           78.3          78.3
+            pt                            73.2                73.1           78.3          74.7
+            ru                            56.1                57.8           55.5          56.9
+            sw                            62.9                57.2           62.5          71.8
+            ta†                            3.5                42.7           31.8          30.8
+            te†                            2.6                43.8           23.0          32.9
+            th†                            7.8                 5.9            4.8           0.0
+            tl†                           60.7                69.7           69.0          74.2
+            tr                            67.7                68.2           68.1          64.8
+            ur                            28.5                30.6           27.2          26.6
+            vi                            61.6                64.2           64.9          56.9
+            yo†                           42.9                49.8           32.5          48.3
+            zh                            29.5                25.7           23.6          36.8
+
+
+
+
+                                                     22
+
+
+# PDF 第 23 页
+
+Knowledgator Engineering © 2026
+
+
+
+                             Table 20: XTREME per-language results: UDPOS.
+            Lang.   EdgeCoder-Multilingual-61M   Multiling. MiniLM   mmBERT-small   mDistilBERT
+              †
+            af                            73.5                88.9           84.0          85.9
+            ar                            64.8                69.6           66.4          58.7
+            bg                            89.5                89.5           74.1          85.5
+            de                            88.4                89.5           86.6          86.3
+            el                            59.8                67.2           50.0          33.2
+            en                            96.2                95.9           96.4          95.7
+            es                            88.0                89.2           85.1          88.1
+            et                            84.6                88.2           72.4          75.9
+            eu†                           28.0                77.8           57.7          67.9
+            fa†                           47.3                71.7           72.4          70.4
+            fi                            84.3                87.2           73.8          76.9
+            fr                            78.0                79.2           72.3          76.2
+            he                            77.0                81.6           71.7          77.5
+            hi                            75.1                72.0           61.9          64.1
+            hu                            85.5                85.0           74.6          78.6
+            id                            77.2                76.8           75.9          75.8
+            it                            90.0                90.1           86.0          89.3
+            ja                            53.6                54.3           45.0          43.4
+            kk†                           34.1                82.5           56.8          73.3
+            ko                            63.0                65.4           59.8          53.8
+            mr†                           46.5                85.6           70.6          61.5
+            nl                            89.1                90.0           88.9          88.9
+            pt                            88.2                89.5           87.3          88.6
+            ru                            84.8                85.5           77.1          80.5
+            ta†                           17.5                68.7           55.6          51.4
+            te†                           29.7                86.4           57.7          61.3
+            th†                            6.0                68.1           61.2          25.9
+            tl†                           27.7                89.4           87.3          72.9
+            tr                            77.1                78.9           72.6          68.3
+            ur                            70.3                67.8           54.5          61.5
+            vi                            60.2                64.6           64.9          56.7
+            yo†                           19.6                21.4           25.5          32.6
+            zh                            66.7                70.0           68.0          63.2
+
+
+
+
+                                                     23
