@@ -8,6 +8,7 @@
 
 每日检查，有符合标准的新内容才出刊。
 
+- [2026-11-26｜速卖通 OneQuery：统一多语言查询理解与分任务强化学习 · 网易云 CAMAR：多模态偏好解耦与跨域召回（2 篇）](digests/2026-11-26/README.md)
 - [2026-11-25｜LazUnirec：缓解梯度冲突的召回排序统一建模 · 腾讯 LARF：训练推理过程，线上只判相关性（2 篇）](digests/2026-11-25/README.md)
 - [2026-11-24｜Pinterest Weight Coding：让Agent直接编辑推荐模型权重 · 阿里 PROSPER：保留字面约束的LLM稀疏召回（2 篇）](digests/2026-11-24/README.md)
 - [2026-11-23｜VK DCDN：给 DCNv2 加除法，移除人工比率特征 · YouTube SiDec：用语义ID在图内重建内容向量（2 篇）](digests/2026-11-23/README.md)

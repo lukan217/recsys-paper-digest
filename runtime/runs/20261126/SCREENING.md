@@ -1,0 +1,38 @@
+# 20261126 来源覆盖与筛选记录
+
+- 来源覆盖：limited
+- 覆盖说明：Missing official announcement snapshots: 2026-11-26
+- 历史未补齐缺口：7
+- 挂起待核实：6
+- Skill：3.5.5
+
+- `2611.34576v1`｜excluded｜首页作者邮箱均为linkedin.com；正文明确是受控模拟招聘互动，而非production-equivalent setup。实验比较模拟轨迹上的偏好F1、对话轮数、记忆开销与PersonaMem-v2离线问答，没有生产流量control/treatment及线上业务指标，故线上A/B门槛不通过。
+  - 证据位置：PDF第2页Simulated Hiring Interactions、第5页Experimental Setup/ Evaluation Criteria、第6–8页结果及附录D/E/G
+- `2611.34436v1`｜excluded｜首页8位作者机构均为复旦大学 School of Data Science，无大型科技平台作者；机构门槛已不通过，线上A/B门槛未继续检查。
+  - 证据位置：PDF第1页作者机构
+- `2611.34407v1`｜excluded｜首页作者为Huawei 2012 Laboratories。§5报告五个公开基准和Agentic Waterfall Dataset的共享历史回放，§6为回放消融，§7 Ethics明确所有实验使用模拟用户、模型生成互动与模型判断，未使用采集的用户数据；因此不是生产线上A/B。
+  - 证据位置：PDF第4页评估协议、第5–6页§5–7及Ethics
+- `2611.34366v1`｜excluded｜首页作者机构为CUHK-Shenzhen及SLAI，属高校/研究机构，无大型科技平台作者；机构门槛已不通过，线上A/B门槛未继续检查。
+  - 证据位置：PDF第1页作者机构
+- `2611.34330v1`｜excluded｜首页唯一作者Kenta Oku机构为Ryukoku University，无大型科技平台作者；机构门槛已不通过，线上A/B门槛未继续检查。
+  - 证据位置：PDF第1页作者机构
+- `2611.34083v1`｜excluded｜首页作者机构为Vinmotion、VinUniversity和Cornell。正文实验是在DOCCI/DCI训练及长短文本图文检索基准上的Recall@k、消融与定性定位，补充实验也是离线grounding/robustness；没有生产流量实验或线上业务指标，线上A/B门槛不通过；不再判定Vinmotion是否达到平台规模门槛。
+  - 证据位置：PDF第6–9页§4 Experiments、§5 Ablation study、§6 Conclusion；附录E–F
+- `2611.33890v1`｜excluded｜首页两位作者机构为Yazd University和Islamic Azad University，无大型科技平台作者；机构门槛已不通过，线上A/B门槛未继续检查。
+  - 证据位置：PDF第1页作者机构
+- `2611.33653v1`｜selected｜已从当前版本PDF首页核实成熟大型平台作者，并从正文实验核实生产线上A/B及业务指标。
+  - 机构：PDF首页Jiejie Qin、Jianhui Ji、Rong Xiao、Xiaoyi Zeng明确列出Alibaba Group作者机构。
+  - 线上实验：§5.6在AliExpress多国生产搜索流量进行A/B，对照为既有query-understanding系统。14B离线推理用于头部query缓存，0.3B蒸馏学生在线服务尾部query。L2P提升0.5%，SBS人工相关性提升0.8pt；实验周期、流量比例、随机化单位及显著性检验未报告。
+- `2611.33649v1`｜excluded｜首页三位作者机构均为University of Piraeus，无大型科技平台作者；机构门槛已不通过，线上A/B门槛未继续检查。
+  - 证据位置：PDF第1页作者机构
+- `2611.33628v1`｜selected｜已从当前版本PDF首页核实成熟大型平台作者，并从正文实验核实生产线上A/B及业务指标。
+  - 机构：PDF首页Pengcheng Li、Weijun Xu、Hengzhong Zhou、Shufeng Ye、Qiang Xiao、Chuanjiang Luo、Yong Li等机构为NetEase Cloud Music；§V.E说明平台每日向数千万用户提供歌曲、歌单和播客推荐，满足成熟大规模内容平台范围。
+  - 线上实验：§V.E报告2026年5月在网易云音乐开展两周线上A/B：对照是现有分域召回系统，实验在其上新增CAMAR召回通道，双方共用相同排序/重排模块；Table V报告Song会话平均播放时长+1.0%、Playlist收藏率+3.0%、Podcast会话平均播放时长+1.6%，作者称均统计显著；未报告流量比例、随机化单位、具体检验及p值。
+- `2611.33627v1`｜excluded｜首页作者机构为UC San Diego与Carnegie Mellon University，无大型科技平台作者；机构门槛已不通过，线上A/B门槛未继续检查。
+  - 证据位置：PDF第1页作者机构
+- `2611.33546v1`｜excluded｜首页三位作者机构均为Stanford University，无大型科技平台作者；机构门槛已不通过，线上A/B门槛未继续检查。
+  - 证据位置：PDF第1页作者机构
+- `2611.33497v1`｜excluded｜首页作者机构为University of Limerick与Lero研究中心，无大型科技平台作者；机构门槛已不通过，线上A/B门槛未继续检查。
+  - 证据位置：PDF第1页作者机构
+- `2611.33240v1`｜excluded｜首页唯一作者机构为Hassan II University of Casablanca的ENSAD，无大型科技平台作者；机构门槛已不通过，线上A/B门槛未继续检查。
+  - 证据位置：PDF第1页作者机构
