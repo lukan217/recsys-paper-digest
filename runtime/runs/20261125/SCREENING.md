@@ -1,0 +1,61 @@
+# 20261125 来源覆盖与筛选记录
+
+- 来源覆盖：covered
+- 历史未补齐缺口：7
+- 挂起待核实：6
+- Skill：3.5.5
+
+- `2611.31344v1`｜excluded｜全部作者属于Michigan State University，无大型科技平台作者；线上门槛未继续检查。
+  - 证据位置：第1页作者机构
+- `2611.31940v1`｜excluded｜Amazon作者已核实；§5.1–5.3为公开数据与工业日志离线实验、CPU延迟评测，§6明确写明evaluation is offline, without an online A/B test。
+  - 证据位置：§5.1–5.3、§6 Conclusion
+- `2611.31951v1`｜excluded｜全部五位作者属于KAIST，无大型科技平台作者；线上门槛未继续检查。
+  - 证据位置：第1页作者机构
+- `2611.32125v1`｜selected｜当前原文已核实大型科技平台作者及生产线上A/B。
+  - 机构：首页Yuanbao Team, Tencent作者机构明确。
+  - 线上实验：§5.6在元宝AI搜索生产流量部署LARF-1.7B student替换原相关性模型，表5报告HSR+1.77%、LSR−3.22%、RS+3.63%、CS+2.49（原文无%）；周期流量占比及显著性未报告。
+- `2611.32203v1`｜excluded｜腾讯IMA与Youtu作者已核实；§8评测MMEB、ViDoRe、QVHighlights等公开数据和百万级索引的单线程性能，§10明确当前release使用57个公开数据集约200万样本；online指索引服务计算，没有生产流量A/B。
+  - 证据位置：§8 Experiments、§10 Conclusion
+- `2611.32590v1`｜selected｜当前原文已核实大型科技平台作者及生产线上A/B。
+  - 机构：首页Alibaba International Digital Commerce Group作者机构明确。
+  - 线上实验：§4.8报告2026年10月持续一周、10%生产流量A/B，同时替换MIMA召回与LazFormer排序；trigger-free GMV相对+4.01%、trigger-based+3.06%。
+- `2611.32855v1`｜excluded｜Etsy作者已核实；§5和附录D使用Amazon Beauty数据、每用户一次留出请求的确定性回放，比较解码正确性与资源预算；生产场景为动机及讨论，未报告线上用户流量A/B。
+  - 证据位置：第1页作者脚注；§5、附录D Details of experiments
+- `2611.32917v1`｜excluded｜Thomson Reuters Labs作者已核实；§3在BrowseComp-Plus 830问题及WebShaper抽样200问题上测试六种LLM的准确率、证据召回、成本与延迟；没有生产用户流量A/B。
+  - 证据位置：§3.1–3.2、§4 Concluding Remarks
+- `2611.33036v1`｜excluded｜九位作者均属Wisconsin–Madison、Northwestern、UCLA及UNC等高校，无大型科技平台作者；线上门槛未继续检查。
+  - 证据位置：第1页完整作者机构
+- `2611.31269v1`｜excluded｜首页作者机构为Duke University、Georgia Institute of Technology、New York University，无大型科技平台作者；线上门槛未继续检查。
+  - 证据位置：PDF第1页作者机构
+- `2611.31442v1`｜excluded｜唯一作者机构为Pelloran Research；首页未提供符合大型成熟科技平台门槛的作者机构，线上门槛未继续检查。
+  - 证据位置：PDF第1页作者机构
+- `2611.31465v1`｜excluded｜作者机构为希伯来大学、德国医学研究中心及大学医院、慕尼黑工业大学、Allen Institute for AI；均为高校/医疗或独立研究机构，无大型科技平台作者，线上门槛未继续检查。
+  - 证据位置：PDF第1页作者机构
+- `2611.31495v1`｜excluded｜全部作者所属为Knowledgator Engineering，当前版本没有符合大型成熟科技平台门槛的作者机构；线上门槛未继续检查。
+  - 证据位置：PDF第1页作者机构
+- `2611.31579v1`｜excluded｜Google作者已核实；§6三类实验分别是合成高斯谱、六个VIBE数据集的模型成本证书、十个VQ-bench数据集的离线重建误差/Recall@10，§7结论与附录仍为量化性能测试，未报告生产流量A/B。
+  - 证据位置：§6.1–6.3、§7、附录E–F
+- `2611.31668v1`｜excluded｜Google作者已核实；§3–4使用300对五语言合成对话、五个开源模型，在QA及agent handover和BM25检索等离线设置比较F1、准确率及单卡延迟；显著性是合成评测的配对bootstrap，未报告生产用户流量A/B。
+  - 证据位置：§3、§4.3、表2–4、§5
+- `2611.31882v1`｜excluded｜Alibaba Qwen Business Unit作者已核实；§4–5及附录A均在COCO/Flickr30K公开数据上比较三种编码器升级的Recall@1、回填曲线AUC和训练GPU小时。文中的online指冻结编码器即时求值，deployment为索引迁移设计，没有生产流量A/B和线上业务指标。
+  - 证据位置：§4.1–4.2、§5.3–5.4、§6及附录A.1
+- `2611.32266v1`｜excluded｜所有作者机构均为MacEwan University计算机系，无大型科技平台作者；线上门槛未继续检查。
+  - 证据位置：PDF第1页作者机构
+- `2611.32439v1`｜excluded｜所有作者机构均为KAIST，无大型科技平台作者；线上门槛未继续检查。
+  - 证据位置：PDF第1页作者机构
+- `2611.32646v1`｜excluded｜首页作者机构为University of Amsterdam及Statistics Netherlands，无大型科技平台作者；线上门槛未继续检查。
+  - 证据位置：PDF第1页作者机构
+- `2611.33098v1`｜excluded｜两位作者均属于University of Waterloo，使用Claude Code不构成Anthropic作者任职关系；无大型科技平台作者，线上门槛未继续检查。
+  - 证据位置：PDF第1页作者机构
+- `2611.33124v1`｜excluded｜全文实验在LoCoMo（1986问题）和LongMemEval-S（500问题）上比较问答准确率、检索Recall、token成本与延迟，§4为基准测试与消融，未报告生产流量control/treatment A/B；首页Zleap AI的企业规模不据名称推断。
+  - 证据位置：§4.1–4.6 Experiment、§6 Conclusion
+- `2603.09296v2`｜excluded｜首页作者机构为Virginia Tech和Zhejiang University，无大型科技平台作者；线上门槛未继续检查。
+  - 证据位置：PDF第1页作者机构
+- `2603.14045v3`｜excluded｜首页作者机构为University of Victoria及Santa Clara University，无大型科技平台作者；线上门槛未继续检查。
+  - 证据位置：PDF第1页作者机构
+- `2604.23321v3`｜excluded｜Google AI Research作者已核实；§4–5评估190个公开任务和OmniSET多模态诊断，报告Hit@1、NDCG@5和嵌入空间差异，结论及伦理声明明确公共数据集评测，未报告生产流量A/B。
+  - 证据位置：首页机构、§4 Experiments、§5 Diagnosis、§6 Conclusion及Ethics Statement
+- `2608.05497v2`｜excluded｜首页三位作者均属University of Innsbruck，无大型科技平台作者；线上门槛未继续检查。
+  - 证据位置：PDF第1页作者机构
+- `2608.13200v3`｜excluded｜首页两位作者均属University of Glasgow，无大型科技平台作者；线上门槛未继续检查。
+  - 证据位置：PDF第1页作者机构
