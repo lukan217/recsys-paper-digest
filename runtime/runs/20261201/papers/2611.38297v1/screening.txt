@@ -1,0 +1,596 @@
+# PDF 第 1 页
+
+                                                Where Should the Vectors Live? Locality-Aware
+                                                 Retrieval for RAG on Geo-Distributed SQL
+                                                        Sharath Chandra Kampili                                     Abhilash Rao Mesala                           Ramakrishna Kommineni
+                                                        Independent Researcher                                     Independent Researcher                        Independent Researcher
+                                                             United States                                              United States                                  United States
+                                                    sharathchandra.kampili@ieee.org                                 mesala.arr@gmail.com                    ramakrishna.kommineni4@gmail.com
+
+
+
+                                            Abstract—Enterprise retrieval-augmented generation (RAG)                                       search into the operational database itself. Distributed SQL
+                                         increasingly runs vector search inside geo-distributed SQL
+arXiv:2611.38297v1 [cs.DB] 27 Nov 2026
+
+
+
+
+                                                                                                                                           systems now ship native, transactionally consistent vector in-
+                                         databases, where the corpus is fresh, transactional, and subject                                  dexes. Some store a SPANN-style [4], [5] hierarchical partition
+                                         to data-residency rules. Where the vectors live relative to their
+                                         users then decides retrieval latency, freshness, and compliance.                                  tree as ordinary replicated key ranges and compress vectors
+                                         We compare five placement strategies on a three-region deploy-                                    with quantization such as RaBitQ [6].
+                                         ment of a commercially available geo-distributed SQL database                                        Once vectors live in a geo-distributed database, a question
+                                         with emulated wide-area latency and its native vector index:                                      that vector-database benchmarks do not address becomes
+                                         a centralized table, follower reads, a global table, and home-                                    central: where should the vectors live relative to the users
+                                         region partitioning searched globally or locally. The workload is
+                                         20,963 SQuAD passages with real questions. Approximate nearest                                    who query them? Multi-region SQL exposes several table
+                                         neighbor search amplifies network distance: a remote top-10                                       localities—a table homed in one region, a table replicated
+                                         query costs 4.2 round trips beyond its local cost, so medians                                     for low-latency reads everywhere, a table partitioned row-by-
+                                         span 6.4 ms to over 700 ms (112×) across strategies that differ                                   row to each row’s home region—and each composes with an
+                                         only in placement. Local strategies pay elsewhere, in staleness,                                  approximate nearest neighbor (ANN) index differently. A point
+                                         write latency, or missed answers. We propose LARR, a locality-
+                                         aware retrieval router that searches the home partition first                                     lookup pays a wide-area round trip (RTT) at most once; an
+                                         and escalates to a cross-region fan-out only when the best local                                  ANN query walks an index tree and then re-ranks candidates,
+                                         distance exceeds a calibrated threshold. With 90% of questions                                    issuing several dependent reads. If those reads cross an ocean
+                                         issued from the answer’s home region, LARR matches the fan-                                       over the wide-area network (WAN), retrieval can consume a
+                                         out’s hit@10 (70.7% vs. 70.5%; 95% CI of the difference [-1.4,                                    large share of an interactive RAG latency budget before the
+                                         +1.9] points) at 5.9× lower mean latency. The result holds live on
+                                         held-out questions, with production-style three-node-per-region                                   LLM generates a single token.
+                                         replication, and on three real cloud regions (6.1×). With a second,                                  This paper makes the following contributions:
+                                         transformer-based embedding model, LARR matches the fan-                                             1) A taxonomy of five vector-placement strategies on
+                                         out at 3.5× lower latency, and its throughput advantage persists                                         multi-region distributed SQL (Section III), with the
+                                         under concurrent load. A replicated centroid sketch (LARR-S)                                             consistency, freshness, residency, and write-cost trade-
+                                         sharpens escalation when locality is weaker. We also report a
+                                         pitfall with partitioned vector indexes.                                                                 off each implies.
+                                            Index Terms—approximate nearest neighbor search, data lo-                                         2) A reproducible three-region testbed built on a com-
+                                         cality, distributed databases, multi-region databases, retrieval-                                        mercially available geo-distributed SQL database with
+                                         augmented generation, vector search                                                                      emulated inter-region RTTs and a public question-
+                                                                                                                                                  answering workload (SQuAD [7]: 20,963 passages, real
+                                                                         I. I NTRODUCTION                                                         questions with known answer passages).
+                                            Retrieval-augmented generation (RAG) grounds a large lan-                                         3) An empirical characterization (Section VI) of retrieval
+                                         guage model (LLM) in documents retrieved at query time [1],                                              latency per client region, retrieval quality, ingest latency,
+                                         [2]. In enterprise deployments the retrieval corpus is rarely                                            and freshness for each strategy, including throughput
+                                         a static file: it is operational data—tickets, contracts, product                                        under concurrent load. A remote ANN query costs 4.2
+                                         records, customer conversations—that is written continuously,                                            inter-region RTTs beyond its local cost, so placements
+                                         protected by access rules, and increasingly subject to data-                                             that look equivalent for point reads differ by up to 112×
+                                         residency obligations such as the EU General Data Protection                                             for vector retrieval.
+                                         Regulation (GDPR) [3]. These pressures are pushing vector                                            4) LARR, a Locality-Aware Retrieval Router (Section IV).
+                                                                                                                                                  LARR searches the client’s home partition first and
+                                            Accepted for publication in the 2026 International Conference on Artificial Intelli-                  escalates to a cross-region fan-out only when the local
+                                         gence Centric Systems, Services, and Applications (AISSA). Author accepted version.
+                                         © 2026 IEEE. Personal use of this material is permitted. Permission from IEEE must
+                                                                                                                                                  result is not confident. When 90% of questions are
+                                         be obtained for all other uses, in any current or future media, including reprint-                       local, it matches the quality of a global fan-out at 5.9×
+                                         ing/republishing this material for advertising or promotional purposes, creating new
+                                         collective works, for resale or redistribution to servers or lists, or reuse of any copyrighted
+                                                                                                                                                  lower mean latency, and a live run on held-out questions
+                                         component of this work in other works.                                                                   reproduces these figures. We also quantify where its
+
+
+# PDF 第 2 页
+
+      distance-based signal breaks down, and we show that           gateway in region g. Let RTT(a, b) denote the round-trip time
+      a small replicated centroid sketch (LARR-S) sharpens it       between regions. Table I summarizes five strategies.
+      on held-out questions.                                           S1 Centralized (table pinned to one region). Every passage
+   5) Robustness checks: bootstrap confidence intervals, a          and the ANN index have their leaseholder in one region. Reads
+      repeat run, a production-style three-nodes-per-region         are strongly consistent; a remote query pays RTT(g, home) for
+      cluster (Section VI-D), and a second, transformer-based       each dependent read the index traversal issues.
+      embedding model (Section VI-F).                                  S2 Follower reads. The same table, queried at a bounded-
+   6) A practical pitfall with partitioned vector indexes, and      staleness timestamp a few seconds in the past. Any replica in
+      a self-retrieval check that detects it (Section VII).         g can serve the query locally, but new passages become visible
+The code, testbed scripts, and raw measurements are available       only after the closed timestamp advances.
+from the author on request.                                            S3 Global table. Reads are consistent and local in every
+                                                                    region; writes pay a commit wait so that all replicas can
+          II. BACKGROUND AND R ELATED W ORK                         serve present-time reads. Every region holds a full copy, which
+                                                                    conflicts with residency requirements.
+   ANN indexes. Graph indexes such as HNSW [8] and
+                                                                       S4 Home-partitioned, global fan-out. Each passage is
+DiskANN [9], and partition (inverted-file) indexes such as
+                                                                    stored only in its home region, either as a row-level regionally
+FAISS IVF [10] and SPANN [4], trade recall for latency
+                                                                    partitioned table whose vector index is partitioned by a region
+through a search-width parameter. SPFresh [5] supports in-
+                                                                    column, or as one region-pinned table per region. Both give
+place updates to a SPANN-style index. Transactional databases
+                                                                    the same leaseholder and replica placement. A complete top-
+have adapted this design to a key-value store: partitions and
+                                                                    k answer must search every region’s partition and merge the
+their centroids are stored as rows, partitions split and merge in
+                                                                    results, either in one SQL statement (S4a) or as concurrent
+the background, and optional prefix columns give each prefix
+                                                                    per-region queries merged by the client (S4b).
+value (e.g., a tenant or a region) its own partition tree.
+                                                                       S5 Home-partitioned, local only. The query searches only
+   Vector data management. Purpose-built systems such as
+                                                                    the gateway region’s partition. It is fully local but blind to
+Milvus [11] and hybrid engines such as AnalyticDB-V [12] fo-
+                                                                    passages homed elsewhere.
+cus on throughput and recall within a single site. Filtered ANN
+methods such as Filtered-DiskANN [13] and ACORN [14]                    IV. LARR: L OCALITY-AWARE R ETRIEVAL ROUTER
+restrict results to rows that match a predicate, and RAG serving       S5 is fast but incomplete; S4 is complete but slow. Locality
+systems such as RAGCache [15] cut latency by caching within         in real workloads is high but not perfect: most users ask about
+one site. These evaluations rarely model wide-area placement,       data homed near them, while some questions need data from
+which is the focus here. Our local-only strategy is, in effect,     elsewhere. LARR exploits this skew. It first runs the top-
+a filter on the region attribute, but its cost is governed by       k ANN query on the gateway’s home partition. If the best
+network distance rather than filter selectivity.                    cosine distance d1 is at most a threshold τ , the local answer
+   Geo-distributed databases. Spanner [16] and the systems          is returned. Otherwise LARR escalates to the global fan-out
+that followed it replicate data with consensus and let operators    query (S4), whose results contain any better remote passages.
+control where leaseholders and replicas live. Their multi-             With escalation probability pe (τ ), the expected latency of
+region abstractions—tables pinned to a home region, row-level       the sequential variant is E[T ] = Tloc + pe (τ ) Tglob . A hedged
+regional partitioning, global tables readable locally every-        variant issues both queries at once and returns the local result if
+where, and bounded-staleness follower reads—were designed           it is confident on arrival, otherwise the global result; this caps
+and evaluated mainly for online transaction processing (OLTP)       escalated latency at max(Tloc , Tglob ) in exchange for always
+point operations.                                                   paying the cross-region work [22]. The threshold τ is set from
+   Retrieval routing. Distributed information retrieval has         the empirical distribution of local top-1 distances: choosing
+long studied resource selection, choosing which collections         the p-th percentile targets an escalation rate of about 1 − p.
+to query [17]. For RAG, RAGRoute learns which federated             LARR needs no model, no extra metadata, and no change to
+sources to query [18], Self-RAG and Adaptive-RAG decide             the schema.
+whether to retrieve [19], [20], and EdgeRAG reduces on-                Choosing and maintaining τ . Because τ is a percentile
+device retrieval latency through online indexing [21]. LARR         of local top-1 distances, it can be set from unlabeled traffic:
+differs in signal and scope: it routes between the local and        an operator who can afford an escalation rate e sets τ to the
+global scope of a single consistent database, using only the        (1 − e)-quantile of recent d1 values. When a small labeled
+ANN distance the database already returns, with no learned          or judged sample is available, τ can instead be set to the
+model.                                                              lowest-latency value that matches the fan-out’s quality, as we
+                                                                    do in Section VI. As locality shifts (new tenants, migrations,
+           III. V ECTOR P LACEMENT S TRATEGIES
+                                                                    time-of-day effects), the d1 distribution shifts with it. Re-
+   We consider a corpus of passage embeddings in a database         estimating the quantile over a sliding window holds the
+spanning regions R; each passage has a home region (where           escalation rate, and shadow-sampling a small random fraction
+it was created or must reside), and each query arrives at a         of queries through the fan-out measures, without labels, how
+
+
+# PDF 第 3 页
+
+                                                                 TABLE I
+                                                P LACEMENT STRATEGIES AND THEIR PROPERTIES .
+
+                      Strategy                     Remote-read cost        Freshness          Residency            Write cost
+                      S1 Centralized             WAN per index read           fresh           one region         local at home
+                      S2 Follower reads                local                stale (s)     copies everywhere      local at home
+                      S3 Global                        local                  fresh       copies everywhere       commit wait
+                      S4 Partitioned fan-out     WAN to every region          fresh           home only              local†
+                      S5 Partitioned local             local                  fresh           home only              local†
+                 † With row-level regional partitioning, a cross-region uniqueness check is added unless the key includes the region.
+
+
+
+
+often escalation would have changed the top result. That rate                                                                    non-voting replicas
+                                                                                                             us-east1            of every range in
+is an online proxy for the quality gap.                                                                   S1 home, Peast         the other regions
+   Residency and escalation. LARR stores every passage only
+in its home region, so it satisfies residency rules on storage.                                      64 ms              88 ms
+An escalation still reads remote partitions, which may conflict
+with rules on cross-border access. Three deployment modes                                us-west1                               europe-west1
+                                                                                                              136 ms
+                                                                                           Pwest                                    Peu
+cover the common cases: (i) policy-scoped escalation, where
+the fan-out is restricted to the regions the requesting principal
+                                                                            Fig. 1. Testbed: one node (and gateway) per region; inter-region traffic passes
+may read; (ii) identifier-only escalation, where remote parti-              through user-space delay proxies emulating the RTTs shown.
+tions return only passage identifiers and distances, and text
+is fetched only where policy allows; and (iii) local-only with
+disclosure, where queries whose d1 exceeds τ are answered                   nodes (Fig. 1) carry localities us-east1, us-west1, and
+locally and flagged to the application as possibly incomplete.              europe-west1. The sandbox kernel lacks netem, so we
+Because every cross-region read is a discrete escalation event,             emulate the WAN in user space. Using per-locality advertised
+LARR also makes cross-border access auditable, which an                     addresses, each node gives a direct address to peers in its
+always-global fan-out does not.                                             own region and a delay-proxy address to peers in each other
+   LARR-S: sketch-assisted escalation. The local top-1 dis-                 region. The proxy adds half the region-pair RTT in each
+tance only says how good the local answer is. It does not                   direction. The emulated RTTs are 64 ms (us-east1–us-west1),
+say whether a better answer exists elsewhere. LARR-S adds                   88 ms (us-east1–europe-west1), and 136 ms (us-west1–europe-
+that evidence cheaply. Each region publishes a sketch of K k-               west1), chosen to approximate published public-cloud inter-
+means centroids of its own embeddings (256 centroids × 256                  region latencies. Calibration point reads against the us-east1-
+dimensions ≈ 256 KB per region at 32-bit precision), which                  homed table take 67.2 ms from us-west1 and 91.3 ms from
+is replicated to every region. For a query q at gateway g, the              europe-west1, versus 0.4 ms locally. With one node per region,
+gateway computes the sketch margin                                          the default zone-level survivability setting (three voters in the
+            m(q, g) = max⟨q, c⟩ − max max⟨q, c⟩                             home region) cannot be placed. We therefore configure one
+                       c∈Cg             r̸=g c∈Cr                           voting replica (and leaseholder) in the home region and non-
+in memory, with no network round trip. A logistic model                     voting replicas in the two other regions. This preserves the
+over (d1 , m) then estimates the probability that the answer is             read-path behavior of every locality and omits the roughly 1 ms
+homed locally, and LARR-S escalates when that probability                   of intra-region replication a production deployment would
+falls below a threshold. Only centroids, each the mean of tens              add to writes. The emulator adds a fixed delay in each
+of passages, leave a region. Deployments with strict residency              direction. It does not model packet loss or bandwidth limits,
+rules can enforce a minimum cluster size or keep the sketch                 so Section VI-H repeats the core measurements on three real
+off. Compared with LARR, LARR-S costs three things: a                       cloud regions and under jitter and shorter RTTs.
+periodic k-means refresh per region (5.5 s for 256 centroids                   Configuration. Each node runs with a 256 MiB cache and
+over a region’s 7,710 vectors on our host), replication of                  256 MiB of SQL memory. Vector indexes use cosine distance
+the sketch, and a small labeled sample to fit the two-feature               with the database’s default partition sizing, and the vector-
+logistic model. LARR needs none of these. We therefore                      index feature is enabled cluster-wide. Rows are loaded as
+recommend starting with LARR and adding LARR-S only                         single-row transactions from four client threads through the
+when locality is moderate (σ ≤ 0.8), which is where it helps                gateway of the row’s home region. The client is Python with
+(Section VI).                                                               psycopg 3 on the same host. Every strategy and gateway
+                                                                            gets 15 warm-up queries before timing. The scripts, raw
+                  V. E XPERIMENTAL S ETUP                                   measurements, and the generator that emits every number in
+  Testbed. We run a commercially available, Spanner-style                   this paper from those measurements are available from the
+geo-distributed SQL database (recent 2026 release; we do not                authors on request.
+name the product) on one host (2 vCPUs, 8 GB RAM). Three                       Data and embeddings. We use all 20,963 context passages
+
+
+# PDF 第 4 页
+
+of SQuAD v1.1 (train and dev) [7]. Each Wikipedia article
+                                                                                                            S1 Centralized         S3 Global table        S4b Fan-out (parallel)
+is assigned a deterministic home region by hashing its title
+                                                                                                            S2 Follower reads      S4a Fan-out (SQL)      S5 Local only
+(7,710 / 6,599 / 6,654 passages in us-east1 / us-west1 / europe-
+west1), modeling a tenant- or jurisdiction-partitioned corpus.                                        103
+
+
+
+
+                                                                      Top-10 retrieval latency (ms)
+Passages (title and text) and questions are embedded with
+WordLlama [23], a 256-dimensional static embedding model
+that runs on CPU. We L2-normalize the vectors, store them                                             102
+in a 256-dimensional vector column, and index them with the
+database’s native partition-based cosine index (search beam 32
+unless stated). S1–S3 use one table holding the full corpus.                                          101
+S4/S5 use one region-pinned table per region (Section VII
+explains why we did not use row-level partitioning for reads).
+With exact search over the full corpus, the answer-bearing                                            100
+passage appears in the top-10 for 73.7% of questions. This                                                        us-east1             us-west1           europe-west1
+                                                                                                                                Gateway (client) region
+is the quality ceiling for the embedding model; we report all
+quality numbers relative to it.
+   Workload and metrics. We draw a fixed random sample              Fig. 2. Median top-10 latency (bars) and p95 (whiskers) by gateway region,
+of 3,000 SQuAD questions. We execute each of the first 600          log scale.
+from all three gateways under all six strategy variants, in
+shuffled order after warm-up (10,800 timed top-10 queries).
+Queries run one at a time, so latency excludes queuing.                Fan-out multiplies it. Searching all three home partitions in
+We report client-observed latency (p50/p95), answer hit@10          one SQL statement (S4a) costs 500.9–716.6 ms. This is close
+(the gold passage is retrieved), and recall@10 against exact        to the sum of the per-region searches, which suggests that the
+global top-10 neighbors. To model locality we define the            subqueries run one after another. Issuing the three searches
+skew σ: a question originates at its passage’s home region          concurrently from the client (S4b) reduces this to 285.4–
+with probability σ and otherwise at one of the two other            429.0 ms, which is bounded by the slowest remote region.
+regions uniformly. Because every question was executed from         Even S4b is 38–67× slower than the local strategies.
+every region, metrics under any σ are computed exactly by              Follower reads and global tables are local. S2 and S3
+weighting, without resampling. To check run-to-run stability,       serve the search from a local non-voting replica at 6.4 and
+we restarted the cluster and repeated all six strategies on         6.7 ms in Europe. Their costs are elsewhere. S2’s results lag
+the first 200 questions. Every remote median was reproduced         the latest write by a median of 4.24 s in our runs: a newly
+within 0.5% and every local median within 0.8 ms.                   inserted passage became visible to a follower-read query 4.24 s
+                                                                    after commit in every region. S3 makes every write wait out
+                         VI. R ESULTS                               a commit-wait period, 808.2–1010.7 ms per insert. Both keep
+A. Retrieval latency by client region                               a full copy of the corpus in every region. Home-partitioned
+   Table II and Fig. 2 report top-10 latency from each gateway.     writes are local (2.8–4.2 ms into a per-region table). With row-
+The strategies split into two groups with no middle ground.         level regional partitioning and a primary key that omits the
+Every strategy that keeps the ANN search inside the client’s        region, each insert also runs a cross-region uniqueness check
+region—S2, S3, S5, and S1 when the client is in us-east1—           (96.5–143.7 ms).
+answers in 6.4–7.4 ms at the median. Every strategy that sends
+                                                                    B. Retrieval quality
+the search across the WAN costs hundreds of milliseconds. The
+spread between the fastest and slowest median is 112×.                 Strategies over the same single index (S1–S3) return nearly
+   ANN amplifies WAN latency. A primary-key read of the             identical results: hit@10 is 65.3%–66.3% and recall@10
+us-east1-homed table takes 91.3 ms from europe-west1, about         against exact search is 90.4%–90.5%. The partitioned fan-
+one RTT. The same client’s top-10 vector query against that         outs reach 70.5% hit@10 and 97.3% recall. This gain is not
+table (S1) takes 372.6 ms, so the remote search spends 4.2          a property of placement. Each of the three smaller indexes
+RTTs beyond its local cost (4.2 RTTs from us-west1). The            is searched with the default beam, so the fan-out explores
+reason is that the index search is a chain of dependent reads:      more partitions in total. A single index reaches comparable
+root and interior partitions, leaf partitions, then a lookup join   quality with a larger beam. Raising the beam from 32 to
+that fetches full-precision vectors for re-ranking. Each step       256 lifts recall@10 from 89.9% to 99.2% and hit@10 from
+waits for the previous one. Placement that is “only one RTT         67.3% to 73.7%, while local median latency grows from 6.2 to
+away” for OLTP is therefore several RTTs away for retrieval.        24.5 ms. The more striking quality result is S5. For questions
+Ingest shows the same effect: a single-row insert into the          issued from the answer’s home region, searching only the
+centralized table costs 336.7 ms from us-west1 and 457.5 ms         local partition yields 77.3% hit@10. That exceeds global
+from europe-west1, because index maintenance runs its own           search (70.5%) and even exact search over the whole corpus
+search.                                                             (72.0% on the same questions), because the partition acts as a
+
+
+# PDF 第 5 页
+
+                                                                           TABLE II
+        T OP -10 RETRIEVAL LATENCY ( P 50 / P 95, MS ) BY CLIENT REGION , AND RETRIEVAL QUALITY AVERAGED OVER ALL THREE CLIENT REGIONS (600
+                                                                  QUESTIONS PER REGION ).
+
+
+                                    Strategy                    us-east1        us-west1      europe-west1    hit@10   recall@10
+                                    S1 Centralized              6.4 / 11.2    276.3 / 282.4   372.6 / 379.1   65.3%     90.4%
+                                    S2 Follower reads           6.7 / 12.5      6.5 / 10.7      6.4 / 10.6    65.3%     90.4%
+                                    S3 Global                   6.9 / 11.3      6.6 / 10.9      6.7 / 11.4    66.3%     90.5%
+                                    S4a Fan-out (SQL)         500.9 / 522.3   644.4 / 660.6   716.6 / 732.5   70.5%     97.3%
+                                    S4b Fan-out (parallel)    285.4 / 298.1   429.0 / 440.1   429.0 / 438.7   70.5%     97.3%
+                                    S5 Local only               7.3 / 12.6      7.1 / 12.3      7.4 / 12.2    25.8%     32.4%
+
+
+
+                                                                                     Measured as a classifier of “the answer is homed here,” the
+                                 LARR, σ=1.00        LARR, σ=0.33
+                                 LARR, σ=0.90        Oracle router
+                                                                                     local top-1 distance has an AUC of only 0.78 with our static
+                                 LARR, σ=0.80        S1 Centralized                  embedding model. The oracle router in Table III shows the
+                                 LARR, σ=0.60        LARR at chosen τ                headroom: it reaches 76.7% at 46.2 ms for σ = 0.9 and 72.8%
+                        σ=1.00                                                       at σ = 1/3. A better escalation signal could recover much of
+                        σ=0.90                                                       this gap. Features of the local result alone do not provide one:
+                  0.7
+                        σ=0.80
+                                                                                     a logistic model over five features of the local top-10 distances
+  Answer hit@10
+
+
+
+
+                  0.6                                                                (top-1, top-1/top-2 margin, top-1/top-10 spread, mean, and
+                                                                                     standard deviation), fitted on questions 0–299, reached a held-
+                  0.5   σ=0.60
+                                                                                     out AUC of 0.80 on questions 300–599, versus 0.79 for d1
+                  0.4
+                                                                                     alone. The missing information is about the other regions,
+                                                                                     which motivates LARR-S. The hedged variant saves only 1–
+                  0.3    σ=1/3                                                       3 ms on average, because the local search is far cheaper than
+                                                                                     the remote one, so max(Tloc , Tglob ) ≈ Tloc + Tglob .
+                           101                          102                             Live, held-out validation. The threshold was chosen on the
+                                 Mean retrieval latency (ms, log)                    benchmark questions. To check that the result generalizes, we
+                                                                                     ran LARR end to end (local query, then a live parallel fan-out
+Fig. 3. Answer hit@10 vs mean latency as LARR’s threshold τ sweeps from              on escalation) with τ = 0.611 on 300 held-out questions from
+local-only (left end of each curve) to always-escalate (right end), for several      all three gateways. Weighted to σ = 0.9, the live run escalated
+locality skews σ. Stars: an oracle router that escalates exactly when the answer     12.5% of questions and achieved 70.3% hit@10 at a mean of
+is homed elsewhere. Squares: centralized S1.
+                                                                                     59.0 ms. The offline estimate on the benchmark questions was
+                                                                                     14.6%, 70.7%, and 64.1 ms.
+relevance filter that removes distractors homed elsewhere. For                          LARR-S on held-out questions. We fit the LARR-S
+questions issued elsewhere, S5 cannot find the answer at all,                        logistic model and both routers’ thresholds on questions 0–
+so its average over all client regions is only 25.8%.                                299 and evaluate on questions 300–599 using the measured
+                                                                                     per-query latencies. The sketch raises the held-out AUC for
+C. Locality skew and LARR                                                            “the answer is homed here” from 0.79 (d1 alone) to 0.88
+                                                                                     (K=256; 0.83 with K=64, 0.88 with K=1024); the sketch
+   Table III and Fig. 3 combine latency and quality under                            margin alone reaches 0.86. Table IV shows what this buys
+locality skew σ. We use the threshold τ = 0.611 (the 70th                            end to end. At σ ≤ 0.8, LARR-S gains up to 3.3 points of
+percentile of local top-1 distances). It is the lowest-latency                       hit@10 for the same latency budget. At σ = 0.9, where d1
+setting whose hit@10 at σ = 0.9 matches the global parallel                          alone already matches the fan-out, the two are within half a
+fan-out. At σ = 0.9, LARR escalates 14.6% of questions. It                           point. The remaining gap to the oracle comes from the fan-
+matches the fan-out’s quality (70.7% vs. 70.5%) at a mean                            out itself, which returns the answer only 70.5% of the time.
+of 64.1 ms instead of 379.3 ms, a 5.9× reduction. A paired                           Routing an escalated query only to the region the sketch ranks
+bootstrap over questions (2,000 resamples) puts the hit@10                           highest, instead of to every region, is a natural next step that
+difference at [-1.4, +1.9] points (95% CI), so the two are                           would also cut escalated latency.
+statistically indistinguishable in quality, while the speedup’s
+95% CI is 5.1–6.9×. It also beats local-only search (69.6%)                          D. Production-style replication: three nodes per region
+while keeping every passage stored only in its home region. At                          The one-node-per-region testbed keeps one voting replica
+σ = 1, LARR reaches 75.5%, between local-only and global                             per range. To check that this simplification does not drive our
+search.                                                                              conclusions, we rebuilt the corpus on a second cluster with
+   Where LARR falls short. As locality weakens, LARR’s                               three nodes in each region (nine nodes) and the database’s
+quality falls toward local-only search: 43.4% at σ = 1/3                             default zone-level survivability: three voting replicas in the
+with 30.0% escalations. The cause is the confidence signal.                          home region and non-voting replicas in the other two regions.
+
+
+# PDF 第 6 页
+
+                                                             TABLE III
+   M EAN LATENCY ( MS ) AND ANSWER HIT @10 UNDER LOCALITY SKEW σ ( FRACTION OF QUESTIONS ISSUED FROM THE REGION THAT HOMES THE
+                                                  ANSWER ). LARR USES τ = 0.611.
+
+
+                             Strategy                  σ=1.0         0.9                                  0.8               0.6             1/3
+                             S1 Centralized          210 / 65.3   211 / 65.3                    213 / 65.3              216 / 65.3       219 / 65.3
+                             S2 Follower reads        7 / 65.3     7 / 65.3                      7 / 65.3                7 / 65.3         7 / 65.3
+                             S3 Global                8 / 66.3     8 / 66.3                      8 / 66.3                8 / 66.3         8 / 66.3
+                             S4b Fan-out             378 / 70.5   379 / 70.5                    380 / 70.5              382 / 70.5       384 / 70.5
+                             S5 Local only            8 / 77.3     8 / 69.6                      8 / 61.9                8 / 46.4         8 / 25.8
+                             LARR (seq.)           54 / 75.5     64 / 70.7                           75 / 65.9          96 / 56.3        124 / 43.4
+                             LARR (hedged)         52 / 75.5     63 / 70.7                           73 / 65.9          94 / 56.3        121 / 43.4
+                             Oracle router          8 / 77.3     46 / 76.7                           85 / 76.0          162 / 74.6       265 / 72.8
+                             Cells: mean latency (ms) / hit@10 (%).
+
+
+
+                            TABLE IV                                                                           S2 Follower reads     LARR, σ=0.9 mix                        S1 Centralized
+ H ELD - OUT COMPARISON OF ESCALATION SIGNALS : BEST HIT @10 (%)                                               S5 Local only         LARR, uniform mix                      S4b Fan-out (parallel)
+ WITHIN A MEAN - LATENCY BUDGET, LARR (d1 ONLY ) / LARR-S (d1 +
+CENTROID SKETCH , K=256). F ITTED ON QUESTIONS 0–299, EVALUATED
+                           ON 300–599.
+
+
+
+
+                                                                                Throughput (queries/s)
+             σ      ≤50 ms        ≤100 ms       ≤200 ms                                                  102
+
+
+
+
+                                                                                                                                               p50 latency (ms)
+             0.9   70.0 / 70.6   71.4 / 71.0   71.4 / 71.1                                                                                                        102
+             0.8   63.6 / 65.8   66.3 / 68.4   69.3 / 70.3
+             0.6   49.5 / 51.3   54.5 / 57.8   64.5 / 66.6
+             1/3   28.9 / 31.2   37.7 / 40.6   52.9 / 56.2                                               101
+                                                                                                                                                                  101
+
+We confirmed this placement for every table. We then reran
+                                                                                                                1      2      4      8    16                            1      2      4      8       16
+S1, S2, S4a, S4b and S5 on the first 200 questions from all                                                         Concurrent clients                                      Concurrent clients
+three gateways, along with single-row ingest. The conclusions
+hold:
+                                                                               Fig. 4. Throughput (left) and median latency (right) versus closed-loop
+   • WAN amplification is unchanged. A remote S1 search
+                                                                               concurrency at the europe-west1 gateway, 25 s per point, log scales.
+     costs 379.6 ms from europe-west1 and 283.1 ms from us-
+     west1. That is 4.1 and 4.1 RTTs beyond the local cost,
+     versus 4.2 on the same questions with one node per                                • Remote strategies (S1, S4b) are latency-bound. Their
+     region. The parallel fan-out costs 291.9–435.8 ms.                                  throughput grows linearly with clients because each client
+   • Local strategies stay local, but slow down on our host.                             waits on a chain of WAN round trips. From 2.8 queries/s
+     S2 and S5 answer in 11.1–18.4 ms, up from roughly                                   with one client, S1 reaches only 42.4 with 16 clients.
+     7 ms. Nine database processes share two vCPUs, so this                              It would need about 36 concurrent connections per 100
+     increase reflects host CPU contention, not the network.                             queries/s, a real cost in connection and memory capacity.
+   • LARR’s advantage is preserved. At σ = 0.9 and the same                            • LARR sits between the two. With the σ = 0.9 question
+     τ , LARR reaches 73.7% hit@10 versus 75.0% for the                                  mix, it serves 123 queries/s at 16 clients with a median
+     parallel fan-out, at 75.8 ms versus 391.2 ms (5.2×). On                             of 32.3 ms. With a uniform mix (σ = 1/3) it serves 81.
+     the same 200 questions with one node per region, the
+                                                                               LARR’s p95 (714 ms at 16 clients) is set by its escalated
+     figures were 71.8% versus 73.0% (5.9×).
+                                                                               queries, which wait for the fan-out. LARR therefore improves
+   • Writes now pay an intra-region quorum. A single-row
+                                                                               the median and throughput, not the tail. Workloads with tight
+     insert into the writer’s own region takes 9.4–11.7 ms, up
+                                                                               tail-latency targets should pair it with the hedged variant or
+     from 2.8–4.2 ms. An insert into the centralized table from
+                                                                               with a per-query timeout that returns the local answer.
+     europe-west1 still takes 465.0 ms.
+E. Behavior under concurrent load                                              F. A second embedding model
+  Fig. 4 drives the europe-west1 gateway with 1 to 16 closed-                     To test whether our conclusions depend on WordLlama, we
+loop clients for 25 s per setting. The strategies fall into two                re-embedded the corpus and questions with all-MiniLM-L6-
+regimes.                                                                       v2 [24], a 384-dimensional transformer sentence encoder. We
+  • Local strategies (S2, S5) are compute-bound. They satu-                    then loaded the vectors into a second set of S1 and per-region
+     rate at about 299 queries/s on our two-vCPU host with                     tables with their own vector indexes. With this model, exact
+     only two to four clients. After that, latency grows with                  search places the answer passage in the top-10 for 86.9% of
+     queueing.                                                                 questions, against 73.7% for WordLlama. We ran S1, S2, S4b
+
+
+# PDF 第 7 页
+
+and S5 on 600 questions from all three gateways. We re-                                         TABLE V
+calibrated LARR’s threshold on the first half of the questions      R EAL CLOUD REGIONS (600 QUESTIONS ; RTT S MEASURED TO US - EAST 1)
+                                                                     AND EMULATED WAN PROFILES (200 QUESTIONS ). A MPL .: REMOTE S1
+and evaluated it on the second half. On the calibration half,         COST BEYOND LOCAL , IN MEASURED RTT S . LARR/ FAN : MEAN MS AT
+the paper’s rule produced a near-tie: the best threshold reached                                σ = 0.9.
+86.65% against 86.67% for the fan-out. We therefore applied
+it with a one-point non-inferiority margin, which selects τ at           Profile      RTTs (ms) S1 EU p50 Ampl. LARR/fan Gain
+the 40th percentile of local top-1 distances.                            Real cloud   66/100/–    424     4.2–4.3   75 / 458   6.1×
+
+  • Placement effects are model-independent. The remote                  Emulated     64/88/136   373       4.0     64 / 378   5.9×
+                                                                         + jitter     64/88/136   415     4.1–4.2   72 / 432   6.0×
+    S1 search from europe-west1 takes 373.8 ms, 4.2 RTTs                 Nearby       12/18/26    95      4.1–4.2   23 / 95    4.2×
+    beyond its local cost. Local strategies answer in 6.5–
+    7.0 ms.
+  • Quality rises with the better model, but the ranking of
+                                                                    and 4.2 real RTTs beyond its local cost (424 ms from europe-
+    strategies does not change. Hit@10 is 83.7% for S1,             west1); local strategies take 7.1–8.7 ms. At σ = 0.9 and the
+    85.3% for the parallel fan-out, and 88.3% for local-only        paper’s τ , LARR reaches 70.4% hit@10 against 70.2% for the
+    search on home-region questions.                                parallel fan-out, at 74.8 ms instead of 457.6 ms (6.1×). Live on
+  • LARR’s result carries over, with a smaller speedup. On
+                                                                    300 held-out questions, LARR reaches 70.2% at 70.0 ms. The
+    the held-out half at σ = 0.9, LARR reaches 83.9%                real network shows up in the tails: the fan-out from us-west1
+    hit@10 against 84.0% for the fan-out, at 110.7 ms instead       has a p95 of 912 ms against a median of 487 ms.
+    of 388.3 ms (3.5×), escalating 27.3% of questions. A
+                                                                       Emulator sensitivity. Changing only the delay proxies, we
+    threshold at the median distance trades a fraction of a
+                                                                    re-ran S1, S5 and S4b on 200 questions with jitter (an extra
+    point (83.6%) for a 4.9× speedup (78.9 ms). The speedup
+                                                                    exponentially distributed delay per chunk, mean 10% of the
+    is smaller than with WordLlama because the stronger
+                                                                    one-way delay) and with nearby-region RTTs of 12/18/26 ms.
+    model gets more out of the remote partitions, so matching
+                                                                    Amplification stays at 4.0–4.2 RTTs, LARR’s speedup is 6.0×
+    the fan-out takes more escalations.
+                                                                    and 4.2×, and result sets are identical across profiles.
+  • The confidence signal is stronger. The local top-1 distance
+    has an AUC of 0.88, against 0.79 for WordLlama. With                                    VII. D ISCUSSION
+    the centroid sketch added it reaches 0.92.
+                                                                       Design guidance. Our measurements suggest four rules
+G. Corpus size                                                      for placing a RAG corpus in a multi-region SQL database.
+                                                                    (1) Never serve interactive retrieval from a remote leaseholder.
+   To see how the round-trip multiplier grows with the index,       The ANN traversal amplifies the WAN RTT several times over,
+we split every passage into sentences (102,706 title-prefixed       unlike a point read. (2) If the corpus may be copied to every
+chunks) and loaded nested random subsets of 10k, 30k, and           region and a few seconds of staleness is acceptable, follower
+100k chunks into three us-east1-pinned tables, each with its        reads on a single-homed table give local latency for free. A
+own vector index. We ran 200 questions against each from all        global table gives the same read latency without staleness, at
+three gateways. A remote top-10 search costs 3.2 RTTs beyond        the cost of slow writes. (3) If passages must stay in their home
+its local cost at 10k vectors (284.0 ms from europe-west1), 4.2     region, partition by home region and search locally first. A
+at 30k (375.0 ms), and 4.2 at 100k (376.4 ms). Over the same        global fan-out should be the exception, not the default, and it
+range, local latency grows only from 8.2 to 10.6 ms. Measured       should be issued in parallel rather than as one SQL statement.
+against calibrated point reads, which include the proxy’s few       (4) Calibrate LARR’s threshold on the local top-1 distance
+milliseconds per round trip, these are 3.0, 4.0 and 4.0 round       distribution of the deployed embedding model. A single scalar
+trips. The multiplier moves in whole round trips. That pattern      knob then trades latency for completeness.
+is consistent with one extra dependent read for each extra level       End-to-end RAG impact. Retrieval sits on the critical path
+of the partition tree, so the multiplier should grow roughly with   before generation starts, so every millisecond LARR saves
+the logarithm of the corpus size, not linearly. We expect multi-    comes straight off time-to-first-token. At σ = 0.9, that is
+million-vector corpora to add one or two more levels and so         about 315 ms per question against the parallel fan-out, and the
+one or two more RTTs per remote search, which strengthens           generation time itself is unchanged. Answer quality is bounded
+the case for local-first retrieval.                                 by whether the answer-bearing passage reaches the prompt.
+                                                                    LARR matches the fan-out’s hit@10 within the confidence
+H. Real cloud regions and WAN sensitivity                           interval, so the generator sees the gold passage equally often.
+   Real cloud. We repeated the core measurements on three           We did not measure generated-answer quality, which also
+public-cloud VMs (e2-standard-2, 2 vCPUs) in the real re-           depends on the LLM and the prompt. We leave that end-to-end
+gions us-east1, us-west1 and europe-west1, connected over the       evaluation to future work.
+provider’s inter-region network, with the same placement and           Larger and changing corpora. Larger corpora raise the re-
+600 questions from every region. Point reads measured RTTs          mote penalty (Section VI-G), which favors local-first designs.
+of 66 ms and 100 ms to us-east1. A remote S1 search costs 4.3       Frequent updates also favor home-region partitioning: in our
+
+
+# PDF 第 8 页
+
+measurements a home-region insert stays local (2.8–4.2 ms),                                          R EFERENCES
+while a centralized or global table charges every remote writer
+                                                                        [1] P. Lewis, E. Perez, A. Piktus, F. Petroni et al., “Retrieval-augmented
+WAN round trips or a commit wait. Per-document access rules                 generation for knowledge-intensive NLP tasks,” in Advances in Neural
+are filtered ANN queries [13], [14], and LARR composes with                 Information Processing Systems (NeurIPS), 2020.
+them: the same filter applies to the local search and to any            [2] Y. Gao, Y. Xiong, X. Gao et al., “Retrieval-augmented generation for
+                                                                            large language models: A survey,” arXiv preprint arXiv:2312.10997,
+escalation.                                                                 2023.
+   A pitfall with partitioned vector indexes. Our first S4/S5           [3] European Parliament and Council, “Regulation (EU) 2016/679 (general
+                                                                            data protection regulation),” Official Journal of the European Union, L
+implementation used a row-level regionally partitioned table                119, pp. 1–88, 2016.
+with a vector index. Relying on the implicit region partitioning,       [4] Q. Chen, B. Zhao, H. Wang, M. Li, C. Liu, Z. Li, M. Yang, and
+top-k searches returned incorrect neighbors on two recent                   J. Wang, “SPANN: Highly-efficient billion-scale approximate nearest
+                                                                            neighbor search,” in Advances in Neural Information Processing Systems
+releases; even a passage’s own embedding was not its nearest                (NeurIPS), vol. 34, 2021, pp. 5199–5212.
+neighbor. An explicit region prefix fixed a small sequential test       [5] Y. Xu, H. Liang, J. Li et al., “SPFresh: Incremental in-place update for
+but failed again after a concurrent bulk load, while identically            billion-scale vector search,” in Proceedings of the 29th Symposium on
+                                                                            Operating Systems Principles (SOSP), 2023, pp. 545–561.
+loaded non-partitioned indexes passed. We therefore used                [6] J. Gao and C. Long, “RaBitQ: Quantizing high-dimensional vectors
+one region-pinned table per region, which gives the same                    with a theoretical error bound for approximate nearest neighbor search,”
+placement. Practitioners should run a self-retrieval check (each            Proceedings of the ACM on Management of Data, vol. 2, no. 3, pp. 1–27,
+                                                                            2024.
+stored vector should return itself at rank 1) after bulk-loading        [7] P. Rajpurkar, J. Zhang, K. Lopyrev, and P. Liang, “SQuAD: 100,000+
+any partitioned vector index.                                               questions for machine comprehension of text,” in Proc. EMNLP, 2016,
+   Threats to validity. The WAN is emulated in user space                   pp. 2383–2392.
+                                                                        [8] Y. A. Malkov and D. A. Yashunin, “Efficient and robust approxi-
+on a single 2-vCPU host, so absolute local latencies are                    mate nearest neighbor search using hierarchical navigable small world
+pessimistic, and the proxy adds a few milliseconds to each                  graphs,” IEEE Transactions on Pattern Analysis and Machine Intelli-
+cross-region round trip (Section V). A real three-region cloud              gence, vol. 42, no. 4, pp. 824–836, 2020.
+                                                                        [9] S. J. Subramanya, Devvrit, R. Kadekodi, R. Krishnaswamy, and H. V.
+deployment reproduces the amplification and LARR’s speedup                  Simhadri, “DiskANN: Fast accurate billion-point nearest neighbor
+(Section VI-H); it used one cloud provider and one node per                 search on a single node,” in Advances in Neural Information Processing
+region. The main testbed uses one node per region with one                  Systems (NeurIPS), 2019.
+                                                                       [10] J. Johnson, M. Douze, and H. Jégou, “Billion-scale similarity search
+voter. A three-nodes-per-region rerun (Section VI-D) repro-                 with GPUs,” IEEE Transactions on Big Data, vol. 7, no. 3, pp. 535–
+duces the read-path conclusions and quantifies the added intra-             547, 2021.
+region write quorum. Our main embedding model, WordL-                  [11] J. Wang, X. Yi, R. Guo et al., “Milvus: A purpose-built vector data man-
+                                                                            agement system,” in Proceedings of the 2021 International Conference
+lama, is a small static model. A transformer encoder raises ab-             on Management of Data (SIGMOD), 2021, pp. 2614–2627.
+solute quality but leaves the placement conclusions unchanged          [12] C. Wei, B. Wu, S. Wang et al., “AnalyticDB-V: A hybrid analytical
+(Section VI-F). LARR’s benefit depends on how well the local                engine towards query fusion for structured and unstructured data,”
+                                                                            Proceedings of the VLDB Endowment, vol. 13, no. 12, pp. 3152–3165,
+top-1 distance separates answerable from unanswerable local                 2020.
+searches, and that separation is model-dependent. The corpus           [13] S. Gollapudi, N. Karia, V. Sivashankar et al., “Filtered-DiskANN: Graph
+has 20,963 passages. Larger partitions deepen the index tree,               algorithms for approximate nearest neighbor search with filters,” in
+                                                                            Proceedings of the ACM Web Conference (WWW), 2023, pp. 3406–3416.
+which increases the number of dependent reads per query and            [14] L. Patel, P. Kraft, C. Guestrin, and M. Zaharia, “ACORN: Performant
+would amplify the WAN effects we report. Region assignment                  and predicate-agnostic search over vector embeddings and structured
+is synthetic (hashing article titles), and σ is a model of locality         data,” Proceedings of the ACM on Management of Data, vol. 2, no. 3,
+                                                                            2024.
+rather than a measured trace. An enterprise trace with natural         [15] C. Jin, Z. Zhang, X. Jiang et al., “RAGCache: Efficient knowl-
+geographic locality would let σ be measured rather than swept.              edge caching for retrieval-augmented generation,” arXiv preprint
+                                                                            arXiv:2404.12457, 2024.
+                                                                       [16] J. C. Corbett, J. Dean, M. Epstein et al., “Spanner: Google’s globally-
+                      VIII. C ONCLUSION                                     distributed database,” in 10th USENIX Symposium on Operating Systems
+                                                                            Design and Implementation (OSDI), 2012, pp. 251–264.
+                                                                       [17] J. Callan, “Distributed information retrieval,” in Advances in Information
+   Vector search inside a geo-distributed SQL database inherits             Retrieval, ser. The Information Retrieval Series, W. B. Croft, Ed.
+that database’s placement options, but it does not inherit the              Kluwer Academic Publishers, 2000, vol. 7, pp. 127–150.
+                                                                       [18] A. Dhasade, R. Guerraoui, A.-M. Kermarrec, D. Petrescu, R. Pires,
+latency intuitions built on point reads. In a three-region geo-             M. Randl, and M. de Vos, “Efficient federated search for retrieval-
+distributed SQL testbed, a remote ANN query cost 4.2 WAN                    augmented generation using lightweight routing,” arXiv preprint
+round trips. Local strategies answered in 6.4–7.4 ms, while                 arXiv:2502.19280, 2025.
+                                                                       [19] A. Asai, Z. Wu, Y. Wang, A. Sil, and H. Hajishirzi, “Self-RAG:
+remote and fan-out strategies took hundreds of milliseconds.                Learning to retrieve, generate, and critique through self-reflection,” in
+When data must stay in its home region, a simple distance-                  International Conference on Learning Representations (ICLR), 2024.
+threshold router (LARR) recovers most of the quality of a              [20] S. Jeong, J. Baek, S. Cho, S. J. Hwang, and J. Park, “Adaptive-
+                                                                            RAG: Learning to adapt retrieval-augmented large language models
+global search at a fraction of its latency under realistic locality.        through question complexity,” in Proceedings of the 2024 Conference
+Future work includes routing escalations only to the region the             of the North American Chapter of the Association for Computational
+sketch ranks highest, LARR for hybrid (vector + relational)                 Linguistics: Human Language Technologies (NAACL), 2024, pp. 7036–
+                                                                            7050.
+predicates, larger real-cloud deployments, and support for             [21] K. Seemakhupt, S. Liu, and S. Khan, “EdgeRAG: Online-indexed RAG
+access-residency policies during escalation.                                for edge devices,” arXiv preprint arXiv:2412.21023, 2024.
+
+
+# PDF 第 9 页
+
+[22] J. Dean and L. A. Barroso, “The tail at scale,” Communications of the
+     ACM, vol. 56, no. 2, pp. 74–80, 2013.
+[23] D. L. Miller, “WordLlama: Recycled token embeddings from large
+     language models,” GitHub repository, 2024. [Online]. Available:
+     https://github.com/dleemiller/WordLlama
+[24] N. Reimers and I. Gurevych, “Sentence-BERT: Sentence embeddings
+     using Siamese BERT-networks,” in Proc. EMNLP-IJCNLP, 2019, pp.
+     3982–3992.

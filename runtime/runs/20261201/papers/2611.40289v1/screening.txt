@@ -1,0 +1,987 @@
+# PDF 第 1 页
+
+                                         OmniPreRank: Progressive Computation Reuse for Pre-Ranking
+                                                      as a Step toward Unified Ranking
+                                                   Zhi Kou∗ , Zhangming Chan∗ , Yichao Liu, Jingchen Gao, Chenxi Wang, Jianqi Xie, Yan Jiang,
+                                                        Zhenyuan Lai, Chaochao Zhao, Wenchao Wang, Dagui Chen, Jian Xu, Bo Zheng†
+                                                                                    Taobao & Tmall Group of Alibaba, Beijing, China
+                                                                                 {kouzhi.kz, zhangming.czm, bozheng}@alibaba-inc.com
+
+                                         Abstract                                                                       (a) Separate stage models                                   both sides from scratch
+                                         Unified ranking, which replaces the retrieval-and-ranking cascade
+                                         with one model, is gaining attention in recommendation, but in-                           Pre-ranking                                 Fine-ranking
+arXiv:2611.40289v1 [cs.IR] 30 Nov 2026
+
+
+
+
+                                         dustrial advertising systems tightly couple each stage with bidding,           (b) User-side reuse                                     candidate side from scratch
+                                         candidate filtering, and business rules, making wholesale replace-
+                                         ment costly. We pursue an incremental path: stages retain their                           Pre-ranking                                 Fine-ranking
+                                         decision roles while their models and computation are progres-
+                                                                                                                        (c) OmniPreRank (this work)                            full reuse within pre-ranking
+                                         sively merged, so later stages continue earlier computation rather
+                                         than restarting. We instantiate this design as OmniPreRank, a multi-            Shallow pre-ranking            Deep pre-ranking               Fine-ranking
+                                         task Transformer that merges computation across a filter within
+                                         pre-ranking. Shallow and Deep heads at two depths of a shared                  (d) Unified ranking (outlook)                one model replaces the ranking cascade
+
+                                         backbone each predict a ranking signal and the transaction value
+                                                                                                                               Shallow                        Deep                   Deeper, if needed
+                                         used for bidding. The shallow round scores all candidates; after
+                                         bidding and engine-side filtering, the deep round resumes from                      user side (shared)
+                                                                                                                                                                     from scratch        reused        filter
+                                         retained candidates’ intermediate states. GPU state caching and                     candidate side (per candidate)
+
+                                         request routing enable continuation across requests, while low-              Figure 1: From no reuse toward unified ranking. (a) Separate
+                                         latency data exchange between the prediction and GPU bidding                 models restart both sides after the filter; (b) user-side reuse
+                                         services keeps the second bidding call within the latency budget.            restarts only the candidate side; (c) OmniPreRank’s deep
+                                         Deployed with a 16,000 → 2,000 → 400 funnel, OmniPreRank im-                 round resumes from retained candidates’ cached states, while
+                                         proves consistency with fine-ranking at both depths and increases            fine-ranking still restarts; (d) the same continuation at every
+                                         RPM by 2.14%, retaining 91.1% of the RPM gain of full-candidate              filter leaves one model with a shallow and a deep depth.
+                                         deep scoring, with 36.7% fewer prediction machines than the com-
+                                         plete production fleet serving separate LTR and GMV models under             unified ranking: instead of removing the stage structure, successive
+                                         equal request load. Fully deployed in production, OmniPreRank rep-           stages retain their decision roles while their models and computa-
+                                         resents a practical step toward unified ranking, enabling successive         tion are progressively merged. Along this path, a later stage builds
+                                         decisions to share one model and progressively reuse computation.            on earlier computation rather than restarting from scratch.
+                                                                                                                         Computation reuse offers a concrete way to pursue this path,
+                                         Keywords                                                                     and existing studies reuse different kinds of state. HSTU [26] uses
+                                         Pre-ranking, Unified Ranking, Cascade Ranking, Computation                   M-FALCON to reuse user-history computation across candidate
+                                         Reuse, Online Advertising                                                    microbatches within a ranking stage. UniSGR [19] reuses semantic
+                                                                                                                      representations and decoder states produced during generative re-
+                                         1    Introduction                                                            trieval for subsequent multi-objective ranking. OneTrans-V2 [3] en-
+                                         Recent advances in large language models (LLMs), particularly in             codes candidate-independent user context once and shares it across
+                                         unified architectures and large-scale training, have encouraged              retrieval, pre-ranking, and fine-ranking. As shown in Figure 1(b), a
+                                         researchers to revisit the multi-stage organization of industrial rec-       common line of work focuses on reusing candidate-independent
+                                         ommendation systems. Generative recommendation, exemplified                  user computation within or across stages. In a score-based cascade,
+                                         by OneRec [9], directly generates recommendations with a single              however, candidates are filtered by ranking scores, bids, and busi-
+                                         model, demonstrating the potential to unify retrieval and ranking            ness rules between scoring passes, and the candidate-dependent
+                                         end to end. Industrial advertising systems, however, have evolved            computation, which grows with the number of candidates, is typi-
+                                         over many years, tightly coupling prediction models [1, 4–7, 10, 14,         cally repeated in each pass, since successive passes are served by
+                                         15, 17, 23, 25] with bidding, candidate filtering, business rules, and       separate models. We therefore ask whether the model can resume
+                                         data and serving workflows. A wholesale architectural transition             computation after filtering from the intermediate states already
+                                         therefore requires coordinated adaptation and validation across all          computed for the retained candidates, rather than recomputing
+                                         of these components. This motivates a complementary path toward              them, even though the filter lies outside the model. If so, a single
+                                         ∗ These authors contributed equally.
+                                                                                                                      model can score all candidates with its first few layers and apply its
+                                         † Corresponding author.
+
+
+                                                                                                                  1
+
+
+# PDF 第 2 页
+
+                                                                                                                                           Kou et al.
+
+
+remaining layers only to the candidates that pass the filter, without           which covers tens of thousands of candidates. We therefore run
+repeating the computation already performed for them.                           bidding on GPUs in the same data center as prediction. The bid-
+    Pre-ranking is a particularly suitable entry point for this question.       ding service processes candidates in parallel and exchanges pGMV
+It receives tens of thousands of retrieved candidates per request and           predictions and bids with the prediction service over a low-latency
+decides which enter the more expensive fine-ranking stage [22]. Be-             connection. The model is served through separate Shallow and
+cause every candidate must be scored, any additional per-candidate              Deep execution graphs. The first request executes Shallow, requests
+computation, such as more layers or richer features, is incurred                bids, and caches the intermediate states required by Deep in GPU
+across the full candidate set, making the tension between candidate             memory. The second request is routed back to the machine and GPU
+coverage and modeling depth especially acute. Directly merging pre-             holding these states; Deep resumes from the states of the retained
+ranking with fine-ranking would involve coordinated changes to                  candidates, and bids are recomputed from the updated pGMV. With
+the features, objectives, and serving infrastructure of fine-ranking,           cached states available, retained candidates skip feature retrieval,
+as well as to the bidding and business logic that consume its out-              embedding lookup, tokenization, and shared-prefix computation.
+puts. We instead split pre-ranking into two scoring rounds within                  We evaluate OmniPreRank in a large-scale advertising system
+one model: a shallow round scores all candidates for a first filter,            through offline replay, serving benchmarks, and online A/B tests. At
+and a deep round continues from the shallow states of the retained              the deployed 16,000 → 2,000 → 400 funnel, the shallow filter pre-
+candidates. This split addresses the cost tension within pre-ranking,           serves nearly all of the deep output’s top-400 candidates from the
+and it allows the underlying mechanism, namely scoring a large                  full pool, while limiting deep computation to 2,000 candidates. On-
+candidate set, filtering by bids and business rules, and continued              line, OmniPreRank retains 91.1% of the RPM gain of full-candidate
+computation on the retained candidates, to be studied within a                  deep scoring, increasing RPM by 2.14% with 36.7% fewer prediction
+single stage without restructuring the entire ranking pipeline. Be-             machines than the production baseline under equal request load.
+cause retrieval, bidding policies, business rules, and fine-ranking                In summary, the main contributions of this work are threefold:
+remain unchanged, the design can be deployed and validated on-                  • We split pre-ranking into shallow and deep rounds of one multi-
+line. More broadly, it suggests a view of unified ranking in which                task Transformer, a step toward unified ranking through progres-
+the ranking cascade reduces to a shallow and a deep depth of a                    sive computation reuse. Both depths predict the ranking signal
+single model, with further depths added only when needed: were                    and pGMV; Shallow scores all candidates, while Deep continues
+the deep round extended, beyond the scope of this paper, to take                  from retained candidates’ intermediate states.
+over fine-ranking, the filter between these rounds would become
+                                                                                • We reorganize the serving topology to streamline the online
+the boundary between pre-ranking and fine-ranking.
+                                                                                  critical path: the prediction service exchanges data directly with
+    We instantiate this two-round design as OmniPreRank, a unified
+                                                                                  GPU bidding over a low-latency connection and computes ECPM,
+multi-task Transformer for advertising pre-ranking. In our adver-
+                                                                                  while the business engine retains cross-package aggregation and
+tising system, candidates are ranked by effective cost per mille
+                                                                                  candidate filtering. Separate execution graphs, GPU state caching,
+(ECPM), the product of a ranking signal and a bid, where the bid
+                                                                                  and request routing let Deep resume from retained candidates’
+is computed by the bidding policy from the predicted transaction
+                                                                                  states without repeating input preparation or prefix computation.
+value (pGMV) [12, 32]. Because bidding is performed in both rounds,
+OmniPreRank predicts both the ranking signal and pGMV from                      • Offline and online experiments show a better trade-off between
+one shared backbone, with a set of heads at each of two depths:                   ranking quality and serving efficiency. We compare full-pool
+Shallow heads after the first few layers and Deep heads after the                 Deep scoring, two-round recomputation, and state reuse, and
+full backbone. Joint training supervises the early layers with both               report bidding latency before and after the serving redesign.
+the Shallow and Deep objectives, so they serve the Shallow pre-
+dictions as well as the deep computation built on top of them. At               2 Preliminaries
+inference time, the Shallow heads score all candidates, the bidding             2.1 Pre-Ranking in the Advertising Cascade
+policy converts their pGMV into bids, and the resulting ECPM                    We consider pre-ranking in a cascaded advertising system. For
+scores determine the first filter. Deep resumes from retained can-              a request 𝑞, retrieval returns a candidate set C𝑞 of up to 16,000
+didates’ shallow states and updates predictions for re-bidding and              advertisements, each associated with user, advertisement, and con-
+final filtering.                                                                textual inputs. Pre-ranking scores these candidates and, together
+    Realizing computation reuse across filtering requires model in-             with business rules R𝑞 , selects at most 𝐾 of them for fine-ranking:
+ference and the intervening business operations to be designed
+                                                                                      C𝑞out = Select𝐾 C𝑞 , 𝒔𝑞 ; R𝑞 , C𝑞out ⊆ C𝑞 , |C𝑞out | ≤ 𝐾, (1)
+                                                                                                                  
+together. The two rounds are separated by bidding, engine-side ag-
+gregation, and business rules, with the deep round invoked through
+                                                                                where 𝒔𝑞 collects the candidates’ ECPM scores. For score-only fil-
+a new request. We therefore revisit the data-transfer and execution
+                                                                                tering, Select reduces to top-𝐾 selection. The production baseline
+boundaries around these operations, bringing prediction and bid-
+                                                                                uses a single scoring round with 𝐾 = 400. The engine merges scores
+ding closer together while preserving model states across filtering.
+                                                                                and bids from all parallel scoring packages before applying Select
+Bidding applies bidding parameters to pGMV, but in our previous
+                                                                                outside the model; the next model pass requires a new request.
+deployment it was a CPU service in a different data center, called
+over a conventional remote procedure call (RPC) protocol [2]. Call-
+ing it in both rounds would add a cross-data-center round trip to
+each round, with a particularly large payload in the first round,
+                                                                            2
+
+
+# PDF 第 3 页
+
+OmniPreRank
+
+
+2.2    Scoring, Bidding, and Training Objectives                            features raises the cost for all candidates. This model captures
+In our system, an ECPM score combines a learned ranking signal              candidate-dependent processing work rather than end-to-end la-
+with a bid to rank each candidate 𝑖:                                        tency, which also depends on parallel execution, memory traffic,
+                                                                            and communication overhead. The challenge is to apply deeper
+                            𝑠𝑖ECPM = pLTR𝑖 𝑏𝑖 ,                   (2)       computation to fewer candidates without degrading selection: can-
+where pLTR𝑖 is the predicted learning-to-rank (LTR) signal and 𝑏𝑖           didates filtered out early cannot be recovered downstream.
+the bid. The value branch predicts two components: pCVR𝑖 , the pur-
+chase probability conditional on a click, and pAMT𝑖 , the expected          3     OmniPreRank
+transaction amount conditional on a purchase. The existing bidding          Figure 2 overviews OmniPreRank: one multi-task Transformer
+policy B maps the predicted transaction value to a bid:                     serves both rounds through Shallow and Deep heads at two depths.
+                                          
+                        𝑏𝑖 = B pGMV𝑖 ; 𝒛𝑖 ,                     (3)
+                                                                            3.1    Unified Multi-Task Transformer
+where pGMV𝑖 = pCVR𝑖 pAMT𝑖 is the predicted transaction value                The backbone builds on EST [14], adopting its tokenization, layer
+conditional on a click, and 𝒛𝑖 denotes the bidding parameters asso-         design, and prediction readout. Non-behavioral features, including
+ciated with the advertiser, candidate, and request.                         user, advertisement, and context attributes, are mapped to tokens
+   Training uses candidates from fine-ranking logs. Following               of a common dimension 𝑑, and behavioral sequences are repre-
+COPR’s rank alignment [28], sampled candidates from each re-                sented as tokens in the same space. Following EST, the behavioral
+quest’s fine-ranking ECPM list form a pair set P, with (𝑖, 𝑗) ∈ P           sequences comprise user-specific sequences, such as recent behav-
+when 𝑖 ranks above 𝑗. The LTR loss encourages pre-ranking ECPM              iors, and candidate-specific sequences that a general search unit
+to preserve this order:                                                     (GSU) retrieves from the user’s lifelong behaviors for each candi-
+                 ∑︁       h         pLTR 𝑏
+                                             𝑖 𝑖
+                                                      i                   date [14, 23]. Features from the separate ranking-signal and pGMV
+       LLTR =         log 1 + exp −                −1     + 𝑅,  (4)         models enter one backbone serving both tasks.
+                                        pLTR 𝑗 𝑏 𝑗
+               (𝑖,𝑗 ) ∈ P
+                                                                               Each layer follows EST rather than a standard Transformer layer,
+where 𝑅 regularizes a per-candidate relaxation factor in pLTR𝑖              which would apply full self-attention over all tokens. We write
+(Appendix A.1). Here, 𝑏𝑖 is the logged pre-ranking bid, so this loss        the states of candidate 𝑖 after layer ℓ as non-behavioral tokens
+                                                                                                                               (ℓ )
+is independent of predicted pGMV. Fine-ranking ECPM orders,                 𝑵 𝑖(ℓ ) ∈ R𝑛N ×𝑑 and behavioral tokens 𝑩𝑖(ℓ ) ∈ R𝑛B ×𝑑 . Lightweight
+rather than click labels, supervise pLTR𝑖 as a ranking signal, not a        cross-attention (LCA) uses non-behavioral queries and behavioral
+calibrated click-through probability.                                       keys and values; omitting layer and candidate indices and writing
+   The value branch distills fine-ranking predictions for pCVR and          single-head attention for brevity,
+pAMT. Let K = {CVR, AMT}, with 𝑦b𝑖,CVR = pCVR𝑖 and 𝑦b𝑖,AMT =                                                                            
+pAMT𝑖 . For the fine-ranking training set I, we compute mean                              (𝑸 𝑵 , 𝑲 𝑩 , 𝑽 𝑩 ) = 𝜙 (𝑵 , 𝑾 𝑄 ), 𝑩𝑾 𝐾 , 𝑩𝑾 𝑉 ,    (7)
+squared error (MSE) after transforming both predictions 𝑦b𝑖,𝑘 and                                                    
+                                                                                                                        𝑸𝑵 𝑲⊤
+                                                                                                                                        
+                        F with 𝑔
+fine-ranking targets 𝑦e𝑖,𝑘
+                                                     𝑝
+                                  CVR (𝑝) = log 1−𝑝 or 𝑔AMT (𝑥) =
+                                                                                        LCA(𝑵 , 𝑩) = 𝜙 Softmax √ 𝑩 𝑽 𝑩 , 𝑾 𝑂 ,                (8)
+                                                                                                                            𝑑
+log(1 + 𝑥):
+                    ∑︁ 1 ∑︁ h                   i 2                       where 𝜙 (𝑵 , 𝑾 ) multiplies the 𝑗-th non-behavioral token by its
+                                                  F                         own matrix 𝑾 𝑗 ∈ R𝑑 ×𝑑 , so 𝑾 𝑄 and 𝑾 𝑂 hold one projection per
+                                          
+              LV =                𝑔𝑘 𝑦b𝑖,𝑘 − 𝑔𝑘 𝑦e𝑖,𝑘  .          (5)
+                         |I|
+                     𝑘∈K       𝑖∈I                                          non-behavioral token, whereas 𝑾 𝐾 , 𝑾 𝑉 ∈ R𝑑 ×𝑑 are shared by the
+Appendix A.1 provides the remaining model and training details.             tokens of each behavioral sequence, with separate parameters per
+                                                                            sequence. Each layer applies pre-normalization and residual con-
+2.3    Serving Cost                                                         nections; after LCA, a per-token FFN updates the non-behavioral to-
+Pre-ranking must meet latency and throughput requirements un-               kens, while behavioral tokens are truncated and updated by an FFN
+der finite GPU compute and memory. We use a simplified model                shared within each sequence. Because behavioral tokens serve only
+of candidate-dependent processing cost. Consider a pre-ranking              as keys and valuesin LCA, its attention costs 𝑂 (𝑛 N𝑛 B𝑑) rather than
+model with 𝐿 layers whose candidate-dependent computation is                the 𝑂 (𝑛 N +𝑛 B ) 2𝑑 of full self-attention. User-specific sequences do
+independent across candidates. For each candidate, let 𝑐 in denote          not depend on the candidate, so their keys and values are computed
+the cost of input preparation, including feature retrieval, embed-          once per package and shared by its candidates; candidate-specific
+ding lookup, and tokenization; 𝑐 ℓ the cost of layer ℓ; and 𝑐 bid the       sequences are processed for each candidate.
+cost of bidding. Candidate-independent work, such as user-side                 For candidate 𝑖, let 𝑯 𝑖(0) denote the tokenized input and 𝑯 𝑖(ℓ )
+computation shared across candidates (the top band in Figure 1),            the hidden token states after backbone layer ℓ:
+is not multiplied by the number of candidates and is omitted. The                                                
+                                                                                            𝑯 𝑖(ℓ ) = Fℓ 𝑯 𝑖(ℓ −1) ,     ℓ = 1, . . . , 𝐿,       (9)
+per-request cost of single-round pre-ranking is then
+                                         𝐿
+                                         ∑︁                                where 𝐿 = 𝑁 + 𝑀 and Fℓ includes layer computation and config-
+               Costsingle = |C𝑞 | 𝑐 in +    𝑐 ℓ + 𝑐 bid .         (6)       ured sequence truncation. Following OneTrans [27], 𝑛 B(ℓ ) decreases
+                                          ℓ=1                               with depth while 𝑛 N is fixed, so the prefix processes the longest
+Each component is incurred across the full candidate set: increasing        sequences. Token truncation acts within each candidate, while
+modeling depth or adding more expensive candidate-dependent                 inference-time filtering selects across candidates. Apart from shared
+                                                                        3
+
+
+# PDF 第 4 页
+
+                                                                                                                                                                             Kou et al.
+
+
+      (a) Shallow and deep rounds of pre-ranking in one Unified Multi-Task Transformer                                             (b) Inside a Transformer layer: LCA
+                                                                                                            400 to fine-ranking
+       Round 2 · 2,000
+
+
+                                                                                                                                   𝑵               to layer ℓ+1       𝑩
+                          𝑯 (𝐿)                                                                      pLTR
+
+                                      Transformer layer 𝐿                    Deep heads        Re-bidding          Engine filter
+                                                                             pLTR, pGMV       𝑏 = B (pGMV)            ECPM               FFN                               FFN
+                                                                                                                                       per token                          shared
+                                     Transformer layer 𝑁 +1
+
+                                                 cached 𝑯 (𝑁 )                                                                           𝑾𝑂                               truncate
+                                                                                                                                       per token
+                              (𝑁 )                                                                                       top
+                          𝑯
+       Round 1 · 16,000
+
+
+
+
+                                                                                                     pLTR               2,000
+                                                                                                                                                      √ 
+                                      Transformer layer 𝑁                                                                              Softmax 𝑸 𝑲 ⊤ / 𝑑 𝑽
+                                                                         Shallow heads           Bidding           Engine filter
+                                                                          pLTR, pGMV          𝑏 = B (pGMV)         ECPM, rules          𝑸                 𝑲, 𝑽
+                                       Transformer layer 1
+                                                                                                                                         𝑾𝑄         𝑾 𝐾 , 𝑾𝑉
+                                                                                                                                       per token      shared
+                          𝑯 (0)
+                                                                                                                                   𝑵                              𝑩
+                          Behavioral tokenizer    Non-behavioral tokenizer        behavioral token      non-behavioral token
+
+
+Figure 2: OmniPreRank overview. (a) Round 1 scores all candidates with the first 𝑁 layers and Shallow heads; after bidding
+and engine filtering, round 2 resumes the retained candidates’ cached layer-𝑁 states through the remaining layers and Deep
+heads. Heads read non-behavioral tokens and the mean behavioral token (darker square). Both depths train on every example;
+filtering is inference-only. (b) LCA: non-behavioral tokens query behavioral tokens, which are truncated per layer before the
+shared FFN (pre-normalization and residual connections omitted for clarity).
+
+user-specific keys and values, candidate forward computations are                                    pre-ranking models trained on fine-ranking candidates. The deep
+independent, enabling continuation after filtering (Section 3.3).                                    round scores only the 𝐾1 retained candidates, which are closer to
+   At prediction depth ℓ, we mean-pool behavioral tokens and con-                                    the candidates it is trained on.
+catenate the result with non-behavioral tokens:
+                                                                                                   3.3     Two-Round Inference with Shallow-to-Deep
+              𝒓 𝑖(ℓ ) = Concat vec(𝑵 𝑖(ℓ ) ), Mean(𝑩𝑖(ℓ ) ) .   (10)
+                                                                                                             Continuation
+3.2     Shallow–Deep Heads and Joint Training                                                        OmniPreRank replaces the single scoring round of Section 2.1 with
+                                                                                                     two rounds. Let C𝑞(0) = C𝑞 . The first round applies Eq. (1) with its
+Prediction heads are attached at two depths. Let 𝑎 ∈ {S, D} index
+                                                                                                     own ECPM scores and budget. Business rules apply only in round 1;
+Shallow and Deep, with prediction depths ℓS = 𝑁 and ℓD = 𝐿,
+                                                                                                     round 2 keeps the top 𝐾2 retained candidates by ECPM:
+which serve the first and second rounds, respectively. Both rounds
+                                                                                                                                                        
+bid, so each readout predicts the ranking signal and the two value                                                    C𝑞(1) = Select𝐾1 C𝑞(0) , 𝒔𝑞(1) ; R𝑞 ,
+components of Section 2.2:                                                                                                                                          (13)
+                                                                                                                    C𝑞(2) = TopK𝐾2 C𝑞(1) , 𝒔𝑞(2) ,
+           𝒑𝑖𝑎 = ℎ𝑎 𝒓 𝑖(ℓ𝑎 ) = pLTR𝑖𝑎 , pCVR𝑖𝑎 , pAMT𝑖𝑎 ,
+                                                       
+                                                               (11)
+
+where pLTR𝑖𝑎 enters Eq. (2) and the composed value pGMV𝑖𝑎 =                                          where 𝒔𝑞(1) and 𝒔𝑞(2) are computed through Eqs. (2) and (3) from the
+pCVR𝑖𝑎 pAMT𝑖𝑎 enters Eq. (3). The head sets ℎ S and ℎ D have in-                                     Shallow and Deep outputs, respectively, and 𝐾2 = 𝐾. The deployed
+dependent parameters and share the feature representations and                                       funnel is 16,000 → 2,000 → 400, so the final output size matches
+prefix computation through the backbone. The configurable split                                      the single-round system’s budget for fine-ranking.
+position is 𝑁 = 1 in deployment, so the shallow round runs one                                          In the shallow round, every candidate in C𝑞(0) goes through
+backbone layer on all candidates.                                                                    input preparation and the first 𝑁 layers. The Shallow heads pro-
+   Training runs the full backbone on every example and applies                                      duce pLTR𝑖S and the value components pCVR𝑖S, pAMT𝑖S ; the bidding
+the objectives of Section 2.2 at both depths. Let LLTR
+                                                    𝑎  and LV𝑎 denote                                policy converts their product pGMV𝑖S into bids, and Eq. (13) with
+the depth-𝑎 losses in Eqs. (4) and (5). The joint objective is                                       budget 𝐾1 yields C𝑞(1) . The hidden states 𝑯 𝑖(𝑁 ) at the prefix–suffix
+                        ∑︁                                                                         boundary are retained. They include all non-behavioral and behav-
+                  L=            𝜆𝑎LTR LLTR
+                                       𝑎
+                                           + 𝜆𝑎V LV𝑎 ,            (12)                               ioral states required by the suffix, including those of the candidate-
+                                     𝑎∈ {S,D}
+                                                                                                     specific sequences, whereas the pooled readout of Eq. (10) serves
+with fixed weights. Deep losses backpropagate through the suffix                                     only the Shallow heads.
+into the shared prefix, while Shallow losses supervise the prefix                                       The deep round accesses the retained states by the selected
+directly, so the early layers serve both the Shallow predictions and                                 candidate indices and executes the remaining 𝑀 layers:
+the deep computation built on them.                                                                                                        
+   At inference time, the shallow round scores the full retrieval                                                     𝑯 𝑖(𝐿) = Fpost 𝑯 𝑖(𝑁 ) ,    𝑖 ∈ C𝑞(1) ,           (14)
+set, a broader distribution than its training data, a gap shared by
+                                                                                              4
+
+
+# PDF 第 5 页
+
+OmniPreRank
+
+
+where Fpost = F𝐿 ◦ · · · ◦ F𝑁 +1 . Because candidates do not interact           (𝑃 ≤ 16) and dispatches them to GPU serving machines. Each
+in the forward computation (Section 3.1), each retained candidate               machine runs the Shallow graph on its package, caches the layer-𝑁
+obtains the same layer-𝐿 states as it would by running the full back-           states in GPU memory, requests bids for its candidates from the
+bone. The deep round therefore evaluates the same function on                   bidding service, computes ECPM scores, and returns them together
+which the Deep heads are trained, without approximation. The Deep               with a cache identifier and the location of the cached states. The
+heads produce pLTR𝑖D and the value components pCVR𝑖D, pAMT𝑖D ;                  engine aggregates the package results, applies business rules, and
+bids are recomputed from their product pGMV𝑖D with cached param-                selects 𝐾1 candidates for the deep round.
+eters 𝒛𝑖 , and Eq. (13) with budget 𝐾2 yields C𝑞(2) for fine-ranking.              In the second request, the engine groups the retained candidates
+                                                                                by their original packages and sends each group, with its cache
+3.4    Cost Analysis                                                            identifier and the candidates’ original indices, back to the machine
+With 𝐿 = 𝑁 + 𝑀, Eq. (6) gives the two-round cost per request:                   and GPU holding the corresponding states. Each machine runs the
+                                                                                Deep graph from these states, requests new bids from the updated
+                                          𝑁
+                                          ∑︁                                   pGMV, and returns second-round ECPM scores, from which the
+                Costtwo = |C𝑞(0) | 𝑐 in +    𝑐 ℓ + 𝑐 bid                        engine makes the final selection. With identical operator optimiza-
+                                            ℓ=1
+                                                                    (15)        tions and mixed-precision settings, resumed execution numerically
+                                            𝐿
+                                          ∑︁                                  matches a full forward pass, as verified in deployment (Section 3.3).
+                            + |C𝑞(1) |            𝑐 ℓ + 𝑐 bid .
+                                         ℓ=𝑁 +1
+                                                                                4.2    Integrating Prediction and Bidding
+Two references separate the sources of savings. Compared with
+                                                                                Bidding converts the model’s pGMV predictions into bids used
+applying all 𝐿 layers to every candidate in a single round, the two-
+                                                                                to compute ECPM scores for candidate selection. It lies on the
+round design saves (|C𝑞(0) | − |C𝑞(1) |) ℓ >𝑁 𝑐 ℓ at the cost of a second
+                                        Í
+                                                                                critical path of both rounds. In the previous deployment, the engine
+bidding pass over C𝑞(1) ; this is the saving from candidate reduc-              collected pGMV from the GMV prediction service and invoked a
+tion. Compared with a two-round design whose deep round recom-                  CPU bidding service in another data center through RPC [2]. The
+putes from the inputs, continuation removes |C𝑞(1) | 𝑐 in + ℓ ≤𝑁 𝑐 ℓ ;
+                                                               Í        
+                                                                                returned bids were combined with pLTR in the engine to compute
+this is the saving from state reuse. Because behavioral sequences,              ECPM. Retaining this path in both rounds would repeat the engine
+including the candidate-specific ones, are truncated with depth                 relay and cross-data-center round trip, with a particularly large
+(Section 3.1), the prefix layers process the longest sequences, so              payload for the first round’s tens of thousands of candidates.
+continuation removes more work than the prefix’s share of layers                   The current deployment integrates prediction and bidding within
+suggests. The expression omits the cost of writing, storing, and                each round’s execution path. The prediction service directly re-
+reading the retained states, which Section 4 addresses.                         quests bids and combines them with its ranking predictions to
+                                                                                compute ECPM before returning package results to the engine. The
+4     Online Deployment                                                         engine aggregates scores across packages, applies business rules in
+The computation reuse in Section 3.3 assumes that states retained               the first round, and selects candidates for further computation.
+by the shallow round remain available to the deep round. In online                 Prediction and bidding run on GPUs in the same data center.
+serving, this reuse requires coordinating model inference with the              Bidding runs in parallel across candidates, and the two services ex-
+intervening business operations: bidding consumes model predic-                 change pGMV predictions and bids over a low-latency connection.
+tions, while engine-side aggregation and business rules determine               The bidding policy and its parameters remain unchanged. Parame-
+which candidates return for deeper computation in a separate re-                ters are read from a local index in round 1 and cached for round 2;
+quest routed back to the GPUs holding their states.                             caching these few coefficients adds negligible memory.
+    The deployment therefore addresses two linked requirements:
+low-latency data exchange between prediction and GPU bidding,                   4.3    GPU State Caching and Request Routing
+and reliable preservation and retrieval of candidate states across              Continuation across engine-side filtering requires both locating
+filtering and requests. A direct connection between the two services            the cached states and matching them to the retained candidates.
+addresses the first; GPU state caching and request routing address              Each package’s layer-𝑁 states are cached on the GPU that produced
+the second. The following subsections describe the workflow and                 them under a cache identifier. Because caching precedes the first
+these mechanisms, including cache management and fallback.                      selection, all candidate rows in the package are stored. The engine
+                                                                                routes the second request to that GPU, and the cache identifier and
+4.1    Two-Request Serving Workflow                                             original candidate indices locate the package and select its retained
+Engine-side filtering separates Shallow and Deep into two requests.             rows. This mapping is preserved through sorting and filtering.
+The Shallow graph prepares inputs and runs the first 𝑁 layers                      Correct continuation also requires consistent model versions
+and Shallow heads; the Deep graph resumes from cached states of                 and safe state lifetimes. Before a model update, the machine stops
+retained candidates and runs the remaining layers and Deep heads.               accepting first-round requests and waits for existing cache entries
+Each graph produces both the ranking signal and pGMV in one                     to expire and in-flight Deep computations to finish before activating
+prediction call per package.                                                    the new version. Cache entries being read by the Deep graph are
+   Figure 3 shows the workflow. In the first request, the engine splits         protected from reclamation, including after TTL expiry.
+up to 16,000 candidates into 𝑃 packages of up to 1,024 candidates
+                                                                            5
+
+
+# PDF 第 6 页
+
+                                                                                                                                                                    Kou et al.
+
+
+
+        (a) Previous deployment                                               (b) OmniPreRank
+          Engine                                                                Engine
+
+           split 16,000      collect predictions         merge, rules           split 16,000             merge, rules                       merge → top 400
+         into 𝑃 packages        request bids             → top 400            into 𝑃 packages            → top 2,000
+            req.     pLTR, pGMV            pGMV         cross-DC        bid   req. 1                   ECPM        req. 2              ECPM
+                                                          RPC
+                                                                                                                                              Low-latency link
+                                                                                                                                              pGMV
+           LTR model       GMV model                    Bidding                        Shallow graph      𝑯 (𝑁 )             Deep graph                  Bidding
+             pLTR            pGMV                    𝑏 = B (pGMV)                        layers 1–𝑁                         layers 𝑁 +1–𝐿             𝑏 = B (pGMV)
+                                                                                                          cache
+                                                                                                                                               bid
+          Prediction GPU                            Bidding CPU                 Prediction GPU                                                        Bidding GPU
+
+         Data Center A                             Data Center B              One Data Center
+
+
+
+Figure 3: Previous deployment and current OmniPreRank deployment. (a) The engine dispatches packages to separate LTR and
+GMV models and calls CPU bidding across data centers. (b) Deep resumes from cached Shallow states after engine filtering; in
+both rounds, the Shallow and Deep prediction graphs directly invoke GPU bidding over a low-latency connection.
+
+4.4    Cache Capacity and Fallback                                                        𝐾1 = 2,000 after the shallow round and forwards 𝐾2 = 400 after the
+State retention across requests must fit within the GPU memory                            deep round to the fine-ranking stage. The backbone has 𝑁 = 1 prefix
+budget. The cached states occupy about 24 KB per candidate, about                         layer and 𝑀 = 3 suffix layers with a uniform token dimension of 𝑑 =
+24.6 MB for a maximum production package of 1,024 candidates                              128 (expanding 128 → 256 → 128 inside the FFN); Appendix A.1
+and about 384 MB for a full request of 16,000 candidates. The cache                       lists the remaining settings.
+uses a time-to-live (TTL) of 100 ms, twice the 50 ms end-to-end                              Compared methods. Production is the pre-ranking system de-
+deadline for the two-round pre-ranking workflow. At the maximum                           ployed before OmniPreRank. It serves the two tasks with separate
+sustainable load in Table 2 (1,950 packages/s per GPU), taking the                        models: the LTR signal is predicted by a Transformer-based pre-
+maximum package size of 1,024 candidates as an upper bound yields                         ranking model, and the value quantities that form pGMV by a multi-
+about 2.0 million candidates per second per GPU, corresponding                            task MMoE model [16] with DIN-based behavior modeling [30].
+to a resident cache of at most 4.8 GB (2.0 × 106 /s × 0.1 s × 24 KB),                     Shallow-only and Full Deep are single-depth models trained sepa-
+or about 6.7% of the 72 GB memory of our inference GPU. Cache                             rately on the same inputs and data: Shallow-only trains the 𝑁 -layer
+writes require at most 48 GB/s, or 3.6% of the GPU’s 1,345 GB/s                           prefix with the shallow heads alone, and Full Deep trains the full
+memory bandwidth.                                                                         𝐿-layer backbone with the deep heads alone; each scores all candi-
+   The cache has a hard capacity of 15 GB per GPU, about 3.1 times                        dates in a single round. OmniPreRank jointly trains both depths
+the estimated resident size, to provide headroom for bursts. Writes                       and serves them in two rounds. In offline evaluation, all candidates
+that would exceed this capacity are rejected without allocating                           are scored at both depths, so we report Shallow and Deep outputs
+memory, preventing cache-induced out-of-memory failures.                                  of OmniPreRank separately and compare them with Shallow-only
+   Fallback operates at package granularity. If a cache write is re-                      and Full Deep.
+jected, the machine holding the states fails, an entry expires, or the
+request times out, the engine uses the affected package’s Shallow                            Offline metrics. We measure two types of consistency: predic-
+ECPM scores from round 1 for the final selection. These scores                            tion consistency on the fine-ranking-log candidates and candidate-
+are merged directly with Deep ECPM scores from the other pack-                            selection consistency on the replayed pre-ranking benchmark.
+ages, without cross-depth calibration. This fallback lets the engine                      • Prediction consistency. For LTR, the rankscore is the predicted
+complete final selection when some packages lack Deep scores.                               LTR score multiplied by the logged pre-ranking bid of the can-
+                                                                                            didate. Within each request, we compute AUC over the fine-
+5 Experiments                                                                               ranking-stage candidates using rankscores, with the fine-ranking
+5.1 Experimental Setup                                                                      winners, i.e., the head candidates that win the fine-ranking auc-
+                                                                                            tion and enter re-ranking, as positives and the other candidates
+   Dataset. Following COPR [28], we use fine-ranking logs from a                            as negatives. We report gAUC as the mean of these request-level
+large-scale e-commerce advertising system. Each log records, for a                          AUCs. For CVR and AMT, we report the MSE loss in Eq. (5).
+request, the candidates that entered the fine-ranking stage, about
+                                                                                          • Candidate-selection consistency. On the replayed pre-ranking
+400 per request, together with their fine-ranking ECPM order, bids,
+                                                                                            benchmark, we measure the consistency between the candidate
+and value predictions. The dataset contains more than one billion
+                                                                                            sets selected by OmniPreRank and their downstream reference
+requests sampled over 15 days; the first 14 days are used for training
+and the final day for evaluation. To evaluate candidate selection,
+we replay the full pre-ranking pool of each evaluation request and
+score it at both depths. These pools contain up to 16,000 candidates
+per request, matching online serving. The deployed funnel retains
+                                                                                   6
+
+
+# PDF 第 7 页
+
+OmniPreRank
+
+
+                   (a) Shallow ↔ Deep                                (b) Shallow ↔ Fine-ranking                      (c) Deep ↔ Fine-ranking                               (d) Candidate Budget Trade-off
+
+                                                                                                          100                      96.12                                 2.5                                  50.3
+                              98.98            99.59                                              98.36                    90.19                                                                                         50
+          100                                                 98.4               98.27                                                       98.27                                                     2.25
+
+
+
+
+                                                                                                                                                        RPM uplift (%)
+                                       99.32                                              98.33                                                                                               2.14
+          95                                                                                                  80                                                                                              2.31
+
+
+
+
+                                                                                                                                                                                                                              P99 (ms)
+                   96.96
+ HR (%)
+
+
+
+
+                                                               98                                                          75.95
+                                                                        98.13                                                                                            2.0                           47.2
+          90                                                                                                                                                                     43.8                                    45
+                                                                                                              60         60.91                                                                45.1
+                                                              97.6
+          85                                                                                                                                                                                                  RPM
+                   83.16                                                97.34                                                                                                    1.77                         P99
+                                                                                                              40         43.16
+          80                                                  97.2                                                                                                       1.5                                             40
+                 400
+
+                    0
+
+
+                               0
+
+
+                                          0
+
+
+                                                   0
+
+
+
+
+                                                                      400
+
+                                                                         0
+
+
+                                                                                    0
+
+
+                                                                                            0
+
+
+                                                                                                      0
+
+
+
+
+                                                                                                                   10
+
+                                                                                                                          100
+
+
+                                                                                                                                   200
+
+
+
+
+                                                                                                                                                  400
+
+
+
+
+                                                                                                                                                                                  0
+
+
+
+                                                                                                                                                                                               0
+
+
+
+                                                                                                                                                                                                        0
+
+
+
+                                                                                                                                                                                                                   0
+                100
+
+
+                            200
+
+
+                                      300
+
+
+                                                400
+
+
+
+
+                                                                     100
+
+
+                                                                                200
+
+
+                                                                                         300
+
+
+                                                                                                   400
+
+
+
+
+                                                                                                                                                                               100
+
+
+
+                                                                                                                                                                                            200
+
+
+
+                                                                                                                                                                                                     300
+
+
+
+                                                                                                                                                                                                               400
+                           Shallow top-𝐾1                               Shallow top-𝐾1 (𝐾2 = 400)                         Deep top-𝐾2 (𝐾1 = 2k)                                         Shallow top-𝐾1 (𝐾2 = 400)
+
+
+Figure 4: Candidate-selection consistency and online budget trade-off: (a) Shallow top-𝐾1 retention of Deep top-400 from the
+full replayed pool (HRS→D @𝐾1 ); (b) impact of Shallow quota 𝐾1 on fine-ranking winner retention (HRtwo→R @(𝐾1, 𝐾2 )) with Deep
+quota fixed at 𝐾2 = 400; (c) impact of Deep quota 𝐾2 on fine-ranking winner retention with Shallow quota fixed at 𝐾1 = 2,000; (d)
+dedicated online budget sweep showing RPM uplift relative to Production (solid circles, left axis) and absolute P99 latency
+(dashed squares, right axis) as 𝐾1 varies with 𝐾2 = 400.
+
+    sets by HitRate (HR). For each request 𝑞, let S𝑞 denote the se-                                                Table 1: Predictive consistency with the fine-ranking stage.
+    lected set and T𝑞 the downstream reference set:
+                                                                                                                   Method                               gAUC↑                               CVR MSE↓                 AMT MSE↓
+                             1 ∑︁ |S𝑞 ∩ T𝑞 |
+                       HR =                   .                (16)                                                Production                             0.8289                              0.57935                  0.06140
+                            |Q|        |T𝑞 |
+                                                       𝑞∈ Q
+                                                                                                                   Shallow-only                           0.8422                              0.43827                  0.05592
+    HRS→D @𝐾1 measures Shallow–Deep consistency, taking the                                                        OmniPreRank (Shallow)                  0.8494                              0.41586                  0.05037
+    Shallow top-𝐾1 as S𝑞 and the Deep top-400 over all replayed can-
+                                                                                                                   Full Deep                            0.8563                                0.38642                  0.05391
+    didates as T𝑞 . HRtwo→R @(𝐾1, 𝐾2 ) measures two-round cascade
+                                                                                                                   OmniPreRank (Deep)                   0.8596                                0.38605                  0.04645
+    consistency with the fine-ranking stage: Shallow first retains 𝐾1
+    candidates, Deep selects the top-𝐾2 set S𝑞 from that retained
+    pool, and the reference set T𝑞 consists of the top-10 fine-ranking                                             and 24.3% relative to Production, achieving the highest gAUC and
+    winners recorded in the production logs for request 𝑞.                                                         lowest value MSEs among the compared methods.
+                                                                                                                       We also compare the jointly trained Shallow and Deep outputs
+   Serving metrics. We measure serving cost through end-to-end                                                     with their separately trained counterparts. OmniPreRank (Shallow)
+load tests on NVIDIA RTX PRO 5000 Blackwell GPUs (72 GB of                                                         achieves higher gAUC and lower CVR and AMT MSEs than Shallow-
+memory; hereafter Pro5000) under the same hardware and produc-                                                     only. With the same backbone architecture, OmniPreRank (Deep)
+tion average batch-size distribution (with packages capped at 1,024                                                achieves gAUC 0.8596 versus 0.8563 for Full Deep and reduces AMT
+candidates), so the measured P99 latency matches the online latency                                                MSE by 13.8%, with nearly unchanged CVR MSE. These compar-
+of each variant. For each variant, we report maximum sustainable                                                   isons support the compatibility of shallow and deep supervision in
+QPS per GPU and the corresponding serving P99 latency when                                                         the shared backbone.
+the load reaches the same hardware utilization threshold. Here,                                                        Figure 4(a) evaluates Shallow–Deep consistency (HRS→D @𝐾1 )
+QPS counts complete package throughput per second (including                                                       by comparing Shallow top-𝐾1 with Deep top-400 over all replayed
+both Round 1 and Round 2 for two-round variants). We also report                                                   candidates. Retention rises from 83.16% at 𝐾1 = 400 to 96.96% at
+GPU memory and inference FLOPs in GFLOPs per request. Bidding                                                      𝐾1 = 1,000, 98.98% at the deployed 𝐾1 = 2,000, and 99.59% at 𝐾1 =
+latency is reported separately, as P99 per call in each round.                                                     4,000. Thus, the deployed Shallow budget preserves approximately
+   Online metrics. Online A/B tests report the relative changes in                                                 99% of Deep reference candidates.
+revenue per mille (RPM), return on investment (ROI), and click-                                                        Figure 4(b,c) evaluates two-round consistency with fine-ranking
+through rate (CTR) against Production, together with online P99                                                    (HRtwo→R @(𝐾1, 𝐾2 )) by varying one budget while fixing the other
+latency and the relative change in prediction fleet size computed                                                  at its deployed value. With 𝐾2 = 400, HR rises from 97.34% at
+under equal total request load (total QPS divided by per-machine                                                   𝐾1 = 400 to 98.27% at 𝐾1 = 2,000 and 98.36% at 𝐾1 = 4,000, showing
+sustainable QPS). All online variants, including the online budget                                                 marginal gains beyond 2,000. With 𝐾1 = 2,000, HR against the fixed
+sweep, are evaluated with 10% of traffic per group over 7 days.                                                    top-10 fine-ranking winners reaches 90.19%, 96.12%, and 98.27% at
+                                                                                                                   𝐾2 = 100, 200, and 400, respectively. Thus, the Deep budget remains
+5.2             Offline Consistency                                                                                important for winner retention even when Shallow preserves nearly
+Table 1 reports prediction consistency with the fine-ranking stage.                                                all Deep reference candidates.
+OmniPreRank (Shallow) achieves 2.05 pp gAUC gain over Pro-
+duction, and reduces CVR and AMT MSEs by 28.2% and 18.0%,                                                          5.3       Serving Cost Breakdown
+respectively. OmniPreRank (Deep) further improves consistency,                                                     Table 2 compares serving performance on Pro5000 GPUs (72 GB)
+reaching gAUC 0.8596 with CVR and AMT MSE reductions of 33.4%                                                      with identical operator optimizations, measuring QPS and P99 at
+                                                                                                          7
+
+
+# PDF 第 8 页
+
+                                                                                                                                           Kou et al.
+
+
+Table 2: Offline serving cost on Pro5000 GPUs from end-to-                   Table 3: Online A/B results against Production. ΔMachines
+end load tests. QPS measures complete package throughput                     is the change in prediction fleet size relative to Production
+(packages/s/GPU, including both rounds for two-round vari-                   (LTR+GMV), computed under equal total request load from
+ants) under the production average batch-size distribution.                  per-machine sustainable QPS. All variants ran over 7 days
+Production covers only its LTR model.                                        with 10% traffic per group.
+
+                                           GPU memory  GFLOPs                Method                  ΔRPM     ΔROI    ΔCTR P99 (ms) ΔMachines
+ Execution                QPS   P99 (ms)      (GB)    per request
+                                                                             OmniPreRank (Shallow) +1.29% +0.77% +0.95%          38        n/a
+ Production            2,100       40            8           300             OmniPreRank (Deep)    +2.35% +1.22% +1.78%          56       +54.4%
+ Full Deep              800        56           12          1,250            OmniPreRank           +2.14% +1.09% +1.34%          45       −36.7%
+ Two rounds, recompute 1,200       63           10           460
+ OmniPreRank           1,950       45          12.8          420
+                                                                             all candidates in one round (𝐾1 = 16,000); it yields the largest gains
+                                                                             (RPM +2.35%, ROI +1.22%, CTR +1.78%) but raises P99 to 56 ms
+the same hardware utilization threshold. OmniPreRank sustains                and, executing the same computation as Full Deep, needs 54.4%
+1,950 QPS at 45 ms P99, compared with 800 QPS at 56 ms for Full              more machines than the combined LTR+GMV Production fleet. The
+Deep: 2.44× the throughput and 11 ms lower P99 latency. Two-                 full pipeline reaches RPM +2.14%, ROI +1.09%, and CTR +1.34% at
+round recomputation reaches 1,200 QPS at 63 ms P99. With the                 45 ms P99, retaining 91.1% of the Deep variant’s RPM gain with
+checkpoint, retained candidates, and precision fixed, state reuse            36.7% fewer prediction machines (Section 5.3).
+increases throughput by 62.5% and lowers P99 by 18 ms (Table 2).
+   The computation savings follow Section 3.4 under the 16,000 →             5.5    Candidate Budget Trade-off
+2,000 funnel (12.5% retention): Full Deep requires 1,250 GFLOPs per
+                                                                             Figure 4(d) varies the first-round budget 𝐾1 in a dedicated online
+request, two-round recomputation about 460, and OmniPreRank
+                                                                             budget sweep (7 days, 10% traffic per group) with 𝐾2 = 400. Raising
+about 420 (300 for Shallow over 16,000 candidates and about 120 for
+                                                                             𝐾1 from 1,000 to 2,000 increases the RPM uplift relative to Pro-
+Deep over 2,000 retained candidates), a 66.4% reduction obtained
+                                                                             duction from 1.77% to 2.14%, at a P99 latency cost of 1.3 ms. The
+mainly by limiting deep computation to retained candidates. Reuse
+                                                                             next two increases of 1,000 candidates add 2.1 and 3.1 ms, while
+also avoids repeated prefix computation on the 2,000 retained can-
+                                                                             the incremental RPM gains diminish from 0.37 to 0.11 and 0.06
+didates, saving about 40 GFLOPs (8.7%) over recomputation. FLOPs
+                                                                             percentage points. Moving from 2,000 to 4,000 thus adds only 0.17
+measure arithmetic only; throughput also depends on feature ac-
+                                                                             percentage points of RPM uplift for 5.2 ms of additional P99 latency.
+cess, data transfer, and RPC overhead, so FLOP ratios need not
+                                                                             This diminishing online gain is consistent with the offline HR trend
+translate into throughput gains. Non-cache GPU memory reflects
+                                                                             in Figure 4(a,b), where retention approaches saturation as the Shal-
+loaded execution graphs, model weights, and batch-dependent run-
+                                                                             low budget increases. This observed trade-off supports 𝐾1 = 2,000
+time activations, which vary across variants (12 GB for Full Deep
+                                                                             as the selected deployment compromise.
+and 10 GB for two-round recomputation). At the benchmark load,
+OmniPreRank’s estimated GPU memory is 12.8 GB: 8 GB for its
+                                                                             6 Related Work
+split execution graphs, weights, and runtime activations plus up to
+4.8 GB for the resident cache. The 15 GB cache hard cap permits up           6.1 Toward Unified Ranking
+to 23 GB for serving and cache on the 72 GB Pro5000.                         Recent work moves recommendation toward fewer and larger mod-
+   The Production row covers only its LTR model; the separate                els. OneRec replaces the retrieve-and-rank cascade with a genera-
+GMV model for pGMV needs 70% as many machines, so the com-                   tive recommender trained with preference alignment [9]. Within a
+bined baseline is 170% of the LTR fleet. Computed under equal total          ranking stage, OneTrans and EST unify sequence modeling and het-
+request load (total QPS divided by per-machine sustainable QPS               erogeneous feature interactions in a single Transformer [14, 27]; our
+in Table 2), OmniPreRank unifies both tasks at both depths and               backbone builds on them. Concurrently with our work, OneTrans-
+uses 36.7% fewer prediction machines than this baseline, whereas             V2 serves retrieval, pre-ranking, and fine-ranking with one Trans-
+Full Deep requires 54.4% more (Section 5.4). Same-data-center GPU            former while retaining the cascade [3]. OmniPreRank pursues uni-
+bidding also cuts P99 from 10 to 2 ms per round (80%) relative to            fication differently: instead of replacing the cascade or unifying
+remote CPU bidding, supporting two bidding rounds within the                 stage-level models, it keeps the decision role of each filter and
+latency budget. A package that misses the deep-round deadline falls          merges computation across one filter into a single model.
+back to Shallow scores (Section 4.4); in production, such fallback
+affects only a small fraction of packages.                                   6.2    Computation Reuse and Progressive
+                                                                                    Computation
+5.4    Online Evaluation
+                                                                             Several systems reuse computation to make larger models afford-
+Table 3 reports online A/B results over 7 days with 10% of traffic per       able. HSTU’s M-FALCON reuses user-history computation across
+group, relative to Production (40 ms P99). OmniPreRank (Shallow)             candidate microbatches within a ranking stage [26]. OneTrans-V2
+runs the shallow output alone, lowering P99 to 38 ms while gaining           encodes candidate-independent user context once and shares it
+RPM +1.29%, ROI +0.77%, and CTR +0.95%. OmniPreRank (Deep)                   across stages, while candidate features and their computation re-
+changes only online inference, running the deep output alone over            main stage-specific [3]. UniSGR reuses semantic identifiers and
+                                                                         8
+
+
+# PDF 第 9 页
+
+OmniPreRank
+
+
+decoder states produced during generative retrieval in subsequent           8    Outlook
+ranking [19]. In score-based cascades, candidate-dependent com-                Toward unified ranking. The two-round design suggests a grad-
+putation is typically repeated at successive stages; OmniPreRank            ual transition from separate stage models to successive decisions at
+instead resumes it from retained candidates’ cached states.                 different depths of one model. A natural next step is to extend the
+    Progressive computation within one network has also been stud-          deep round into fine-ranking: retained candidates would carry their
+ied outside recommendation. Early-exit models attach classifiers            pre-ranking states through the filter and continue computation,
+to intermediate layers and stop the forward pass of an input once           with each depth providing the predictions needed for its bidding
+its prediction is confident or stable [24, 31]. Closest in form, the        and selection decisions. Features that are too costly to process for
+Cascade Transformer attaches rankers at several layers of one Trans-        the full pool could be introduced as additional tokens after filtering,
+former, prunes candidates between them, and continues the remain-           allowing later layers to combine richer information with the re-
+ing candidates from their partial encodings [18]. In both lines of          tained states. This extension requires aligning the stages’ features
+work, the model itself decides, per input or by its own scores, where       and training objectives, preparing early representations for later re-
+computation stops within one forward pass. In OmniPreRank, the              finement, and supporting additional inputs during serving. Further
+filter lies outside the model: it uses bid-dependent ECPM and busi-         depths could be added where additional decisions are needed. Eval-
+ness rules applied after engine-side aggregation, so each depth             uation would need to establish the resulting selection quality and
+must predict both the ranking signal and pGMV, and the states               total cost, including feature access and state management, beyond
+must persist across a separate request (Section 4).                         the single filter studied here.
+
+6.3    Pre-Ranking in Cascaded Systems                                         Coordinating model and external computation. GPU state caching
+                                                                            and GPU bidding suggest a broader opportunity to coordinate model
+Multi-stage systems apply increasingly expensive models to smaller
+                                                                            inference with the surrounding decision pipeline. Prediction, bid-
+candidate sets [8, 22]. One line of pre-ranking work improves the
+                                                                            ding, and candidate selection operate on overlapping candidate
+quality attainable under a per-candidate budget: COLD jointly de-
+                                                                            data and produce inputs for one another. Moving suitable external
+signs the model and its serving [22], IntTower strengthens feature
+                                                                            operations onto GPUs could let them exchange results directly and
+interactions in a two-tower architecture [11], and TARQ approx-
+                                                                            reuse data resident in GPU memory across decision points. A run-
+imates target attention with residual quantization [13]. Another
+                                                                            time organized around these data dependencies could coordinate
+line aligns an early stage with downstream selection: COPR aligns
+                                                                            model graphs, engine operations, communication, and state recla-
+pre-ranking with the fine-ranking ECPM order while accounting
+                                                                            mation, reducing repeated preparation and transfer of candidate
+for bids [28], FS-LTR models downstream selection preferences [29],
+                                                                            data. Such coordination would need to accommodate aggregation
+and LCRON optimizes the probability that target items survive the
+                                                                            across serving shards, changing candidate sets, and irregular busi-
+whole cascade [21]. OmniPreRank adopts COPR’s objective and
+                                                                            ness logic, while sharing GPU memory and compute resources with
+changes the execution structure rather than the training target. The
+                                                                            inference. Its value should be assessed through the latency and re-
+closest work within pre-ranking is HAP, which scores the initial
+                                                                            source cost of the full pipeline under the same decision policies and
+pool with a lightweight model and the survivors with a more ex-
+                                                                            reliability requirements. OmniPreRank provides an initial example
+pressive one [20], but uses separate models; OmniPreRank instead
+                                                                            through GPU bidding and state reuse across requests; extending
+continues the first round’s computation within one model.
+                                                                            this coordination to additional engine operations remains future
+7     Conclusion                                                            work.
+OmniPreRank takes a first step toward unified ranking by merging            References
+the computation on both sides of a filter inside advertising pre-            [1] Weijie Bian, Kailun Wu, Lejian Ren, Qi Pi, Yujing Zhang, Can Xiao, Xiang-
+ranking into one model. A unified multi-task Transformer predicts                Rong Sheng, Yong-Nan Zhu, Zhangming Chan, Na Mou, Xinchen Luo, Shiming
+the ranking signal and pGMV at a shallow and a deep depth: the                   Xiang, Guorui Zhou, Xiaoqiang Zhu, and Hongbo Deng. 2022. CAN: Feature
+                                                                                 Co-Action Network for Click-Through Rate Prediction. In Proceedings of the 15th
+shallow round supplies the bids for the first filter and builds the              ACM International Conference on Web Search and Data Mining. Association for
+states from which the deep round continues, while same-data-center               Computing Machinery, New York, NY, USA, 57–65.
+                                                                             [2] Andrew D. Birrell and Bruce Jay Nelson. 1984. Implementing Remote Procedure
+GPU bidding and GPU state caching with request routing carry this                Calls. ACM Transactions on Computer Systems 2, 1 (1984), 39–59. doi:10.1145/
+computation across bidding, engine-side filtering, and a separate                2080.357392
+request. Offline, both depths are more consistent with fine-ranking          [3] Hannan Cao, Jun Guo, Haolei Pei, Zhaoqi Zhang, Tianyu Wang, Ziyang Wang,
+                                                                                 Youchen Sun, Yue Xue, Yucheng Mao, Lintao Yan, Yufei Feng, Shaowei Liu,
+than the production model. Online, OmniPreRank increases RPM                     Rongkun Xing, Feiling Gong, Xinyu Chenli, Cong Xu, Mingge Zhang, Yunjia Zhu,
+by 2.14%, retaining 91.1% of the RPM gain of full-candidate deep                 Yajing Zhang, Pengfei Ren, and Yue Lin. 2026. OneTrans-V2: Unifying Retrieval,
+scoring, while using 36.7% fewer prediction machines than the                    Pre-rank, and Fine-rank with One Transformer in Industrial Recommender.
+                                                                                 arXiv:2609.28589 [cs.IR] https://arxiv.org/abs/2609.28589
+complete production fleet serving separate LTR and GMV models                [4] Zhangming Chan, Sishuo Chen, Xiang-Rong Sheng, Lei Zhang, Sheng Chen,
+under equal request load, and it is fully deployed in production.                Chenghuan Hou, Han Zhu, Jian Xu, and Bo Zheng. 2025. See Beyond a Single
+                                                                                 View: Multi-Attribution Learning Leads to Better Conversion Rate Prediction.
+   The deep round can currently refine only the inputs encoded in                In Proceedings of the 34th ACM International Conference on Information and
+the first round, and under fallback, Shallow and Deep scores are                 Knowledge Management. Association for Computing Machinery, New York, NY,
+ranked together without calibration.                                             USA, 5600–5608.
+                                                                             [5] Zhangming Chan, Jiacen Hu, Yu Zhang, Shuguang Han, Siyuan Lou, Baolin
+                                                                                 Liu, Han Zhu, Yuning Jiang, Jian Xu, and Bo Zheng. 2023. PS-SA: An Efficient
+                                                                                 Self-Attention via Progressive Sampling for User Behavior Sequence Modeling.
+
+                                                                        9
+
+
+# PDF 第 10 页
+
+                                                                                                                                                                       Kou et al.
+
+
+     In Proceedings of the 32nd ACM International Conference on Information and                  for Computational Linguistics, Online, 5697–5708. doi:10.18653/v1/2020.acl-
+     Knowledge Management. Association for Computing Machinery, New York, NY,                    main.504
+     USA, 4639–4645.                                                                        [19] Jiawei Sun, Jun Yang, Ziyue Guo, Dongyue Xu, Jianan Yan, Lifang Deng, and
+ [6] Zhangming Chan, Yu Zhang, Shuguang Han, Yong Bai, Xiang-Rong Sheng,                         Xiaoyi Zeng. 2026. UniSGR: Unified Framework for Semantic ID Generation and
+     Siyuan Lou, Jiacen Hu, Baolin Liu, Yuning Jiang, Jian Xu, and Bo Zheng. 2023.               Ranking. arXiv:2607.04068 [cs.IR] https://arxiv.org/abs/2607.04068
+     Capturing Conversion Rate Fluctuation during Sales Promotions: A Novel His-            [20] Pengfei Tong, Siyuan Chen, Chenwei Zhang, Bo Wang, Qi Pi, Pixun Li, and
+     torical Data Reuse Approach. In Proceedings of the 29th ACM SIGKDD Conference               Zuotao Liu. 2026. Not All Candidates are Created Equal: A Heterogeneity-Aware
+     on Knowledge Discovery and Data Mining. Association for Computing Machinery,                Approach to Pre-ranking in Recommender Systems. arXiv:2603.03770 [cs.IR]
+     New York, NY, USA, 3774–3784.                                                               https://arxiv.org/abs/2603.03770
+ [7] Zhangming Chan, Yujing Zhang, Shuhao Xu, Weijie Bian, Shuguang Han,                    [21] Yunli Wang, Zhen Zhang, Zhiqiang Wang, Zixuan Yang, Yu Li, Jian Yang, Shiyang
+     Hongbo Deng, and Bo Zheng. 2022. KEEP: An Industrial Pre-Training Frame-                    Wen, Peng Jiang, and Kun Gai. 2025. Learning Cascade Ranking as One Net-
+     work for Online Recommendation via Knowledge Extraction and Plugging. In                    work. In Proceedings of the 42nd International Conference on Machine Learn-
+     Proceedings of the 31st ACM International Conference on Information and Knowl-              ing (Proceedings of Machine Learning Research, Vol. 267). PMLR, 65828–65844.
+     edge Management. Association for Computing Machinery, New York, NY, USA,                    https://proceedings.mlr.press/v267/wang25fc.html
+     3684–3693.                                                                             [22] Zhe Wang, Liqin Zhao, Biye Jiang, Guorui Zhou, Xiaoqiang Zhu, and Kun
+ [8] Paul Covington, Jay Adams, and Emre Sargin. 2016. Deep Neural Networks                      Gai. 2020. COLD: Towards the Next Generation of Pre-Ranking System.
+     for YouTube Recommendations. In Proceedings of the 10th ACM Conference on                   arXiv:2007.16122 [cs.IR] https://arxiv.org/abs/2007.16122
+     Recommender Systems. Association for Computing Machinery, New York, NY,                [23] Bin Wu, Feifan Yang, Zhangming Chan, Yu-Ran Gu, Jiawei Feng, Chao Yi, Xiang-
+     USA, 191–198. doi:10.1145/2959100.2959190                                                   Rong Sheng, Han Zhu, Jian Xu, Mang Ye, and Bo Zheng. 2026. MUSE: A Simple
+ [9] Jiaxin Deng, Shiyao Wang, Kuo Cai, Lejian Ren, Qigen Hu, Weifeng Ding, Qiang                Yet Effective Multimodal Search-Based Framework for Lifelong User Interest
+     Luo, and Guorui Zhou. 2025. OneRec: Unifying Retrieve and Rank with Genera-                 Modeling. In Proceedings of the 35th ACM International Conference on Information
+     tive Recommender and Iterative Preference Alignment. arXiv:2502.18965 [cs.IR]               and Knowledge Management. Association for Computing Machinery, New York,
+     https://arxiv.org/abs/2502.18965                                                            NY, USA.
+[10] Hanqi Jin, Gaoming Yang, Zhangming Chan, Yapeng Yuan, Longbin Li, Fei                  [24] Ji Xin, Raphael Tang, Jaejun Lee, Yaoliang Yu, and Jimmy Lin. 2020. DeeBERT:
+     Sun, Yeqiu Yang, Jian Wu, Yuning Jiang, and Bo Zheng. 2026. Multi-Behavior                  Dynamic Early Exiting for Accelerating BERT Inference. In Proceedings of the
+     Sequential Modeling with Transition-Aware Graph Attention Network for E-                    58th Annual Meeting of the Association for Computational Linguistics. Association
+     Commerce Recommendation. In Proceedings of the ACM Web Conference 2026.                     for Computational Linguistics, Online, 2246–2251. doi:10.18653/v1/2020.acl-
+     Association for Computing Machinery, New York, NY, USA, 8681–8684. doi:10.                  main.204
+     1145/3774904.3792939                                                                   [25] Chao Yi, Feifan Yang, Jiawei Feng, Sishuo Chen, Zhangming Chan, Xiang-Rong
+[11] Xiangyang Li, Bo Chen, HuiFeng Guo, Jingjie Li, Chenxu Zhu, Xiang Long,                     Sheng, and Han Zhu. 2026. Native Multimodal Representation Learning for
+     Sujian Li, Yichao Wang, Wei Guo, Longxia Mao, Jinxing Liu, Zhenhua Dong, and                Click-Through Rate Prediction in E-Commerce Scenarios. In Proceedings of the
+     Ruiming Tang. 2022. IntTower: the Next Generation of Two-Tower Model for                    35th ACM International Conference on Information and Knowledge Management.
+     Pre-Ranking System. arXiv:2210.09890 [cs.IR] https://arxiv.org/abs/2210.09890               Association for Computing Machinery, New York, NY, USA, 8704–8711. doi:10.
+[12] Xinyu Li, Sishuo Chen, Guipeng Xv, Li Zhang, Mingxuan Luo, Zhangming Chan,                  1145/3799682.3840096
+     Xiang-Rong Sheng, Han Zhu, Jian Xu, and Chen Lin. 2026. Delayed Feedback               [26] Jiaqi Zhai, Lucy Liao, Xing Liu, Yueming Wang, Rui Li, Xuan Cao, Leon Gao,
+     Modeling for Post-Click Gross Merchandise Volume Prediction: Benchmark,                     Zhaojie Gong, Fangda Gu, Jiayuan He, Yinghai Lu, and Yu Shi. 2024. Actions
+     Insights and Approaches. In Proceedings of the ACM Web Conference 2026. Asso-               Speak Louder than Words: Trillion-Parameter Sequential Transducers for Gener-
+     ciation for Computing Machinery, New York, NY, USA, 6299–6308.                              ative Recommendations. In Proceedings of the 41st International Conference on
+[13] Yutong Li, Yu Zhu, Yichen Qiao, Ziyu Guan, Lv Shao, Tong Liu, and Bo Zheng.                 Machine Learning (Proceedings of Machine Learning Research, Vol. 235). PMLR,
+     2025. Equip Pre-ranking with Target Attention by Residual Quantization.                     58484–58509. https://proceedings.mlr.press/v235/zhai24a.html
+     arXiv:2509.16931 [cs.IR] https://arxiv.org/abs/2509.16931                              [27] Zhaoqi Zhang, Haolei Pei, Jun Guo, Tianyu Wang, Yufei Feng, Hui Sun,
+[14] Mingyang Liu, Yong Bai, Zhangming Chan, Sishuo Chen, Xiang-Rong Sheng,                      Shaowei Liu, and Aixin Sun. 2025. OneTrans: Unified Feature Interaction
+     Han Zhu, Jian Xu, and Xinyang Chen. 2026. EST: Towards Efficient Scaling                    and Sequence Modeling with One Transformer in Industrial Recommender.
+     Laws in Click-Through Rate Prediction via Unified Modeling. In Proceedings                  arXiv:2510.26104 [cs.IR] https://arxiv.org/abs/2510.26104
+     of the 32nd ACM SIGKDD Conference on Knowledge Discovery and Data Mining               [28] Zhishan Zhao, Jingyue Gao, Yu Zhang, Shuguang Han, Siyuan Lou, Xiang-Rong
+     V.2. Association for Computing Machinery, New York, NY, USA, 7656–7666.                     Sheng, Zhe Wang, Han Zhu, Yuning Jiang, Jian Xu, and Bo Zheng. 2023. COPR:
+     doi:10.1145/3770855.3818400                                                                 Consistency-Oriented Pre-Ranking for Online Advertising. In Proceedings of the
+[15] Mingxuan Luo, Guipeng Xv, Sishuo Chen, Xinyu Li, Li Zhang, Zhangming Chan,                  32nd ACM International Conference on Information and Knowledge Management.
+     Xiang-Rong Sheng, Han Zhu, Jian Xu, Bo Zheng, and Chen Lin. 2026. Mod-                      Association for Computing Machinery, New York, NY, USA, 4974–4980. doi:10.
+     eling Cascaded Delay Feedback for Online Net Conversion Rate Prediction:                    1145/3583780.3615465
+     Benchmark, Insights and Solutions. In Proceedings of the ACM Web Conference            [29] Kai Zheng, Haijun Zhao, Rui Huang, Beichuan Zhang, Na Mou, Yanan Niu, Yang
+     2026. Association for Computing Machinery, New York, NY, USA, 6252–6263.                    Song, Hongning Wang, and Kun Gai. 2024. Full Stage Learning to Rank: A
+     doi:10.1145/3774904.3792327                                                                 Unified Framework for Multi-Stage Systems. arXiv:2405.04844 [cs.IR] https:
+[16] Jiaqi Ma, Zhe Zhao, Xinyang Yi, Jilin Chen, Lichan Hong, and Ed H. Chi. 2018.               //arxiv.org/abs/2405.04844
+     Modeling Task Relationships in Multi-task Learning with Multi-gate Mixture-            [30] Guorui Zhou, Xiaoqiang Zhu, Chenru Song, Ying Fan, Han Zhu, Xiao Ma, Yanghui
+     of-Experts. In Proceedings of the 24th ACM SIGKDD International Conference on               Yan, Junqi Jin, Han Li, and Kun Gai. 2018. Deep Interest Network for Click-
+     Knowledge Discovery & Data Mining. Association for Computing Machinery,                     Through Rate Prediction. In Proceedings of the 24th ACM SIGKDD International
+     New York, NY, USA, 1930–1939. doi:10.1145/3219819.3220007                                   Conference on Knowledge Discovery & Data Mining. Association for Computing
+[17] Xiang-Rong Sheng, Feifan Yang, Litong Gong, Biao Wang, Zhangming Chan,                      Machinery, New York, NY, USA, 1059–1068. doi:10.1145/3219819.3219823
+     Yujing Zhang, Yueyao Cheng, Yong-Nan Zhu, Tiezheng Ge, Han Zhu, Yuning                 [31] Wangchunshu Zhou, Canwen Xu, Tao Ge, Julian McAuley, Ke Xu, and Furu
+     Jiang, Jian Xu, and Bo Zheng. 2024. Enhancing Taobao Display Advertising with               Wei. 2020. BERT Loses Patience: Fast and Robust Inference with Early Exit. In
+     Multimodal Representations: Challenges, Approaches and Insights. In Proceed-                Advances in Neural Information Processing Systems, Vol. 33. Curran Associates,
+     ings of the 33rd ACM International Conference on Information and Knowledge                  Inc., Red Hook, NY, USA, 18330–18341.
+     Management. Association for Computing Machinery, New York, NY, USA, 4858–              [32] Han Zhu, Junqi Jin, Chang Tan, Fei Pan, Yifan Zeng, Han Li, and Kun Gai. 2017.
+     4865.                                                                                       Optimized Cost per Click in Taobao Display Advertising. In Proceedings of the
+[18] Luca Soldaini and Alessandro Moschitti. 2020. The Cascade Transformer: an                   23rd ACM SIGKDD International Conference on Knowledge Discovery and Data
+     Application for Efficient Answer Sentence Selection. In Proceedings of the 58th             Mining. Association for Computing Machinery, New York, NY, USA, 2191–2200.
+     Annual Meeting of the Association for Computational Linguistics. Association                doi:10.1145/3097983.3098134
+
+
+
+
+                                                                                       10
+
+
+# PDF 第 11 页
+
+OmniPreRank
+
+
+A Additional Details                                                           Table 5: Deployment and serving-benchmark configuration.
+
+A.1 Model and Training Configurations
+                                                                               Field                           Configuration
+The backbone uses EST tokenization, layer design, and prediction
+readout. Behavioral sequences are truncated in their existing order            Candidate funnel                16,000 → 2,000 → 400
+as depth increases; non-behavioral tokens are retained. The two                Production packages             Up to 16 per request; up to 1,024 candi-
+                                                                                                               dates each
+prediction depths have independent task heads. Table 4 lists the
+                                                                               Benchmark batch size            Production average batch-size distribu-
+model and training configuration.                                                                              tion (up to 1,024 candidates)
+                                                                               Benchmark GPU                   Pro5000, 72 GB, 1,345 GB/s
+          Table 4: Model and training configuration.                           Compute precision               Mixed, identical in both graphs
+                                                                               Request deadline / cache TTL    50 / 100 ms
+                                                                               Cache capacity per GPU          15 GB (hard cap)
+Field                            Configuration
+                                                                               Fallback unit                   Package
+Prefix / suffix depth 𝑁 / 𝑀      1/3                                           Mixed-depth scores              Direct ECPM merge, no calibration
+Token hidden width 𝑑             128 (uniform across prefix and suffix)
+Attention heads                  2
+FFN width                        256 (128 → 256 → 128)                            The cache holds the layer-𝑁 states of every candidate in a pack-
+Non-behavioral token groups      32                                            age, not only of the candidates later retained, because the states are
+Task heads                       Independent at the two depths                 written before the engine filters candidates. Candidate-independent
+pGMV composition                 pCVR × pAMT                                   user states are shared at package granularity, whereas candidate-
+LTR objective                    COPR, Eq. (4); chunk size 10                  dependent states scale with the number of candidates. If candidate
+Value objectives                 MSE on pCVR logits and log(1+pAMT)
+Loss weighting                   Fixed weights
+                                                                               𝑖 occupies 𝑛𝑖(𝑁 ) cached token slots of width 𝑑 at layer 𝑁 and each
+Data split                       Fine-ranking logs: 14 training days, 1        element uses 𝑏 elem bytes, the candidate-dependent cached payload
+                                 evaluation day                                of request 𝑞 is
+                                                                                                                    ∑︁
+Optimizer / learning rate        Adam / 0.0001                                                        𝐵𝑞 = 𝑏 elem 𝑑      𝑛𝑖(𝑁 ) .                (17)
+Training epochs / batch size     1 / 20,000 per GPU                                                                    (0)
+                                                                                                                  𝑖 ∈ C𝑞
+Training hardware                128 H20 GPUs (96 GB each)
+                                                                               In our measured configuration, the cached states occupy about
+                                                                               24 KB per candidate, or about 384 MB for a full request of 16,000
+    In our implementation, pGMV is the product of pCVR, the pur-               candidates. At the maximum sustainable benchmark load of 1,950
+chase probability given a click, and pAMT, the transaction amount              packages/s per GPU and a 100 ms TTL, taking the maximum pack-
+given a purchase. The value loss in Eq. (5) applies MSE to logit-              age size of 1,024 candidates as an upper bound yields the 4.8 GB
+transformed pCVR and log(1 + pAMT), using the corresponding                    resident-cache estimate in Section 4.4.
+transformed fine-ranking predictions as targets. The LTR and value
+objectives share the same fine-ranking training examples.
+    The LTR objective follows COPR [28]. The LTR head outputs
+𝑠ˆ𝑖 ∈ (0, 1), and a relaxation factor 𝛼𝑖 > 0, produced per candidate by
+a small network, gives pLTR𝑖 = 𝛼𝑖 𝑠ˆ𝑖 , the signal used in Eq. (2). For
+each request, the fine-ranking ECPM list is partitioned into fixed-
+size chunks and one candidate is sampled from each chunk, forming
+S; P in Eq. (4) contains all pairs (𝑖, 𝑗) of sampled candidates in
+which 𝑖 comes from a higher-ranked chunk than 𝑗. The regularizer
+        Í
+is 𝑅 = 𝑖 ∈ S 𝑟 (𝛼𝑖 ), with 𝑟 (𝛼) = 𝛼 − 1 for 𝛼 > 1 and 𝑟 (𝛼) = 1/𝛼 − 1
+otherwise.
+
+A.2     Serving and Cache Management Details
+The deployment uses two execution graphs, keeps the layer-𝑁
+states on the GPU that produced them, and routes the retained
+candidates back to that GPU for the deep round. Bidding param-
+eters are read from a local index in the first request and cached
+for the second. The bidding service runs on GPUs in the same
+data center as prediction. To shorten the online critical path, the
+prediction service exchanges pGMV predictions and bids directly
+with the bidding service over a low-latency connection and re-
+turns ECPM scores to the business engine. The engine aggregates
+scores across packages and filters candidates rather than relaying
+bidding traffic. Table 5 summarizes the serving configuration and
+cache-management settings.
+                                                                          11
