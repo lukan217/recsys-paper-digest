@@ -1,0 +1,1397 @@
+# PDF 第 1 页
+
+                                        Preprint. Under Review.
+
+
+
+
+                                        SPD: S INGLE PASS D ECODING                                       FOR        G ENERATIVE
+                                        R ERANKING
+                                         Emil Laftchiev, Prachi Agrawal, Moe Kayali, & Bixing Yan
+                                         Meta Platforms, Inc.
+                                         {emillaftchiev,praa,kayali,bixing}@meta.com
+
+                                         Qi Xu, Zijie Lei, Chen Qiu, Zhi Hua, Ke Li & Luke Simon
+                                         Meta Platforms, Inc.
+arXiv:2609.01807v3 [cs.LG] 1 Dec 2026
+
+
+
+
+                                                                                   A BSTRACT
+
+                                                 Large language models (LLMs) achieve state-of-the-art generative ranking qual-
+                                                 ity, but the ranking they produce must be decoded, and autoregressive decoding
+                                                 spends one sequential forward pass per emitted token. We observe that the only
+                                                 tokens a ranker must emit are the N ordinal values, corresponding to the number
+                                                 of positions available to rank, naming the items in ranked order, and that this nar-
+                                                 row, permutation-structured output format admits decoding strategies which are
+                                                 much more efficient than left-to-right generation. We introduce SPD (Single Pass
+                                                 Decoding), a format-specialized decoding strategy that decodes all N ordinals in
+                                                 O(1) forward passes. SPD reads an N × K item-position score matrix off the
+                                                 LLM’s prefill hidden states with a lightweight self-attention head, then decodes
+                                                 the ordinals as the optimal bipartite assignment of that matrix via the Hungarian
+                                                 algorithm, yielding a valid permutation by construction rather than by repair, with-
+                                                 out enumerating candidate prefixes or re-querying the LLM. Through a system-
+                                                 atic study of training signals and backbone adaptation, we show that LoRA-based
+                                                 fine-tuning combined with autoregressive LLM ranking distillation reaches 28 ms
+                                                 end-to-end inference, 3.1× faster than a same-size autoregressive teacher without
+                                                 reasoning (64× faster than the teacher with reasoning) while maintaining ranking
+                                                 quality on par. On four public benchmarks, a 0.6B SPD student stays within 4% of
+                                                 its 32B teacher’s AUC at 44–88× lower latency. An autoregressive student trained
+                                                 on the same teacher reaches similar quality but is 14–41× slower, so distillation
+                                                 supplies the quality and single-pass decoding supplies the speed. We provide a
+                                                 complete ablation decomposing the contributions of architecture, training signal,
+                                                 and backbone adaptation, and compare against five efficient rerankers. Our frame-
+                                                 work connects generative ranking to combinatorial optimization, opening a path
+                                                 toward other O(1)-decode mechanisms for real-time ranking.
+
+
+                                        1   I NTRODUCTION
+                                        Generative ranking, producing a complete ordering of N candidates jointly rather than scoring each
+                                        independently, is critical for recommendation, advertising, and search. Autoregressive LLMs have
+                                        recently emerged as powerful generative rankers, achieving superior quality by jointly reasoning
+                                        over all candidates in context (Sun et al., 2023). The output of such a ranker is a permutation, and
+                                        the model must emit that permutation as tokens: concretely, the N ordinal values that name the
+                                        items in ranked order. Ranking is therefore an unusually format-specialized generation problem:
+                                        the output alphabet is {1, . . . , N }, the output length is known before decoding begins, and every
+                                        value must appear exactly once. It is this structure that determines which decoding strategies are
+                                        available, and it is the axis along which we organize both the prior work and our contribution.
+                                        Autoregressive decoding spends one sequential forward pass over the KV cache per emitted token,
+                                        so decoding the N ordinals uses O(N · T ) passes, where T is the number of tokens per item iden-
+                                        tifier. This is a bottleneck of the decoder, not of the model: the prefill that computes the candidate
+                                        representations is already parallel and already optimized in its computational complexity. As an ex-
+
+
+                                                                                          1
+
+
+# PDF 第 2 页
+
+Preprint. Under Review.
+
+
+
+
+ample, in the experiments for this paper, a teacher with an explicit reasoning trace reaches 1807 ms
+per request on an A100 GPU, of which 28 ms is prefill. We specifically target late-stage re-ranking,
+in which a modest candidate set retrieved by an upstream system must be ordered by relevance under
+strict latency constraints.
+
+Decoding strategies. Because the ordinals are what must be decoded, the design space is a space
+of decoders over a fixed backbone. Autoregressive decoding emits them left to right, one forward
+pass per token: exact and requiring no architectural change, but with a pass count that grows with the
+slate. Parallel decoders, non-autoregressive rerankers and multi-token predictors (Ren et al., 2024),
+and diffusion-based rerankers (Liu et al., 2026), emit all positions at once and refine them over
+several steps, reducing the pass count but not to one, and, unless followed by an assignment step,
+without guaranteeing that the emitted ordinals form a permutation. We ask whether the ordinals can
+be decoded in a single pass:
+Can a ranker decode all N ordinals in O(1) forward passes and still recover the ranking that
+an autoregressive LLM computes over hundreds of sequential passes?
+We answer yes, with SPD, which exploits a connection between ranking and optimal assignment.
+The key insight is that an LLM’s prefill hidden states, computed in a single parallel forward pass
+over all candidates, already encode the comparative information that the ordinals express, via the
+backbone’s self-attention layers. Autoregressive decoding re-serializes that information one token
+at a time; SPD instead decodes it in place. A lightweight self-attention head turns the prefill states
+into an N × K item–position score matrix, and the Hungarian algorithm (Kuhn, 1955) decodes
+all N ordinals from it as the optimal bipartite assignment, with a valid permutation guaranteed by
+construction.
+
+Contributions.
+
+      1. A formulation of ordinal decoding as optimal assignment on hidden states. We cast
+         the emission of the N item ordinals as maximum-weight bipartite matching over an N × K
+         item–position score matrix whose weights are read directly off the model’s hidden states
+         rather than off the output logits. This is the formulation that makes exact combinatorial
+         decoding possible: the Hungarian algorithm recovers the optimal permutation at inference,
+         from one pass. Output validity is guaranteed by construction rather than learned.
+      2. SPD, an O(1)-pass decoding strategy for generative ranking. A single prefill over all
+         candidates yields per-item hidden states; a lightweight self-attention head maps them to
+         the score matrix; the Hungarian solver decodes the N ordinals from it. Decoding therefore
+         takes a constant number of forward passes, independent of N , removing the sequential
+         decode dependency that dominates autoregressive ranking latency.
+      3. An empirical study on proprietary data and four public benchmarks. On our propri-
+         etary dataset, where teacher and student share the same 0.6B architecture, SPD is 3.1×
+         faster than the teacher without reasoning (88 ms to 28 ms) at on-par quality. Against the
+         teacher with reasoning the gain is 64×, of which 20.5× comes from removing reasoning
+         tokens (1807 ms to 88 ms). On Amazon Beauty, MS MARCO, BEIR Quora and BEIR MS
+         MARCO we compare against ONE-PASS, Language Ranker, PE-Rank, FIRST and Dif-
+         fuRank, and against two controls trained on the same teacher: an autoregressive student
+         and a score-and-sort head. These controls separate what single-pass decoding contributes
+         (speed and guaranteed validity) from what distillation contributes (quality). We further ab-
+         late the scoring head, the Sinkhorn objective, the training signal and backbone adaptation,
+         and measure scaling with slate size.
+
+2     BACKGROUND AND R ELATED W ORK
+
+2.1   LLM-BASED R ANKING AND G ENERATIVE R ETRIEVAL
+
+Sun et al. (2023) introduced RankGPT, showing that LLMs can rerank generatively, decoding per-
+mutations autoregressively with a sliding window. Tay et al. (2022) pioneered generative retrieval
+with the Differentiable Search Index, encoding document identifiers directly in model parameters,
+
+
+                                                  2
+
+
+# PDF 第 3 页
+
+Preprint. Under Review.
+
+
+
+
+and De Cao et al. (2021) showed autoregressive entity generation is viable for structured retrieval.
+Most relevant to our work, Reddy et al. (2024) proposed FIRST, which uses first-decoded-token log-
+its for ranking. This is the closest prior approach to constant-pass decoding, but it reads the ordering
+out of the output token distribution rather than out of the hidden states. SPD keeps the same output
+as all of these, the item ordinals, and changes only how they are decoded.
+
+2.2   D ECODING S TRATEGIES FOR G ENERATIVE R ANKING
+
+Beyond autoregressive decoding, several lines of work reduce the number of sequential forward
+passes. We organize them as autoregressive (AR), single-token decoding (STD), speculative/parallel
+decoding (SD), and single-forward-pass (SFP) methods.
+
+Autoregressive listwise decoding. RankGPT (Sun et al., 2023) decodes permutations autore-
+gressively with a sliding window; RankVicuna and RankZephyr (Pradeep et al., 2023a;b) distill
+RankGPT-style permutations into open 7B models with progressive multi-pass windows. These
+are the quality ceiling for listwise generation but require O(L) passes for L emitted tokens plus
+multi-round sliding windows (Sun et al., 2023).
+
+Single-token decoding (STD). FIRST (Reddy et al., 2024) fine-tunes with a learning-to-rank loss
+and reranks from the logits of only the first generated identifier, completing reranking in a single
+pass. STD is the closest prior approach to constant-pass decoding, but it approximates the ranking
+from first-token signal and degrades severely on tail positions (Du et al., 2026). SPD keeps the same
+output, the item ordinals, but reads the full permutation out of prefill hidden states rather than out of
+the first-token distribution.
+
+Speculative and parallel decoding. Speculative decoding (Leviathan et al., 2023) drafts with a
+small model and verifies with the target; blockwise decoding (Stern et al., 2018) predicts multiple
+future tokens with extra heads; Medusa (Cai et al., 2024) adds parallel decoding heads with tree-
+attention verification; EAGLE (Li et al., 2024), PDM (Santilli et al., 2023), and lookahead decod-
+ing (Fu et al., 2024) extend this family, while LayerSkip (Elhoushi et al., 2024) reduces target-model
+computation through early-exit inference. These methods reduce the cost of left-to-right generation,
+but remain multi-round and their pass count scales with output length. They are therefore orthogo-
+nal and potentially composable with SPD, which replaces sequential generation with a single-pass
+assignment. Tree attention (Spector & Ré, 2023; Cai et al., 2024) enables parallel verification of
+multiple prefixes in one pass; ONE-PASS (Du et al., 2026) uses it to pre-verify subset combina-
+tions (N ! → 2N → K · 2N/K ) and reconstruct full-ranking probability with Möbius inversion plus
+hierarchical self-attention, as a tuning-free approximation to autoregression. SPD differs: it never
+enumerates prefixes and never re-queries the LLM, the permutation is decoded once, from hidden
+states, via exact assignment.
+
+Efficient listwise variants. PE-Rank (Liu et al., 2025) compresses each passage to a single em-
+bedding token and constrains decoding to identifier tokens, improving prefill and decode efficiency.
+This is orthogonal to SPD: PE-Rank shortens the prefill input while SPD eliminates the sequential
+decode. Language Ranker (Zhang et al., 2025) also reads LLM hidden states with a lightweight
+head, but uses the head to pick the best of M sampled autoregressive rankings, so it still pays for M
+full generations; SPD generates no tokens.
+Zero-shot prompting families (pointwise, pairwise, listwise, setwise), differentiable permutation
+learning, and distillation for ranking are discussed in Appendix A.
+
+2.3   H UNGARIAN A SSIGNMENT IN D EEP L EARNING
+
+DETR (Carion et al., 2020) uses bipartite matching between predicted and ground-truth detections
+for set-based loss computation. Berthet et al. (2020) provided theoretical foundations for learning
+with differentiable perturbed combinatorial optimizers. In mechanism design, Duetting et al. (2019)
+learn optimal multi-item auctions via neural networks, and for ad allocation Zheng et al. (2025) in-
+troduced non-autoregressive generative auctions with position-query cross-attention. Critically, we
+use Hungarian matching not for loss computation as in DETR, but as the inference-time decoder that
+
+
+                                                   3
+
+
+# PDF 第 4 页
+
+Preprint. Under Review.
+
+
+
+
+replaces autoregressive generation. Similarly, DiffuRank (Liu et al., 2026) applies the Hungarian al-
+gorithm to the token distributions of masked rank slots in an 8B diffusion LM. We instead apply it to
+a score matrix read off the hidden states of an autoregressive LLM by a learned head, as the decoder
+itself, so the permutation constraint is enforced during decoding rather than restored afterwards.
+Despite this breadth of prior work, no existing method decodes a complete ranking from an LLM
+backbone in a constant number of forward passes, at real-time latency, with near-lossless quality and
+a permutation guaranteed by construction.
+
+3     P ROBLEM F ORMULATION
+3.1   N OTATION AND S ETUP
+
+Let u denote a user context and C = {c1 , . . . , cN } a slate of N candidate items retrieved by an
+upstream system. The re-ranking task is to produce a permutation π ∈ ΠN that orders items by
+relevance. An autoregressive teacher generates π via T sequential decode passes, incurring O(N ·T )
+latency. We seek a student fθ that decodes the same N ordinals, and hence the same π, in O(1)
+decode passes, i.e. a single forward pass.
+
+Latency decomposition. For an autoregressive ranker, inference computation is dominated by the
+decode phase: each token requires a full forward pass over the KV-cache. The following examples
+are from the experiments in this paper. With reasoning enabled T ≈ 768 tokens; without reasoning
+T ≈ 39. In both cases the prefill phase, which processes all N candidates in parallel, takes a fixed
+tprefill ≈ 28 ms. Our key observation: if the ranking can be extracted from the prefill hidden states
+alone, the O(T ) sequential decode computational complexity collapses to O(1), the ordinals are
+still decoded, but not one at a time.
+
+3.2   D ECODING A R ANKING AS O PTIMAL A SSIGNMENT
+
+Define a bipartite graph G = (I ∪ J, E) where I = {1, . . . , N } indexes items and J = {1, . . . , K}
+indexes rank positions. Let M ∈ RN ×K be a score matrix in which Mij is the affinity of item i for
+rank position j. The optimal ranking is the maximum-weight bipartite matching
+                                                      N
+                                                      X
+                                   π ∗ = arg max            Mi,π(i) .                              (1)
+                                            π∈ΠN      i=1
+
+Equation (1) is the linear assignment problem (LAP), solvable exactly in O(N 3 ) by the Hungarian
+algorithm (Kuhn, 1955), or by the Jonker–Volgenant variant (LAPJV) (Jonker & Volgenant, 1987)
+which achieves O(N 2 ) average-case complexity via shortest augmenting paths.
+
+Complexity comparison. For N = 50, the autoregressive teacher requires T = 768 sequential
+forward passes. The Hungarian solver requires O(N 3 ) ≈ 1.25 × 105 arithmetic operations, roughly
+8 µs on CPU. The full SPD pipeline (one prefill plus one Hungarian solve, i.e. O(1) passes for all N
+ordinals) is therefore bounded by the computational complexity of prefill, making the combinatorial
+optimization effectively free (Section 5.8).
+
+3.3   D IFFERENTIABLE R ELAXATION VIA S INKHORN
+
+The Hungarian algorithm is non-differentiable: it returns a discrete permutation. For gradient-based
+training we require a continuous relaxation. We adopt the Sinkhorn operator (Cuturi, 2013; Mena
+et al., 2018). When N ̸= K, we normalize the rows and columns to satisfy the corresponding pre-
+scribed marginal constraints; in the square case N = K, this reduces to the usual doubly-stochastic
+constraint over the Birkhoff polytope. In the N = K case:
+                          S(0) = exp(M/τ ),        S(l+1) = D−1
+                                                             r S
+                                                                (l)
+                                                                    D−1
+                                                                     c ,                           (2)
+where Dr and Dc are diagonal normalization matrices enforcing unit row and column sums, respec-
+tively, with Dc computed after the row normalization. The temperature τ > 0 controls relaxation
+sharpness (τ → 0 recovers a permutation matrix).
+
+
+                                                  4
+
+
+# PDF 第 5 页
+
+Preprint. Under Review.
+
+
+
+
+                                                                   28 ms total
+
+                                                 h1
+
+   Prompt            LLM Backbone                h2                                                      Hungarian     Ranked List
+                                                                       Self-Attention                    Algorithm
+ user context      single forward pass                                 Head (L=2)                                    [B, D, A, E, C]
+                                                   .
++ N candidates        (prefill only)               .                                                      (LAPJV)     (item ordinals)
+                                                   .
+                                                 hN                                       Score Matrix
+                                                                        items attend to   M ∈ RN ×K
+                 0.6B params, LoRA-adapted
+                                               per-item                 all other items
+                                             hidden states
+
+
+                                                  All N ordinals decoded in one pass
+
+
+
+
+Figure 1: SPD architecture. A single prefill pass over all N candidates yields per-item hidden states,
+which the self-attention head maps to an N × K score matrix. The Hungarian algorithm decodes all
+N item ordinals from that matrix in one shot: O(1) forward passes, no sequential decode. End-to-
+end latency is 28 ms.
+
+
+Training objective. Given a teacher permutation matrix Pteacher ∈ {0, 1}N ×K , the Sinkhorn
+cross-entropy loss is
+                                                       (L )
+                                      X
+                              L = −      Pteacher
+                                           ij     log Sij S .                           (3)
+                                                             i,j
+
+This provides smooth gradients to Mθ while driving the student’s output toward a valid permuta-
+tion. At inference we bypass Sinkhorn entirely and apply the Hungarian algorithm to M directly,
+guaranteeing an exact permutation.
+
+4     M ETHOD : SPD
+
+4.1     A RCHITECTURE OVERVIEW
+
+SPD comprises three components applied in sequence (Figure 1). Figure 1 depicts the winning
+configuration (self-attention head, L = 2, LoRA-adapted backbone); alternative head variants are
+ablated in Section 5.6.
+
+Backbone (prefill-only, LoRA-adapted). The backbone is a 0.6B-parameter decoder-only trans-
+former (28 layers, hidden dimension 1024, 16 attention heads) pretrained for language modeling and
+fine-tuned for ranking. It processes the full prompt containing the user context and all N candidates
+in a single forward pass. We gather the hidden state at each candidate’s readout position (the final
+token of its description), yielding {h1 , . . . , hN } ∈ RN ×D .
+
+Scoring head (self-attention, L = 2). A lightweight transformer encoder with L = 2 self-
+attention layers operates over the N candidate vectors, allowing each item to attend to all others
+and thereby perform explicit pairwise comparison. A linear projection maps each refined represen-
+tation to K rank-position scores, producing M ∈ RN ×K .
+
+Assignment decoder (Hungarian). Unlike DETR (Carion et al., 2020), which uses Hungarian
+matching during training for loss computation, we apply the Hungarian algorithm at inference as
+the decoding mechanism itself. Applied to M it yields the optimal one-to-one assignment: a valid
+permutation decoded in one shot. The Hungarian solver is thus SPD’s decoder in the same sense
+that a sampling loop is an autoregressive decoder, it is the component that turns model outputs into
+the N emitted ordinals. During training, Equation (3) supplies gradients.
+
+Fewer positions than items (K < N ). The score matrix need not be square. With K < N the
+rectangular Hungarian assigns K distinct items to the K positions, and the remaining N − K items
+follow, ordered by their best position score maxj Mij . The loss is computed on the teacher’s top-K
+positions only. This top-K head costs the same single pass, and it is the better choice when the
+teacher only ranks the head of the list reliably (Section 5.9). With K > N , the solver fills N of the
+K positions and the ranking is read off in position order.
+
+
+                                                                       5
+
+
+# PDF 第 6 页
+
+Preprint. Under Review.
+
+
+
+
+4.2   S CORING H EAD VARIANTS
+
+We study three head architectures to isolate the contribution of cross-item comparison (Figure 4 and
+Table 5 in Appendix A).
+
+4.3   T RAINING : O FFLINE T EACHER R ANKING D ISTILLATION
+
+Training proceeds in two phases.
+Phase 1 (offline, one-time). The teacher, a well-trained autoregressive generative ranking model,
+decodes a ranking for every training slate via greedy decoding in direct-output mode (no chain-of-
+thought). These target permutations are computed once and stored. On the internal dataset, we
+discard the small number of teacher outputs containing repeated or missing ordinals. On the public
+benchmarks, the off-the-shelf 32B teacher rarely emits a complete permutation: it names 21–27 of
+the 50 items and completes only 0.8–1.3% of slates. We complete its output by appending the miss-
+ing items in input order, the same parser we use to score every autoregressive ranker (Appendix D).
+The tail of these targets is therefore input order, not a teacher judgment.
+Phase 2 (student training). The student minimizes Equation (3) against the pre-computed teacher
+permutations. There is no online interaction between teacher and student; the labels are fixed. This
+follows from the decoding strategy: SPD’s decoder has no intermediate state and no rollout, M is
+conditioned only on the prompt, and the Hungarian solver is a deterministic function of M, so the
+train-time and inference-time input distributions are identical by construction. There is no expo-
+sure bias for on-policy distillation to correct and no student trajectory for the teacher to score, and
+Equation (3) is already a whole-permutation objective rather than a per-token surrogate. One offline
+teacher pass over the training set therefore suffices.
+
+4.4   BACKBONE A DAPTATION VIA L O RA
+
+We apply Low-Rank Adaptation (LoRA, Hu et al., 2022) with rank 64 to all linear projections in
+the backbone. This allows the backbone to reshape its hidden states to encode ranking-relevant
+information while preserving pretrained knowledge. As Section 5.5 shows, this adaptation is the
+enabler: without it, even rich teacher signals cannot be absorbed by the scoring head.
+
+5     E XPERIMENTS
+5.1   S ETUP
+Internal dataset. A proprietary re-ranking dataset (≈ 189K training slates, 236K test requests),
+        with up to 150 items per slate. Teacher: a well-trained autoregressive generative ranking
+        model (0.6B-parameter decoder-only transformer, fine-tuned for ranking), evaluated both
+        with and without an explicit reasoning trace.
+Amazon Beauty dataset. The “beauty” products subset of the 2014 Amazon product dataset (He
+        & McAuley, 2016). Slates comprise 50 candidate items to rank, with 21,245 training and
+        1,118 evaluation slates. Teacher: 32B Qwen model used for ranking. We also test a 0.6B
+        Qwen model for comparison.
+Public reranking benchmarks. Three passage and question reranking sets in the same format as
+        Amazon Beauty: 50 candidates and one relevant item per slate, 1,118 evaluation slates
+        each. MS MARCO C-50 uses MS MARCO (Nguyen et al., 2016) dev queries with Con-
+        triever (Izacard et al., 2022) top-50 candidates; BEIR Quora and BEIR MS MARCO (Thakur
+        et al., 2021) use the BM25 (Robertson & Zaragoza, 2009) top-49 hard negatives from
+        the full corpus. Train and evaluation queries are disjoint, and we check for leakage (Ap-
+        pendix B). Teacher: Qwen3-32B (Qwen Team, 2025) without reasoning, greedy, on all
+        four public sets.
+Student. The same 0.6B architecture, adapted via LoRA (r = 64). Trained via SFT from the
+respective teacher for each dataset.
+Baselines. We run five efficient rerankers on the same slates, prompts, metric code and teacher:
+ONE-PASS and Language Ranker on frozen Qwen3-0.6B and 32B backbones; PE-Rank on a fully
+
+
+                                                  6
+
+
+# PDF 第 7 页
+
+Preprint. Under Review.
+
+
+
+
+Model (0.6B)               Latency       Speed vs       Decode     AUC     Recall@1   Recall@10    NDCG@1
+                                     no think AR         passes
+Internal Dataset
+Teacher (with reasoning)   1807 ms         0.05×           768    0.5911   0.1634      0.7877       0.1776
+Teacher (no reasoning)       88 ms          1.0×            39    0.5912   0.1635      0.7892       0.1779
+SPD (ours)                   28 ms         3.1×              1    0.5907   0.1652      0.7912       0.1791
+
+Table 1: Results on the internal dataset, where teacher and student are both 0.6B. Every row decodes
+the same output: the N item ordinals naming the ranked slate. Decode passes counts the sequential
+forward passes required to do so; for autoregressive teachers under greedy decoding this equals the
+number of emitted tokens, while SPD decodes the ordinals out of the prefill pass itself, so its count
+is constant in N . Speed-up is relative to the teacher without reasoning.
+
+
+fine-tuned Qwen3-0.6B; FIRST (7B) with its released targets and retrained on our teacher; and
+DiffuRank (LLaDA-8B), zero-shot and fine-tuned on our teacher (Appendix C). Controls. Two
+models share SPD’s backbone, LoRA, data, step budget and teacher, and change only the decoder:
+an AR student decoded greedily, and a score+sort head with one scalar per item, trained with a
+Plackett–Luce loss and ranked by sorting.
+Metrics. AUC, Recall@{1, 10}, NDCG@1; with one relevant item NDCG@1 equals Recall@1, so
+we omit it on the public sets. Hardware. NVIDIA A100 80GB; LAPJV solver on CPU. Latency is
+p50 per slate at batch size 1.
+
+5.2   M AIN R ESULTS
+
+We present the main results and a series of ablations below; note that ablations were performed on
+successive datasets. Table 1 compares SPD against both teacher configurations. Removing the rea-
+soning trace reduces teacher latency from 1807 ms to 88 ms, a 20× reduction in decode passes, at
+essentially no reduction in quality, confirming that reasoning tokens are not load-bearing for rank-
+ing. SPD decodes the same ordinals in a single pass, reaching 28 ms: 64× faster than the reasoning
+teacher and 3.1× faster than the no-reasoning teacher. Note what the second comparison isolates.
+The no-reasoning teacher has already stripped every non-essential token and decodes only the rank-
+ing itself, and it has the same 0.6B size as SPD; the remaining 3.1× is attributable purely to the
+decoding strategy, not to shorter output or a smaller model. We therefore treat 3.1×, not 64×, as the
+decoding speed-up on this dataset. Quality is lossless on list-level metrics: SPD is indistinguishable
+from both teachers on NDCG@1 (0.1791 SPD vs. 0.1776 / 0.1779) and Recall@1 (0.1652 SPD
+vs. 0.1634 / 0.1635). AUC is the metric where SPD retains 99.9% of the teacher’s quality. We
+attribute the list-level gains to two factors: the Hungarian assignment enforces a globally consistent
+one-to-one ordering that autoregressive decoding only approximates, and distillation across the full
+training set averages out the teacher’s per-slate errors (Section 5.10). The controlled comparison in
+Section 5.4 suggests the second factor dominates.
+
+5.3   P UBLIC B ENCHMARKS AND E FFICIENT R ERANKERS
+
+Table 2 compares SPD with the efficient rerankers on the four public benchmarks (plotted in Fig-
+ure 2). At 0.6B, ONE-PASS, Language Ranker and the zero-shot autoregressive model are at chance
+(AUC .50–.62): a head on a frozen 0.6B backbone cannot recover the teacher’s ranking. SPD is
+within .03 AUC of its 32B teacher on all four datasets at 44–88× lower latency, and has the best
+Recall@1 of any method on BEIR Quora apart from FIRST. Its weak point is Recall@1 on MS
+MARCO C-50 (.074 against ≈.18 for the 32B rankers).
+PE-Rank, fully fine-tuned on the relevance labels, is the strongest 0.6B baseline: it beats SPD on
+AUC on three datasets but trails it on MS MARCO C-50. The larger rerankers are better on quality.
+FIRST beats SPD everywhere, even when retrained on our teacher, and fine-tuned DiffuRank beats
+it on three datasets, at 12–13× the parameters and 7–9× the latency. The 32B ONE-PASS matches
+or exceeds the teacher, and Language Ranker-32B comes close except on Beauty, at 0.7–66 s per
+slate. SPD’s contribution is the quality it reaches per millisecond and per parameter, not the highest
+quality.
+
+
+                                                    7
+
+
+# PDF 第 8 页
+
+Preprint. Under Review.
+
+
+
+
+                                                      Amazon Beauty           MS MARCO C-50             BEIR Quora         BEIR MS MARCO
+                 Method                     Size AUC R@1              ms AUC R@1               ms AUC R@1             ms AUC R@1                 ms
+                 AR, zero-shot              0.6B      .512     .023 921       .510    .024   4227      .543   .136 4479     .505    .016      633
+                 ONE-PASS                   0.6B      .516     .023 197       .518    .024    148      .620   .133   53     .514    .016      169
+                 Language Ranker            0.6B      .512     .024 6.0s      .509    .025    9.6s     .544   .122 9.9s     .504    .019     10.7s
+                 PE-Rank                    0.6B      .753     .198 173       .683    .078    174      .968   .646 174      .854    .220      173
+                 PE-Rank, 32B teacher       0.6B      .655     .117 1247      .540    .026   1263      .933   .609 1269     .761    .210     1259
+                 AR student                 0.6B      .616     .135 1157      .731    .152   1215      .957   .714 1155     .779    .220     1204
+                 Score+sort                 0.6B      .616     .109   90      .632    .097      74     .935   .672   30     .724    .204        85
+                 SPD (ours)                 0.6B      .635     .135   84      .709    .074      76     .945   .731   28     .769    .191        85
+                 SPD, top-10 head (ours)    0.6B      .685     .140   89      .793    .136      77     .969   .726   29     .852    .214        77
+                 FIRST, released targets    7B        .804     .324 765       .844    .294    675      .985   .808 234      .855    .298      739
+                 FIRST, 32B teacher         7B        .675     .164 765       .773    .185    675      .980   .756 234      .840    .254      739
+                 DiffuRank, pointwise       8B        .663     .086 1933      .791    .177   1252      .972   .694 639      .819    .182     1388
+                 DiffuRank, Perm-Assign     8B        .665     .150 712       .783    .163    664      .974   .711 186      .694    .223      732
+                 ONE-PASS                   32B       .629     .137 2680      .754    .180   2389      .967   .705 738      .802    .217     2703
+                 Language Ranker            32B       .570     .079 66s       .732    .186    46s      .961   .707 23s      .776    .220      41s
+                 AR teacher, no reasoning   32B       .629     .138 5075      .737    .182   3776      .961   .701 2455     .786    .216     3778
+
+
+Table 2: Public benchmarks: AUC, Recall@1 and p50 latency (ms unless marked s) on 1,118 eval-
+uation slates of 50 candidates. Every trained model learns from the 32B teacher’s order, except PE-
+Rank with relevance labels and FIRST with its released click or GPT-4 targets. Score+sort shares
+SPD’s forward pass and backbone; its latency matches SPD’s to within 6 ms. The AR student on
+Beauty is shown at SPD’s 500 steps (1,328 steps: .635 / .144). Training SPD on an 8k-slate subset
+of Beauty gives .617 / .132 at 113 ms.
+
+                     Amazon Beauty                      MS MARCO C-50                                BEIR Quora                     BEIR MS MARCO
+                                                                                      1.0
+      0.80
+                                            0.8                                                                            0.8
+      0.75                                                                            0.9
+
+      0.70
+                                            0.7                                       0.8
+AUC
+
+
+
+
+                                                                                                                           0.7
+      0.65
+                                                                                      0.7
+      0.60                                  0.6                                                                            0.6
+      0.55                                                                            0.6
+
+      0.50                                  0.5                                                                            0.5
+                 0.1 s     1s    10 s                 0.1 s      1s    10 s                  0.1 s      1s     10 s                0.1 s    1s        10 s
+                                                  p50 latency (batch 1, log scale); up and to the left is better
+
+             Pareto frontier       AR student 0.6B            ONE-PASS 0.6B          LR 32B              DiffuRank 8B (FT)            FIRST 7B (released)
+             SPD 0.6B (ours)       AR 0.6B                    ONE-PASS 32B           PE-Rank 0.6B        DiffuRank 8B (pointw.)       FIRST 7B (32B teacher)
+             SPD top-10 (ours)     AR 32B (teacher)           LR 0.6B
+
+
+Figure 2: Quality against latency on the public benchmarks (numbers from Table 2). The dashed
+line is the Pareto frontier: SPD is on it on every dataset. On the Pareto frontier, SPD represents the
+best tradeoff when accounting for model size and latency calculation settings (see below).
+
+The top-10 head (K=10 of N =50, Section 4) has higher AUC than the full head on every dataset,
+and higher AUC than its own teacher. It never trains on the input-order tail of the teacher’s targets
+(Section 5.9). On TREC DL19/DL20 (Craswell et al., 2020b;a), SPD reaches nDCG@10 .544/.540,
+against .463/.495 for BM25 and .622/.598 for its teacher (Appendix H).
+
+
+5.4           S EPARATING D ECODING FROM D ISTILLATION
+
+The AR student matches or slightly beats SPD on AUC on three datasets (MS MARCO C-50 .731
+vs. .709, Quora .957 vs. .945, BEIR MS MARCO .779 vs. .769) and trails it on Beauty (.616 vs.
+.635). Both agree with the teacher’s order to the same degree (Kendall τ .38–.46 vs. .36–.45; Ap-
+pendix E). The AR student is however 14–41× slower, and like its teacher it rarely finishes a rank-
+ing: only 2.7–7.4% of its outputs are complete permutations. The quality of SPD therefore comes
+from distillation, and single-pass decoding supplies the speed and the guaranteed valid output. Over
+the 32B teacher with reasoning, removing reasoning gives 6–10×, distilling to 0.6B while keeping
+autoregressive decoding gives 2–4×, and single-pass decoding gives a further 14–41× (Table 7,
+Appendix C).
+
+
+                                                                                8
+
+
+# PDF 第 9 页
+
+Preprint. Under Review.
+
+
+
+
+                                                                                                      OOM
+                                                                                                                SPD 0.6B (ours)
+                                                              100 s                                             AR student 0.6B
+                                                                                                                AR 32B
+
+
+
+
+                                               p50 latency
+                                                               10 s                                             ONE-PASS 0.6B
+  Track Signal      Backbone    AUC                                                                             ONE-PASS 32B
+                                                                                                                LR 0.6B
+      1   Clicks     Frozen    0.5187                           1s                                              LR 32B
+                                                                                                                DiffuRank 8B
+      2   Teacher    Frozen    0.5573                                                                           FIRST 7B (vLLM)
+      3   Teacher    LoRA      0.5842                        100 ms                                             PE-Rank 0.6B (N-step)
+                                                              30 ms
+                                                                      10    20            50    100    150
+Table 3: Signal richness and backbone                                            Slate size N
+
+adaptation give complementary gains:
+teacher rankings beat click labels on a        Figure 3: p50 latency vs. slate size N . Solid: ≤0.6B
+frozen backbone (Track 2 > 1), and             rankers; dashed: 7B/32B. 32B model is out of memory
+LoRA (r=64) adds more (Track 3 > 2).           (OOM) for the largest slate size.
+
+ Variant (AUC / R@1)               Beauty                    MS MARCO C-50 BEIR Quora BEIR MS MARCO
+ SPD (teacher, LoRA, Sinkhorn)   .635 / .135                      .709 / .074          .945 / .731           .769 / .191
+ No Sinkhorn                     .619 / .129                      .574 / .029          .936 / .694           .753 / .169
+ Click labels + LoRA             .581 / .155                      .510 / .023          .820 / .662           .570 / .158
+ Teacher, frozen backbone        .541 / .032                      .510 / .015          .748 / .309           .543 / .037
+
+           Table 4: Training ablations on the public benchmarks, at SPD’s step budgets.
+
+
+Score+sort tests whether the assignment formulation matters, given a single pass. SPD has higher
+AUC (+.010 to +.077) and Recall@10 (e.g. .602 vs. .401 on MS MARCO C-50) on all four
+datasets, while score+sort has higher Recall@1 on the two MS MARCO sets: the item–position
+objective buys whole-list quality rather than top-1 accuracy, as the sorted linear probe already sug-
+gested on the internal dataset (Section 5.6). At inference, the trained score matrix can also be
+decoded without Hungarian, by sorting items on their expected position or by per-row argmax. This
+raises AUC by .027 on Quora and .085 on BEIR MS MARCO with expected position, since AUC
+only rewards where the relevant item lands, but Hungarian reproduces the teacher’s permutation
+more faithfully on MS MARCO C-50 and BEIR MS MARCO. Hungarian is the right decoder for a
+faithful permutation; expected-position sorting is a free alternative when only the top items matter.
+
+5.5   A BLATION : T RAINING S IGNAL × BACKBONE A DAPTATION
+
+With a frozen backbone, replacing binary click labels with full teacher rankings improves AUC from
+0.5187 to 0.5573 (Table 3); adapting the backbone raises it to 0.5842.
+
+5.6   A BLATION : H EAD A RCHITECTURE
+
+Table 6 (Appendix A) shows our ablations on the three different head architectures described. The
+self-attention architecture described above performs best. Removing the self-attention layers and
+replacing them with a linear probe reduces the ranking performance, as does adding learned position-
+dependent embeddings. The linear probe ranks items by sorting its scores instead of solving the
+assignment, so it is also our score-and-sort ablation on this dataset. On the backbone that is LoRA-
+adapted, the self-attention head is the strongest configuration, consistent with our interpretation in
+Section 5.10.
+
+5.7   A BLATIONS ON THE P UBLIC B ENCHMARKS
+
+Table 4 repeats the training ablations on the public benchmarks and adds the cell missing from
+Table 3, click labels with LoRA. Replacing Sinkhorn with a per-item softmax cross-entropy lowers
+AUC on every dataset, most on MS MARCO C-50. Click labels with LoRA are at chance on MS
+MARCO C-50 and .12–.20 AUC lower on Quora and BEIR MS MARCO, and a frozen backbone
+is near chance except on Quora: as on the internal dataset, distillation and backbone adaptation are
+both needed. Three further heads do not beat the default head on both datasets we tried, and SPD
+carries over to Llama-3.2-1B (Llama Team, 2024) and five other backbones (Appendix G).
+
+
+                                                                  9
+
+
+# PDF 第 10 页
+
+Preprint. Under Review.
+
+
+
+
+5.8    S OLVER OVERHEAD
+
+On the internal dataset, the backbone prefill accounts for essentially all of the end-to-end latency
+(27.9 of 28 ms); the scoring head adds under 0.1 ms and the LAPJV solver 0.008 ms, under 0.03%
+of the total. This is the central efficiency argument: although the linear assignment problem is
+O(N 3 ) in the worst case, at slate sizes of N ≤ 50 it resolves in microseconds on CPU, fully
+overlapped by the GPU forward pass. SPD specifically targets this late-stage re-ranking regime
+rather than retrieval-scale candidate pools. The apparent overhead of introducing a combinatorial
+solver is therefore illusory in our target setting. More importantly, the decomposition shows that
+SPD has moved the bottleneck from a sequential dependency (autoregressive decode, which cannot
+be parallelized) to a parallel one (a single prefill over all candidates). Decoding all N ordinals has
+an impact of 0.008 ms of that budget. Any further latency reduction must come from the backbone
+itself, via pruning, quantization, or early exit, rather than from the ranking machinery, which is
+already effectively free.
+
+5.9    S CALING WITH S LATE S IZE AND ROBUSTNESS
+
+Figure 3 shows that this holds as the slate grows: SPD’s latency is prefill-only and scales roughly
+linearly in N , from 29 ms at N =10 to 281 ms at N =150, whereas autoregressive rankers scale with
+the number of emitted labels. The assignment step stays under 3 ms; at N =150 SPD is 46× faster
+than the 32B teacher and 45× faster than the AR student.
+On quality, we retrain on MS MARCO Contriever slates of N =20 and N =100. At N =20, SPD
+reaches AUC .732 against the teacher’s .745. At N =100 the full head falls to chance (.511), and the
+cause is the target: the teacher names a median of 16 of the 100 items, so ≈84% of every target is
+input-order filler, and SPD learns to reproduce it. The top-10 head avoids the filler and reaches .814
+against the teacher’s .712.
+Shuffling the candidates (three random orders and the reversed order) moves SPD’s AUC by at most
+.02 on every dataset, as for the 32B teacher; Language Ranker-32B is the most sensitive (−.077 on
+MS MARCO C-50). No ranker, SPD included, moves by more than .05 AUC between the shortest
+and the longest third of slates by length (Appendix F).
+
+5.10    D ISCUSSION
+
+The capacity gap. Click labels supply a simple gradient (“push clicked items up”), whereas
+teacher rankings supervise the complete ordering. The language-modeling-optimized representa-
+tions limit how fully a head can exploit this richer signal; LoRA narrows this capacity gap with
+roughly 40M trainable parameters on a 600M backbone (Track 3; frozen-backbone rows of Table 4).
+
+Structural guarantees. By construction SPD yields (i) 100% valid outputs, since the Hungarian
+algorithm always returns a valid permutation; the constraint is discharged inside the decoder rather
+than repaired after it; (ii) no degenerate solutions, since the one-to-one constraint forbids assigning
+multiple items to the same position; and (iii) deterministic inference, with no sampling temperature
+or beam-search artifacts. These properties are guaranteed rather than learned, and they account for
+part of the list-level advantage over the autoregressive teacher, which can and does emit invalid or
+repeated orderings. On the public benchmarks the off-the-shelf 32B teacher completes a permutation
+on only 0.8–1.3% of slates and the zero-shot 0.6B model on none (Appendix D).
+
+6     C ONCLUSION
+We presented SPD, a format-specialized decoding strategy that decodes a complete ranking, all N
+item ordinals, in O(1) forward passes, at 28 ms end-to-end. We formalize the use of the Hungarian
+algorithm to decode a ranking directly from hidden states. We empirically validate this approach on
+a proprietary dataset and four public benchmarks, finding near-lossless ranking quality compared
+to autoregressive LLMs, 3.1× faster than a same-size teacher without reasoning and 14–41× faster
+than an autoregressive student distilled from the same teacher. We profile the performance of the
+different parts of the architecture and our systematic ablations decompose the contributions between
+the backbone and the self-attention layers.
+
+
+                                                  10
+
+
+# PDF 第 11 页
+
+Preprint. Under Review.
+
+
+
+
+ACKNOWLEDGMENTS
+The authors would like to thank Yufei Li for providing the upstream data assets and model check-
+points used in this work, and for helpful discussions on evaluation methodology.
+
+
+R EFERENCES
+Quentin Berthet, Mathieu Blondel, Olivier Teboul, Marco Cuturi, Jean-Philippe Vert, and Francis R.
+  Bach. Learning with differentiable perturbed optimizers. CoRR, abs/2002.08676, 2020. URL
+  https://arxiv.org/abs/2002.08676.
+
+Tianle Cai, Yuhong Li, Zhengyang Geng, Hongwu Peng, Jason D. Lee, Deming Chen, and Tri
+  Dao. Medusa: Simple LLM inference acceleration framework with multiple decoding heads. In
+  Ruslan Salakhutdinov, Zico Kolter, Katherine A. Heller, Adrian Weller, Nuria Oliver, Jonathan
+  Scarlett, and Felix Berkenkamp (eds.), Forty-first International Conference on Machine Learning,
+  ICML 2024, Vienna, Austria, July 21-27, 2024, volume 235 of Proceedings of Machine Learning
+  Research, pp. 5209–5235. PMLR / OpenReview.net, 2024. URL https://proceedings.
+  mlr.press/v235/cai24b.html.
+
+Nicolas Carion, Francisco Massa, Gabriel Synnaeve, Nicolas Usunier, Alexander Kirillov, and
+  Sergey Zagoruyko. End-to-end object detection with transformers. In Andrea Vedaldi, Horst
+  Bischof, Thomas Brox, and Jan-Michael Frahm (eds.), Computer Vision - ECCV 2020 - 16th Eu-
+  ropean Conference, Glasgow, UK, August 23-28, 2020, Proceedings, Part I, volume 12346 of Lec-
+  ture Notes in Computer Science, pp. 213–229. Springer, 2020. doi: 10.1007/978-3-030-58452-8\
+   13. URL https://doi.org/10.1007/978-3-030-58452-8_13.
+
+Nick Craswell, Bhaskar Mitra, Emine Yilmaz, and Daniel Campos. Overview of the TREC 2020
+  deep learning track. In TREC, 2020a. URL https://trec.nist.gov/pubs/trec29/
+  papers/OVERVIEW.DL.pdf.
+
+Nick Craswell, Bhaskar Mitra, Emine Yilmaz, Daniel Campos, and Ellen M. Voorhees. Overview
+  of the TREC 2019 deep learning track. CoRR, abs/2003.07820, 2020b. doi: 10.48550/ARXIV.
+  2003.07820. URL https://doi.org/10.48550/ARXIV.2003.07820.
+
+Marco Cuturi. Sinkhorn distances: Lightspeed computation of optimal transport. In Christopher J. C.
+ Burges, Léon Bottou, Zoubin Ghahramani, and Kilian Q. Weinberger (eds.), Advances in Neural
+ Information Processing Systems 26: 27th Annual Conference on Neural Information Processing
+ Systems 2013. Proceedings of a meeting held December 5-8, 2013, Lake Tahoe, Nevada, United
+ States, pp. 2292–2300, 2013. URL https://proceedings.neurips.cc/paper/
+ 2013/hash/af21d0c97db2e27e13572cbf59eb343d-Abstract.html.
+
+Nicola De Cao, Gautier Izacard, Sebastian Riedel, and Fabio Petroni. Autoregressive entity retrieval.
+  In 9th International Conference on Learning Representations, ICLR 2021, Virtual Event, Austria,
+  May 3-7, 2021. OpenReview.net, 2021. URL https://openreview.net/forum?id=
+  5k8F6UU39V.
+
+Yingpeng Du, Zhu Sun, Tianjun Wei, and Jie Zhang. ONE-PASS: single forward pass decoding
+  for listwise reranking. In Hakim Hacid, Yoelle Maarek, Francesco Bonchi, Ido Guy, and Emine
+  Yilmaz (eds.), Proceedings of the ACM Web Conference 2026, WWW 2026, Dubai, United Arab
+  Emirates, originally scheduled for April 13-17, 2026, rescheduled for June 29 - July 3, 2026,
+  pp. 6057–6066. ACM, 2026. doi: 10.1145/3774904.3792243. URL https://doi.org/10.
+  1145/3774904.3792243.
+
+Paul Duetting, Zhe Feng, Harikrishna Narasimhan, David C. Parkes, and Sai Srivatsa Ravindranath.
+  Optimal auctions through deep learning. In Kamalika Chaudhuri and Ruslan Salakhutdinov
+  (eds.), Proceedings of the 36th International Conference on Machine Learning, ICML 2019, 9-
+  15 June 2019, Long Beach, California, USA, volume 97 of Proceedings of Machine Learning
+  Research, pp. 1706–1715. PMLR, 2019. URL http://proceedings.mlr.press/v97/
+  duetting19a.html.
+
+
+                                                 11
+
+
+# PDF 第 12 页
+
+Preprint. Under Review.
+
+
+
+
+Mostafa Elhoushi, Akshat Shrivastava, Diana Liskovich, Basil Hosmer, Bram Wasti, Liangzhen Lai,
+ Anas Mahmoud, Bilge Acun, Saurabh Agarwal, Ahmed Roman, Ahmed A. Aly, Beidi Chen, and
+ Carole-Jean Wu. Layerskip: Enabling early exit inference and self-speculative decoding. In Lun-
+ Wei Ku, Andre Martins, and Vivek Srikumar (eds.), Proceedings of the 62nd Annual Meeting of
+ the Association for Computational Linguistics (Volume 1: Long Papers), ACL 2024, Bangkok,
+ Thailand, August 11-16, 2024, pp. 12622–12642. Association for Computational Linguistics,
+ 2024. doi: 10.18653/V1/2024.ACL-LONG.681. URL https://doi.org/10.18653/v1/
+ 2024.acl-long.681.
+Yichao Fu, Peter Bailis, Ion Stoica, and Hao Zhang. Break the sequential dependency of LLM in-
+  ference using lookahead decoding. In Ruslan Salakhutdinov, Zico Kolter, Katherine A. Heller,
+  Adrian Weller, Nuria Oliver, Jonathan Scarlett, and Felix Berkenkamp (eds.), Forty-first Interna-
+  tional Conference on Machine Learning, ICML 2024, Vienna, Austria, July 21-27, 2024, volume
+  235 of Proceedings of Machine Learning Research, pp. 14060–14079. PMLR / OpenReview.net,
+  2024. URL https://proceedings.mlr.press/v235/fu24a.html.
+Ruining He and Julian J. McAuley. Ups and downs: Modeling the visual evolution of fashion trends
+  with one-class collaborative filtering. In Jacqueline Bourdeau, Jim Hendler, Roger Nkambou, Ian
+  Horrocks, and Ben Y. Zhao (eds.), Proceedings of the 25th International Conference on World
+  Wide Web, WWW 2016, Montreal, Canada, April 11 - 15, 2016, pp. 507–517. ACM, 2016. doi:
+  10.1145/2872427.2883037. URL https://doi.org/10.1145/2872427.2883037.
+Geoffrey E. Hinton, Oriol Vinyals, and Jeffrey Dean. Distilling the knowledge in a neural network.
+  CoRR, abs/1503.02531, 2015. URL http://arxiv.org/abs/1503.02531.
+Sebastian Hofstätter, Sophia Althammer, Michael Schröder, Mete Sertkan, and Allan Hanbury. Im-
+  proving efficient neural ranking models with cross-architecture knowledge distillation. CoRR,
+  abs/2010.02666, 2020. URL https://arxiv.org/abs/2010.02666.
+Edward J. Hu, Yelong Shen, Phillip Wallis, Zeyuan Allen-Zhu, Yuanzhi Li, Shean Wang, Lu Wang,
+  and Weizhu Chen. Lora: Low-rank adaptation of large language models. In The Tenth Inter-
+  national Conference on Learning Representations, ICLR 2022, Virtual Event, April 25-29, 2022.
+  OpenReview.net, 2022. URL https://openreview.net/forum?id=nZeVKeeFYf9.
+Gautier Izacard, Mathilde Caron, Lucas Hosseini, Sebastian Riedel, Piotr Bojanowski, Armand
+  Joulin, and Edouard Grave. Unsupervised dense information retrieval with contrastive learn-
+  ing. Trans. Mach. Learn. Res., 2022, 2022. URL https://openreview.net/forum?
+  id=jKN1pXi7b0.
+Roy Jonker and A. Volgenant. A shortest augmenting path algorithm for dense and sparse lin-
+  ear assignment problems. Computing, 38(4):325–340, 1987. doi: 10.1007/BF02278710. URL
+  https://doi.org/10.1007/BF02278710.
+Harold W. Kuhn. The hungarian method for the assignment problem. Naval Research Logistics
+  Quarterly, 2:83–97, 1955.
+Yaniv Leviathan, Matan Kalman, and Yossi Matias. Fast inference from transformers via specula-
+  tive decoding. In Andreas Krause, Emma Brunskill, Kyunghyun Cho, Barbara Engelhardt, Sivan
+  Sabato, and Jonathan Scarlett (eds.), International Conference on Machine Learning, ICML 2023,
+  23-29 July 2023, Honolulu, Hawaii, USA, volume 202 of Proceedings of Machine Learning
+  Research, pp. 19274–19286. PMLR, 2023. URL https://proceedings.mlr.press/
+  v202/leviathan23a.html.
+Yuhui Li, Fangyun Wei, Chao Zhang, and Hongyang Zhang. EAGLE: speculative sampling requires
+  rethinking feature uncertainty. In Ruslan Salakhutdinov, Zico Kolter, Katherine A. Heller, Adrian
+  Weller, Nuria Oliver, Jonathan Scarlett, and Felix Berkenkamp (eds.), Forty-first International
+  Conference on Machine Learning, ICML 2024, Vienna, Austria, July 21-27, 2024, volume 235 of
+  Proceedings of Machine Learning Research, pp. 28935–28948. PMLR / OpenReview.net, 2024.
+  URL https://proceedings.mlr.press/v235/li24bt.html.
+Percy Liang, Rishi Bommasani, Tony Lee, Dimitris Tsipras, Dilara Soylu, Michihiro Yasunaga,
+  Yian Zhang, Deepak Narayanan, Yuhuai Wu, Ananya Kumar, Benjamin Newman, Binhang Yuan,
+
+
+                                                12
+
+
+# PDF 第 13 页
+
+Preprint. Under Review.
+
+
+
+
+  Bobby Yan, Ce Zhang, Christian Cosgrove, Christopher D. Manning, Christopher Ré, Diana
+  Acosta-Navas, Drew A. Hudson, Eric Zelikman, Esin Durmus, Faisal Ladhak, Frieda Rong,
+  Hongyu Ren, Huaxiu Yao, Jue Wang, Keshav Santhanam, Laurel J. Orr, Lucia Zheng, Mert
+  Yüksekgönül, Mirac Suzgun, Nathan Kim, Neel Guha, Niladri S. Chatterji, Omar Khattab, Peter
+  Henderson, Qian Huang, Ryan Chi, Sang Michael Xie, Shibani Santurkar, Surya Ganguli, Tat-
+  sunori Hashimoto, Thomas Icard, Tianyi Zhang, Vishrav Chaudhary, William Wang, Xuechen Li,
+  Yifan Mai, Yuhui Zhang, and Yuta Koreeda. Holistic evaluation of language models. Trans. Mach.
+  Learn. Res., 2023, 2023. URL https://openreview.net/forum?id=iO4LZibEqW.
+
+Qi Liu, Bo Wang, Nan Wang, and Jiaxin Mao. Leveraging passage embeddings for efficient list-
+  wise reranking with large language models. In Guodong Long, Michale Blumestein, Yi Chang,
+  Liane Lewin-Eytan, Zi Helen Huang, and Elad Yom-Tov (eds.), Proceedings of the ACM on Web
+  Conference 2025, WWW 2025, Sydney, NSW, Australia, 28 April 2025- 2 May 2025, pp. 4274–
+  4283. ACM, 2025. doi: 10.1145/3696410.3714554. URL https://doi.org/10.1145/
+  3696410.3714554.
+
+Qi Liu, Kun Ai, Jiaxin Mao, Yanzhao Zhang, Mingxin Li, Dingkun Long, Pengjun Xie, Fengbin
+  Zhu, and Ji-Rong Wen. Diffurank: Effective document reranking with diffusion language models.
+  CoRR, abs/2602.12528, 2026. doi: 10.48550/ARXIV.2602.12528. URL https://doi.org/
+  10.48550/arXiv.2602.12528.
+
+Llama Team. The Llama 3 herd of models. CoRR, abs/2407.21783, 2024. doi: 10.48550/ARXIV.
+  2407.21783. URL https://doi.org/10.48550/ARXIV.2407.21783.
+
+Xueguang Ma, Xinyu Zhang, Ronak Pradeep, and Jimmy Lin. Zero-shot listwise document rerank-
+  ing with a large language model. CoRR, abs/2305.02156, 2023. doi: 10.48550/ARXIV.2305.
+  02156. URL https://doi.org/10.48550/arXiv.2305.02156.
+
+Gonzalo E. Mena, David Belanger, Scott W. Linderman, and Jasper Snoek. Learning latent permu-
+  tations with gumbel-sinkhorn networks. In 6th International Conference on Learning Represen-
+  tations, ICLR 2018, Vancouver, BC, Canada, April 30 - May 3, 2018, Conference Track Proceed-
+  ings. OpenReview.net, 2018. URL https://openreview.net/forum?id=Byt3oJ-0W.
+
+Tri Nguyen, Mir Rosenberg, Xia Song, Jianfeng Gao, Saurabh Tiwary, Rangan Majumder,
+  and Li Deng. MS MARCO: A human generated MAchine reading COmprehension dataset.
+  In CoCo@NIPS, 2016. URL https://ceur-ws.org/Vol-1773/CoCoNIPS_2016_
+  paper9.pdf.
+
+Rodrigo Nogueira, Wei Yang, Kyunghyun Cho, and Jimmy Lin. Multi-stage document ranking with
+  BERT. CoRR, abs/1910.14424, 2019. URL http://arxiv.org/abs/1910.14424.
+
+Rodrigo Nogueira, Zhiying Jiang, Ronak Pradeep, and Jimmy Lin. Document ranking with
+  a pretrained sequence-to-sequence model. In Findings of the Association for Computational
+  Linguistics: EMNLP 2020, pp. 708–718. Association for Computational Linguistics, 2020.
+  doi: 10.18653/V1/2020.FINDINGS-EMNLP.63. URL https://doi.org/10.18653/v1/
+  2020.findings-emnlp.63.
+
+Felix Petersen, Christian Borgelt, Hilde Kuehne, and Oliver Deussen. Differentiable sorting net-
+  works for scalable sorting and ranking supervision. In Marina Meila and Tong Zhang (eds.),
+  Proceedings of the 38th International Conference on Machine Learning, ICML 2021, 18-24 July
+  2021, Virtual Event, volume 139 of Proceedings of Machine Learning Research, pp. 8546–8555.
+  PMLR, 2021. URL http://proceedings.mlr.press/v139/petersen21a.html.
+
+Ronak Pradeep, Rodrigo Nogueira, and Jimmy Lin. The expando-mono-duo design pattern for
+  text ranking with pretrained sequence-to-sequence models. CoRR, abs/2101.05667, 2021. URL
+  https://arxiv.org/abs/2101.05667.
+
+Ronak Pradeep, Sahel Sharifymoghaddam, and Jimmy Lin. Rankvicuna: Zero-shot listwise docu-
+  ment reranking with open-source large language models. CoRR, abs/2309.15088, 2023a. doi: 10.
+  48550/ARXIV.2309.15088. URL https://doi.org/10.48550/arXiv.2309.15088.
+
+
+                                              13
+
+
+# PDF 第 14 页
+
+Preprint. Under Review.
+
+
+
+
+Ronak Pradeep, Sahel Sharifymoghaddam, and Jimmy Lin. Rankzephyr: Effective and robust zero-
+  shot listwise reranking is a breeze! CoRR, abs/2312.02724, 2023b. doi: 10.48550/ARXIV.2312.
+  02724. URL https://doi.org/10.48550/arXiv.2312.02724.
+
+Sebastian Prillo and Julian Martin Eisenschlos. Softsort: A continuous relaxation for the argsort
+  operator. In Proceedings of the 37th International Conference on Machine Learning, ICML
+  2020, 13-18 July 2020, Virtual Event, volume 119 of Proceedings of Machine Learning Re-
+  search, pp. 7793–7802. PMLR, 2020. URL http://proceedings.mlr.press/v119/
+  prillo20a.html.
+
+Zhen Qin, Rolf Jagerman, Kai Hui, Honglei Zhuang, Junru Wu, Le Yan, Jiaming Shen, Tianqi
+  Liu, Jialu Liu, Donald Metzler, Xuanhui Wang, and Michael Bendersky. Large language
+  models are effective text rankers with pairwise ranking prompting. In Kevin Duh, Helena
+  Gómez-Adorno, and Steven Bethard (eds.), Findings of the Association for Computational Lin-
+  guistics: NAACL 2024, Mexico City, Mexico, June 16-21, 2024, volume NAACL 2024 of
+  Findings of ACL, pp. 1504–1518. Association for Computational Linguistics, 2024. doi: 10.
+  18653/V1/2024.FINDINGS-NAACL.97. URL https://doi.org/10.18653/v1/2024.
+  findings-naacl.97.
+
+Qwen Team. Qwen3 technical report. CoRR, abs/2505.09388, 2025. doi: 10.48550/ARXIV.2505.
+ 09388. URL https://doi.org/10.48550/ARXIV.2505.09388.
+
+Revanth Gangi Reddy, JaeHyeok Doo, Yifei Xu, Md. Arafat Sultan, Deevya Swain, Avirup Sil,
+  and Heng Ji. FIRST: faster improved listwise reranking with single token decoding. In
+  Yaser Al-Onaizan, Mohit Bansal, and Yun-Nung Chen (eds.), Proceedings of the 2024 Confer-
+  ence on Empirical Methods in Natural Language Processing, EMNLP 2024, Miami, FL, USA,
+  November 12-16, 2024, pp. 8642–8652. Association for Computational Linguistics, 2024. doi:
+  10.18653/V1/2024.EMNLP-MAIN.491. URL https://doi.org/10.18653/v1/2024.
+  emnlp-main.491.
+
+Yuxin Ren, Qiya Yang, Yichun Wu, Wei Xu, Yalong Wang, and Zhiqiang Zhang. Non-autoregressive
+  generative models for reranking recommendation. In Ricardo Baeza-Yates and Francesco Bonchi
+  (eds.), Proceedings of the 30th ACM SIGKDD Conference on Knowledge Discovery and Data
+  Mining, KDD 2024, Barcelona, Spain, August 25-29, 2024, pp. 5625–5634. ACM, 2024. doi:
+  10.1145/3637528.3671645. URL https://doi.org/10.1145/3637528.3671645.
+
+Stephen E. Robertson and Hugo Zaragoza. The probabilistic relevance framework: BM25 and
+  beyond. Found. Trends Inf. Retr., 3(4):333–389, 2009. doi: 10.1561/1500000019. URL https:
+  //doi.org/10.1561/1500000019.
+
+Devendra Singh Sachan, Mike Lewis, Mandar Joshi, Armen Aghajanyan, Wen-tau Yih, Joelle
+  Pineau, and Luke Zettlemoyer. Improving passage retrieval with zero-shot question generation.
+  In Yoav Goldberg, Zornitsa Kozareva, and Yue Zhang (eds.), Proceedings of the 2022 Confer-
+  ence on Empirical Methods in Natural Language Processing, EMNLP 2022, Abu Dhabi, United
+  Arab Emirates, December 7-11, 2022, pp. 3781–3797. Association for Computational Linguistics,
+  2022. doi: 10.18653/V1/2022.EMNLP-MAIN.249. URL https://doi.org/10.18653/
+  v1/2022.emnlp-main.249.
+
+Andrea Santilli, Silvio Severino, Emilian Postolache, Valentino Maiorca, Michele Mancusi, Ric-
+  cardo Marin, and Emanuele Rodolà. Accelerating transformer inference for translation via
+  parallel decoding. In Anna Rogers, Jordan L. Boyd-Graber, and Naoaki Okazaki (eds.), Pro-
+  ceedings of the 61st Annual Meeting of the Association for Computational Linguistics (Vol-
+  ume 1: Long Papers), ACL 2023, Toronto, Canada, July 9-14, 2023, pp. 12336–12355. Asso-
+  ciation for Computational Linguistics, 2023. doi: 10.18653/V1/2023.ACL-LONG.689. URL
+  https://doi.org/10.18653/v1/2023.acl-long.689.
+
+Benjamin Spector and Christopher Ré. Accelerating LLM inference with staged speculative de-
+  coding. CoRR, abs/2308.04623, 2023. doi: 10.48550/ARXIV.2308.04623. URL https:
+  //doi.org/10.48550/arXiv.2308.04623.
+
+
+                                               14
+
+
+# PDF 第 15 页
+
+Preprint. Under Review.
+
+
+
+
+Mitchell Stern, Noam Shazeer, and Jakob Uszkoreit. Blockwise parallel decoding for deep
+ autoregressive models.   In Samy Bengio, Hanna M. Wallach, Hugo Larochelle, Kris-
+ ten Grauman, Nicolò Cesa-Bianchi, and Roman Garnett (eds.), Advances in Neural In-
+ formation Processing Systems 31: Annual Conference on Neural Information Process-
+ ing Systems 2018, NeurIPS 2018, December 3-8, 2018, Montréal, Canada, pp. 10107–
+ 10116, 2018.      URL https://proceedings.neurips.cc/paper/2018/hash/
+ c4127b9194fe8562c64dc0f5bf2c93bc-Abstract.html.
+Weiwei Sun, Lingyong Yan, Xinyu Ma, Shuaiqiang Wang, Pengjie Ren, Zhumin Chen, Dawei Yin,
+ and Zhaochun Ren. Is chatgpt good at search? investigating large language models as re-ranking
+ agents. In Houda Bouamor, Juan Pino, and Kalika Bali (eds.), Proceedings of the 2023 Con-
+ ference on Empirical Methods in Natural Language Processing, EMNLP 2023, Singapore, De-
+ cember 6-10, 2023, pp. 14918–14937. Association for Computational Linguistics, 2023. doi:
+ 10.18653/V1/2023.EMNLP-MAIN.923. URL https://doi.org/10.18653/v1/2023.
+ emnlp-main.923.
+Yi Tay, Vinh Tran, Mostafa Dehghani, Jianmo Ni, Dara Bahri, Harsh Mehta, Zhen Qin, Kai
+  Hui, Zhe Zhao, Jai Prakash Gupta, Tal Schuster, William W. Cohen, and Donald Met-
+  zler. Transformer memory as a differentiable search index. In Sanmi Koyejo, S. Mo-
+  hamed, A. Agarwal, Danielle Belgrave, K. Cho, and A. Oh (eds.), Advances in Neural
+  Information Processing Systems 35: Annual Conference on Neural Information Process-
+  ing Systems 2022, NeurIPS 2022, New Orleans, LA, USA, November 28 - December 9,
+  2022, 2022. URL http://papers.nips.cc/paper_files/paper/2022/hash/
+  892840a6123b5ec99ebaab8be1530fba-Abstract-Conference.html.
+Nandan Thakur, Nils Reimers, Andreas Rücklé, Abhishek Srivastava, and Iryna
+  Gurevych.      BEIR: A heterogeneous benchmark for zero-shot evaluation of informa-
+  tion retrieval models. In NeurIPS Datasets and Benchmarks, 2021.      URL https:
+  //datasets-benchmarks-proceedings.neurips.cc/paper/2021/hash/
+  65b9eea6e1cc6bb9f0cd2a47751a186f-Abstract-round2.html.
+Chenheng Zhang, Tianqi Du, Jizhe Zhang, Mingqing Xiao, Yifei Wang, Yisen Wang, and
+  Zhouchen Lin. Language ranker: A lightweight ranking framework for LLM decoding. In
+  NeurIPS, 2025. URL http://papers.nips.cc/paper_files/paper/2025/hash/
+  aea8bdc42d8ba3a67a69b3f18be93f69-Abstract-Conference.html.
+Zuowu Zheng, Ze Wang, Fan Yang, Wenqing Ye, Weihua Huang, Wenqiang He, Teng Zhang, and
+  Xingxing Wang. NGA: non-autoregressive generative auction with global externalities for ad-
+  vertising systems. CoRR, abs/2506.05685, 2025. doi: 10.48550/ARXIV.2506.05685. URL
+  https://doi.org/10.48550/arXiv.2506.05685.
+Shengyao Zhuang, Honglei Zhuang, Bevan Koopman, and Guido Zuccon. A setwise approach for
+  effective and highly efficient zero-shot ranking with large language models. In Grace Hui Yang,
+  Hongning Wang, Sam Han, Claudia Hauff, Guido Zuccon, and Yi Zhang (eds.), Proceedings
+  of the 47th International ACM SIGIR Conference on Research and Development in Information
+  Retrieval, SIGIR 2024, Washington DC, USA, July 14-18, 2024, pp. 38–47. ACM, 2024. doi:
+  10.1145/3626772.3657813. URL https://doi.org/10.1145/3626772.3657813.
+
+
+
+
+                                               15
+
+
+# PDF 第 16 页
+
+Preprint. Under Review.
+
+
+
+
+A    A DDITIONAL R ELATED W ORK AND H EAD VARIANTS
+
+Z ERO -S HOT P ROMPTING TAXONOMY: P OINTWISE , PAIRWISE , L ISTWISE , S ETWISE
+
+Zero-shot LLM ranking is commonly organized into four prompting families (Zhuang et al., 2024;
+Qin et al., 2024). Pointwise methods score each document independently: MonoT5 recasts rele-
+vance scoring as the generation of binary target tokens (Nogueira et al., 2020), an approach also
+used in general LLM evaluation via yes/no likelihoods (Liang et al., 2023), or query likelihood
+P (query | doc) (Sachan et al., 2022). They cost O(N ) calls and batch well but need logit access
+and calibration, and lag on effectiveness. Pairwise methods (PRP (Qin et al., 2024); origins in
+duoBERT (Nogueira et al., 2019) and duoT5 (Pradeep et al., 2021)) prompt with document pairs
+and aggregate via AllPairs O(N 2 ), sorting O(N log N ), or sliding-K O(N ), with heap/bubble sort
+plus top-k early stopping. They are the most effective zero-shot family but the most expensive.
+Listwise methods prompt with a window of documents and generate the ranked label list (Sun et al.,
+2023; Ma et al., 2023), using bottom-up sliding windows over multiple passes; they need generation
+only and no calibration, but are bottlenecked by context length, generation cost, and sensitivity to
+initial order (Zhuang et al., 2024). Setwise prompting (Zhuang et al., 2024) generalizes pairwise
+sorting to best-of-c comparisons per LLM call, reducing heap sort to O(k logc N ) and bubble sort to
+O(k · N/(c − 1)), plus a logit-based listwise-likelihood variant that avoids generating the label list.
+It gives the best effectiveness–efficiency trade-off among zero-shot methods, but still issues many
+LLM calls, requires no training, and provides no permutation guarantee. SPD occupies a differ-
+ent point: a trained, single-pass decoder that emits a valid permutation by construction (Hungarian
+solver) rather than accelerating a generate-and-sort loop.
+
+Delineation. Unlike ONE-PASS, which verifies enumerated subset-prefixes through the LLM in
+one wide pass, SPD never enumerates prefixes and never re-queries the LLM: the ranking is read
+off hidden states once. Unlike Setwise, which accelerates zero-shot sorting by comparing c > 2
+documents per LLM call, SPD replaces the generate-and-sort loop entirely with a learned head plus
+exact assignment.
+
+O PTIMAL T RANSPORT AND D IFFERENTIABLE P ERMUTATION L EARNING
+
+Our training procedure builds on differentiable relaxations of discrete permutations. Cuturi (2013)
+introduced entropic regularization for efficient optimal transport, providing the algorithmic founda-
+tion for the Sinkhorn operator, and Mena et al. (2018) extended this to learning latent permutations
+with Gumbel-Sinkhorn networks. Alternative differentiable sorting approaches include SoftSort
+(Prillo & Eisenschlos, 2020) and differentiable sorting networks (Petersen et al., 2021). Our contri-
+bution is connecting these permutation-learning tools to LLM hidden states.
+
+K NOWLEDGE D ISTILLATION FOR R ANKING
+
+Hinton et al. (2015) introduced soft-target distillation. For ranking, Hofstätter et al. (2020) demon-
+strated cross-architecture distillation from cross-encoders to bi-encoders, and Pradeep et al. (2023b)
+distilled generative reranking ability into smaller models. We differ in two ways: we distill full
+permutations via a Sinkhorn cross-entropy objective, and our ablation reveals a previously undocu-
+mented interaction between signal richness and backbone capacity.
+
+
+         Head                   Key property                                             Params
+         Linear probe           Each item scored independently; all cross-item context    550K
+                                arises implicitly from backbone self-attention
+         Self-attention (L=2)   Explicit pairwise comparison: each item attends           4.2M
+                                to all others before scoring
+         Slot-query             Dual formulation: K learnable position embeddings         4.0M
+                                cross-attend over items (“what fills rank 1?”)
+
+Table 5: Scoring head variants. All operate on identical frozen or LoRA-adapted backbone hidden
+states.
+
+
+                                                   16
+
+
+# PDF 第 17 页
+
+Preprint. Under Review.
+
+
+
+
+                                                               Input (shared): per-item hidden states
+                                                                h1 , . . . , hN from one prefill pass
+            (a) Linear Probe                                 (b) Self-Attention (L=2)                                           (c) Slot-Query
+                                                                                                                                      cross-attention
+    h1                h2      ···         hN                   h1        h2        ···        hN                        t1                              h1
+
+
+                                                                     Self-Attention Layer 1                             t2                              h2
+  Linear           Linear            Linear
+ (D, 512)         (D, 512)          (D, 512)
+                                                                                                                         .                              .
+                                                                                                                         .                              .
+                                                                                                                         .                              .
+                                                                     Self-Attention Layer 2
+   Linear           Linear            Linear                                                                            tK                              hN
+ (512, K)         (512, K)          (512, K)
+                                                                                                                 learnable position
+                                                                            Linear                                  embeddings
+                                                                                                                                       dot product
+                                                                          (512, K)                                                      → M
+
+
+         each item scored independently                          items compare to each other                                    positions query items
+                 ∼550K params                                          ∼4.2M params                                                ∼4.0M params
+
+
+                                               Output: score matrix M [N × K] → Sinkhorn (train) / Hungarian (eval)
+
+
+
+
+Figure 4: Scoring head variants. (a) A linear probe scores each item independently; all cross-item
+context arises implicitly from the backbone’s self-attention during prefill. (b) The self-attention
+head performs explicit item-to-item comparison before scoring. (c) The slot-query head inverts the
+formulation: K learnable position embeddings cross-attend over items. On a frozen backbone (a) is
+competitive; once the backbone is LoRA-adapted, (b) is strongest.
+
+                                          Head                                           AUC            Recall@1
+                                          Self-attention, L=2 (SPD)                      0.5907          0.1652
+                                          Linear probe                                   0.5841           0.1650
+                                          Slot-query                                     0.5816           0.1579
+
+         Table 6: Ablation on the different scoring head architectures in the ads ranking dataset.
+
+
+B    P UBLIC B ENCHMARK C ONSTRUCTION
+
+All three public sets use the Amazon Beauty slate format: 50 shuffled candidates labelled A to AX,
+one relevant item, and the same prompt template with “Query:” followed by the candidates. BEIR
+Quora has no training split, so evaluation uses 1,118 held-out test queries and training uses the dev
+queries plus the remaining test queries (13,456 slates). When a query has several relevant questions,
+one is chosen at random and the others are never used as negatives. The 49 negatives are the top
+BM25 hits over the full corpus (k1 =0.9, b=0.4), skipping the query’s own question. BEIR MS
+MARCO uses the training qrels for training (21,243 slates) and the dev queries for evaluation, with
+49 BM25 negatives from the 8.8M-passage corpus. MS MARCO C-50 takes the Contriever top-50
+for MS MARCO dev queries and splits them into disjoint train and evaluation queries; 47 of the
+1,118 evaluation slates have two or three relevant passages. On both BEIR sets we find no shared
+query IDs and no exact text matches across splits, and no evaluation positive appears among the
+training candidates; on Quora we also find no near-duplicate queries (Jaccard ≥0.8).
+
+
+C    BASELINE I MPLEMENTATION
+
+ONE-PASS. Reimplemented from the paper: frozen backbone, 10 subsets of 5 candidates plus
+10 dual subsets, λ=2, learning rate 10−3 , batch 16, stopping epoch chosen on a 10% validation
+split. We train its head toward the 32B teacher’s order; at 0.6B, training toward the backbone’s
+own decode gives the same quality. Its head is sized for N =50, so it cannot run at N =20 or 100
+without retraining. Language Ranker. Frozen backbone, M =20 sampled rankings per slate, head
+under 0.5M parameters. Head type, readout layer, training label and loss were selected on a Beauty
+validation split. We report the head trained toward the teacher; the click-trained head is within .02
+AUC on every dataset and backbone. PE-Rank. Qwen3-0.6B fully fine-tuned with a two-layer MLP
+
+
+                                                                              17
+
+
+# PDF 第 18 页
+
+Preprint. Under Review.
+
+
+
+
+projector over a frozen Qwen3-Embedding-0.6B passage encoder, without the stage-1 alignment,
+trained for 3 epochs on the relevant item (the top-1 prefix of ListMLE); the ranking is read from the
+first rank slot. The 32B-teacher row uses the paper’s constrained decoding. A reproduction with a
+frozen backbone and the paper’s N -step constrained decoding stays at chance (AUC .49–.56) and
+takes 1.24 s at N =50; Figure 3 times this version. FIRST. Zephyr-7B-β, fully fine-tuned. The
+“released targets” row uses the released GPT-4-target model on the two MS MARCO sets and the
+same recipe trained on clicks or relevance labels on Beauty and Quora. The “32B teacher” row
+retrains the same recipe on our teacher’s orders. DiffuRank. LLaDA-1.5-8B with the paper’s RoPE
+scaling. We add a “Ranking:” prefix before the masked slots, without which Recall@1 is at chance.
+Perm-Assign is fine-tuned on our teacher with LoRA (r=16) and a masked diffusion loss on the
+identifier tokens, for about a third of the paper’s budget, and decoded with Hungarian. Controls.
+The AR student and score+sort use LoRA r=64 and SPD’s data, learning rate and step budgets (500
+/ 500 / 841 / 1,328 steps on Beauty / MS MARCO C-50 / Quora / BEIR MS MARCO).
+
+ p50 latency, N =50                  Beauty MS MARCO C-50 BEIR Quora BEIR MS MARCO
+ Qwen3-32B, with reasoning             50.0 s                24.0 s       20.5 s                  24.0 s
+ Qwen3-32B, no reasoning            5,075 ms              3,776 ms     2,455 ms                3,778 ms
+ AR student, 0.6B                   1,157 ms              1,215 ms     1,155 ms                1,204 ms
+ SPD, 0.6B                             84 ms                 76 ms        28 ms                   85 ms
+ Removing reasoning                    9.9×                  6.4×          8.4×                      6.4×
+ 32B → 0.6B, autoregressive            4.4×                  3.1×          2.1×                      3.1×
+ Single pass (SPD vs. AR student)     13.8×                 16.0×         41.3×                     14.2×
+
+Table 7: Speed-up decomposition on the public benchmarks. The last row is the decoding speed-up
+at fixed size, data and teacher.
+
+
+D    C OMPLETENESS OF AUTOREGRESSIVE O UTPUTS
+
+The parser keeps the identifiers a model emits, in order, and appends the missing ones in input order,
+so every output is scored as a full permutation and no slate is discarded. Table 8 shows how much of
+each output this fallback supplies. The zero-shot Qwen3-0.6B model stops after about 26 generated
+tokens on Beauty; on over 99% of slates, its final ranking is exactly the input order. These are the
+“26 decode passes” we reported for this model in the submitted version: the passes it spends before
+stopping, not a complete ranking. The AR student completes 2.7–7.4% of its outputs and names
+16–24 items. SPD, score+sort, ONE-PASS, FIRST, PE-Rank and DiffuRank Perm-Assign produce
+complete permutations by construction.
+
+                                          Qwen3-0.6B, zero-shot         Qwen3-32B teacher
+       Dataset                          complete   labels    tokens   complete     labels   tokens
+       Amazon Beauty                     0.0%       0.1        26.1    0.9%        27.1      77.9
+       MS MARCO C-50                     0.0%       2.6       112.6    1.1%        24.5     63.8
+       MS MARCO C-20 (N =20)             0.8%       4.5         8.2    36.8%       16.9      19.0
+       MS MARCO C-100 (N =100)           0.0%       6.2       151.6     1.5%       24.4     181.4
+       BEIR Quora                        0.0%       3.0       142.5    0.8%        21.5     58.7
+       BEIR MS MARCO                     0.0%       3.2        93.3    1.3%        24.7     53.0
+
+Table 8: Share of complete permutations, distinct labels emitted, and mean generated tokens, at
+N =50 unless marked.
+
+
+E    F IDELITY TO THE T EACHER
+
+Because the teacher names only 21–27 items, a Kendall τ over all 50 would be inflated by agreement
+on the input-order tail. Table 9 reports τ on the items the teacher emits, with the input order as a
+floor. SPD and the AR student agree with the teacher to the same degree; the 32B rankers, which
+share the teacher’s backbone, agree more. Decoding SPD’s score matrix with Hungarian gives a
+
+
+                                                   18
+
+
+# PDF 第 19 页
+
+Preprint. Under Review.
+
+
+
+
+higher τ than expected-position sorting or per-row argmax on MS MARCO C-50 and BEIR MS
+MARCO, and argmax is slightly higher on Quora.
+
+    Ranker                       Beauty     MS MARCO C-50         BEIR Quora          BEIR MS MARCO
+    Input order (floor)           .224             .273                .051                  .210
+    SPD 0.6B                      .403             .361                .429                  .452
+    AR student 0.6B               .379             .411                .455                  .457
+    Score+sort 0.6B               .400             .370                .425                  .442
+    FIRST 7B, 32B teacher         .358             .420                .454                  .441
+    DiffuRank Perm-Assign 8B      .451             .471                .493                  .449
+    ONE-PASS 32B                  .447             .560                .570                  .568
+    Language Ranker 32B           .291             .640                .703                  .672
+
+Table 9: Kendall τ to the 32B teacher on the items it emits. The 0.6B zero-shot, ONE-PASS and
+Language Ranker models are at the floor.
+
+
+
+F    ROBUSTNESS TO C ANDIDATE O RDER AND L ENGTH
+
+We re-score each ranker on three random permutations and the reversed order of every slate (Ta-
+ble 10). SPD’s AUC moves by at most .02. Its rankings of the same slate under different orders
+agree only in the head (cross-order τ .01–.12, against .08–.17 for the teacher), since the tail it learned
+is the teacher’s input-order filler. Splitting slates into terciles by passage length, no ranker’s AUC
+differs by more than .05 between the shortest and the longest tercile.
+
+     AUC, orig. → shuffled         Beauty     MS MARCO C-50 BEIR Quora BEIR MS MARCO
+     SPD 0.6B                 .618 → .598        .705 → .700       .946 → .945          .768 → .772
+     AR student 0.6B          .616 → .623        .731 → .715       .957 → .959          .779 → .779
+     AR teacher 32B           .629 → .622        .737 → .733       .961 → .960          .786 → .784
+     FIRST 7B, 32B teacher    .675 → .657        .773 → .766        .980→ .979          .840 → .840
+     DiffuRank Perm-Assign 8B .665 → .646        .783 → .775       .974 → .972          .694 → .700
+     Language Ranker 32B      .570 → .549        .732 → .655       .961 → .919          .776 → .728
+
+Table 10: AUC in the original order and averaged over the four reorderings. The SPD row re-
+evaluates the trained checkpoints; on Beauty, the 8k-slate model.
+
+
+
+G    A DDITIONAL H EADS AND BACKBONES
+
+Table 11 adds three heads on Beauty and MS MARCO C-50. On Beauty all of them peak within
+100–300 steps and then flatten or decline; the MLP and position-query heads beat the default head
+there but fall well below it on MS MARCO C-50, so no head is best on both. Table 12 retrains SPD
+with the same recipe, tuned for Qwen3-0.6B, on six other backbones. It carries over to Llama-3.2-
+1B and to the hybrid-attention Qwen3.5 models. Agreement with the teacher grows with size up to
+4B on every dataset, and AUC grows on all but Beauty; at 4B, SPD matches or exceeds its teacher’s
+AUC on every dataset except Beauty.
+
+                Head (AUC / R@1)                    Beauty             MS MARCO C-50
+                Self-attention, L=2 (SPD)          .635 / .135                .709 / .074
+                Pointwise MLP                .651 / .136 (peak .661)          .624 / .030
+                Position-query               .658 / .134 (peak .668)          .570 / .026
+                Self-attention, L=4          .607 / .138 (peak .634)          .709 / .084
+
+                          Table 11: Additional scoring heads at the last step.
+
+
+
+                                                   19
+
+
+# PDF 第 20 页
+
+Preprint. Under Review.
+
+
+
+
+                     Beauty           MS MARCO C-50          BEIR Quora          BEIR MS MARCO
+Backbone        AUC / R@1       τ     AUC / R@1      τ     AUC / R@1        τ    AUC / R@1       τ       p50
+Qwen3-0.6B       .635 / .135   .403   .709 / .074   .361   .945 / .731   .429     .769 / .191   .452    83 ms
+Qwen3-1.7B       .633 / .155   .411   .709 / .110   .418   .951 / .715   .440     .775 / .199   .473   142 ms
+Qwen3-4B         .623 / .148   .422   .739 / .155   .466   .967 / .738   .468     .788 / .210   .499   307 ms
+Qwen3-8B         .629 / .145   .416   .750 / .157   .470   .967 / .728   .477     .782 / .211   .507   471 ms
+Llama-3.2-1B     .629 / .141   .408   .703 / .090   .362   .957 / .710   .440     .765 / .193   .453    81 ms
+Qwen3.5-0.8B     .631 / .137   .408   .740 / .135   .407   .955 / .718   .441     .775 / .205   .462    81 ms
+Qwen3.5-4B       .628 / .151   .416   .751 / .168   .476   .961 / .723   .468     .788 / .219   .506   290 ms
+
+Table 12: SPD on other backbones, same 32B teacher (teacher AUC: Beauty .629, MS MARCO
+C-50 .737, BEIR Quora .961, BEIR MS MARCO .786); all Beauty rows train on the same 21k-slate
+set. τ : Kendall τ to the teacher on the items it emits. Qwen3.5 uses hybrid linear/full attention. p50:
+per-slate latency on synthetic Beauty slates of N =50, batch 1, A100-80GB.
+
+
+H    TREC D EEP L EARNING
+Table 13 reports nDCG@10 with the standard trec eval convention (ideal DCG over all judged
+passages; queries without a slate score 0), reranking the BM25 top-50.
+
+                    Method                                      DL19              DL20
+                    BM25                                         .463              .495
+                    AR zero-shot, 0.6B                           .297              .265
+                    ONE-PASS, 0.6B / 32B                      .318 / .594       .275 / .575
+                    Language Ranker, 0.6B / 32B               .288 / .548       .255 / .534
+                    DiffuRank, zero-shot / fine-tuned (8B)    .466 / .642       .445 / .637
+                    AR teacher, 32B                              .622              .598
+                    SPD, 0.6B                                    .544              .540
+
+                    Table 13: TREC DL19 and DL20 nDCG@10, BM25 top-50.
+
+
+
+
+                                                     20
