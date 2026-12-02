@@ -8,6 +8,7 @@
 
 每日检查，有符合标准的新内容才出刊。
 
+- [2026-12-02｜YouTube ARI：用反向索引召回实时直播 · 淘宝 RADA：按履约欠账动态调流量 等（4 篇）](digests/2026-12-02/README.md)
 - [2026-12-01｜阿里 OmniPreRank：过滤后接着算的两轮预排 · 咪咕 CC-RankMixer：共享中心训练独立 P-FFN（2 篇）](digests/2026-12-01/README.md)
 - [2026-11-30｜淘宝 REM：把行为属性带入视觉搜索重排 · 阿里 DuoFormer：多任务排序的并行双通道 等（3 篇）](digests/2026-11-30/README.md)
 - [2026-11-26｜速卖通 OneQuery：统一多语言查询理解与分任务强化学习 · 网易云 CAMAR：多模态偏好解耦与跨域召回（2 篇）](digests/2026-11-26/README.md)
