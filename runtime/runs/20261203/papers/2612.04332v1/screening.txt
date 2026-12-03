@@ -1,0 +1,1254 @@
+# PDF 第 1 页
+
+                                            F LASH R ETRIEVE: Ultrafast and High-Throughput
+                                                 Sparse Retrieval using GPU Acceleration
+
+
+                                                 Sean MacAvaney                            Maik Fröbe                      Ferdinand Schlatt
+                                               University of Glasgow                 Bauhaus-Universität Weimar                   Seltz
+                                                 Glasgow, Scotland                       Weimar, Germany                   San Francisco, USA
+                                            first.last@glasgow.ac.uk                first.last@uni-weimar.de                first@seltz.ai
+arXiv:2612.04332v1 [cs.IR] 2 Dec 2026
+
+
+
+
+                                                Antonio Mallia                     Benno Stein                         Nicola Tonellotto
+                                                     Seltz                   Bauhaus-Universität Weimar                University of Pisa
+                                              San Francisco, USA                 Weimar, Germany                          Pisa, Italy
+                                               first@seltz.ai               first.last@uni-weimar.de                first.last@unipi.it
+
+
+
+                                                                                         Abstract
+
+                                                    We introduce F LASH R ETRIEVE, an exact top-k sparse retrieval engine that adapts
+                                                    efficient query processing techniques for use on GPUs. F LASH R ETRIEVE combines
+                                                    (1) dynamic block-max pruning, (2) shared-memory score accumulation, and (3) a
+                                                    global top-k threshold shared across parallel workers. Experiments show that it can
+                                                    perform BM25 retrieval over MS MARCO at 39 µs/query on a single consumer-
+                                                    grade GPU (14× faster than the strongest exact baseline), achieving a throughput
+                                                    of nearly 150k queries/s when queries are batched. We find that it supports other
+                                                    sparse representations (including SPLADE-v3, at 78 µs/query), runs on a variety
+                                                    of GPU architectures and multi-GPU environments, and scales to collections that
+                                                    exceed available GPU memory (64 µs/query over 134M MS MARCO v2 passages,
+                                                    with 1.7 GB of postings offloaded to host memory). Altogether, F LASH R ETRIEVE
+                                                    provides faster retrieval results to end users, can handle the deluge of queries issued
+                                                    by agents, and may enable new applications that need top-k sparse dot products.
+                                                                 https://github.com/seanmacavaney/flash-retr
+
+                                        1    Introduction
+                                        Search engines are central tools for information access, used both directly by users and increasingly
+                                        by their AI agents [41]. Many search systems operate over sparse representations, such as those
+                                        from lexical analysis using models like BM25 [42] or those from learned models like SPLADE [13].
+                                        Retrieval for these systems typically operates over inverted index structures, which map terms to the
+                                        documents they appear in [48]. Several techniques execute queries over sparse indexes, including
+                                        BlockMaxWAND [10], BMP [37], SEISMIC [3], and LSP [5]. With only a few exceptions (see
+                                        Section 2.4), query execution methods have focused on a general-purpose CPU compute environment.
+                                        In this article, we adapt efficient query execution techniques to GPUs through F LASH R ETRIEVE, a
+                                        new GPU-accelerated engine for exact sparse retrieval. It introduces two retrieval algorithms that
+                                        operate on a block-inverted index. F LASH S CAN exhaustively scores the collection in parallel while
+                                        maintaining a global threshold to filter which results are published to global memory. It is faster than
+                                        all exact baselines we explored, but saturates on small GPUs, on large collections, and when many
+                                        queries run in parallel. F LASH B LOCK M AX overcomes these limitations with a dynamic pruning
+                                        strategy inspired by BMP [37] that first computes score upper bounds for index blocks and then
+                                        processes only the blocks that can still contribute to the top-k results. By construction, F LASH S CAN
+                                        and F LASH B LOCK M AX both guarantee exact top-k results.
+
+                                        Preprint.
+
+
+# PDF 第 2 页
+
+                                   1.0                                        0.992 ms
+
+
+
+                                   0.8
+
+
+
+
+              Query Latency (ms)
+                                                                                             0.587 ms
+                                   0.6                                                       SPARe (GPU)
+                                                                                             PISA (CPU)
+                                                                                             0.560 ms
+
+                                   0.4
+                                         SEISMIC (CPU)
+                                         0.227 ms
+
+                                   0.2
+
+                                                                                             FlashRetrieve
+                                   0.0                                                       0.039 ms
+                                     0.90        0.92       0.94       0.96       0.98   Exact
+                                                         Recall@10 w.r.t. Exact
+
+Figure 1: Single-query latency for BM25 retrieval over MS MARCO on CPU (light gray) and
+a consumer-grade GPU (dark gray), for approximate and exact state-of-the-art query processing
+algorithms (SEISMIC, PISA, SPARe) and F LASH R ETRIEVE.
+
+
+Experiments on F LASH R ETRIEVE show that the algorithms are extremely fast while still guaranteeing
+exact top-k results.1 For example, it can retrieve with only 39 µs/query single-query latency for
+BM25 retrieval over 8.8M MS MARCO passages on a consumer-grade GPU (shown in Figure 1 as ’⋆’
+bottom right), with a batched throughput of approximately 150k queries/s. The latency improvements
+represent a 14–15× speedup over the strongest exact CPU- and GPU-based query execution methods,
+showing a substantial gain over the current state of the art.
+A drawback of F LASH R ETRIEVE compared to existing CPU-only query execution methods is its
+dependence on a hardware accelerator, especially given the current demand for high-end GPUs
+for large language model (LLM) inference. However, we show that F LASH R ETRIEVE performs
+well even on mid- and low-tier GPUs, suggesting it can leverage existing hardware less affected by
+LLM-induced demand and extend the useful lifetime of older GPUs that might otherwise be retired.
+To further relax hardware requirements, we show that the index’s postings can be offloaded to host
+memory, reducing the need for high-memory GPUs, though this increases latency due to limited PCIe
+bandwidth. We leave host memory access optimization as a promising direction for future work.
+In summary, we introduce F LASH R ETRIEVE and present empirical efficiency evaluations. Although
+we focus on search engines, we also envision use-cases in other applications that need top-k results
+over sparse matrix multiplication, such as sparse recommendation systems [50] or sparse attention
+mechanisms [20] over long sequences. We leave exploration in these directions for future work.
+
+2     Background and Related Work
+We start with a historical perspective that motivates us to revisit inverted indexes on GPUs, to then
+review background on sparse representations, GPU-accelerated retrieval, and GPU programming.
+
+2.1    Historical Perspective on Revisiting GPU-Based Inverted Indexes
+
+Research on efficient retrieval algorithms has historically focused on different document and query
+representations for CPUs and GPUs. On CPUs, inverted index structures are widely adopted,
+particularly for retrieval over lexical representations [52], whereas on GPUs, the focus has largely
+been on (approximate) nearest neighbor search over dense embeddings [19]. Graph-based approaches,
+such as HNSW [33], are highly efficient for retrieval over dense representations on both CPUs
+and GPUs. Learned sparse representations made it possible to achieve the effectiveness of dense
+embeddings while still leveraging existing search infrastructure tailored to inverted indexes [13].
+Early efficiency-oriented experiments, such as those at the Big ANN competition [45], indicated
+    1 Barring tied ranking scores [25] and floating point accumulation errors [15] that are well-understood limitations.
+
+
+
+
+                                                                       2
+
+
+# PDF 第 3 页
+
+that graph-based approaches were more efficient for learned sparse retrieval than existing inverted
+index-based approaches. Later, SEISMIC [3] demonstrated that inverted indexes can outperform
+graph-based approaches for learned sparse retrieval on CPUs. This shift in the relative efficiency
+of inverted indexes and graph-based approaches on CPUs motivates us to revisit inverted index
+processing for (learned) sparse retrieval on GPUs.
+Revisiting inverted index processing on GPUs can substantially benefit from recent progress in AI-
+assisted programming. Developing efficient inverted indexes for GPUs requires specialized expertise
+in information retrieval and GPU programming. Given that modern AI-assistance can substantially
+help with diagnosing, fixing, and improving implementations, modifying and improving inverted
+indexes on GPUs becomes practically feasible to a wider audience which also motivates our work to
+revisit inverted indexes on GPUs.
+
+
+2.2   Sparse Representations
+
+Information retrieval systems have long relied on sparse representations to perform search. Here, we
+consider a sparse representation to be one in which user’s queries and the documents they search
+in are each represented as a vector over a large vocabulary (e.g., terms), with most dimensions set
+to zero. The early Cranfield experiments used sparse “index terms” that humans assigned to each
+document, which users could search for [6]. Manual indexing was soon replaced by automatic lexical
+analysis, which involves splitting queries and documents into tokens, performing pre-processing
+steps (like stemming), and ranking based on statistics such as term frequency and inverse document
+frequency [46]. The weights assigned to each token are typically called impacts. Natural language
+patterns mean these representations are typically very sparse [17]. Relevance models based on these
+signals, such as BM25 [42], are still competitive today [47].
+More recently, neural networks enabled the construction of sparse representations based on learned
+signals rather than heuristics [51]. These representations can estimate the importance of terms in a
+document [8], overcome query-document lexical mismatches [27], cross modality boundaries [39],
+and map to non-lexical units like entities [38]. Dense retrieval models are increasingly being
+projected into sparse ones [14], to gain the interpretability and efficient inverted-index retrieval of
+sparse representations (which we discuss next).
+
+
+2.3   Efficient Sparse Retrieval
+
+A key benefit of sparse representations is that they enable efficient retrieval. In the simplest case, when
+queries and documents have no overlapping (non-zero) terms, documents can be skipped entirely.
+This is facilitated through the inverted index data structure, which maps terms to posting lists of the
+documents that contain the term, along with their weights [52].
+Numerous strategies for traversing an inverted index exist. Broadly speaking, they can be categorized
+into term-at-a-time (TAAT) methods, which read each query term’s posting list and add its contribu-
+tions to an accumulator for each document; document-at-a-time (DAAT) methods, which traverse all
+of the query’s posting lists in parallel and fully score one document before moving to the next [49];
+and score-at-a-time (SAAT) methods, which process postings from all query terms in decreasing
+order of their impact, allowing processing to stop early once the remaining postings are unlikely to
+change the top-k [2]. Dynamic pruning methods, such as MaxScore [49], BlockMaxWAND [10],
+and BMP [37], further speed up processing by determining which documents cannot contribute to the
+top-k results and can therefore be safely skipped while still guaranteeing exact results. Tonellotto
+et al. [48] provide more detail about these query processing methods.
+For learned sparse representations, the term distributions differ that of lexical representations, making
+it difficult to transfer existing query processing methods to learned sparse representations [32]. To
+overcome this issue, several recent works have focused on performing approximate top-k sparse
+retrieval. The key methods here are static pruning of documents [22], dropping low-weight query
+terms [21], early termination [31], and clustering [3]. These methods are used in various combinations
+in engines like SEISMIC [3] and approximate versions of BMP [37]. These all come with a cost to
+retrieval effectiveness, so in this work, we focus on methods that ensure exact top-k retrieval.
+
+
+                                                    3
+
+
+# PDF 第 4 页
+
+2.4    GPU-Accelerated Sparse Retrieval
+
+Several prior works have explored GPU acceleration for inverted index processing. The earliest
+efforts to build a complete query execution engine were from Ding et al. [11, 12], who swapped
+posting lists from system memory to GPU on demand to execute conjunctive and disjunctive queries.
+Although they reportedly made several attempts to accelerate processing, they found brute-force,
+term-at-a-time processing over precomputed impacts to be fastest for disjunctive query execution. In
+this work, we focus exclusively on disjunctive queries (which are necessary to fully support learned
+sparse models) and leverage precomputed impacts, but we can greatly improve results compared to
+brute-force searching by using block-level and per-kernel pruning. Huang et al. [18] later successfully
+applied BlockMaxWAND on GPU, though throughput was still limited by the need to swap posting
+lists from GPU memory. More recently, Almeida and Matos [1] applied cuSPARSE-based sparse
+matrix multiplication to GPU-resident indexes (both in a document-oriented forward index and a
+term-oriented inverted index), and Sharma [44] applied a similar brute-force search. To the best
+of our knowledge, no prior work has combined block-level and per-kernel pruning for disjunctive
+retrieval over GPU-resident inverted indexes.
+Beyond efforts to conduct full sparse retrieval on the GPU, some works have focused on specific
+elements of inverted index processing, such as posting list decompression [35] and top-k partition-
+ing [43]. We focus on building a complete sparse retrieval engine, rather than focusing on the
+individual components of one.
+
+2.5    GPU Programming Model
+
+We now provide an overview of the GPU programming model, which informs many of the design de-
+cisions in F LASH R ETRIEVE. We focus on NVIDIA’s CUDA (Compute Unified Device Architecture),
+though other GPUs share most of the same elements.
+In CUDA, a kernel executes on the GPU as a grid of thread blocks. Each block runs on one streaming
+multiprocessor , which can execute multiple blocks concurrently subject to resource limits. Within
+a block, threads are organized into warps of 32 threads, which typically operate in lockstep. The
+streaming multiprocessor switches operation between warps while they wait for memory operations to
+complete. To process a document collection, threads can cooperate on reading postings, accumulating
+document scores, and selecting the top-k results.
+The GPU provides global memory (usually gigabytes), accessible by all threads, and fast but limited
+on-chip shared memory (typically around 100 KB, and up to 228 KB on newer datacenter-class
+GPUs), accessible by threads within the same block.2 Threads within a block can synchronize to
+coordinate accesses to shared data. For a sufficiently small collection, a single thread block can keep
+all document score accumulators in shared memory while reading postings from global memory.
+Larger collections require distributing the work across multiple thread blocks or storing intermediate
+scores in global memory (which is what previous GPU retrieval engine implementations do). Shared
+memory is allocated per block from a fixed capacity on each streaming multiprocessor, so larger
+allocations can reduce the number of blocks that execute concurrently.
+
+3     F LASH R ETRIEVE
+F LASH R ETRIEVE is a GPU-accelerated engine for sparse top-k retrieval. Its core method is called
+PARALLEL S CORE R ANGE, which scores a contiguous range of document identifiers in parallel and
+publishes candidates that satisfy a global threshold θ to global memory. Two retrieval algorithms
+exploit this method. F LASH S CAN processes the entire collection, while F LASH B LOCK M AX uses a
+separate block-max index of block-level score upper bounds to prioritize document ranges and skip
+those that cannot contribute to the final top-k results.
+Both algorithms use shared-memory score accumulators and threshold-based candidate publication
+but differ in the number of documents they score. F LASH S CAN scales linearly with respect to the
+collection size and incurs low scheduling overhead once the GPU is at capacity in terms of streaming
+multiprocessor allocation or memory bandwidth. F LASH B LOCK M AX requires additional index
+storage and upper bound computations, but can reduce document scoring when its bounds are tight.
+    2 The difference is substantial: shared memory latency can be roughly 100× lower than that of uncached global memory [16].
+
+
+
+
+                                                              4
+
+
+# PDF 第 5 页
+
+      (a) Sparse                                            4 bytes per posting
+       u16 f16 u16 f16 u16 f16 u16 f16 u16 f16 u16 f16 u16 f16 u16 f16 ...
+       docid       impact
+      (b) Dense                                             2 bytes per posting
+       f16 f16 f16 f16 f16 f16 f16 f16 f16 f16 f16 f16 f16 f16 f16 f16 ...
+      impact
+      (c) Quantized Dense (block index only)                                           1 byte per posting
+      u8 u8 u8 u8 u8 u8 u8 u8 u8 u8 u8 u8 u8 u8 u8 u8 u8 u8 u8 u8 u8 u8 u8 u8 u8 u8 u8 u8 u8 u8 u8 u8 ...
+      quantized impact
+
+Figure 2: Posting encodings used by F LASH R ETRIEVE. u16 denotes a 16-bit unsigned integer, f16
+is a 16-bit floating point value, and u8 is an 8-bit unsigned integer.
+
+
+We first describe the scoring model and index organization (Section 3.1), then present PARAL -
+LEL S CORE R ANGE (Section 3.2) and the two retrieval algorithms (Sections 3.3 and 3.4).
+
+
+3.1    Scoring Model and Index Organization
+
+For a query Q = {(q, wq )}, where q is a query term and wq is the weight assigned to that term in the
+query’s sparse representation, the score s(Q, d) of a document whose identifier, or docid, is denoted
+with d is                                         X
+                                     s(Q, d) =           wq cq,d ,                                (1)
+                                                    (q,wq )∈Q
+
+where cq,d is the stored impact of the term q in the document with docid d. We assume non-negative
+query weights and document impacts. The retrieval task is to return the k highest scoring documents
+in a document collection.
+The document collection is partitioned into tiles, each covering 216 , i.e., 65,536, consecutive docids.
+Every range passed to PARALLEL S CORE R ANGE lies entirely within one tile. This organization allows
+docids within a tile to be represented as 16-bit unsigned offsets, i.e., 2 bytes. The tile containing
+docid d has tile identifier ⌊d/216 ⌋.
+
+Posting Encodings
+F LASH R ETRIEVE supports three posting encodings, illustrated in Figure 2.
+The sparse encoding stores postings in docid order. Each posting consists of a 16-bit tile-local
+document offset and 16-bit floating-point impact. A thread loads a 64-bit word containing two
+postings, so a warp of 32 threads can load 64 postings per iteration.
+The dense encoding stores one 16-bit floating-point impact per document position. The position
+identifies the document, and a zero value denotes an absent posting. A thread loads four impacts per
+64-bit word, allowing a warp to load 128 document positions with impact per iteration.
+The quantized dense encoding stores one 8-bit quantized impact per position, allowing a warp to
+load 256 document positions per iteration. This encoding is used only for the block-max index.
+Its encoding rules conservatively overestimate each quantized block-max score, as required by
+Section 3.4.
+For a tile containing T document positions and n non-zero postings for a term, the sparse payload
+occupies 4n bytes, whereas the dense payload occupies 2T bytes. Ignoring metadata, dense storage
+is therefore smaller when n > T /2. For a quantized dense storage, this corresponds to n > T /4. The
+indexer selects the encoding using these occupancy thresholds. The retriever uses the same rules to
+determine which encoding is used.
+
+Range Access
+Both dense encodings support direct access to the beginning of a scoring range: the first impact is
+located using the docid’s offset within its tile.
+
+
+                                                       5
+
+
+# PDF 第 6 页
+
+Algorithm 1 PARALLEL S CORE R ANGE: one GPU thread block scores documents [ds , de ] for query
+Q.
+Require: Query Q; postings P ; range [ds , de ]; result size k.
+Require: Global threshold θ; histogram H; candidate buffer C.
+ 1: D ← de − ds + 1
+ 2: S[0, . . . , D − 1] ← 0                                               ▷ shared memory
+ 3: for all (q, wq ) ∈ Q in parallel do
+ 4:     for all (d, c) ∈ Pq with ds ≤ d ≤ de and c > 0 in parallel do
+ 5:           ATOMIC A DD(S[d − ds ], wq c)
+ 6:     end for
+ 7: end for
+ 8: τ ← S AFE H ISTOGRAM T HRESHOLD(S, H, k)
+ 9: ATOMIC M AX (θ, τ )
+10: θ̂ ← θ                                                          
+11: R ← C OMPACT {(d, S[d − ds ]) : ds ≤ d ≤ de , S[d − ds ] ≥ θ̂}
+12: P UBLISH C ANDIDATES(C, R, k)
+
+
+
+
+For sparse postings, F LASH R ETRIEVE stores skip pointers that locate the first posting at or after
+selected docid boundaries. For a posting list containing n ≥ 64 postings, the tile’s docid interval is
+divided into
+                                                    g = 2⌈log2 (n/32)⌉                                                    (2)
+
+equal-width groups. This gives at most 32 postings per group on average. A scoring operation
+starts from the pointer associated with its first docid and filters any preceding postings. The average
+occupancy encourages short initial scans. Posting lists with fewer than 64 postings omit skip pointers
+because one warp can inspect the whole list in one iteration. During decoding, postings outside the
+target docid range and/or with zero impact are ignored.
+
+3.2    PARALLEL S CORE R ANGE
+
+PARALLEL S CORE R ANGE scores a contiguous docid range [ds , de ] using one GPU thread block. It
+first accumulates document scores in shared memory, then writes docid–score pairs whose scores
+satisfy a global threshold θ to a global candidate buffer C. We refer to this operation as candidate
+publishing, since it makes those results available to other thread blocks and the host. Algorithm 1
+summarizes these two stages.
+Let D = de − ds + 1 be the number of docids in the range. The thread block allocates a shared-
+memory accumulator S with one 32-bit floating point entry per document. The shared-memory array
+S stores one score per docid in the range, with S[d − ds ] being the score of the document with docid d.
+The range size is chosen to fit the accumulator and the kernel’s other shared-memory data structures.3
+
+Score Accumulation
+
+The thread block initializes S to zero and processes the query terms in parallel. For each retained
+posting (d, c), it adds wq c to S[d − ds ]. Concurrent contributions to the same document must be
+atomic, i.e., without lost updates. After all contributions have been accumulated, a block-wide
+synchronization makes the completed scores available to the publication stage.
+Document impacts are stored as 16-bit floating point values and converted to 32-bit floating point
+values for score accumulation to reduce posting storage while retaining 32-bit accumulators. In our
+testing, we found no cases where this resulted in a non-exact top-k result, though we acknowledge
+that it could for impacts in certain ranges (just as it could be possible for any floating-point precision).
+
+   3 The range size is limited by the shared memory available to one thread block, which is architecture-dependent. A range of
+
+214 documents needs about 98 KB, which Ampere and newer GPUs provide; Turing GPUs allow 64 KB per block and Pascal
+GPUs 48 KB, so their ranges are 213 and 212 documents.
+
+
+                                                              6
+
+
+# PDF 第 7 页
+
+       Document Postings P
+        d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 d10 d11 d12 d13 d14 d15 d16 d17 d18 d19 d20 d21 d22 d23 d24 d25 d26 d27 d28 d29 d30 d31 ...
+
+
+            PSR            PSR            PSR            PSR           PSR            PSR            PSR            PSR
+
+                           Output Buffer C                                                    Threshold θ, Histogram H
+                           docid score docid score docid score docid score docid score
+
+Figure 3: F LASH S CAN applies PARALLEL S CORE R ANGE (PSR) to disjoint document ranges covering
+the collection. GPU thread blocks share a threshold θ that limits publication to candidate buffer C.
+
+
+Top-k Thresholding and Publishing
+After score accumulation, F LASH R ETRIEVE writes qualifying docid–score pairs to a per-query
+candidate buffer C. The global threshold θ, initially zero, determines which scores qualify. Raising
+this threshold reduces global-memory writes and the number of candidates considered during final
+top-k selection.
+Each thread block contributes qualifying scores to a global per-query histogram H. The histogram
+partitions the score range into bins (by default, 2048 bins), bounded by the maximum possible score
+for the query. This allows F LASH R ETRIEVE to estimate the k-th highest score without performing
+any sorting: a shared histogram can be built for a thread block using only atomic accumulations in a
+single pass over the scores, and this histogram can be published to a global histogram in constant
+time. S AFE H ISTOGRAM T HRESHOLD returns the lower edge τ of the bin containing that score. If
+fewer than k scores are available, it returns 0. The global threshold is atomically updated with the
+max between its current value and histogram estimate τ . The histogram estimate does not exceed the
+k-th highest recorded score, which itself cannot exceed the collection’s k-th highest score.
+After updating the global threshold θ, each thread block reads a local snapshot θ̂ and uses it throughout
+candidate compaction. Other thread blocks may continue to raise θ during this step. An older snapshot
+can retain additional candidates, but cannot exclude a required result.
+C OMPACT collects the range’s docid–score pairs with scores at least θ̂ into a contiguous sequence.
+P UBLISH C ANDIDATES appends this sequence to C. When C lacks space, publication pauses while
+its contents are reduced to their exact top-k, resolving cutoff ties arbitrarily. Publication then resumes.
+After scoring finishes, final selection and sorting return up to k docids from C. Using a sufficiently
+large candidate buffer C (216 by default) makes compaction rare while not requiring much memory
+per query.
+
+3.3   F LASH S CAN
+
+F LASH S CAN simply partitions the collection into disjoint scoring ranges and invokes PARAL -
+LEL S CORE R ANGE for each range, as visualized in Figure 3. Range boundaries respect tile bound-
+aries, allowing each invocation to access postings from a single tile. The GPU schedules the resulting
+thread blocks across its available execution resources.
+All thread blocks share the threshold and candidate buffer. Every document range is scored: thresh-
+olding reduces candidate publication and final selection, rather than eliminating document ranges. Its
+runtime grows with the query-relevant posting work once available GPU resources are saturated.
+
+3.4   F LASH B LOCK M AX
+
+F LASH B LOCK M AX reduces document scoring by maintaining an upper bound for each document
+block, as visualized in Figure 4. For term q and document block b, define
+                                                       mq,b = max cq,d .                                                            (3)
+                                                                    d∈b
+
+For non-negative query weights, the block score bound is
+                                                X
+                                      Ub (Q) =     wq mq,b .                                                                        (4)
+                                                                  q∈Q
+
+
+                                                                   7
+
+
+# PDF 第 8 页
+
+ Stage 1: BlockMax Prioritization                                                                  Stage 2: Scoring & Aggregation
+
+BlockMax Postings B                               Document Postings P
+
+ b0   b1    b2   b3   b4   b5   b6    b7   ...      d0   d1    d2    d3    d4   d5   d6   d7   d8   d9   d10 d11 d12 d13 d14 d15 d16 d17 d18 d19 d20 d21 d22 d23 ...
+
+
+
+
+       PSR                 PSR
+
+
+                                                 selected in priority order,
+
+
+                                                 stops when maxscore < θ              PSR                PSR
+ Block Priority M
+
+                      blkid maxscore
+
+
+                                                         Output Buffer C                                                                     Threshold θ, Histogram H
+                      blkid maxscore
+
+
+                      blkid maxscore                     docid      score       docid     score     docid   score   docid   score    docid   score
+
+                                ...
+
+
+
+
+Figure 4: F LASH B LOCK M AX first evaluates the block-max index B to construct a priority list M of
+document blocks. It then scores document blocks while their bounds remain competitive with the
+global threshold θ.
+
+
+Every document d ∈ b satisfies s(Q, d) ≤ Ub (Q).
+The block-max index B stores these per-term maxima, treating document blocks as the items to be
+scored. In doing so, PARALLEL S CORE R ANGE can evaluate query-dependent block bounds using the
+same posting-processing strategy as document scoring.
+The first stage evaluates the block-max index and constructs a priority list M from the resulting
+bounds. Blocks with larger bounds receive higher priority, with the aim of finding high-scoring
+documents early and raising the global threshold θ. The priority construction must preserve every
+block that could contain a document required by the final result.
+The second stage processes document blocks according to M . Before scoring a block, the algorithm
+compares its bound with the current global threshold θ. A block can be skipped when
+                                                                                     Ub (Q) < θ,                                                                       (5)
+because none of its documents can reach the threshold. Blocks that remain competitive are scored us-
+ing PARALLEL S CORE R ANGE, which publishes candidates and contributes further threshold updates.
+Processing can terminate when every unprocessed block has a bound below θ and all previously
+scheduled scoring work has completed.
+Correctness follows from two properties: candidate filtering uses a safe score threshold, and every
+skipped block has a valid upper bound below that threshold. Consequently, neither operation removes
+a document required by the final top-k result. The benefit depends on bound tightness and the rate at
+which competitive document scores are discovered. Loose bounds can require scoring much of the
+collection, while tight bounds can eliminate substantial posting work. The additional index storage
+and priority-construction cost therefore create a workload-dependent tradeoff with F LASH S CAN.
+
+3.5        Implementation Details
+
+In this section, we cover several additional implementation details about F LASH R ETRIEVE.
+First, to help ensure meaningful block-max values, we apply recursive graph bisection [9, 30] to
+reorder the documents within each tile. We found that this process adds only about one second per
+tile when indexing. A simple array maps docids back to the original order once the final top-k results
+are selected.
+Second, when the index exceeds the available GPU memory, we allow the main posting lists to
+overflow into host (system) memory. We place postings on the GPU tile by tile, starting from the first,
+for as many tiles as fit. We pin the remaining postings to page-locked system memory, which the
+GPU can access over the PCIe bus.
+Third, F LASH R ETRIEVE can run across multiple GPUs by splitting the tiles among them. Each GPU
+receives a contiguous range of tiles holding roughly equal numbers of postings and runs F LASH S CAN
+or F LASH B LOCK M AX over its range independently, with its own threshold θ and candidate buffer.
+The host merges the final results across the devices at the end.
+
+
+                                                                                               8
+
+
+# PDF 第 9 页
+
+Table 1: Characteristics of the models on MS MARCO (8.8M passages, 6,980 dev queries). Density:
+share of the document–term matrix that is non-zero. Postings per query: average number of postings
+per query (across all its terms).
+
+                                             BM25      DeepImpact      SPLADE-v3
+                 Vocabulary size          1,345,701      3,514,099           28,636
+                 Postings                     346M           628M           1,480M
+                 Terms per document            39.1           71.1            167.4
+                 Density                   0.0029%        0.0020%            0.58%
+                 Terms per query                 3.3            4.2            24.5
+                 Postings per query          0.39M          3.98M           10.19M
+
+
+4    Experimental Setup
+
+We conduct experiments to answer the following research questions:
+
+    RQ1 How does F LASH R ETRIEVE compare with state-of-the-art engines?
+    RQ2 How well does F LASH R ETRIEVE scale?
+    RQ3 How does F LASH R ETRIEVE’s performance vary across GPU hardware?
+
+Datasets. We primarily test on MS MARCO [40] (8.8M web passages) using the “small” version
+of the dev set (6,980 queries). For scalability, we also test on MS MARCO v2 [7] (138M web
+passages), using the associated dev1 query set (3,903 queries). We use ir-datasets to access and parse
+the datasets [28].
+Models. We evaluate on three models to test F LASH R ETRIEVE’s resilience to sparse retrieval settings
+with various characteristics. First, we test BM25, using the PISA engine’s [34] default parameters
+(k1 = 0.9 and b = 0.4) and Porter2 stemmer, with impacts pre-computed using PISA’s BM25
+formula and Terrier stopwords removed from queries. Second, we test using DeepImpact [36], an
+inference-free learned sparse model. Finally, we test SPLADE-v3 [23], which is far denser and
+expands both the query and document representations. The characteristics of the three models on
+MS MARCO is given in Table 1.
+Baselines. For RQ1, we compare F LASH R ETRIEVE against several competitive CPU- and GPU-
+based baselines, using their official released implementations. For other GPU-based engines, we
+compare against SPARe [1] and GPUSparse [44]. We use both the term-oriented (i.e., inverted index)
+and the doc-oriented (i.e., forward index) versions of SPARe. We include the three GPUSparse
+variants: whole, which scores all documents into one buffer and selects with a single top-k operation;
+chunk, which processes the collection sequentially in chunks of 131,072 documents and merges
+each chunk’s top-k into a running top-k; and fused, which additionally passes the selector only
+the documents in each chunk that score at least the current k-th best score. These GPU baselines
+accumulate the scores of every posting in a buffer in global memory and then select the top-k in a
+separate step; unlike F LASH B LOCK M AX, they do not prune.
+For exact CPU baselines, we evaluate PISA’s [34] implementation of both MaxScore [49] and
+BlockMaxWAND [10]. We also evaluate the exact version of BMP [37]. For context, we compare
+with approximate CPU retrievers: approximate BMP [37] (by varying α) and SEISMIC [3] (by
+varying query_cut and heap_factor).
+Metrics. Given that F LASH R ETRIEVE performs exact top-k retrieval, we focus on measuring the
+efficiency of the engine, rather than effectiveness. In all cases, we exclude the time to encode the
+query, since that cost is independent of the engine itself and would add noise to our measurements.
+We warm up each engine (three batches on GPU, 100 queries on CPU), then run the entire query
+set twice, keeping the faster of the two runs. We first measure query latency, running at one query
+at a time. For this measurement, we report both the mean latency and the 99th percentile latency
+(P99). To measure throughput, we process 32 queries simultaneously. For GPU jobs, this batches the
+32 queries into a single kernel invocation, while for CPU jobs, it runs 32 concurrent queries on 32
+threads. We report the overall queries executed per second (QPS) for throughput.
+
+
+                                                  9
+
+
+# PDF 第 10 页
+
+Unless otherwise stated, experiments retrieve the top k = 10 documents and were conducted on a
+machine with a single NVIDIA RTX 4090 (24 GB, PCIe 4.0 ×8) connected via PCIe 4.0, an AMD
+Ryzen 9 5950X CPU (16 cores, 32 threads) and 128 GB of RAM, with NVIDIA driver 580 and
+CUDA 12.8 (PyTorch 2.8). CPU baselines were run on an identically configured machine.
+
+5     Results
+5.1   How does F LASH R ETRIEVE compare with state-of-the-art engines?
+
+We begin by comparing F LASH R ETRIEVE against the CPU- and GPU-based baselines on
+MS MARCO (Table 2). F LASH B LOCK M AX achieves the lowest mean latency and the highest
+batched throughput of all methods, even the approximate ones tuned for 90% recall. Its mean
+latency is 14× lower than the strongest exact baseline on BM25, 17× on DeepImpact, and 23× on
+SPLADE-v3 (and still 1.6–5.8× lower than SEISMIC tuned for 90% recall). Throughput improves
+by 4.6–37× over the exact baselines, and by 1.1–3.7× over the 90% recall version of SEISMIC.
+Its tail latency is also tight: across all three models, P99 is only 1.2–1.7× the mean. The CPU
+methods’ cost varies by query, with P99 at 3–8× the mean. The GPU baselines score every posting,
+so their latency is also relatively flat (1.0–4.7×), but their P99 is 16–550× higher than that of
+F LASH B LOCK M AX.
+F LASH S CAN and F LASH B LOCK M AX have similar latency, with F LASH S CAN only around 10 µs
+slower on average. Throughput is where they differ: F LASH B LOCK M AX processes 3.2–3.4× more
+queries/s.
+Among exact GPU methods, term-oriented SPARe is closest to F LASH R ETRIEVE, both in method-
+ology and in mean latency. To understand where F LASH B LOCK M AX’s gains come from, we
+progressively add F LASH R ETRIEVE’s features to SPARe (Table 3).4 Simply fusing the kernels as
+CUDA implementations improves latency by 5.2–7.3× and throughput by 2.1–4.0×. However, every
+   4 For the rest of our analysis, we focus only on BM25 and SPLADE-v3, as the two extreme cases: high sparsity with few
+
+query terms (BM25) and lower sparsity with more query terms (SPLADE-v3).
+
+
+Table 2: F LASH R ETRIEVE compared to GPU and CPU baselines on MS MARCO dev. GPU methods
+were executed on one NVIDIA RTX 4090; CPU methods on an AMD Ryzen 9 5950X (32 threads).
+Mean and P99: per-query latency at batch size 1 (µs; CPU methods on one thread). QPS: queries per
+second, for GPU methods at batch size 32, for CPU methods over 32 threads.
+
+                                          BM25                      DeepImpact                   SPLADE-v3
+ Method                         Mean↓      P99↓      QPS↑ Mean↓          P99↓     QPS↑ Mean↓           P99↓     QPS↑
+ F LASH R ETRIEVE
+ F LASH S CAN (ours)                 47       56 47,312           55       73 33,323           87        131 18,884
+ F LASH B LOCK M AX (ours)           39       47 149,956          43       55 110,132          78        133 63,272
+ GPU Baselines
+ SPARe (term-oriented)             586    784        1,899    724 1,064            1,507 1,832        3,018       565
+ SPARe (doc-oriented)            3,523 3,554           410 6,024 6,041               355 13,036      13,082       230
+ GPUSparse (whole)               1,373 6,433         1,985 12,555 19,939             968 6,982       13,308       745
+ GPUSparse (chunk)              10,590 10,798        2,772 16,189 23,945           1,319 11,952      17,431     1,730
+ GPUSparse (fused)              16,145 22,709        1,682 22,152 30,370           1,107 18,050      23,961     1,366
+ CPU Baselines
+ PISA (MaxScore)                    560    3,542    32,783     6,566 45,831        2,800 35,587 128,105           551
+ PISA (BMW)                         632    4,299    28,754     3,077 25,306        6,068 94,401 468,690           165
+ BMP                                577    3,055     4,907       799 4,431         3,148 6,339 33,098             395
+ CPU Approx. Baselines
+ BMP (α=0.95)                      481     2,315     5,443       678    3,260     3,578     5,089    25,282    474
+ BMP (α=0.9)                       439     1,846     5,879       638    2,584     3,925     4,421    19,597    559
+ SEISMIC (99%)                   1,326     4,250     6,647       719    2,416    10,733       295       903 24,263
+ SEISMIC (95%)                     351     1,475    24,741       339    1,186    24,062       157       502 46,262
+ SEISMIC (90%)                     227     1,234    40,388       200      596    42,880       123       393 59,348
+
+
+                                                          10
+
+
+# PDF 第 11 页
+
+Table 3: MS MARCO dev latency and throughput showing intermediate configurations between
+SPARe and F LASH R ETRIEVE. Mean: per-query latency at batch size 1 (µs); QPS: queries per second
+at batch size 32. Without skip pointers, the start of each range in a sparse posting list is found by
+binary search. In brackets: speedup over SPARe.
+
+                                                           BM25                          SPLADE-v3
+ Configuration             Method                 Mean↓            QPS↑            Mean↓          QPS↑
+ term-oriented (PyTorch)   SPARe                 586             1,899           1,832           565
+ + fused kernels                                 113 ( 5.2×)     3,935 ( 2.1×)    253 ( 7.3×) 2,253 ( 4.0×)
+ + per-range candidates                           96 ( 6.1×)    17,788 ( 9.4×)    223 ( 8.2×) 5,522 ( 9.8×)
+ + shared-memory accumulation                     71 ( 8.2×)    29,947 (15.8×)    124 (14.8×) 14,413 (25.5×)
+ + global threshold θ                             55 (10.6×)    39,288 (20.7×)    109 (16.9×) 15,734 (27.8×)
+ + skip pointers            F LASH S CAN          47 (12.5×) 47,312 (24.9×)        87 (21.1×) 18,884 (33.4×)
+ + block-max prioritization F LASH B LOCK M AX    39 (15.2×) 149,956 (79.0×)       78 (23.6×) 63,272 (112×)
+ − document reordering                            38 (15.3×) 144,606 (76.2×)       73 (25.0×) 65,809 (116×)
+ + random document order                          40 (14.7×) 124,702 (65.7×)       86 (21.2×) 39,130 (69.2×)
+ + document reordering                            39 (15.1×) 139,438 (73.4×)       79 (23.2×) 54,484 (96.4×)
+
+
+
+element is needed to reach the final efficiency: latency improves with each additional feature, and
+per-range candidates and shared-memory accumulation each add a further 1.7–4.5× in throughput.
+Block-max prioritization is distinctive in that it mainly improves throughput (3.2–3.4×) rather than
+latency (1.1–1.2×). Interestingly, removing document reordering has minimal effect. This is because
+MS MARCO’s default document order already groups related passages: they were collected per
+query, so passages retrieved for the same query are stored consecutively. When the documents are
+shuffled, throughput drops (by 14% on BM25 and 41% on SPLADE-v3), and automatic reordering
+recovers much of the default order’s efficiency.
+In summary, F LASH R ETRIEVE is the fastest exact retrieval method we evaluated by a wide margin,
+and F LASH B LOCK M AX is faster than even approximate CPU retrieval tuned for 90% recall, with
+consistently low tail latency. These gains come from combining all of F LASH R ETRIEVE’s design
+elements, which work together to achieve low latency and high throughput.
+
+5.2    How well does F LASH R ETRIEVE scale?
+
+Section 5.1 explored F LASH R ETRIEVE in a single environment: a document corpus with 8.8M
+documents and a fixed top-k = 10. In this section, we explore how well F LASH R ETRIEVE scales.
+We start by testing the effect of collection size. Figure 5 tests on progressively larger subsets of
+MS MARCO v2, increasing by powers of two from 222 (4.2M) documents up to 227 (134M; just
+short of the full corpus). In terms of latency, we see that at small collection sizes, F LASH S CAN is
+faster than F LASH B LOCK M AX with its lower fixed costs. This shifts by 223 (8.4M) documents,
+when the pruning that F LASH B LOCK M AX performs outweighs the overhead of block scoring. At 227
+documents on one RTX 4090 GPU, F LASH B LOCK M AX retrieves over BM25 in only 64 µs, even
+with 1.7 GB of its postings in host memory, while F LASH S CAN takes 283 µs. In terms of throughput,
+F LASH B LOCK M AX is consistently faster, even at small collection sizes.
+
+
+Table 4: MS MARCO dev mean latency (µs) on one RTX 4090 when varying the proportion of the
+postings kept in host memory.
+
+                                                           Postings in host memory
+      Model       Method               0%        25%            50%              75%           100%
+      BM25        F LASH S CAN         47    73 ( 1.55×)       99 ( 2.11×)   125 ( 2.66×)    152 ( 3.24×)
+                  F LASH B LOCK M AX   39    47 ( 1.22×)       59 ( 1.51×)    70 ( 1.81×)     82 ( 2.13×)
+      SPLADE-v3 F LASH S CAN           87 884 (10.17×) 1,687 (19.39×) 2,500 (28.74×) 3,311 (38.05×)
+                F LASH B LOCK M AX     78 307 ( 3.95×)   572 ( 7.38×)   850 (10.95×) 1,136 (14.63×)
+
+
+                                                   11
+
+
+# PDF 第 12 页
+
+                                                                           1 × 4090 GPU                                                 2 × 4090 GPUs
+                                                     20k                                            27 GB                                                      54 GB
+                                                     10k   method                                                          model
+                                                                   FlashScan                                                       BM25
+Latency (batch=1)                                     3k
+                                                                   FlashBlockMax                                                   SPLADE-v3
+
+                              µs/query (log scale)
+                                                           note                                                                                     5 GB       75 GB
+                                                                                      3 GB
+                                                                   postings on host                         38 GB
+                                                      1k
+                                                                                                                                                           16 GB
+                                                                                             8 GB
+                                                     300
+                                                     100                                                            2 GB
+
+                                                  20
+                                                300k
+Throughput (batch=32)
+
+
+
+
+                                                100k
+                                                 30k
+                        queries/s (log scale)
+
+
+
+
+                                                                                                                    2 GB
+                                                 10k
+                                                                                             8 GB                                                          16 GB
+                                                  3k
+                                                  1k                                                        38 GB
+                                                                                      3 GB                                                          5 GB       75 GB
+                                                 300
+                                                 100
+                                                                                                    27 GB                                                      54 GB
+                                                  30 22
+                               224      225      226 2
+                                                     227    222     223
+                                                                   223     224      225      226  227
+                                                   (4.2M)         (8.4M)
+                              (17M) (34M) (67M) (134M) (4.2M) (8.4M) (17M) (34M) (67M) (134M)
+                           documents (log scale)                       documents (log scale)
+   Figure 5: Latency and throughput measurements of F LASH R ETRIEVE using MS MARCO v2 dev1,
+   varying corpus sizes when running on one or two RTX 4090 GPUs. Circle points indicate that
+   postings are stored partially on the host memory, with the amount labelled next to each point.
+
+
+  A major shift occurs when the index size exceeds the available GPU memory and part of it must
+  be kept in pinned host memory. With SPLADE-v3 on one RTX 4090, this happens at 225 (34M)
+  documents, where F LASH B LOCK M AX’s latency rises from 91 to 502 µs and F LASH S CAN’s from
+  145 to 1,610 µs. Because of its additional index structures, F LASH B LOCK M AX needs to offload more
+  of the index than F LASH S CAN (7.9 vs. 2.6 GB of postings). Adding a second GPU delays the move
+  to host memory to 226 (67M) documents, but coordinating across GPUs adds additional overhead to
+  both methods. Figure 7 (in Appendix A) shows results on the larger PRO 6000 GPUs (96GB memory,
+  up from 24GB), showing that with enough GPU memory, the same trends hold at larger scales.
+   To separate the cost of host memory from that of a larger collection, Table 4 keeps the MS MARCO
+   collection fixed and varies the share of postings stored in host memory. Every posting read from
+   host memory crosses the PCIe bus, so latency grows steadily with the share. F LASH B LOCK M AX
+   degrades more gracefully than F LASH S CAN because it only fetches the blocks it scores.
+   Next, we explore how well F LASH R ETRIEVE scales as the number of top-k retrieved documents
+   increases. Figure 6 presents these results on MS MARCO. As expected, as k increases, F LASH R E -
+   TRIEVE gets slower; since the global threshold θ is not as tight, more documents need to be published
+   and fewer blocks can be skipped. Despite this, F LASH R ETRIEVE remains fast even for large values
+   of k: with BM25, F LASH B LOCK M AX retrieves the top 1024 documents in 62 µs, compared to 39 µs
+   for the top 1.
+   In summary, we find that F LASH R ETRIEVE scales well in both collection size and the number of top-k
+   results retrieved. Available GPU memory remains a constraint to scaling to very large collections,
+   though this can be somewhat mitigated by distributing the work across GPUs or by deferring small
+   portions of the index to host memory.
+
+   5.3                                How does F LASH R ETRIEVE’s performance vary across GPU hardware?
+
+   The experiments so far ran on a single recent consumer GPU, the RTX 4090. We now ask whether
+   F LASH R ETRIEVE’s efficiency carries over to other hardware, across age, market segment and
+   architecture. The GPUs we tested are those we had access to; they range from a nearly ten-year-old
+
+
+                                                                                                                     12
+
+
+# PDF 第 13 页
+
+                                     (a) Latency (batch=1)                                                        (b) Throughput (batch=32)
+                       200                                                                          300k
+                                 method                                                                                                          model
+                                 FlashScan                                                          200k                                          BM25
+                                 FlashBlockMax                                                                                                    SPLADE-v3
+
+
+
+
+                                                                            queries/s (log scale)
+µs/query (log scale)
+                       100                                                                          100k
+
+                                                                                                     50k
+                        60                                                                           30k
+                                                                                                     20k
+                        40
+                        30                                                                           10k
+                             1   4      16        64       256    1024 4096                                1      4     16        64       256    1024 4096
+                                             k (log scale)                                                                   k (log scale)
+Figure 6: Latency (a) and throughput (b) measurements of F LASH R ETRIEVE on MS MARCO dev
+when varying the top k results on a single RTX 4090 GPU.
+
+
+
+consumer card (GTX 1080 Ti) to a recent datacenter card (H100 NVL). Table 5 reports these results.
+As expected, the more modern GPUs, such as the 5090 and PRO 6000, exhibit the fastest retrieval: as
+low as 35 µs latency and up to 261k (when running two GPUs) throughput for BM25. Surprisingly,
+even older cards remain competitive: the nearly 10-year-old 1080 Ti can still retrieve with a latency
+as low as 84 µs, compared to 560 µs for PISA MaxScore (in Table 2). Adding a second GPU splits
+each query across both GPUs and merges their results on the host. This raises F LASH B LOCK M AX’s
+latency on every GPU, and its throughput gains are modest (up to 1.4×); on the 4090, its BM25
+throughput even drops from 150k to 87k queries/s. F LASH S CAN, which does more work per query,
+gains 1.4–2.0× in throughput from the second GPU.
+
+
+
+Table 5: F LASH R ETRIEVE across GPUs on MS MARCO dev, on one and two GPUs of the same
+type. Mean: per query latency at batch size 1 (µs). QPS: queries per second at batch size 32.
+
+                                                                          BM25                                                     SPLADE-v3
+                                                                 1×GPU                                2×GPU              1×GPU                   2×GPU
+  GPU                            Method                    Mean↓       QPS↑ Mean↓                              QPS↑ Mean↓         QPS↑ Mean↓            QPS↑
+  1080 Ti                        F LASH S CAN                    411    2,682                        333        4,935   788 1,370                503    2,668
+  (Pascal)                       F LASH B LOCK M AX               84   30,120                        170       35,263   167 13,438               217   18,906
+  TITAN RTX F LASH S CAN                                         111   12,195                        118       19,511   229 5,228                180    9,901
+  (Turing)  F LASH B LOCK M AX                                    57   50,936                         92       51,575   123 21,035               155   29,131
+  3090                           F LASH S CAN                    78    23,192                        109       35,774   159 9,149                145   16,994
+  (Ampere)                       F LASH B LOCK M AX              51    89,179                         97       94,300   108 37,338               149   49,110
+  A6000                          F LASH S CAN                    80    22,877                        105       36,123   156 9,076                146   16,866
+  (Ampere)                       F LASH B LOCK M AX              53    77,833                         98       78,033   112 36,126               151   48,770
+  4090                           F LASH S CAN                    47 47,312                            73       66,504        87 18,884            92   33,968
+  (Ada)                          F LASH B LOCK M AX              39 149,956                           69       86,508        78 63,272           104   64,069
+  L40S                           F LASH S CAN                    48 46,635                            62 67,738              92 18,241            87   32,579
+  (Ada)                          F LASH B LOCK M AX              44 167,132                           68 174,377             87 52,737           107   72,199
+  H100 NVL                       F LASH S CAN                    66 32,079                            76 54,845         126 12,510               111   22,708
+  (Hopper)                       F LASH B LOCK M AX              56 118,773                           80 137,283        114 48,798               136   62,851
+  5090                           F LASH S CAN                    37 66,556                            41 98,196              60 29,028           54 52,651
+  (Blackwell)                    F LASH B LOCK M AX              35 224,872                           47 261,257             68 90,307           79 117,317
+  PRO 6000                       F LASH S CAN                    36 69,530                            50 99,596              58 30,275           60 53,825
+  (Blackwell)                    F LASH B LOCK M AX              37 227,129                           53 239,391             72 89,670           86 115,467
+
+
+                                                                            13
+
+
+# PDF 第 14 页
+
+In summary, we find that F LASH R ETRIEVE does transfer across GPUs, and can continue to offer
+efficient retrieval on outdated hardware. These findings suggest that F LASH R ETRIEVE can be
+deployed on hardware that is already widely available.
+
+6    Software Package
+F LASH R ETRIEVE is available through a GitHub repository5 and a PyPI package6 . It implements
+the PyTerrier Transformer [29] and Artifact [26] APIs, making it interoperable with other retrieval
+methods. The indexes we used in these experiments are available on HuggingFace datasets [24]:
+
+        • macavaney/msmarco-passage.bm25.flash
+        • macavaney/msmarco-passage-v2.bm25.flash
+        • macavaney/msmarco-passage.splade-v3.flash
+        • macavaney/msmarco-passage-v2.splade-v3.flash
+
+7    Conclusions
+Previous attempts at performing sparse retrieval on a GPU have been limited to narrow use cases
+and proofs-of-concept. In this work, we present, to the best of our knowledge, the first GPU-
+based retrieval engine that consistently reduces latency and increases throughput compared with the
+strongest CPU-based engines across several sparse retrieval settings. On a single consumer-grade
+GPU, F LASH B LOCK M AX answers queries over MS MARCO’s 8.8M passages 14–23× faster than
+the strongest exact baselines across three sparse models, and it searches 134M MS MARCO v2
+passages in 64 µs per query, even with 1.7 GB of its postings in host memory.
+We expect that this is only the start of a new generation of sparse retrieval engines that leverage
+parallel hardware accelerators. We identified areas for further improvement, especially regarding
+index offloading to host memory and overheads in multi-GPU environments. We also expect
+F LASH R ETRIEVE to be useful wherever top-k sparse dot products are needed, such as sparse long-
+context attention or sparse recommendation systems, though we leave this for future work.
+
+Acknowledgments and Disclosure of Funding
+This work would not have been possible without helpful discussions with attendees of the SIGIR 2025
+ReNeuIR Workshop [4]. This work was partially supported by the FoReLab and CrossLab projects
+(Departments of Excellence) and the NVIDIA Academic Grants Program 2026.
+
+References
+ [1] Tiago Melo Almeida and Sérgio Matos. Spare: Supercharged lexical retrievers on GPU
+     with sparse kernels. In Nazli Goharian, Nicola Tonellotto, Yulan He, Aldo Lipani, Graham
+     McDonald, Craig Macdonald, and Iadh Ounis, editors, Advances in Information Retrieval - 46th
+     European Conference on Information Retrieval, ECIR 2024, Glasgow, UK, March 24-28, 2024,
+     Proceedings, Part III, volume 14610 of Lecture Notes in Computer Science, pages 413–421.
+     Springer, 2024. doi: 10.1007/978-3-031-56063-7\_33.
+ [2] Vo Ngoc Anh and Alistair Moffat. Pruned query evaluation using pre-computed impacts. In
+     Efthimis N. Efthimiadis, Susan T. Dumais, David Hawking, and Kalervo Järvelin, editors, SIGIR
+     2006: Proceedings of the 29th Annual International ACM SIGIR Conference on Research and
+     Development in Information Retrieval, Seattle, Washington, USA, August 6-11, 2006, pages
+     372–379. ACM, 2006. doi: 10.1145/1148170.1148235.
+ [3] Sebastian Bruch, Franco Maria Nardini, Cosimo Rulli, and Rossano Venturini. Efficient inverted
+     indexes for approximate retrieval over learned sparse representations. In Grace Hui Yang,
+     Hongning Wang, Sam Han, Claudia Hauff, Guido Zuccon, and Yi Zhang, editors, Proceedings
+    5 https://github.com/seanmacavaney/flash-retr
+    6 https://pypi.org/project/flash-retr/
+
+
+
+
+                                                14
+
+
+# PDF 第 15 页
+
+     of the 47th International ACM SIGIR Conference on Research and Development in Information
+     Retrieval, SIGIR 2024, Washington DC, USA, July 14-18, 2024, pages 152–162. ACM, 2024.
+     doi: 10.1145/3626772.3657769.
+ [4] Sebastian Bruch, Maik Fröbe, Tim Hagen, Franco Maria Nardini, and Martin Potthast. Reneuir
+     at SIGIR 2025: The fourth workshop on reaching efficiency in neural information retrieval.
+     In Nicola Ferro, Maria Maistro, Gabriella Pasi, Omar Alonso, Andrew Trotman, and Suzan
+     Verberne, editors, Proceedings of the 48th International ACM SIGIR Conference on Research
+     and Development in Information Retrieval, SIGIR 2025, Padua, Italy, July 13-18, 2025, pages
+     4153–4156. ACM, 2025. doi: 10.1145/3726302.3730358.
+ [5] Parker Carlson, Wentai Xie, Rohil Shah, and Tao Yang. Efficient sparse retrieval with lightweight
+     superblock pruning. In Alistair Moffat, Falk Scholer, Hannah Bast, Marc Najork, and Min
+     Zhang, editors, Proceedings of the 49th International ACM SIGIR Conference on Research and
+     Development in Information Retrieval, SIGIR 2026, MelbourneVICAustralia, July 20-24, 2026,
+     pages 133–144. ACM, 2026. doi: 10.1145/3805712.3809739.
+ [6] Cyril Cleverdon. The cranfield tests on index language devices. In Aslib proceedings, volume 19,
+     pages 173–194. MCB UP Ltd, 1967.
+ [7] Nick Craswell, Bhaskar Mitra, Emine Yilmaz, Daniel Campos, and Jimmy Lin. Overview of
+     the TREC 2021 deep learning track. In Ian Soboroff and Angela Ellis, editors, Proceedings of
+     the Thirtieth Text REtrieval Conference, TREC 2021, online, November 15-19, 2021, volume
+     500-335 of NIST Special Publication. National Institute of Standards and Technology (NIST),
+     2021. URL https://trec.nist.gov/pubs/trec30/papers/Overview-DL.pdf.
+ [8] Zhuyun Dai and Jamie Callan. Context-aware term weighting for first stage passage retrieval. In
+     Jimmy X. Huang, Yi Chang, Xueqi Cheng, Jaap Kamps, Vanessa Murdock, Ji-Rong Wen, and
+     Yiqun Liu, editors, Proceedings of the 43rd International ACM SIGIR conference on research
+     and development in Information Retrieval, SIGIR 2020, Virtual Event, China, July 25-30, 2020,
+     pages 1533–1536. ACM, 2020. doi: 10.1145/3397271.3401204.
+ [9] Laxman Dhulipala, Igor Kabiljo, Brian Karrer, Giuseppe Ottaviano, Sergey Pupyrev, and Alon
+     Shalita. Compressing graphs and indexes with recursive graph bisection. In Balaji Krishnapuram,
+     Mohak Shah, Alexander J. Smola, Charu C. Aggarwal, Dou Shen, and Rajeev Rastogi, editors,
+     Proceedings of the 22nd ACM SIGKDD International Conference on Knowledge Discovery and
+     Data Mining, San Francisco, CA, USA, August 13-17, 2016, pages 1535–1544. ACM, 2016.
+     doi: 10.1145/2939672.2939862.
+[10] Shuai Ding and Torsten Suel. Faster top-k document retrieval using block-max indexes. In
+     Wei-Ying Ma, Jian-Yun Nie, Ricardo Baeza-Yates, Tat-Seng Chua, and W. Bruce Croft, editors,
+     Proceeding of the 34th International ACM SIGIR Conference on Research and Development in
+     Information Retrieval, SIGIR 2011, Beijing, China, July 25-29, 2011, pages 993–1002. ACM,
+     2011. doi: 10.1145/2009916.2010048.
+[11] Shuai Ding, Jinru He, Hao Yan, and Torsten Suel. Using graphics processors for high-
+     performance IR query processing. In Jinpeng Huai, Robin Chen, Hsiao-Wuen Hon, Yunhao
+     Liu, Wei-Ying Ma, Andrew Tomkins, and Xiaodong Zhang, editors, Proceedings of the 17th
+     International Conference on World Wide Web, WWW 2008, Beijing, China, April 21-25, 2008,
+     pages 1213–1214. ACM, 2008. doi: 10.1145/1367497.1367732.
+[12] Shuai Ding, Jinru He, Hao Yan, and Torsten Suel. Using graphics processors for high per-
+     formance IR query processing. In Juan Quemada, Gonzalo León, Yoëlle S. Maarek, and
+     Wolfgang Nejdl, editors, Proceedings of the 18th International Conference on World Wide
+     Web, WWW 2009, Madrid, Spain, April 20-24, 2009, pages 421–430. ACM, 2009. doi:
+     10.1145/1526709.1526766.
+[13] Thibault Formal, Benjamin Piwowarski, and Stéphane Clinchant. SPLADE: sparse lexical
+     and expansion model for first stage ranking. In Fernando Diaz, Chirag Shah, Torsten Suel,
+     Pablo Castells, Rosie Jones, and Tetsuya Sakai, editors, SIGIR ’21: The 44th International
+     ACM SIGIR Conference on Research and Development in Information Retrieval, Virtual Event,
+     Canada, July 11-15, 2021, pages 2288–2292. ACM, 2021. doi: 10.1145/3404835.3463098.
+[14] Thibault Formal, Stéphane Clinchant, Hervé Déjean, and Carlos Lassance. SPLATE: sparse
+     late interaction retrieval. In Grace Hui Yang, Hongning Wang, Sam Han, Claudia Hauff, Guido
+     Zuccon, and Yi Zhang, editors, Proceedings of the 47th International ACM SIGIR Conference
+
+
+                                                 15
+
+
+# PDF 第 16 页
+
+     on Research and Development in Information Retrieval, SIGIR 2024, Washington DC, USA,
+     July 14-18, 2024, pages 2635–2640. ACM, 2024. doi: 10.1145/3626772.3657968.
+[15] David Goldberg. What every computer scientist should know about floating-point arithmetic.
+     ACM Comput. Surv., 23(1):5–48, 1991. doi: 10.1145/103162.103163.
+[16] Mark Harris. Using shared memory in CUDA C/C++. NVIDIA Technical Blog, January
+     2013. URL https://developer.nvidia.com/blog/using-shared-memory-cuda-cc.
+     Accessed: 2026-11-25.
+[17] Harold Stanley Heaps. Information retrieval: Computational and theoretical aspects. Academic
+     Press, Inc., 1978.
+[18] Haibing Huang, Mingming Ren, Yue Zhao, Rebecca J. Stones, Rui Zhang, Gang Wang, and Xi-
+     aoguang Liu. Gpu-accelerated block-max query processing. In Shadi Ibrahim, Kim-Kwang Ray-
+     mond Choo, Zheng Yan, and Witold Pedrycz, editors, Algorithms and Architectures for Parallel
+     Processing - 17th International Conference, ICA3PP 2017, Helsinki, Finland, August 21-23,
+     2017, Proceedings, volume 10393 of Lecture Notes in Computer Science, pages 225–238.
+     Springer, 2017. doi: 10.1007/978-3-319-65482-9\_15.
+[19] Jeff Johnson, Matthijs Douze, and Hervé Jégou. Billion-scale similarity search with gpus. IEEE
+     Trans. Big Data, 7(3):535–547, 2021. doi: 10.1109/TBDATA.2019.2921572.
+[20] Nikita Kitaev, Lukasz Kaiser, and Anselm Levskaya. Reformer: The efficient transformer. In
+     8th International Conference on Learning Representations, ICLR 2020, Addis Ababa, Ethiopia,
+     April 26-30, 2020. OpenReview.net, 2020. URL https://openreview.net/forum?id=
+     rkgNKkHtvB.
+[21] Carlos Lassance and Stéphane Clinchant. An efficiency study for SPLADE models. In Enrique
+     Amigó, Pablo Castells, Julio Gonzalo, Ben Carterette, J. Shane Culpepper, and Gabriella
+     Kazai, editors, SIGIR ’22: The 45th International ACM SIGIR Conference on Research and
+     Development in Information Retrieval, Madrid, Spain, July 11 - 15, 2022, pages 2220–2226.
+     ACM, 2022. doi: 10.1145/3477495.3531833.
+[22] Carlos Lassance, Simon Lupart, Hervé Déjean, Stéphane Clinchant, and Nicola Tonellotto. A
+     static pruning study on sparse neural retrievers. In Hsin-Hsi Chen, Wei-Jou (Edward) Duh,
+     Hen-Hsen Huang, Makoto P. Kato, Josiane Mothe, and Barbara Poblete, editors, Proceedings of
+     the 46th International ACM SIGIR Conference on Research and Development in Information
+     Retrieval, SIGIR 2023, Taipei, Taiwan, July 23-27, 2023, pages 1771–1775. ACM, 2023. doi:
+     10.1145/3539618.3591941.
+[23] Carlos Lassance, Hervé Déjean, Thibault Formal, and Stéphane Clinchant. Splade-v3: New
+     baselines for SPLADE. CoRR, abs/2403.06789, 2024. doi: 10.48550/ARXIV.2403.06789.
+[24] Quentin Lhoest, Albert Villanova del Moral, Yacine Jernite, Abhishek Thakur, Patrick von
+     Platen, Suraj Patil, Julien Chaumond, Mariama Drame, Julien Plu, Lewis Tunstall, Joe Davison,
+     Mario Sasko, Gunjan Chhablani, Bhavitvya Malik, Simon Brandeis, Teven Le Scao, Victor
+     Sanh, Canwen Xu, Nicolas Patry, Angelina McMillan-Major, Philipp Schmid, Sylvain Gugger,
+     Clément Delangue, Théo Matussière, Lysandre Debut, Stas Bekman, Pierric Cistac, Thibault
+     Goehringer, Victor Mustar, François Lagunas, Alexander M. Rush, and Thomas Wolf. Datasets:
+     A community library for natural language processing. In Heike Adel and Shuming Shi, editors,
+     Proceedings of the 2021 Conference on Empirical Methods in Natural Language Processing:
+     System Demonstrations, EMNLP 2021, Online and Punta Cana, Dominican Republic, 7-
+     11 November, 2021, pages 175–184. Association for Computational Linguistics, 2021. doi:
+     10.18653/V1/2021.EMNLP-DEMO.21.
+[25] Jimmy Lin and Peilin Yang. The impact of score ties on repeatability in document ranking. In
+     Benjamin Piwowarski, Max Chevalier, Éric Gaussier, Yoelle Maarek, Jian-Yun Nie, and Falk
+     Scholer, editors, Proceedings of the 42nd International ACM SIGIR Conference on Research
+     and Development in Information Retrieval, SIGIR 2019, Paris, France, July 21-25, 2019, pages
+     1125–1128. ACM, 2019. doi: 10.1145/3331184.3331339.
+[26] Sean MacAvaney. Artifact sharing for information retrieval research. In Nicola Ferro, Maria
+     Maistro, Gabriella Pasi, Omar Alonso, Andrew Trotman, and Suzan Verberne, editors, Pro-
+     ceedings of the 48th International ACM SIGIR Conference on Research and Development in
+     Information Retrieval, SIGIR 2025, Padua, Italy, July 13-18, 2025, pages 3974–3979. ACM,
+     2025. doi: 10.1145/3726302.3730147.
+
+
+                                                16
+
+
+# PDF 第 17 页
+
+[27] Sean MacAvaney, Franco Maria Nardini, Raffaele Perego, Nicola Tonellotto, Nazli Goharian,
+     and Ophir Frieder. Expansion via prediction of importance with contextualization. In Jimmy X.
+     Huang, Yi Chang, Xueqi Cheng, Jaap Kamps, Vanessa Murdock, Ji-Rong Wen, and Yiqun
+     Liu, editors, Proceedings of the 43rd International ACM SIGIR conference on research and
+     development in Information Retrieval, SIGIR 2020, Virtual Event, China, July 25-30, 2020,
+     pages 1573–1576. ACM, 2020. doi: 10.1145/3397271.3401262.
+[28] Sean MacAvaney, Andrew Yates, Sergey Feldman, Doug Downey, Arman Cohan, and Nazli
+     Goharian. Simplified data wrangling with ir_datasets. In Fernando Diaz, Chirag Shah, Torsten
+     Suel, Pablo Castells, Rosie Jones, and Tetsuya Sakai, editors, SIGIR ’21: The 44th International
+     ACM SIGIR Conference on Research and Development in Information Retrieval, Virtual Event,
+     Canada, July 11-15, 2021, pages 2429–2436. ACM, 2021. doi: 10.1145/3404835.3463254.
+[29] Craig Macdonald, Nicola Tonellotto, Sean MacAvaney, and Iadh Ounis. Pyterrier: Declarative
+     experimentation in python from BM25 to dense retrieval. In Gianluca Demartini, Guido
+     Zuccon, J. Shane Culpepper, Zi Huang, and Hanghang Tong, editors, CIKM ’21: The 30th
+     ACM International Conference on Information and Knowledge Management, Virtual Event,
+     Queensland, Australia, November 1 - 5, 2021, pages 4526–4533. ACM, 2021. doi: 10.1145/
+     3459637.3482013.
+[30] Joel Mackenzie, Matthias Petri, and Alistair Moffat. Faster index reordering with bipartite graph
+     partitioning. In Fernando Diaz, Chirag Shah, Torsten Suel, Pablo Castells, Rosie Jones, and
+     Tetsuya Sakai, editors, SIGIR ’21: The 44th International ACM SIGIR Conference on Research
+     and Development in Information Retrieval, Virtual Event, Canada, July 11-15, 2021, pages
+     1910–1914. ACM, 2021. doi: 10.1145/3404835.3462991.
+[31] Joel Mackenzie, Matthias Petri, and Alistair Moffat. Anytime ranking on document-ordered
+     indexes. ACM Trans. Inf. Syst., 40(1):13:1–13:32, 2022. doi: 10.1145/3467890.
+[32] Joel Mackenzie, Andrew Trotman, and Jimmy Lin. Efficient document-at-a-time and score-
+     at-a-time query evaluation for learned sparse representations. ACM Trans. Inf. Syst., 41(4):
+     96:1–96:28, 2023. doi: 10.1145/3576922.
+[33] Yury A. Malkov and Dmitry A. Yashunin. Efficient and robust approximate nearest neighbor
+     search using hierarchical navigable small world graphs. IEEE Trans. Pattern Anal. Mach. Intell.,
+     42(4):824–836, 2020. doi: 10.1109/TPAMI.2018.2889473.
+[34] Antonio Mallia, Michal Siedlaczek, Joel M. Mackenzie, and Torsten Suel. Pisa: Performant
+     indexes and search for academia. In Ryan Clancy, Nicola Ferro 0001, Claudia Hauff, Jimmy
+     Lin, Tetsuya Sakai, and Ze Zhong Wu, editors, Proceedings of the Open-Source IR Replica-
+     bility Challenge co-located with 42nd International ACM SIGIR Conference on Research and
+     Development in Information Retrieval, OSIRRC@SIGIR 2019, Paris, France, July 25, 2019,
+     volume 2409 of CEUR Workshop Proceedings, pages 50–56. CEUR-WS.org, 2019. URL
+     https://ceur-ws.org/Vol-2409/docker08.pdf.
+[35] Antonio Mallia, Michal Siedlaczek, Torsten Suel, and Mohamed Zahran. Gpu-accelerated
+     decoding of integer lists. In Wenwu Zhu, Dacheng Tao, Xueqi Cheng, Peng Cui, Elke A.
+     Rundensteiner, David Carmel, Qi He, and Jeffrey Xu Yu, editors, Proceedings of the 28th ACM
+     International Conference on Information and Knowledge Management, CIKM 2019, Beijing,
+     China, November 3-7, 2019, pages 2193–2196. ACM, 2019. doi: 10.1145/3357384.3358067.
+[36] Antonio Mallia, Omar Khattab, Torsten Suel, and Nicola Tonellotto. Learning passage impacts
+     for inverted indexes. In Fernando Diaz, Chirag Shah, Torsten Suel, Pablo Castells, Rosie Jones,
+     and Tetsuya Sakai, editors, SIGIR ’21: The 44th International ACM SIGIR Conference on
+     Research and Development in Information Retrieval, Virtual Event, Canada, July 11-15, 2021,
+     pages 1723–1727. ACM, 2021. doi: 10.1145/3404835.3463030.
+[37] Antonio Mallia, Torsten Suel, and Nicola Tonellotto. Faster learned sparse retrieval with
+     block-max pruning. In Grace Hui Yang, Hongning Wang, Sam Han, Claudia Hauff, Guido
+     Zuccon, and Yi Zhang, editors, Proceedings of the 47th International ACM SIGIR Conference
+     on Research and Development in Information Retrieval, SIGIR 2024, Washington DC, USA,
+     July 14-18, 2024, pages 2411–2415. ACM, 2024. doi: 10.1145/3626772.3657906.
+[38] Thong Nguyen, Shubham Chatterjee, Sean MacAvaney, Iain Mackie, Jeff Dalton, and Andrew
+     Yates. Dyvo: Dynamic vocabularies for learned sparse retrieval with entities. In Yaser Al-
+     Onaizan, Mohit Bansal, and Yun-Nung Chen, editors, Proceedings of the 2024 Conference
+
+
+                                                 17
+
+
+# PDF 第 18 页
+
+     on Empirical Methods in Natural Language Processing, EMNLP 2024, Miami, FL, USA,
+     November 12-16, 2024, pages 767–783. Association for Computational Linguistics, 2024. doi:
+     10.18653/V1/2024.EMNLP-MAIN.45.
+[39] Thong Nguyen, Mariya Hendriksen, Andrew Yates, and Maarten de Rijke. Multimodal learned
+     sparse retrieval with probabilistic expansion control. In Nazli Goharian, Nicola Tonellotto, Yulan
+     He, Aldo Lipani, Graham McDonald, Craig Macdonald, and Iadh Ounis, editors, Advances
+     in Information Retrieval - 46th European Conference on Information Retrieval, ECIR 2024,
+     Glasgow, UK, March 24-28, 2024, Proceedings, Part II, volume 14609 of Lecture Notes in
+     Computer Science, pages 448–464. Springer, 2024. doi: 10.1007/978-3-031-56060-6\_29.
+[40] Tri Nguyen, Mir Rosenberg, Xia Song, Jianfeng Gao, Saurabh Tiwary, Rangan Majumder,
+     and Li Deng. MS MARCO: A human generated machine reading comprehension dataset. In
+     Tarek Richard Besold, Antoine Bordes, Artur S. d’Avila Garcez, and Greg Wayne, editors,
+     Proceedings of the Workshop on Cognitive Computation: Integrating neural and symbolic
+     approaches 2016 co-located with the 30th Annual Conference on Neural Information Processing
+     Systems (NIPS 2016), Barcelona, Spain, December 9, 2016, volume 1773 of CEUR Workshop
+     Proceedings. CEUR-WS.org, 2016. URL https://ceur-ws.org/Vol-1773/CoCoNIPS_
+     2016_paper9.pdf.
+[41] Francesca Pezzuti, Ophir Frieder, Fabrizio Silvestri, Sean MacAvaney, and Nicola Tonellotto.
+     How ai agents search. PLOS ONE, 21(10):1–21, 10 2026. doi: 10.1371/journal.pone.0360157.
+[42] Stephen E. Robertson, Steve Walker, Susan Jones, Micheline Hancock-Beaulieu, and Mike
+     Gatford. Okapi at TREC-3. In Donna K. Harman, editor, Proceedings of The Third Text REtrieval
+     Conference, TREC 1994, Gaithersburg, Maryland, USA, November 2-4, 1994, volume 500-225
+     of NIST Special Publication, pages 109–126. National Institute of Standards and Technology
+     (NIST), 1994. URL http://trec.nist.gov/pubs/trec3/papers/city.ps.gz.
+[43] Anil Shanbhag, Holger Pirk, and Samuel Madden. Efficient top-k query processing on mas-
+     sively parallel hardware. In Gautam Das, Christopher M. Jermaine, and Philip A. Bernstein,
+     editors, Proceedings of the 2018 International Conference on Management of Data, SIGMOD
+     Conference 2018, Houston, TX, USA, June 10-15, 2018, pages 1557–1570. ACM, 2018. doi:
+     10.1145/3183713.3183735.
+[44] Ashutosh Sharma. Gpusparse: Gpu-accelerated learned sparse retrieval with parallel inverted
+     indices. CoRR, abs/2606.26441, 2026. doi: 10.48550/ARXIV.2606.26441.
+[45] Harsha Vardhan Simhadri, Martin Aumüller, Matthijs Douze, Dmitry Baranchuk, Amir
+     Ingber, Edo Liberty, George Williams, Ben Landrum, Magdalen Dobson Manohar, Mazin
+     Karjikar, Laxman Dhulipala, Meng Chen, Yue Chen, Rui Ma, Kai Zhang, Yuzheng Cai,
+     Jiayang Shi, Weiguo Zheng, Yizhuo Chen, Jie Yin, and Ben Huang. Results of the big
+     ANN: neurips’23 competition. In Danielle Belgrave, Cheng Zhang, Laura N. Montoya,
+     Hsuan-Tien Lin, Razvan Pascanu, Piotr Koniusz, Marzyeh Ghassemi, Nancy Chen, Iván
+     Vladimir Meza Ruíz, and Arturo Loaiza-Bonilla, editors, Advances in Neural Information
+     Processing Systems 38: Annual Conference on Neural Information Processing Systems 2025,
+     NeurIPS 2025, San Diego, CA, USA, December 2-7, 2025 / Mexico City, Mexico, November 30
+     - December 5, 2025, 2025. URL http://papers.nips.cc/paper_files/paper/2025/
+     hash/63092d79154adebd7305dfd498cbff70-Abstract-Datasets_and_Benchmarks_
+     Track.html.
+[46] Karen Sparck Jones. A statistical interpretation of term specificity and its application in retrieval.
+     Journal of documentation, 28(1):11–21, 1972.
+[47] Nandan Thakur, Nils Reimers, Andreas Rücklé, Abhishek Srivastava, and Iryna Gurevych.
+     BEIR: A heterogenous benchmark for zero-shot evaluation of information retrieval models.
+     CoRR, abs/2104.08663, 2021. doi: 10.48550/ARXIV.2104.08663.
+[48] Nicola Tonellotto, Craig Macdonald, and Iadh Ounis. Efficient query processing for scalable
+     web search. Found. Trends Inf. Retr., 12(4-5):319–500, 2018. doi: 10.1561/1500000057.
+[49] Howard R. Turtle and James Flood. Query evaluation: Strategies and optimizations. Inf. Process.
+     Manag., 31(6):831–850, 1995. doi: 10.1016/0306-4573(95)00020-H.
+[50] Vojtech Vancura, Martin Spisák, Rodrigo Alves, and Ladislav Peska. Efficient learning of sparse
+     representations from interactions. In Hakim Hacid, Yoelle Maarek, Francesco Bonchi, Ido Guy,
+     and Emine Yilmaz, editors, Proceedings of the ACM Web Conference 2026, WWW 2026, Dubai,
+
+
+                                                   18
+
+
+# PDF 第 19 页
+
+     United Arab Emirates, originally scheduled for April 13-17, 2026, rescheduled for June 29 -
+     July 3, 2026, pages 8577–8580. ACM, 2026. doi: 10.1145/3774904.3792914.
+[51] Hamed Zamani, Mostafa Dehghani, W. Bruce Croft, Erik G. Learned-Miller, and Jaap Kamps.
+     From neural re-ranking to neural ranking: Learning a sparse representation for inverted indexing.
+     In Alfredo Cuzzocrea, James Allan, Norman W. Paton, Divesh Srivastava, Rakesh Agrawal,
+     Andrei Z. Broder, Mohammed J. Zaki, K. Selçuk Candan, Alexandros Labrinidis, Assaf Schus-
+     ter, and Haixun Wang, editors, Proceedings of the 27th ACM International Conference on
+     Information and Knowledge Management, CIKM 2018, Torino, Italy, October 22-26, 2018,
+     pages 497–506. ACM, 2018. doi: 10.1145/3269206.3271800.
+[52] Justin Zobel and Alistair Moffat. Inverted files for text search engines. ACM Comput. Surv., 38
+     (2):6, 2006. doi: 10.1145/1132956.1132959.
+
+
+
+
+                                                 19
+
+
+# PDF 第 20 页
+
+   Appendix A
+
+                                                                      1 × PRO 6000 GPU                                       2 × PRO 6000 GPUs
+                                                      2k                                                5 GB
+                                                           method                                                  model
+                                                      1k           FlashScan                                               BM25
+Latency (batch=1)
+                                                                   FlashBlockMax                       25 GB               SPLADE-v3
+                              µs/query (log scale)
+
+                                                           note
+                                                     300           postings on host
+
+
+                                                     100
+
+
+                                                  20
+                                                500k
+                                                300k
+Throughput (batch=32)
+
+
+
+
+                                                100k
+                        queries/s (log scale)
+
+
+
+
+                                                     30k
+                                                     10k
+                                                      3k                                               25 GB
+
+                                                      1k                                                5 GB
+                                                     500 22
+                                                         2          223        224      225      226      227    222      223        224      225      226     227
+                                                       (4.2M)     (8.4M)      (17M) (34M) (67M)         (134M) (4.2M)   (8.4M)      (17M) (34M) (67M)        (134M)
+                                                                           documents (log scale)                                 documents (log scale)
+   Figure 7: Latency and throughput measurements of F LASH R ETRIEVE using MS MARCO v2 dev1,
+   varying corpus sizes when running on one or two PRO 6000 GPUs. Circle points indicate that
+   postings are stored partially on the host (system) memory.
+
+
+
+
+                                                                                                         20
