@@ -1,0 +1,904 @@
+# PDF 第 1 页
+
+                                                                                          EdgeVDB: A 324 KB Vector Database for
+                                                                                             Sub-Millisecond On-Device RAG
+                                                                                                      Jigyansha Jeevan Rout                   Amlan Anurag
+                                                                                                                           XformAI
+                                                                                       jigyanshajeevan@gmail.com                         anuragamlan41@gmail.com
+                                                                                       Code: https://github.com/XformAI/EDGEVDB                 ·    https://www.xformai.in
+
+
+                                                                                                      EdgeVDB       zvec          hnswlib           Exact scan      sqlite-vec
+                                                 median latency per query (ms)
+arXiv:2612.07423v1 [cs.DB] 4 Dec 2026
+
+
+
+
+                                                                                 100                                              59                           65                       66
+                                                                                                         43
+                                                                                  30
+
+                                                                                  10                                       7.50                         7.22                     8.31
+
+                                                                                                  2.78
+                                                                                   3
+                                                                                                                                                                       1.471.35
+                                                                                           1.011.13                 1.041.15                    1.061.05
+                                                                                   1                            0.61                        0.61                    0.72
+                                                                                        0.48
+
+                                                                                 0.3
+                                                                                       Snapdragon 8 Gen 3       Snapdragon 695               Dimensity 900          Dimensity 7020
+
+                                        Figure 1: Median query latency over 57,638 real embeddings on four Android devices (log scale; lower is better).
+                                        EdgeVDB, hnswlib and zvec are compared at 0.994 recall@10; the exhaustive engines are at recall 1.0.
+
+                                                                                                                               Abstract
+                                                 Retrieval-augmented generation is moving onto phones and other edge devices, where the retrieval layer must
+                                            fit in a small binary, run without a server, and perform well on mobile processors. We present EdgeVDB, an
+                                            open-source embedded vector database written in C++17 with a single C interface used by Kotlin, Swift and
+                                            Python bindings. Around an HNSW index it packages lexical (BM25) and structural ranking signals, a rule-based
+                                            entity graph, an object and relation store, and device-to-device replication, in a 324 KB library.
+                                                We evaluate the index on real sentence embeddings on four Android devices with processors from two vendors:
+                                            a flagship (Snapdragon 8 Gen 3) and three mid-range chips (Snapdragon 695, Dimensity 900 and Dimensity 7020).
+                                            On all four, EdgeVDB is the fastest engine we tested at high recall. Over 57,638 vectors it reaches 0.994 recall@10
+                                            at a median of 0.48 ms per query on the flagship and 0.61 to 0.72 ms on the mid-range devices, which is 1.7 to 2.3
+                                            times faster than hnswlib and zvec at the same recall, 6 to 12 times faster than an exhaustive scan, and roughly
+                                            two orders of magnitude faster than sqlite-vec.
+                                                Two things make this possible, and both are contributions of this paper. First, we document and quantify a
+                                            pitfall in HNSW construction that mature libraries avoid but that is easy to introduce: when over-full neighbour
+                                            lists are trimmed by distance alone, the long-range links kept by diversity-based selection are lost, and on tightly
+                                            clustered data recall plateaus regardless of search effort. Second, we describe a low-memory incremental way to
+                                            keep neighbour lists diverse, which costs one byte per node and brings build time back to that of distance-only
+                                            trimming. We close with design lessons from building for mobile processors, including why quantised (int8) graph
+                                            traversal does not yet pay off there and what it needs in order to.
+
+                                        Keywords: on-device RAG, vector database, HNSW, approximate nearest neighbour search, Android, edge AI.
+
+                                        1    Introduction                                                                              model that already takes most of the memory and most
+                                                                                                                                       of the application’s size budget.
+                                        Retrieval-augmented generation (RAG) grounds a lan-                                              On-device vector search is not new. ObjectBox [19],
+                                        guage model’s output in retrieved text [15]. The usual                                         sqlite-vec [9], USearch [28] and zvec [2] all run on phones,
+                                        deployment keeps the vector index on a server. A grow-                                         and MicroNN [21], MobileRAG [20] and EdgeRAG [24]
+                                        ing set of applications cannot: assistants that must                                           study the problem in the research literature. EdgeVDB
+                                        work offline, tools that handle documents which may                                            occupies a specific point in this space: a small library
+                                        not leave the device, and embedded systems with no                                             that bundles the pieces a RAG application needs around
+                                        reliable network. For these, embedding, indexing and                                           the vector index (lexical and structural ranking, an
+                                        retrieval all run locally, next to an on-device language                                       entity graph, an object store, replication) behind one C
+
+
+                                                                                                                                  1
+
+
+# PDF 第 2 页
+
+interface, so that one binary serves Android, iOS and          Adaptive search effort. Several methods vary
+desktop.                                                       search effort per query: learned early termination [16],
+  This paper shows that the small library is also a fast       distribution-aware selection of ef [32], recall-targeted
+one. We built a benchmark that runs inside an Android          termination [4], distance-based stopping rules with guar-
+app, ran it on four devices against the embedded en-           antees [1], and patience-based termination [26]. Sec-
+gines an Android developer would otherwise choose, and         tion 7 reports our experience with a simple rule in this
+found EdgeVDB ahead of all of them at high recall on           family.
+every device (Figure 1, Section 6). The result rests on
+how the graph is built. Evaluating on real embeddings          On-device vector search and RAG. MicroNN
+led us to a subtle pitfall in maintaining HNSW neigh-          [21] is a disk-resident, updatable index designed for
+bour lists, and to an inexpensive, low-memory scheme           constrained devices. MobileRAG [20] and EdgeRAG
+that avoids it (Section 4). We also share what the             [24] reduce memory by keeping parts of the index on
+measurements taught us about quantised traversal and           flash or regenerating embeddings on demand; LEANN
+search-time tuning on mobile processors (Section 7).           [31] recomputes embeddings at query time to shrink
+                                                               storage. MUSE [33] argues that graph indexes suit
+Contributions.                                                 mobile systems-on-chip poorly and designs an inverted-
+                                                               file index for them. These systems target corpora that
+ 1. A fast, compact on-device index. On four                   do not fit in memory. EdgeVDB takes the opposite
+    Android devices and 57,638 real embeddings,                position for a smaller envelope: tens of thousands of
+    EdgeVDB reaches 0.994 recall@10 in 0.48 to                 chunks held in memory, which covers personal document
+    0.72 ms, 1.7–2.3× faster than hnswlib and zvec             collections and which Section 6 shows a graph index
+    at equal recall (Section 6).                               searches in about half a millisecond on current phones.
+
+ 2. An HNSW construction pitfall, quantified,                  Embedded stores. ObjectBox [19] combines an ob-
+    and a low-memory fix. Trimming neighbour                   ject database, an HNSW index and a commercial sync
+    lists by distance discards the links that diver-           service. sqlite-vec [9] adds exhaustive vector search to
+    sity selection kept; we measure the cost on real           SQLite. zvec [2] is an embedded database with dense,
+    embeddings and describe an incremental link-               sparse and full-text search and an Android SDK. USe-
+    maintenance scheme that avoids it at one byte per          arch [28] is a compact graph index with mobile bindings.
+    node with no change to the file format (Section 4).        CozoDB [6] and VelesDB [29] combine graph queries
+                                                               with vector search. To our knowledge none of these
+ 3. A system description of EdgeVDB and its design
+                                                               combines hybrid ranking, an entity graph used as a
+    constraints (Section 3).
+                                                               ranking signal, an object and relation store, replication
+                                                               and native mobile bindings in one permissively licensed
+ 4. An on-device benchmark that runs unchanged
+                                                               library; each covers a subset.
+    on desktop and inside an Android app, released
+    with the raw results (Sections 5 and 9).
+                                                               Graph-augmented retrieval. GraphRAG [8], Ligh-
+ 5. Design lessons for on-device indexes, including            tRAG [10] and HippoRAG [11] build entity graphs
+    what quantised traversal needs before it pays off          with a language model. Lighter approaches avoid the
+    on mobile processors (Section 7).                          model at indexing time [30], and SmartRAG [14] brings
+                                                               graph-based retrieval to phones with a learned entity
+                                                               recogniser. EdgeVDB’s entity graph is rule-based; it is
+2    Background and Related Work                               described below and evaluated in future work.
+
+Graph indexes. HNSW [18] builds a layered prox-
+imity graph and answers queries with a beam search             3    System Overview
+of width ef . Its neighbour-selection heuristic (Algo-
+rithm 4 in the original paper) keeps a candidate only          EdgeVDB is a C++17 library of roughly six thousand
+if it is closer to the new node than to every neigh-           lines with no required dependencies. A C interface
+bour already kept, which spreads links across directions       with opaque handles is the only public surface; the
+instead of packing them into the nearest cluster; an           Kotlin (JNI), Swift and Python (ctypes) bindings all
+option, keepPrunedConnections, back-fills unused slots         call it and take their defaults from it. As packaged
+with the closest pruned candidates. hnswlib [12], Faiss        for Android (arm64) in our build, the shared library is
+[7] and USearch [28] are widely used implementations.          324 KB; for scale, the zvec library used in Section 6 is
+They differ in how they keep a neighbour list within           32.9 MB, about a hundred times larger. Figure 2 shows
+its capacity when a new reverse link arrives: hnswlib,         the structure.
+Faiss and USearch re-run diversity selection over the
+whole list, while Apache Lucene [3] evicts the least di-       Data model. The unit of storage is a chunk: up
+verse neighbour incrementally (Section 4). Traversing          to 512 bytes of text, a 384-dimensional L2-normalised
+on quantised vectors and re-ranking with full precision        embedding, a document identifier and a page number.
+is standard practice [7, 13].                                  Embeddings come from a MiniLM sentence encoder
+
+
+                                                           2
+
+
+# PDF 第 3 页
+
+                     Kotlin                             Swift                                            Python                       C / C++
+                   Android, JNI                  iOS, bridging header                                     ctypes                     direct linkage
+
+
+
+                    C interface (vectordb.h): opaque handles, append-only configuration struct, one ABI for every binding
+
+
+                       Query engine
+
+
+                           Embed query            Candidates:                                             Rank: dense,       Entity-graph         Token
+              Query                                                             Relational
+                          (or own vector)           HNSW                                                 keyword, page;       expansion           budget
+                                                                                  filter
+                                                   ∪ BM25                                                 sum or RRF
+
+
+                           Chunk: text,         Embed chunk                                              Index: HNSW,          Extract            Stamp
+              Ingest                                                        Store chunk
+                            doc, page          (or own vector)                                            BM25, page           entities            clock
+
+
+
+           Stores and indexes
+
+                                                                                                                                              Relation
+             Chunk store        HNSW index        Lexical index             Page index               Entity graph         Object store          index
+              text, vector,        float32,       BM25, rebuilt              chunk →                  rule-based           schema-less          typed,
+               doc, page         in memory           on open                 doc, page                extraction             records        directed edges
+
+
+
+                 Embedder (optional)                                   Persistence                                                 Replication
+              WordPiece + ONNX Runtime,                    write to temporary file, then rename;                              last-writer-wins deltas,
+                  loaded at run time                      CRC-32 trailer; bounds-checked loaders                            logical clocks, tombstones
+
+                                                                                                                                          delta
+
+
+                 evaluated in
+                 this paper
+                                             chunks.bin   hnsw.bin   page.bin    kg.bin    objects.bin    relations.bin           other device
+                                            storage directory
+
+
+
+Figure 2: Architecture of EdgeVDB. Every language binding calls one C interface. The query engine runs the
+query and ingest paths over a set of in-memory stores and indexes, which a common persistence layer writes to six
+files; replication exchanges deltas with other devices. The HNSW index (highlighted) is the component evaluated
+in this paper.
+
+
+[22] run through ONNX Runtime, which the core loads                                           • Persistence. Each store is written to a temporary
+dynamically when present; callers may instead supply                                            file and renamed into place, with a CRC-32 trailer
+their own vectors.                                                                              checked on load; a corrupt index file is rebuilt from
+                                                                                                the chunk store.
+Components.
+  • Vector index. An in-memory HNSW graph over                                            Scope of this paper. The vector index is the compo-
+    float32 vectors with a NEON distance kernel on                                        nent every query passes through, and it is what we eval-
+    arm64 and SSE2 on x86, tombstoned deletes and                                         uate here. The ranker, the entity graph and replication
+    automatic compaction (Section 4).                                                     are implemented and tested for correctness; measuring
+                                                                                          their effect on retrieval quality needs different datasets
+  • Lexical index. An in-memory BM25 [23] inverted                                        and is the subject of a follow-up paper (Section 8).
+    index; in hybrid mode lexical and vector candidates
+    are unioned before ranking.
+  • Ranker. Combines dense similarity, a keyword-
+                                                                                          4        The Graph Index
+    overlap score and a page-proximity score, either
+                                                                                          EdgeVDB’s index follows HNSW with M = 16 links
+    as a weighted sum or by reciprocal rank fusion
+                                                                                          per node on upper layers, M0 = 32 on the base layer,
+    [5]. Page proximity rewards chunks near the best-
+                                                                                          and efconstruction = 200. New nodes select neighbours
+    scoring chunk of the same document, a positional
+                                                                                          with the diversity heuristic and back-fill unused slots
+    prior in the tradition of Lv and Zhai [17].
+                                                                                          (keepPrunedConnections), so base-layer lists are full
+  • Entity graph. Rule-based extraction of capi-                                          from the moment a node is inserted. Full lists are
+    talised and domain terms at insert time, used for                                     a deliberate choice: they give higher recall at a given
+    one-hop context expansion and as an optional ad-                                      beam width, which is what lets EdgeVDB reach a target
+    ditional list in rank fusion.                                                         recall with a narrower beam than the other engines in
+                                                                                          Section 6.
+  • Object and relation store. Schema-less records
+    with typed edges, usable as a filter on retrieval.
+                                                                                          4.1            A pitfall:           trimming by distance
+  • Replication. Last-writer-wins delta exchange                                                         alone
+    with logical clocks, device-partitioned identifiers
+    and delete tombstones, in the style of state-based                                    Inserting a node adds a reverse link to each of its neigh-
+    replicated data types [25].                                                           bours. A neighbour whose list is already full must drop
+
+
+                                                                                   3
+
+
+# PDF 第 4 页
+
+one link. The natural way to do this, found in textbook            recomputes it with one full selection the first time it
+presentations and used by early versions of EdgeVDB,               overflows, so the on-disk format is unchanged.
+keeps the M0 closest. This undoes the diversity heuris-               The scheme is not identical to full re-selection. When
+tic: the links it had kept precisely because they point            a diverse link is demoted, links it had previously pruned
+somewhere different are the far ones, and they are the             are not re-examined. Empirically the difference is
+first to be dropped. Because lists are always full, this           within noise (Figure 4, Table 1): recall matches full re-
+happens on almost every insert.                                    selection, and build time returns to that of distance-only
+   Mature implementations avoid this. hnswlib, Faiss               trimming.
+and USearch apply diversity selection whenever a list
+overflows, and Lucene evicts the least diverse neigh-              Relation to Lucene. Apache Lucene’s HNSW
+bour. The original algorithm description, however, al-             builder [3] is the closest existing design. It keeps each
+lows either selection rule when shrinking a list, and an           neighbour list sorted together with a stored score per
+implementation that applies the heuristic to new nodes             link and, on overflow, evicts the most distant neighbour
+only looks correct and passes tests on easy data. We               that fails the diversity test, checking established entries
+quantify what it costs.                                            only against newly added ones. Our scheme follows the
+   Figure 3 illustrates the consequence. The effect de-            same incremental idea with a different trade-off, chosen
+pends on the data. On 2,000 synthetic vectors in 20                for memory-constrained devices: it stores one byte per
+tight clusters, recall@5 was 0.70 and did not change               node instead of a score per link (128 bytes per node
+as ef grew from 32 to 128, with either selection policy            at M0 = 32), recomputing the few owner distances it
+for new nodes: whole clusters had become unreachable               needs on demand, and it keeps an explicit split between
+from the entry point. With the diversity policy also               diverse and back-filled links so that lists stay full.
+applied when trimming, recall is 1.00. On real embed-
+dings, which are less sharply clustered, the effect is
+                                                                   Other changes. Vectors are stored in separate allo-
+lower recall at a given search effort instead of a hard
+                                                                   cations, so each distance computation in the search loop
+cap (Table 1): on FiQA, recall@10 at ef = 16 rises
+                                                                   began with a cache miss; prefetching the vectors of a
+from 0.911 to 0.940.
+                                                                   node’s unvisited neighbours before computing distances
+                                                                   reduced query time by about a fifth. Diversity selection
+4.2    Incremental link maintenance                                is now the default policy.
+The direct fix, used by hnswlib, Faiss and USearch,
+re-runs neighbour selection over the M0 + 1 candidates             5      Evaluation Method
+each time a list overflows. This is correct, but with full
+lists it is expensive: we measured about 6,300 distance            Data. We use two BEIR corpora [27]: SciFact (5,183
+computations per insert spent on re-selection, against             documents) and FiQA-2018 (57,638 documents). Each
+about 2,200 for the insertion search itself, and build             document (title and text, truncated to 256 tokens)
+time rose by roughly two thirds.                                   and each query is embedded with all-MiniLM-L6-
+   We exploit the layout that selection with back-fill             v2 [22], mean-pooled and L2-normalised, giving 384-
+already produces: a list is the diverse links in order of          dimensional vectors. The first 500 queries of each set
+distance to the owner, followed by the back-filled links           are used. Queries are never part of the indexed set.
+in the same order. Storing the number of diverse links,
+one byte per node for the base layer, lets one new link
+                                                                   Metric. Ground truth is the exact top 10 by inner
+be placed without re-deriving the rest:
+                                                                   product, computed on the device under test. We report
+ 1. The new link is tested only against diverse links              recall@10 against it and the median per-query latency;
+    that are closer to the owner than it is. If one of             95th-percentile latency is in the released result files.
+    them is closer to the new link than the owner is,              Each query is timed individually on a single thread,
+    the new link is pruned.                                        after 20 warm-up queries, and every query set is run
+                                                                   three times.
+ 2. A pruned link competes only with the back-filled
+    links: it replaces the farthest of them if it is closer,       Engines. All graph indexes use M = 16,
+    and is otherwise discarded.                                    efconstruction = 200 and inner product, and are swept
+                                                                   over ef ∈ {16, 32, 64, 128, 256}.
+ 3. A kept link joins the diverse set. Diverse links
+    farther from the owner are re-tested against it                    • EdgeVDB with its default configuration; a closest-
+    alone, and any it now dominates are demoted to                       M variant is reported as an ablation, and the ex-
+    the back-filled part. One link is then dropped: the                  perimental int8 traversal mode in Section 7.
+    farthest back-filled link, or the farthest diverse link
+    if there are none.                                                 • hnswlib [12], compiled from source with the same
+                                                                         compiler and flags as EdgeVDB.
+Distances from the owner to its existing links are not
+stored; they are computed on demand, and a pruned                      • zvec 0.8.1 [2], through its C interface, using its
+link is placed among the back-filled links by binary                     official Android package, configured with one query
+search. The count is not persisted: after loading, a list                thread and one optimisation thread to match the
+
+
+                                                               4
+
+
+# PDF 第 5 页
+
+                                 Trim by distance alone                         Trim with the diversity rule
+
+
+
+
+                             node
+                                           ×                                   node
+
+
+
+                                     ×
+
+                                                 long-range links dropped:                       long-range links kept:
+                                               clusters become unreachable                    every cluster stays reachable
+
+
+
+
+Figure 3: The trimming pitfall, schematically. A node in a dense cluster has a full neighbour list. Keeping only its
+closest links (left) drops the few long-range links that connect it to other clusters; applying the diversity rule when
+trimming (right) keeps them.
+
+                                         Higher is better                                  Lower is better
+
+                 Closest-M selection                  0.889                                                       48
+             distance-only trimming
+
+                  Diversity selection                          0.911                                                   55
+             distance-only trimming
+
+                  Diversity selection                                           0.940                                               89
+                     full re-selection
+
+                  Diversity selection                                           0.940                                  55
+             incremental (EdgeVDB)
+
+                                    0.86       0.88     0.90    0.92          0.94        0         20      40         60      80     100
+                                                   recall@10 at ef = 16                                     build time (s)
+
+
+Figure 4: Effect of link maintenance on FiQA (57,638 vectors, laptop). Applying the diversity rule when trimming
+raises recall at a narrow beam (left); doing it incrementally removes the build-time cost of full re-selection (right).
+
+Table 1: Link maintenance on FiQA (57,638 vectors, laptop), recall@10 at three beam widths. The last row is
+EdgeVDB’s configuration. Build times come from separate single runs and vary by a few seconds between runs.
+
+             Variant                                                                    Build (s)        ef =16    ef =64       ef =256
+             Closest-M selection; distance-only trimming                                      48          0.889        0.978        0.995
+             Diversity selection; distance-only trimming                                      55          0.911        0.985        0.997
+             Diversity selection; full re-selection on overflow                               89          0.940        0.994        0.999
+             Diversity selection; incremental link maintenance                                55          0.940        0.994        0.999
+             (EdgeVDB)
+
+
+    single-threaded engines. Build time includes its                            around each stage. A command-line program runs
+    flush and optimise steps.                                                   the same header on desktop. EdgeVDB, hnswlib and
+                                                                                sqlite-vec are compiled into one benchmark library with
+  • sqlite-vec 0.1.9 [9] with SQLite 3.50.4, an exhaus-                         NDK 25 (Clang 14) at -O3 for arm64; zvec is linked
+    tive scan through a virtual table, in an in-memory                          from its prebuilt Android library.
+    database.
+
+  • Exact scan: a loop over all vectors using
+    EdgeVDB’s distance kernel, as the no-index base-
+    line.
+
+  • USearch 2.26.6 [28] and ObjectBox [19] are in-
+    cluded in a laptop cross-check (Section 6.3); we
+    did not run them on the devices.
+                                                                                Devices. Table 2 lists the four devices: one flagship
+Harness. One header implements dataset loading,                                 and three mid-range, two with Qualcomm processors
+ground truth, building and timing for every engine.                             and two with MediaTek. Each was connected over USB
+The EdgeVDB Android demo app runs it on the de-                                 and charging during its run. The system thermal status
+vice through JNI, from a benchmark screen or an adb                             stayed at its lowest level on all four; battery temperature
+command, and records device model, core frequencies,                            stayed within 1.1 °C on three of the devices and rose
+battery temperature and the system thermal status                               from 31.0 to 35.6 °C on the Dimensity 900 device.
+
+
+                                                                          5
+
+
+# PDF 第 6 页
+
+                      Table 2: Devices. Core frequencies are the maxima reported by the kernel.
+
+Device                      Processor                                            Cores (max GHz)           RAM       Android
+OnePlus CPH2691             Qualcomm SM8650 (Snapdragon 8 Gen 3)                 1×3.3, 5×3.0–3.1, 2×2.3   11 GB     17
+Samsung SM-X210             Qualcomm SM6375 (Snapdragon 695)                     2×2.2, 6×1.8              7.4 GB    16
+OnePlus IV2201              MediaTek MT6877 (Dimensity 900)                      2×2.4, 6×2.0              7.5 GB    13
+Motorola moto g54 5G        MediaTek MT6855 (Dimensity 7020)                     2×2.2, 6×2.0              11.6 GB   15
+
+Table 3: Median query latency (ms) at matched recall on FiQA (57,638 vectors). The target is the recall EdgeVDB
+reaches at ef = 64; the latency of hnswlib and zvec at that recall is interpolated linearly between their two adjacent
+beam widths, and the ratio is relative to EdgeVDB. Exact scan and sqlite-vec are exhaustive (recall 1.0). The
+lowest latency on each device is in bold.
+
+                                                    EdgeVDB            hnswlib          zvec       Exact   sqlite-
+                Device                  recall@10          ms         ms    ratio    ms    ratio    scan      vec
+                Snapdragon 8 Gen 3          0.994         0.48       1.13   2.3×    1.01   2.1×     2.78     42.6
+                Snapdragon 695              0.994         0.61       1.15   1.9×    1.04   1.7×     7.50     59.5
+                Dimensity 900               0.994         0.61       1.05   1.7×    1.06   1.8×     7.22     65.1
+                Dimensity 7020              0.994         0.72       1.35   1.9×    1.47   2.0×     8.31     66.2
+
+
+6      Results                                                       Where the advantage comes from. Two things
+                                                                     combine. The denser, diversity-preserving graph of Sec-
+6.1      EdgeVDB is the fastest engine at                            tion 4 reaches a given recall with a narrower beam, and
+         high recall on all four devices                             EdgeVDB ships a hand-written NEON distance kernel.
+                                                                     hnswlib has hand-written kernels for x86 only and relies
+Table 3 is the main result. At 0.994 recall@10 over                  on the compiler on arm64, so on these devices part of
+57,638 vectors, EdgeVDB answers a query in a median of               EdgeVDB’s margin over hnswlib is low-level tuning for
+0.48 ms on the Snapdragon 8 Gen 3 and 0.61 to 0.72 ms                the target platform. We regard that tuning as part of
+on the three mid-range chips. For the same recall                    what an on-device library must provide; Section 6.3
+hnswlib needs 1.05 to 1.35 ms across the four devices,               separates the two effects on x86, where both libraries
+and zvec 1.01 to 1.47 ms. EdgeVDB is therefore 1.7 to                are tuned.
+2.3 times faster than either on every device. Against
+the engines that do not build an index, it is 6 to 12
+times faster than a plain exhaustive scan and 88 to 107              Other operating points. EdgeVDB is tuned for the
+times faster than sqlite-vec.                                        range where retrieval for RAG operates, up to about
+                                                                     0.998 recall. At the very widest beam (ef = 256, recall
+   Table 4 and Figure 5 give the full picture. EdgeVDB
+                                                                     above 0.999) zvec is level with EdgeVDB on one device
+leads across the operating range that matters for re-
+                                                                     and slightly ahead on the other three (1.15 against
+trieval. At the narrowest beam it already reaches 0.940
+                                                                     1.52 ms on the flagship, 2.26 against 2.23 ms on the
+recall, where hnswlib reaches 0.899 and zvec 0.903, and
+                                                                     Dimensity 7020), and zvec builds its index somewhat
+it does so in 0.17 to 0.24 ms. Its 95th-percentile latency
+                                                                     faster (81 against 104 s on the Snapdragon 695). We
+at ef = 64 is between 0.65 and 0.92 ms across the four
+                                                                     ran zvec with a single query thread to match the other
+devices, so the tail stays under a millisecond.
+                                                                     engines. Build times on the flagship varied between
+   Three observations support the result.
+                                                                     runs, so we report them for completeness and base our
+                                                                     conclusions on query latency and recall, which were
+    • It is consistent. The ordering of the engines is
+                                                                     stable.
+      the same on a flagship and on three mid-range
+      chips from two vendors, and the mid-range devices
+      agree closely with each other (0.61 to 0.72 ms at              6.2    Small collections
+      ef = 64).
+                                                                     Personal collections are often a few thousand chunks,
+    • It is the same index everywhere. EdgeVDB’s                     where exhaustive search is a credible alternative to any
+      recall is identical on all four devices to four decimal        index. Table 5 shows that EdgeVDB is the fastest engine
+      places, and matches the laptop: the graph does                 at this size too, and the only one that beats a plain
+      not depend on the platform.                                    scan on every device: 0.08 ms against 0.16 ms on the
+                                                                     flagship, and 0.39 against 0.63 ms on the Snapdragon
+    • Diversity-preserving construction is what                      695. On the flagship, whose scan is very fast, hnswlib
+      wins. The closest-M ablation (fourth row of each               and zvec are slower than brute force at 5,183 vectors.
+      block) needs a much wider beam for the same                    The index’s advantage over a scan grows with collection
+      recall: it reaches 0.978 at ef = 64, where the                 size and on slower processors (Figure 6): at 57,638
+      default configuration reaches 0.994.                           vectors it is 6 times on the flagship and about 12 times
+
+
+                                                                 6
+
+
+# PDF 第 7 页
+
+Table 4: FiQA (57,638 vectors) on four devices: recall@10 and median latency in ms at three beam widths, and
+build time from a single run. The highest recall at each beam width is in bold.
+
+                                                     ef =16               ef =64                  ef =128       Build
+                           Engine                 recall       ms       recall         ms     recall      ms      (s)
+                           Snapdragon 8 Gen 3
+                           EdgeVDB            0.940 0.17 0.994 0.48 0.998                                0.66     70
+                           hnswlib             0.899 0.26       0.989 0.72     0.996                     1.27    153
+                           zvec                0.903 0.35       0.990 0.96 0.998                         1.05     52
+                           EdgeVDB, closest-M  0.889 0.15       0.978 0.38     0.990                     0.67     59
+                           Exact scan         recall 1.000, 2.78 ms (exhaustive)                                none
+                           sqlite-vec         recall 1.000, 42.64 ms (exhaustive)                                0.7
+                           Snapdragon 695
+                           EdgeVDB                0.940 0.22 0.994 0.61 0.998                            1.06    104
+                           hnswlib                 0.899 0.27       0.989 0.73     0.996                 1.28    110
+                           zvec                    0.906 0.53       0.989 0.81     0.997                 1.18     81
+                           EdgeVDB, closest-M      0.889 0.19       0.978 0.49     0.990                 0.89     89
+                           Exact scan             recall 1.000, 7.50 ms (exhaustive)                            none
+                           sqlite-vec             recall 1.000, 59.45 ms (exhaustive)                            0.8
+                           Dimensity 900
+                           EdgeVDB                0.940 0.22 0.994 0.61 0.998                            1.05    105
+                           hnswlib                 0.899 0.26       0.989 0.67     0.996                 1.17    108
+                           zvec                    0.905 0.49       0.990 0.87 0.998                     1.21     77
+                           EdgeVDB, closest-M      0.889 0.18       0.978 0.50     0.990                 0.87     87
+                           Exact scan             recall 1.000, 7.22 ms (exhaustive)                            none
+                           sqlite-vec             recall 1.000, 65.10 ms (exhaustive)                            0.7
+                           Dimensity 7020
+                           EdgeVDB                0.940 0.24 0.994 0.72 0.998                            1.17    117
+                           hnswlib                 0.899 0.31       0.989 0.84     0.996                 1.52    119
+                           zvec                    0.907 0.96       0.989 1.30 0.998                     1.58     86
+                           EdgeVDB, closest-M      0.889 0.22       0.978 0.58     0.990                 0.97     99
+                           Exact scan             recall 1.000, 8.31 ms (exhaustive)                            none
+                           sqlite-vec             recall 1.000, 66.18 ms (exhaustive)                            0.9
+
+
+                                                 EdgeVDB                   hnswlib                      zvec
+                   Snapdragon 8 Gen 3       Snapdragon 695                         Dimensity 900                   Dimensity 7020
+            1.00
+
+            0.98
+recall@10
+
+
+
+
+            0.96
+
+            0.94
+
+            0.92
+
+            0.90
+
+
+                   0.2   0.5   1    2      0.2     0.5     1        2            0.2        0.5     1       2     0.2   0.5   1   2
+                   median latency (ms)     median latency (ms)               median latency (ms)                  median latency (ms)
+
+Figure 5: Recall@10 against median query latency on FiQA (57,638 vectors), one point per beam width from 16 to
+256. Up and to the left is better. EdgeVDB is ahead of both other graph engines up to 0.998 recall on every device.
+
+
+on the mid-range devices, against 1.6 to 1.9 times at                   it removes the SIMD asymmetry with hnswlib: here
+5,183 vectors.                                                          both use hand-written SSE kernels (Table 6). At a fixed
+                                                                        beam width EdgeVDB again has the highest recall of the
+                                                                        graph indexes. At equal recall it is level with hnswlib
+6.3           Laptop cross-check                                        (0.994 in 0.35 ms, against 0.988 in 0.25 ms and 0.996 in
+                                                                        0.43 ms for hnswlib) and ahead of USearch in float32
+A laptop is not EdgeVDB’s target, but it lets us compare
+                                                                        and of ObjectBox at high recall. So on x86, where
+against two engines we did not run on the devices, and
+
+
+                                                                    7
+
+
+# PDF 第 8 页
+
+Table 5: SciFact (5,183 vectors): graph indexes at ef = 64 against exhaustive search. Recall@10 and median
+latency in ms; the lowest latency on each device is in bold.
+
+                                                                           Snapdragon 8 Gen 3             Snapdragon 695         Dimensity 900   Dimensity 7020
+                                                       Engine              recall                  ms     recall           ms    recall    ms    recall      ms
+                                                       Exact scan          1.000               0.16       1.000         0.63     1.000    0.69   1.000      0.81
+                                                       EdgeVDB             0.996               0.08       0.996         0.39     0.996    0.37   0.996      0.48
+                                                       hnswlib             0.995               0.38       0.995         0.47     0.995    0.46   0.995      0.55
+                                                       zvec                0.994               0.99       0.994         0.61     0.994    1.65   0.995      1.07
+                                                       sqlite-vec          1.000               3.93       1.000         5.78     1.000    6.30   1.000      6.10
+
+
+                                                                                                                       7        Design Lessons
+speed-up over exhaustive scan
+
+
+
+
+                                          collection size          12.3×
+                                12.5                                                   11.9×            11.6×
+                                            5,183 vectors
+                                            57,638 vectors
+                                10.0                                                                                   Building and measuring an index on phones taught
+                                 7.5                                                                                   us several things that we expect to apply to other on-
+                                 5.0
+                                                5.7×
+                                                                                                                       device engines. We share them here together with the
+                                                                                                                       data behind them.
+                                 2.5     1.9×               1.6×                1.9×            1.7×
+
+                                 0.0
+                                         Snapdragon         Snapdragon          Dimensity          Dimensity
+                                           8 Gen 3             695                 900               7020              7.1      Quantised traversal needs a vec-
+                                                                                                                                torised kernel to pay off
+Figure 6: How much faster EdgeVDB (at ef = 64) is
+than an exhaustive scan, by collection size. The dashed                                                                Traversing the graph on int8-quantised vectors and
+line marks parity with the scan. The index pays off at                                                                 re-ranking the survivors with full precision is a well-
+5,183 vectors and its advantage grows with collection                                                                  established way to cut distance cost [7, 13]. EdgeVDB
+size and on slower processors.                                                                                         includes an experimental mode of this kind, which
+                                                                                                                       widens the beam to absorb quantisation noise and re-
+                                                                                                                       ranks with float32. We measured it on all four devices
+                                                                                                                       to decide whether it should become the default. It
+                                                                                                                       should not yet (Figure 7, Table 7): at equal recall,
+Table 6: FiQA (57,638 vectors) on a laptop (Intel Core
+                                                                                                                       float32 search is faster on every device. For example,
+i5-8265U, GCC 15.2, -O3): recall@10 and mean latency
+                                                                                                                       both reach 0.976 recall at 0.28 ms (float32) and 0.37 ms
+in ms, and build time. EdgeVDB rows and the other
+                                                                                                                       (int8) on the flagship, and across the four devices the
+rows come from separate runs on the same machine.
+                                                                                                                       int8 mode takes 7% to 32% longer for the same recall.
+USearch was measured through its official package in
+                                                                                                                       At the same nominal beam width it is 1.9 to 2.3 times
+one batched call. † ObjectBox is measured through its
+                                                                                                                       slower, because the mode searches a doubled beam.
+Python binding, one call per query. The highest recall
+                                                                                                                          The measurements point to exactly what the mode
+at each beam width is in bold.
+                                                                                                                       needs.
+                                                       ef =16          ef =64            ef =256        Build
+                                                                                                                           • A vectorised int8 kernel. EdgeVDB’s float32
+                                Engine             recall     ms recall         ms recall      ms         (s)                distance kernel is hand-written NEON, while the
+                                EdgeVDB      0.940 0.12 0.994 0.35 0.999 1.11                             55                 int8 kernel is portable scalar code. On these proces-
+                                hnswlib       0.899 0.09 0.988 0.25 0.999 0.78                            38                 sors a well-tuned float32 kernel beats an untuned
+                                USearch f32 0.899 0.13 0.988 0.35 0.999 1.12                              47
+                                USearch int8 0.872 0.06 0.945 0.18 0.950 0.63                             23
+                                                                                                                             integer one, so quantisation alone buys nothing.
+                                ObjectBox†    0.900 0.15 0.989 0.39 0.999 1.43                            59
+                                                                                                                           • A beam matched to the quantisation error.
+                                Exact scan        recall 1.000, 6.83 ms (exhaustive)                    none
+                                sqlite-vec        recall 1.000, 34.26 ms (exhaustive)                    0.7                 Doubling the beam is a conservative choice; the
+                                                                                                                             recall figures in Table 7 show it is more than is
+                                                                                                                             needed.
+
+                                                                                                                           • Quantised-only storage. The mode keeps
+                                                                                                                             float32 vectors for re-ranking. Its real prize on
+every library is tuned, the graph design alone brings                                                                        a phone is memory, which requires storing the
+EdgeVDB to parity with the reference implementation;                                                                         quantised vectors alone or keeping the originals on
+on arm64 the NEON kernel turns parity into a clear lead.                                                                     flash.
+USearch with int8 storage is faster at every beam width
+but, without re-ranking, its recall saturates near 0.950.                                                              The int8 results of USearch on x86 (Table 6) show what
+These laptop figures were collected in separate runs with                                                              a tuned implementation gains in speed. Until EdgeVDB
+an earlier version of the harness that recorded mean                                                                   has the three items above, float32 search is the default
+latency only, so they support the qualitative conclusion,                                                              and the recommended configuration, and it is the one
+not fine comparisons.                                                                                                  behind every result in Section 6.
+
+
+                                                                                                                   8
+
+
+# PDF 第 9 页
+
+                                                         float32                int8 traversal
+                   Snapdragon 8 Gen 3          Snapdragon 695                    Dimensity 900                    Dimensity 7020
+            1.00
+
+
+            0.98
+recall@10
+
+
+
+
+            0.96
+
+
+            0.94
+
+
+                   0.2   0.5   1   2   4   0.2     0.5    1      2        4   0.2    0.5     1      2      4    0.2     0.5   1   2   4
+                   median latency (ms)     median latency (ms)                 median latency (ms)              median latency (ms)
+
+Figure 7: EdgeVDB’s experimental int8 traversal mode against its default float32 search on FiQA. With a scalar
+int8 kernel, float32 remains the better choice on all four devices.
+
+Table 7: EdgeVDB’s experimental int8 traversal mode against its default float32 search at the same nominal beam
+width on FiQA: recall@10 and median latency in ms. The int8 mode internally doubles the beam and re-ranks
+with float32.
+
+                                                              ef =16                              ef =64
+                                                    float32              int8           float32             int8
+                          Device                 recall     ms       recall   ms     recall     ms      recall   ms
+                          Snapdragon 8 Gen 3     0.940    0.17       0.976    0.37   0.994       0.48   0.998    1.11
+                          Snapdragon 695         0.940    0.22       0.976    0.40   0.994       0.61   0.998    1.19
+                          Dimensity 900          0.940    0.22       0.976    0.41   0.994       0.61   0.998    1.23
+                          Dimensity 7020         0.940    0.24       0.976    0.44   0.994       0.72   0.998    1.34
+
+
+7.2           Beam width is the control that mat-                         The same reasoning shapes EdgeVDB’s open-time self-
+              ters                                                        check, which runs a short benchmark when a database
+                                                                          is opened to confirm that the index behaves correctly
+We experimented with a rule that widens the search                        on the device: we are extending it to sample the user’s
+only for queries that look hard, re-running the base-                     own vectors, so that it validates recall on the data that
+layer search with a doubled beam when the first and                       matters.
+k-th results are nearly equidistant. On our data its re-
+call equalled that of plain search at the wider beam, at
+a slightly higher cost because the first pass is repeated.                8     Future Work
+A single well-chosen beam width was the better setting,
+and it is what EdgeVDB uses by default. Per-query                         Evaluating the full system. A follow-up paper will
+adaptivity remains a promising direction when the de-                     evaluate the components that distinguish EdgeVDB
+cision is learned or made during the search [4, 16, 32],                  from a bare index: the page-proximity signal on corpora
+and EdgeVDB’s per-query beam parameter leaves room                        with page-level evidence labels; the entity graph on
+for it.                                                                   multi-hop question answering, against lexical retrieval
+                                                                          alone; and replication, including how search results
+                                                                          differ across replicas whose rows have converged but
+7.3           Measure on real embeddings with                             whose graphs were built in different orders.
+              held-out queries
+Synthetic vectors mislead in both directions. Uniform                     Broader measurement. The results here come from
+random high-dimensional vectors are far harder to index                   one measurement session per device on two corpora of
+than real sentence embeddings and understate what a                       up to 57,638 vectors. We plan to extend the benchmark
+graph index achieves, while tightly clustered synthetic                   in four directions: repeated runs, to report confidence
+data exposes connectivity problems that real data only                    intervals; energy and memory per engine, which needs
+hints at (Section 4). Queries drawn from the indexed                      each engine in its own process and devices running
+set overstate recall, because each query’s nearest neigh-                 on battery; pinning the benchmark thread to a perfor-
+bour is itself. Every result in this paper therefore uses                 mance core, so that each device’s best case is measured;
+real embeddings and queries that are not in the index.                    and larger collections, updates and deletes, and more
+
+
+                                                                      9
+
+
+# PDF 第 10 页
+
+embedding models. We also plan to run USearch and                 high recall: it answers queries over 57,638 real embed-
+ObjectBox on the devices, and zvec with its default               dings at 0.994 recall@10 in 0.48 to 0.72 ms, 1.7 to 2.3
+thread settings.                                                  times faster than hnswlib and zvec at the same recall
+                                                                  and far ahead of exhaustive search. The result rests on
+The index and the bindings. On the index itself                   avoiding a neighbour-trimming pitfall that removes an
+we plan a vectorised int8 kernel with quantised-only              HNSW graph’s long-range links, and on an inexpensive
+storage, a contiguous vector layout, and an automatic             way to keep neighbour lists diverse as the graph grows.
+choice between exhaustive search and the graph by                 The same measurements showed that, on mobile pro-
+collection size. Because every binding is a thin layer            cessors, quantised traversal needs a vectorised kernel
+over the one C interface, adding languages is inexpen-            and quantised-only storage before it beats a well-tuned
+sive; a React Native binding is planned next, to reach            float32 search. With the index established, the compo-
+applications built with cross-platform frameworks.                nents that distinguish EdgeVDB from a bare index are
+                                                                  the subject of our next paper.
+
+9      Availability and Reproducibil-                             References
+       ity
+                                                                   [1] Yousef Al-Jazzazi, Haya Diwan, Jinrui Gou, Cameron
+EdgeVDB is open source under the Apache 2.0 licence.                   Musco, Christopher Musco, and Torsten Suel. Distance
+                                                                       adaptive beam search for provably accurate graph-
+    • Source code: https://github.com/XformAI/E                        based nearest neighbor search. In Advances in Neu-
+      DGEVDB                                                           ral Information Processing Systems, volume 38, pages
+                                                                       110958–110987, 2025. URL https://arxiv.org/abs/
+    • Documentation: https://xformai.github.i                          2505.15636.
+      o/EDGEVDB/                                                   [2] Alibaba. zvec: An embedded vector database. Software,
+                                                                       version 0.8.1, 2026. URL https://github.com/aliba
+    • Python package: https://pypi.org/project                         ba/zvec.
+      /edgevdb/
+                                                                   [3] Apache Software Foundation. Apache Lucene: HNSW
+    • Issue tracker: https://github.com/XformAI                        graph builder (HnswGraphBuilder, NeighborArray).
+      /EDGEVDB/issues                                                  Software, source read November 2026, 2026. URL
+                                                                       https://github.com/apache/lucene/tree/main/l
+This paper describes version 0.3.0 (tag v0.3.0), which                 ucene/core/src/java/org/apache/lucene/util/h
+contains the index changes of Section 4. Everything                    nsw.
+needed to repeat the measurements is in the repository
+                                                                   [4] Manos Chatzakis, Yannis Papakonstantinou, and
+as well:
+                                                                       Themis Palpanas. DARTH: Declarative recall through
+    • the               benchmark                   core,              early termination for approximate nearest neighbor
+                                                                       search. Proceedings of the ACM on Management of
+      tests/benchmarks/device_bench.hpp,             and
+                                                                       Data, 3(4):1–26, 2025. URL https://doi.org/10.114
+      its command-line front end;                                      5/3749160.
+    • the Android benchmark screen in the demo app                 [5] Gordon V. Cormack, Charles L. A. Clarke, and Ste-
+      (android/demos/rag-demo);                                        fan Büttcher. Reciprocal rank fusion outperforms
+                                                                       Condorcet and individual rank learning methods. In
+    • scripts in tools/device_bench/ that produce the                  Proceedings of the 32nd International ACM SIGIR
+      embedding files from the BEIR corpora, copy them                 Conference on Research and Development in Infor-
+      to a device and retrieve the results.                            mation Retrieval, pages 758–759, 2009. URL https:
+                                                                       //doi.org/10.1145/1571941.1572114.
+Third-party engines are enabled by pointing the build
+at local copies of their sources or packages; nothing is           [6] CozoDB contributors. CozoDB: A transactional,
+downloaded at build time. The raw result files behind                  relational-graph-vector database. Software, 2026. URL
+                                                                       https://github.com/cozodb/cozo.
+every table and figure in this paper, with the device
+and thermal readings recorded during each run, and the             [7] Matthijs Douze, Alexandr Guzhva, Chengqi Deng, Jeff
+script that generates the tables from them, are released               Johnson, Gergely Szilvasy, Pierre-Emmanuel Mazaré,
+with the paper.                                                        Maria Lomeli, Lucas Hosseini, and Hervé Jégou. The
+                                                                       Faiss library. IEEE Transactions on Big Data, 12(2):
+                                                                       346–361, 2026. URL https://doi.org/10.1109/TBDA
+10      Conclusion                                                     TA.2025.3618474.
+
+                                                                   [8] Darren Edge, Ha Trinh, Newman Cheng, Joshua
+EdgeVDB packages the retrieval side of on-device RAG,                  Bradley, Alex Chao, Apurva Mody, Steven Truitt,
+a vector index with lexical and structural ranking, an en-             Dasha Metropolitansky, Robert Osazuwa Ness, and
+tity graph, an object store and replication, in a 324 KB               Jonathan Larson. From local to global: A graph
+library behind one C interface. On four Android devices                RAG approach to query-focused summarization. arXiv
+spanning a flagship and three mid-range processors from                preprint arXiv:2404.16130, 2024. URL https://arxi
+two vendors, its index is the fastest engine we tested at              v.org/abs/2404.16130.
+
+
+                                                             10
+
+
+# PDF 第 11 页
+
+ [9] Alex Garcia. sqlite-vec: A vector search SQLite ex-           [19] ObjectBox Ltd. ObjectBox: On-device vector search.
+     tension. Software, version 0.1.9, 2026. URL https:                 Software and documentation, Python binding 5.0.0,
+     //github.com/asg017/sqlite-vec.                                    2026. URL https://docs.objectbox.io/on-devic
+                                                                        e-vector-search.
+[10] Zirui Guo, Lianghao Xia, Yanhua Yu, Tu Ao, and
+     Chao Huang. LightRAG: Simple and fast retrieval-              [20] Taehwan Park, Geonho Lee, and Min-Soo Kim.
+     augmented generation. In Findings of the Association               MobileRAG: A fast, memory-efficient, and energy-
+     for Computational Linguistics: EMNLP 2025, pages                   efficient method for on-device RAG. arXiv preprint
+     10746–10761, 2025. URL https://doi.org/10.18653                    arXiv:2507.01079, 2025. URL https://arxiv.org/ab
+     /v1/2025.findings-emnlp.568.                                       s/2507.01079.
+                                                                   [21] Jeffrey Pound, Floris Chabert, Arjun Bhushan, Ankur
+[11] Bernal Jiménez Gutiérrez, Yiheng Shu, Yu Gu, Michi-
+                                                                        Goswami, Anil Pacaci, and Shihabur Rahman Chowd-
+     hiro Yasunaga, and Yu Su. HippoRAG: Neurobiolog-
+                                                                        hury. MicroNN: An on-device disk-resident updatable
+     ically inspired long-term memory for large language
+                                                                        vector database. In Companion of the 2025 Inter-
+     models. In Advances in Neural Information Processing
+                                                                        national Conference on Management of Data (SIG-
+     Systems, volume 37, pages 59532–59569, 2024. URL
+                                                                        MOD/PODS ’25), pages 608–621, 2025. URL https:
+     https://arxiv.org/abs/2405.14831.
+                                                                        //doi.org/10.1145/3722212.3724444.
+[12] hnswlib contributors.    hnswlib:    Header-only              [22] Nils Reimers and Iryna Gurevych. Sentence-BERT:
+     C++/Python library for fast approximate nearest                    Sentence embeddings using Siamese BERT-networks.
+     neighbors. Software, commit ca42672, 2026. URL                     In Proceedings of the 2019 Conference on Empirical
+     https://github.com/nmslib/hnswlib.                                 Methods in Natural Language Processing and the 9th
+                                                                        International Joint Conference on Natural Language
+[13] Suhas Jayaram Subramanya, Fnu Devvrit, Har-
+                                                                        Processing (EMNLP-IJCNLP), pages 3980–3990, 2019.
+     sha Vardhan Simhadri, Ravishankar Krishnaswamy,
+                                                                        URL https://doi.org/10.18653/v1/D19-1410.
+     and Rohan Kadekodi. DiskANN: Fast accurate billion-
+     point nearest neighbor search on a single node. In            [23] Stephen Robertson and Hugo Zaragoza. The proba-
+     Advances in Neural Information Processing Systems,                 bilistic relevance framework: BM25 and beyond. Foun-
+     volume 32, pages 13748–13758, 2019. URL https:                     dations and Trends in Information Retrieval, 3(4):333–
+     //proceedings.neurips.cc/paper/2019/hash/09853                     389, 2009. URL https://doi.org/10.1561/15000000
+     c7fb1d3f8ee67a61b6bf4a7f8e6-Abstract.html.                         19.
+
+[14] Zhihan Jiang, Meng Li, Shenghao Liu, Keran Li,                [24] Korakit Seemakhupt, Sihang Liu, and Samira Khan.
+     Ruiben Zhou, Wei Wang, Xianjun Deng, Shuai                         EdgeRAG: Online-indexed RAG for edge devices. arXiv
+     Wang, and Haipeng Dai. SmartRAG: Native graph-                     preprint arXiv:2412.21023, 2024. URL https://arxi
+     based RAG for mobile device.       arXiv preprint                  v.org/abs/2412.21023.
+     arXiv:2607.14661, 2026. URL https://arxiv.org/ab              [25] Marc Shapiro, Nuno Preguiça, Carlos Baquero, and
+     s/2607.14661.                                                      Marek Zawirski. Conflict-free replicated data types.
+                                                                        In Stabilization, Safety, and Security of Distributed
+[15] Patrick Lewis, Ethan Perez, Aleksandra Piktus, Fabio
+                                                                        Systems (SSS 2011), volume 6976 of Lecture Notes in
+     Petroni, Vladimir Karpukhin, Naman Goyal, Hein-
+                                                                        Computer Science, pages 386–400. Springer, 2011. URL
+     rich Küttler, Mike Lewis, Wen-tau Yih, Tim Rock-
+                                                                        https://doi.org/10.1007/978-3-642-24550-3_29.
+     täschel, Sebastian Riedel, and Douwe Kiela. Retrieval-
+     augmented generation for knowledge-intensive NLP              [26] Tommaso Teofili and Jimmy Lin. Patience in proximity:
+     tasks. In Advances in Neural Information Process-                  A simple early termination strategy for HNSW graph
+     ing Systems, volume 33, pages 9459–9474, 2020. URL                 traversal in approximate k-nearest neighbor search.
+     https://arxiv.org/abs/2005.11401.                                  In Advances in Information Retrieval (ECIR 2025),
+                                                                        Lecture Notes in Computer Science, pages 401–407.
+[16] Conglong Li, Minjia Zhang, David G. Andersen, and                  Springer, 2025. URL https://doi.org/10.1007/97
+     Yuxiong He. Improving approximate nearest neighbor                 8-3-031-88714-7_39.
+     search through learned adaptive early termination. In
+     Proceedings of the 2020 ACM SIGMOD International              [27] Nandan Thakur, Nils Reimers, Andreas Rücklé, Ab-
+     Conference on Management of Data, pages 2539–2554,                 hishek Srivastava, and Iryna Gurevych. BEIR: A
+     2020. URL https://doi.org/10.1145/3318464.3380                     heterogenous benchmark for zero-shot evaluation of
+     600.                                                               information retrieval models. In Thirty-fifth Con-
+                                                                        ference on Neural Information Processing Systems,
+[17] Yuanhua Lv and ChengXiang Zhai. Positional language                Datasets and Benchmarks Track, 2021. URL https:
+     models for information retrieval. In Proceedings of                //arxiv.org/abs/2104.08663.
+     the 32nd International ACM SIGIR Conference on
+     Research and Development in Information Retrieval,            [28] Unum Cloud. USearch: Similarity search and clustering
+     pages 299–306, 2009. URL https://doi.org/10.114                    engine for vectors. Software, version 2.26.6, 2026. URL
+     5/1571941.1571994.                                                 https://github.com/unum-cloud/usearch.
+                                                                   [29] VelesDB contributors. VelesDB. Software, 2026. URL
+[18] Yu. A. Malkov and D. A. Yashunin. Efficient and robust
+                                                                        https://github.com/cyberlife-coder/VelesDB.
+     approximate nearest neighbor search using hierarchical
+     navigable small world graphs. IEEE Transactions on            [30] Qizhi Wang. Democratizing GraphRAG: Linear, CPU-
+     Pattern Analysis and Machine Intelligence, 42(4):824–              only graph retrieval for multi-hop QA. arXiv preprint
+     836, 2020. URL https://doi.org/10.1109/TPAMI.20                    arXiv:2602.23372, 2025. URL https://arxiv.org/ab
+     18.2889473.                                                        s/2602.23372.
+
+
+                                                              11
+
+
+# PDF 第 12 页
+
+[31] Yichuan Wang, Zhifei Li, Shu Liu, Yongji Wu, Ziming
+     Mao, Yilong Zhao, Xiao Yan, Zhiying Xu, Yang Zhou,
+     Ion Stoica, Sewon Min, Matei Zaharia, and Joseph E.
+     Gonzalez. LEANN: A low-storage vector index. arXiv
+     preprint arXiv:2506.08276, 2025. URL https://arxi
+     v.org/abs/2506.08276.
+
+[32] Chao Zhang and Renée J. Miller. Distribution-aware
+     exploration for adaptive HNSW search. Proceedings
+     of the ACM on Management of Data, 4(1):1–27, 2026.
+     URL https://doi.org/10.1145/3786639.
+
+[33] Xinkui Zhao, Qingyu Ma, Yifan Zhang, Hengxuan Lou,
+     Sai Liu, Chang Liu, Guanjie Cheng, Naibo Wang, and
+     Yueshen Xu. MUSE: A heterogeneity-aware multimedia
+     search engine for mobile SoCs. In Proceedings of the
+     34th ACM International Conference on Multimedia,
+     pages 15426–15434, 2026. URL https://doi.org/10
+     .1145/3767308.3835897.
+
+
+
+
+                                                            12

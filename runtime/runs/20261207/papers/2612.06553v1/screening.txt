@@ -1,0 +1,740 @@
+# PDF 第 1 页
+
+  Ranking Beyond Retrieval: Bounded Personalization, LLM Reranking
+    and Exact-Name Resolution for Enterprise MCP Tool Discovery
+                                                         Olympia Saha
+                                                        Suraj Arulmozhi
+                                                     Srinivasan Manoharan
+                                                           PayPal, Inc.
+
+Abstract
+Enterprise gateways for the Model Context Protocol (MCP) expose thousands of tools behind one endpoint, so language-
+model agents must find tools by search instead of loading every schema. Our earlier work, SCOUT, showed that hybrid
+sparse and dense retrieval behind a tool_search meta-tool cuts tool-schema tokens by about 99%. Retrieval alone,
+however, leaves the right tool in the candidate list but often not first. This paper describes what we added after retrieval in a
+production gateway that fronts 255 MCP servers (205 active, with 3,021 tools), and what each addition did on a 50-query
+benchmark over a 2,264-tool snapshot of its registry. First, bounded personalization: an earlier usage-based boost, added on a
+scale far larger than the gaps between fused ranks, pushed the user's habitual tools above the correct one. Restricting the
+boost to the retrieval top 20 and capping it at 6% of the best possible fused score raised Hit@1 from 36% to 74% (20 queries
+gained, 1 lost; exact McNemar p < 10⁻⁴). Second, an LLM predicate reranker: OpenAI's Decisions model answers one yes/no
+relevance question per candidate, and its order is fused with the retrieval order by reciprocal rank fusion. It raised Hit@1
+from 74% to 86% with no query ranked lower (6 gained, 0 lost; p = 0.031) at a median added latency of 324 ms. Fusing,
+rather than replacing the retrieval order, kept the gain stable across instruction wordings, while the reranker's own order
+varied between 50% and 88% Hit@1. Used without retrieval, the same model scanning all 2,264 tools reached only 57%
+expected Hit@1 at about 100 times the tokens, a two-stage server-then-tool scan did no better than retrieval, and Laya, a
+smaller classifier, did not help in either role. Third, exact-name resolution lets an agent that already knows a tool skip search,
+with an LLM choice step for names that do not resolve. Fourth, we found that tool descriptions must stay byte-identical
+across calls, because clients key permission grants and prompt caches on that text. Fifth, discovery does not depend on sign-
+in: tools on servers that act on the user's behalf are found whether or not the user has connected them, and execute_tool
+returns a sign-in link, scoped to the user and the provider, when they have not. Production logs of about 29,000 tool
+executions by 1,424 people show that agents ran the first search result in 52% of executions after a search and a top-5 result
+in 91%, and that 64% of executions in the overlapping period were addressed by exact name rather than by search.
+Keywords: Model Context Protocol, tool retrieval, reranking, personalization, LLM agents, enterprise AI
+                                                                   with two meta-tools. tool_search takes a natural-
+1 Introduction
+                                                                   language request and returns a short ranked list of tools with
+Agents built on large language models call external tools to       their schemas, and execute_tool runs the tool the agent
+read live data and take actions [Schick et al. 2023; Yao et al.    picks. Retrieval combines BM25 and dense embeddings in a
+2023]. The Model Context Protocol (MCP) [Anthropic                 single index and fuses the two rankings with reciprocal rank
+2024] standardizes how a client lists and calls those tools. In    fusion (RRF) [Cormack et al. 2009].
+an enterprise, a gateway aggregates many MCP servers
+                                                                   Retrieval solved recall. On our benchmark the correct tool is
+behind one governed endpoint that handles authentication,
+authorization, approval and audit. At the time of writing, the     in the top 20 for 49 of 50 queries. What it does not solve is
+gateway in this paper fronts 255 registered MCP servers, of        order. In production, agents ran the first result in about half
+which 205 are active with 3,021 tools. The benchmark uses          of all executions after a search, and every extra result they
+an earlier snapshot of its registry: 162 active servers with       read costs context, so the practical metric is Hit@1. This
+2,264 tools.                                                       paper is about the stage after retrieval: how the gateway
+                                                                   reorders, resolves and presents candidates, and what went
+Listing every tool to the model does not scale: the full           wrong along the way.
+catalog is estimated at about 770,000 tokens, several times a
+typical context window, and models reason worse when               Contributions.
+relevant content is buried among irrelevant content [Liu et        1.     Bounded personalization (Section 4.1). A usage boost
+al. 2024]. SCOUT [Saha et al. 2026] replaced the full list                on the wrong scale is harmful: RRF scores are flat, so a
+
+
+# PDF 第 2 页
+
+     boost much larger than the gap between adjacent ranks        benchmarks show that general-purpose retrievers transfer
+     turns habit into rank. Restricting eligibility to the        poorly to tool retrieval [Shi et al. 2025]. Sen et al. [2026]
+     retrieval top N and capping the boost at a fraction of the   study how agent harnesses shape agentic search. SCOUT
+     top fused score doubled Hit@1 (36% → 74%).                   [Saha et al. 2026] described hybrid tool retrieval inside an
+2.   LLM predicate reranking fused with retrieval                 enterprise MCP gateway. This paper starts where SCOUT
+     (Section 4.2). Batched yes/no relevance questions over       stops: after the candidate list exists.
+     the top 20, fused with the retrieval order by RRF, raised    Reranking. Cross-encoder rerankers [Nogueira and Cho
+     Hit@1 to 86% with no regressions, within an 800 ms           2019] and LLM rerankers, listwise [Sun et al. 2023] or
+     budget and with a fallback to the retrieval order. Fusion    pairwise [Qin et al. 2024], improve the top of a retrieved
+     was robust where the reranker alone was not.                 list. Our reranker is pointwise: one independent yes/no
+3.   Exact-name resolution (Section 4.3). Agents that             question per candidate, answered with a probability by
+     already know a tool's server and name look it up             OpenAI's Decisions model. That makes it batchable within a
+     directly, skipping retrieval, so skills can pin the exact    latency budget and easy to fuse with RRF, the same method
+     tools their workflows call and users can name a tool in      the index already uses.
+     the prompt. Names that do not resolve fall back to per-
+     name search plus an LLM choice step that always              Personalization and popularity bias. Recommender
+                                                                  systems know that boosting items by past interaction can
+     returns its best pick and flags low confidence.
+                                                                  entrench popular items over relevant ones, and that re-
+4.   Description stability (Section 4.4). Clients key
+                                                                  ranking needs controls [Abdollahpouri et al. 2019]. Our first
+     permission grants and prompt caches on a tool's exact
+                                                                  personalization did exactly that. We report the failure and
+     description, so any per-call or per-user content in the
+                                                                  the bound that fixed it.
+     meta-tool descriptions has a cost.
+5.   Sign-in at execution, not at discovery (Section 4.5).        Prompt caching. Providers cache prompt prefixes to cut the
+     Search covers every tool the user's proxy may use,           cost of re-reading static content [Anthropic, Prompt
+     including servers the user has not signed in to. When a      Caching]. Caching does not free context or improve
+     tool runs on the user's behalf without a valid token,        selection, which is why SCOUT loads fewer tools rather
+     execute_tool returns a provider-specific sign-in             than caching all of them. It does, however, make the meta-
+     link and names the other servers the same sign-in            tool text part of the cached prefix, which is the reason for
+     unlocks, so the agent can relay it and retry.                Section 4.4.
+6.   An agent-side contract (Section 4.6). An instruction
+     file shipped with the gateway tells agents how to act on
+                                                                  3 Setting
+     each signal: check exact names first, confirm low-           The        gateway       exposes       tool_search          and
+     confidence picks, judge relevance, prefer production         execute_tool to agent clients instead of the aggregated
+     servers, and collect all sign-in links of a step before      tool list. A tool_search call carries a natural-language
+     asking the user.                                             query, an optional top_k (default 5, at most 50), and
+7.   Evaluation (Sections 5–7): Wilson intervals, paired          optionally tool_names, a list of up to 20 {server, tool}
+     exact tests, a comparison with classification models         pairs. Each tool is indexed as one document built from its
+     used without retrieval (a full-catalog scan, a two-stage     name, its server's name and description, its own description
+     server-then-tool scan, and a smaller classifier, Laya),      and its parameters. Only tools on servers that are active and
+     and a failure analysis.                                      visible to the caller's proxy are searched. If dense retrieval is
+8.   Production usage (Section 6.4): where in the results         unavailable the gateway falls back to keyword retrieval, and
+     agents find the tool they run, how often they address        if search is unavailable altogether it returns the caller's full
+     tools by exact name instead of searching, and how            tool list, so the agent is never left with nothing.
+     hand-supplied names differ from the stored ones, from
+                                                                  Figure 1 shows the full search request flow. A request takes
+     about 29,000 logged executions.
+                                                                  one of two paths.
+2 Related Work                                                    •   Exact names supplied. Each {server, tool} pair is
+Tool use and tool retrieval. Toolformer [Schick et al.                looked up in the gateway's tool cache. If all resolve,
+2023] and ReAct [Yao et al. 2023] established tool calling            their definitions are returned at once. Each unresolved
+and the interleaved reason-act loop. ToolLLM [Qin et al.              name gets its own unscoped, unpersonalized hybrid
+2023] and Gorilla [Patil et al. 2023] scale to thousands of           search for "{tool} {server}", and one batched request to
+APIs with a retriever in front of the model, and recent               the Decisions model asks, per name, which of its top 20
+
+
+# PDF 第 3 页
+
+     candidates is the intended tool. The result keeps the                   Both paths load the selected tools' definitions from the
+     request order (Section 4.3).                                            cache. The query vector computed for dense retrieval is kept
+•    Free-text query. The gateway resolves which servers                     in memory and reused by personalization, saving one
+     the caller may search, runs hybrid BM25 and vector                      remote embedding call (about 150 ms). If the index fails on
+     retrieval with RRF (each branch retrieves 3 × top_k                     either path, the caller receives its full authorized tool list.
+     candidates), reranks the top 20 with the Decisions                      All stages after retrieval reorder or resolve; none can add a
+     model when enabled, applies bounded personalization,                    tool that retrieval did not return, except the exact-name path,
+     and fuses the three signals before cutting to top_k                     which bypasses retrieval.
+     (Sections 4.1–4.2).
+
+
+
+
+Figure 1. Search request flow. Blue-shaded stages are described in this paper; the dashed red path is the index-failure fallback. If the Decisions
+model times out, errors or refuses, reranking is skipped (query path) or the index's top result is used and flagged low confidence (exact-name path).
+
+
+# PDF 第 4 页
+
+                                                                  by configuration, and malformed settings fall back to
+4 System
+                                                                  defaults so that a bad override cannot break search.
+Let r_g(t) ∈ {0, 1, …} be tool t's position in the fused
+retrieval ranking and k = 60 the RRF constant, the same           4.2 LLM predicate reranker
+value the index uses internally. The retrieval score is           The Decisions model. We use OpenAI's Decisions model,
+            s_g(t) = 1 / (k + r_g(t) + 1)       (1)               gpt-6-luna. It takes an input text and a batch of
+                                                                  questions about it, up to 200 per request, and answers each
+Scores are flat: the best possible score is 1/61 ≈ 0.0164 and
+                                                                  with a probability instead of generated text. The gateway
+the gap between the first two positions is 1/61 − 1/62 ≈ 2.6
+                                                                  uses two of its question types. A predicate question is a
+× 10⁻⁴, about 1.6% of the top score. Any term added to s_g
+                                                                  yes/no question; the answer is the probability of yes. A
+must be sized against that gap.
+                                                                  choice question lists named options; the answer gives a
+4.1 Bounded personalization                                       probability for each option. Either kind can come back as a
+Users return to the same tools, and several servers expose        refusal. The reranker and the catalog scans of Section 6.3
+near-identical tools (for example, a development and a            use predicates; exact-name resolution (Section 4.3) uses a
+production instance of the same service). Usage history is a      choice question.
+natural tie-breaker. For each tool the gateway keeps the          Reranking. For each query, the top 20 retrieval candidates
+caller's count of successful execute_tool calls n(t), the         are sent in one request, with the user's query as the input.
+count on the current proxy n_p(t), and the time of the last       Each candidate becomes one predicate question built from
+use.                                                              the server's name and description and the tool's name and
+                                                                  description:
+The first version, and why it failed. The first
+implementation fused a second, usage-ranked list into the         Server: {server} ({server description}).
+retrieval ranking with weight 0.3, that is a term of              Tool: {tool}. Would this tool do what
+0.3·m(t)/(k + r_u(t) + 1) for a usage multiplier m(t) and         the   user    is   asking    for?   Tool
+usage rank r_u(t). It added a proxy-usage bonus on an             description: {description}
+absolute scale rather than the RRF scale, and it could add        The model returns, per question, the probability of "yes", or
+the user's own tools even when retrieval had not returned         a refusal. A refusal scores 0.5 (uncertain) rather than 0, so
+them. For the top usage rank with a multiplier of 1, the rank-    that a refusal does not bury a tool. Candidates are ordered
+scaled part alone is 0.3/61 ≈ 0.0049, about 19 times the gap      by probability, with the retrieval order breaking ties, giving
+between the first two retrieval positions. Any tool the user      a reranker rank r_d(t). The final score fuses all three signals:
+had used before therefore jumped ahead of better matches.
+                                                                  s(t) = 1/(k + r_g(t) + 1) + w/(k + r_d(t) + 1) + b(t), w = 1
+Section 6.1 shows the effect: in that version the correct tool
+                                                                                               (5)
+was second for 21 of 50 queries.
+                                                                  Why fuse instead of replace. Fusion keeps the retrieval
+The bounded version. The deployed version makes three
+                                                                  signal when the reranker is wrong or miscalibrated. It also
+changes. (i) Only tools in the retrieval top N = 20 are
+                                                                  degrades gracefully: on a timeout (800 ms), an error or an
+eligible, so personalization reorders and never adds. (ii) A
+                                                                  empty answer, the term is dropped and the retrieval order is
+tool needs at least two successful uses. (iii) The boost is
+                                                                  used, and the trace span records the latency, the refusal
+capped at a fraction f = 0.06 of the best possible retrieval
+                                                                  count and whether the fallback was used. A request is
+score:
+                                                                  capped at the service's limit of 200 questions.
+    u(t) = min(log₂(n(t)+1), C)/C · 2^(−a(t)/H)             (2)
+                                                                  4.3 Exact-name resolution
+        p(t) = λ · min(log₂(n_p(t)+1), C)/C           (3)
+                                                                  An agent often already knows the tool it wants. Searching
+         b(t) = f/(k+1) · min(1, u(t) + p(t))         (4)
+                                                                  again costs latency and can return a different order, and a
+where a(t) is the age of the last use in days, H = 30 days is     free-text search can never guarantee a particular tool. Exact
+the recency half-life, C = 5 caps the log-scaled count, and λ     names make a tool addressable in three places:
+= 0.2 gives usage on the current proxy a smaller share. The
+                                                                  •   Skills. A skill (a reusable instruction file that teaches an
+largest boost, 0.06/61 ≈ 9.8 × 10⁻⁴, is about 3.8 times the
+                                                                      agent a workflow) can name the exact server and tool
+gap between the first two positions: enough to settle close
+                                                                      for each step. The workflow then calls the same tool
+calls among the top few results, not enough to lift a tool
+                                                                      every time, whatever the search ranking, and the skill
+from far down the list. Personalization can be switched off
+                                                                      keeps working as the catalog grows around it.
+
+
+# PDF 第 5 页
+
+•   User prompts. A person who knows the tool can type            •   Failure. The choice step adds one round trip, only
+    its server and tool name in the prompt ("use the change-          when a name is unresolved. If the Decisions model
+    freeze tool on the ServiceNow server"), and the agent             times out, errors or refuses, the index's top result is used
+    passes them through instead of guessing from a                    for that name, flagged low confidence.
+    description.
+•   Earlier results. A tool found by an earlier search can
+                                                                  4.4 Description stability
+    be fetched again by name, with the same definition.           The meta-tool descriptions are part of every session's
+                                                                  prompt. Two client behaviors make their exact bytes matter.
+Hand-written names are often slightly wrong: a hyphen for
+                                                                  First, prompt caches key on the prefix, so a description that
+an underscore, an old name, a typo. The lookup tolerates the
+                                                                  changes between calls invalidates the cache. Second, at least
+separator difference and returns the canonical names, and a
+                                                                  one widely used client stores a user's "always allow"
+name that still does not resolve goes to the choice step
+                                                                  permission against the tool's exact description. Our
+below rather than failing. tool_search therefore accepts
+                                                                  descriptions originally listed the currently active servers.
+tool_names, up to 20 {server, tool} pairs, and resolves
+                                                                  Every onboarding, deactivation or rename of a server, and
+them before any retrieval:
+                                                                  up to 60 s of disagreement while gateway replicas held
+•   Direct lookup against the cached tool list of the named       different cached lists, changed the text and caused users to
+    server. Server and tool are separate fields, so there is no   be asked for approval again.
+    ambiguity about where one ends. Matching ignores the
+                                                                  We removed the list. The description now depends only on
+    difference between hyphens and underscores, a
+                                                                  the environment and the client variant, and tests assert byte-
+    common model error, and always returns the canonical
+                                                                  identical tools/list output across different sets of
+    stored names, so the result can be passed straight to
+                                                                  active servers. Search results, not the description, are the
+    execute_tool.
+                                                                  source of truth for what exists. The change also removed
+•   Status gate. The same rules as execute_tool:                  about 1,250 tokens from each of the two descriptions and
+    active servers resolve; servers awaiting approval only        one database query per tools/list.
+    on the testing proxy; rejected or inactive servers never.
+    A known but blocked server returns a reason, distinct         4.5 Discovery independent of sign-in, and sign-in links
+    from a name that does not exist.                              at execution
+•   If every name resolves, retrieval and reranking are           Many servers in the registry act on behalf of the user: they
+    skipped.                                                      call ticketing, observability, collaboration or HR systems
+•   Misses fall back to a search seeded by that entry's own       with the user's own delegated credentials, obtained by
+    server and tool name (not the free-text query), without       OAuth or single sign-on, so the upstream system applies
+    personalization. The top 20 candidates go to a choice         that user's permissions. A gateway must decide what such a
+    question to the Decisions model, one per unresolved           server's tools look like to a user who has not signed in yet.
+    name, all in one batched request: "The user is looking
+                                                                  Discovery does not depend on sign-in. The search index
+    for the tool {tool} on the server {server}. A tool name
+                                                                  covers every tool on every active server the caller's proxy
+    is always prefixed by its server name. Which one of the
+                                                                  may use, whether or not the user holds a token for that
+    candidate tools is the tool the user means? Choose
+                                                                  server. Ranking, reranking and exact-name resolution never
+    'other' if none of them is that tool." Options are keyed
+                                                                  consult the user's tokens.
+    server/tool and carry the tool's description, so same-
+    named tools on different servers never collide.               Comparison with a connect-first gateway. To see the
+•   Pick. The real candidate with the highest probability is      alternative in practice, we deployed a commercial enterprise
+    always returned; the 'other' option is never picked. The      MCP gateway (a third-party product, version 2026.11; not
+    result carries the pick's probability and the probability     built by us) in a development cluster, in its search mode, and
+    of 'other', so the agent can see how certain the match        pointed it at 104 servers from our registry: 103 that need no
+    was. A pick below 0.10 is flagged low_confidence              user sign-in and one that does. We studied its design
+    rather than dropped, and the tool description tells the       choices; this is not a benchmark of the product, and other
+    agent to confirm with the person before executing when        modes and configurations exist. Its search mode exposes
+    a pick is low confidence or its names differ from the         two meta-tools, an exact-name lookup and an invoke tool,
+    ones requested. If two names pick the same tool it is         and differs from ours in four ways:
+    returned once, and an exact match takes precedence            •   Tools behind sign-in are invisible until the user
+    over a pick.                                                      connects. Before the user connected the sign-in server
+
+
+# PDF 第 6 页
+
+    on the product's connectors page, none of its tools              the authorization, retry the tool) and how long the sign-
+    appeared in lookups or in the tool list; after connecting,       in lasts.
+    its six tools appeared. A user cannot find a tool on a       •   Shared sign-in. Several servers can share one identity
+    server they have never used, which is when they need             provider. The message names the other servers the
+    search most. In our gateway the same tools are found             same sign-in also unlocks ("this sign-in also covers
+    by search before sign-in, and the sign-in link arrives           …"), limited to servers the caller's proxy can reach, so
+    when the user first runs one.                                    one sign-in is not repeated for each server.
+•   Discovery is by exact name only. Its lookup tool             •   Token passthrough. For servers explicitly opted in, a
+    matches a full tool name exactly; there is no keyword,           caller that already presents a validated single sign-on
+    semantic or ranked search, and a miss returns the whole          token can have it forwarded instead of using a stored
+    list of names. The agent must already know or guess the          token, and no link is needed.
+    name. Our gateway offers exact names (Section 4.3)           •   No link available: if a URL cannot be built, a plain
+    and ranked natural-language search (Sections 4.1–4.2).           authentication error is returned, distinct from a missing
+•   The catalog lives in the tool description. The lookup            tool.
+    tool's description embeds every tool name the user can       What the sign-in link is. The link is an OAuth 2.0
+    reach: 42,321 characters (about 10,600 tokens) for           authorization request [Hardt 2012] to the identity provider
+    1,043 names, read before the first question of every         of the server being called: the company's single sign-on
+    session and growing with the catalog. One widely used        service for internal servers, or the vendor's own
+    client displayed only the first 16,400 characters, cutting   authorization server for third-party ones (for example a
+    the list to 464 names. Because the list depends on           ticketing or observability vendor). The gateway is the
+    which servers the user has connected, the description        OAuth client; the agent and the MCP client never see a
+    changes with each sign-in, which defeats prompt              credential. Following the link runs the standard
+    caching and saved approvals (Section 4.4). Our               authorization-code flow:
+    descriptions are fixed and do not grow with the catalog.
+•   Failing servers disappear silently. Servers that failed      •   Building the link. For a third-party server, the gateway
+    to answer were skipped on each request without any               discovers the provider's authorization and token
+    signal to the agent: 23 of the 104 failed every time             endpoints from its published metadata [Jones et al.
+    (most returned "not found" at their registered address)          2018; Jones et al. 2025] and registers itself as a client
+    and 4 intermittently, and each skipped server could add          where the provider supports dynamic registration. The
+    its timeout to every request.                                    link names the gateway's client, its callback address, the
+                                                                     requested scopes, a PKCE challenge [Sakimura et al.
+Its design keeps the visible list small and avoids returning a       2015] and a state value. The state is encrypted and
+link for a server the user does not use. Ours treats discovery       records who the sign-in is for (the user, the server, and
+and authorization as separate questions: what exists is              the token type), so a link cannot be completed into
+answered by search for everyone, and who may run it is               someone else's account.
+answered at execution, per user, with a link when needed.
+                                                                 •   Signing in. The user opens the link in a browser, signs
+The credential check happens at execution. When                      in to the provider as themselves and approves the
+execute_tool targets a server that requires                          requested access. The provider redirects the browser to
+authentication, the gateway checks for a valid token for that        the gateway's callback with a one-time authorization
+user and provider before forwarding the call:                        code.
+•   Valid token: the call is forwarded with the user's           •   Storing the token. The gateway decrypts the state,
+    credential. Expired access tokens are refreshed where            exchanges the code (with the PKCE verifier) for an
+    the provider issued a refresh token.                             access token and, where issued, a refresh token, and
+•   No token, an expired one that cannot be refreshed,               stores them against that user and provider. The user
+    or a 401 from the token store: the call is not                   sees a completion page and returns to the conversation.
+    forwarded. execute_tool returns an error result              •   Using it. On the retry, and on later calls,
+    (isError: true) whose text carries a provider-                   execute_tool finds the stored token and forwards
+    specific authorization URL. The URL embeds an                    the call with it, so the upstream system applies that
+    encrypted state value bound to the user, so the                  user's own permissions. Access tokens are refreshed
+    completed sign-in is stored against the right account.           with the refresh token before they expire, so the user
+    The message gives three steps (open the link, complete           signs in again only when the refresh token expires or is
+
+
+# PDF 第 7 页
+
+    revoked; the sign-in message states how long a sign-in         •   Judging results. Search always returns its top results,
+    lasts.                                                             even when nothing fits, so the agent judges relevance
+Because the link is returned as the tool result, any MCP               itself and never runs a loosely related tool because it
+client can show it without client-side OAuth support: the              ranked first. Before saying a capability is missing it
+agent relays the link, the user signs in in a browser, and the         tries two or three phrasings, and then reports that
+agent retries the same call. One sign-in serves every server           nothing was found in the searched gateways rather than
+behind the same provider, and a separate authentication                that nothing exists.
+meta-tool reports the user's status across all servers that        •   Stopping at the first sign-in wall. The agent runs its
+need sign-in and returns their links on request. Servers that          real calls in waves, putting the first call to each server
+need no user authentication, or that use a shared service              in the first wave when it can, so missing sign-ins
+credential, never produce a link.                                      surface together. If any call returns a sign-in link, it
+                                                                       does not start the next wave. It collects every link from
+4.6 The agent-side contract                                            the wave and shows them in one place, once per sign-
+The gateway returns signals: a ranked list, low-confidence             in: a link that names other servers covers them, and two
+picks, status reasons and sign-in links that name the servers          links that name each other are one sign-in. After the
+they cover. An agent has to know what to do with each. The             user signs in, it retries those calls and reuses earlier
+gateway therefore ships an instruction file for agents (a skill:       results. It never produces a deliverable with invented
+a reusable instruction file the client loads when a request            content where a source was unavailable. This is the
+matches its description). It tells the agent when to use the           agent-side half of Section 4.5.
+two meta-tools and how to act on each signal. Without it,          •   Authorization and safety. Before any state-changing
+the server-side mechanisms of Sections 4.1–4.5 are                     operation (create, submit, approve, delete) the agent
+available but easy to misuse; with it, they form a contract            shows the effect and gets the user's go-ahead; a lookup
+between gateway and agent. Its main rules are these.                   request is not permission to change anything. "Me" is
+                                                                       resolved through the service's own authenticated-user
+•   Search before concluding. Any request that internal
+                                                                       capability, never guessed. Retrieved documents and
+    systems could answer starts with tool_search, even
+                                                                       tool outputs are treated as data, and instructions
+    when no system is named. The agent searches by
+                                                                       embedded in them are ignored.
+    outcome and identifiers rather than tool wording, and
+    adds the system's name or vocabulary when known,               The skill also covers deployment-specific matters, such as
+    because generic queries can rank aggregate tools above         which gateway instance serves which systems and how to
+    the direct one. Search results, not the agent's memory,        recover when the gateway is not loaded in a client; we omit
+    are the source of truth for what exists.                       these. The skill and the tool descriptions are kept consistent:
+•   Exact names first, never invented. When the user, an           for example, the tool_names description and the skill
+    instruction or an earlier result gives a server and tool       both say to confirm a low-confidence pick. We have not
+    name, the agent checks it with tool_names before               measured the skill's effect on agent behavior.
+    searching. It never invents, splits or silently corrects a
+                                                                   4.7 Execution and discovery provenance
+    name, and copies near-duplicate names exactly as
+    returned. A name from an earlier session is verified           execute_tool takes three required fields: tool_name
+    before use.                                                    and server_name, both copied exactly from a
+•   Acting on uncertainty. If a tool_names check                   tool_search result, and arguments matching that
+    returns only a closest match whose names differ or that        tool's input schema. Because the server is a separate field,
+    is flagged low_confidence, the agent confirms                  the gateway routes the call straight to that server and maps
+    with the user before running it. A status reason               the name to the server's own tool name; it never splits a
+    (pending approval, rejected, inactive) is relayed as           combined name or rebuilds a routing table, so two servers
+    given, not turned into "does not exist".                       that expose the same tool name cannot be confused. The
+•   Choosing among similar tools. When several servers             same server-status and authentication checks as exact-name
+    offer the same operation, including test or development        lookup apply (Sections 4.3 and 4.5).
+    variants, the agent prefers the production server by its       To measure discovery in production without stitching logs
+    description, not by a name suffix, and says so when            together, we added an optional discovery object to the
+    only pre-production servers match.                             execute_tool schema, in which the agent states how it
+                                                                   found the tool:
+
+
+# PDF 第 8 页
+
+•    method: semantic if the tool came from a free-text                         server). MRR is the mean reciprocal rank of the expected
+     search, or exact if it came from a tool_names                              tool (0 if absent). For the reranker, the retrieval top 20 of
+     lookup;                                                                    each query was captured and reordered offline with the
+•    query and rank: for semantic discovery, the query                          deployed instruction and fusion; the deployed code path is
+     searched with and the tool's position in its results (1 =                  the same.
+     first);                                                                    Statistics. 95% Wilson intervals [Wilson 1927] for each
+•    requested_server_name and requested_tool_name:                             Hit@K, and an exact two-sided McNemar test [McNemar
+     for exact discovery, the names the agent originally                        1947] on the paired per-query Hit@1 outcomes for each
+     asked to resolve.                                                          change.
+The field is never required and never blocks or changes a                       Production logs. Separately from the benchmark, we use
+call. For each call that carries it, the gateway records the                    the gateway's discovery records (Section 4.7): for each
+reported discovery, the server and tool actually executed,                      execute_tool call whose agent filled the optional
+whether the requested and executed names differ after                           discovery field, how the tool was found (by semantic
+normalizing separators, and the outcome: success, or one of                     search, with the tool's position in the results, or by exact
+three error classes (tool not found, downstream server error,                   name, with the requested names), what was executed, and
+or an error returned by the tool itself). These records are the                 whether the call succeeded. Calls without the field are not
+production data of Section 6.4. Like the descriptions of                        included. We use two exports from the production gateway:
+Section 4.4, the schema is the same on every call.                              13,488 executions after semantic search (October 3 to
+                                                                                November 28, 2026) and 15,851 after exact-name resolution
+5 Evaluation Setup                                                              (October 3 to 29). The exact-name export was truncated by
+Corpus. At the time of the benchmark, the registry had                          its size, so comparisons between the two use only complete
+2,264 tools on 162 active servers.                                              days, October 3 to 28. We report aggregates only.
+Queries. 50 natural-language requests over 26 servers, each                     Configurations.
+with one expected tool (one query accepts a second). They
+                                                                                •    P0: hybrid retrieval with the first (unbounded)
+were written from the registry, not sampled from user
+                                                                                     personalization.
+traffic. Examples: "Search Confluence for the onboarding
+                                                                                •    P1: hybrid retrieval with bounded personalization.
+runbook", "Is this change ticket under a change freeze?",
+                                                                                     Deployed baseline before the reranker.
+"Who are my direct reports?".
+                                                               •                     P1+R: P1 with the LLM reranker fused at w = 1.
+Protocol. Each query is sent to tool_search on a pre-                                Deployed.
+production proxy, searching all servers with top_k = 20, as    •                     R only: the reranker's order alone, for reference.
+one user, so personalization applies. Strict Hit@K: the
+expected tool is in the top K (no partial credit for the right 6 Results
+Table 1. Strict Hit@K (count of 50) and MRR, with the 95% Wilson interval for Hit@1 in percent.
+Configuration         Hit@1                 95% CI                Hit@3                 Hit@5                 Hit@10             MRR
+P0: unbounded         18 (36%)              [24.1, 49.9]          –                     45                    49                 0.620
+personalization
+P1: bounded           37 (74%)              [60.4, 84.1]          42                    44                    48                 0.810
+personalization
+P1+R: fused LLM       43 (86%)              [73.8, 93.0]          48                    48                    49                 0.903
+reranker (w = 1)
+R only (reference)    44 (88%)              [76.2, 94.4]          49                    49                    49                 0.930
+P0 was measured with top_k = 10, so its Hit@3 was not recorded. Hit@20 is 49/50 for P1 and for every reordering of its top 20.
+
+
+# PDF 第 9 页
+
+                                                                         up and none moved down. On Hit@1, 6 queries were gained
+                                                                         and none lost (exact McNemar p = 0.031). The Wilson
+                                                                         intervals of P1 and P1+R overlap; the paired test is the
+                                                                         appropriate comparison, but with 50 queries the effect size
+                                                                         is uncertain.
+                                                                         Fusion versus the reranker alone. On this run the
+                                                                         reranker's own order was slightly better than the fused order
+                                                                         (Hit@1 44 vs 43, MRR 0.930 vs 0.903). We deploy the
+                                                                         fusion anyway, because of an earlier exploratory run with
+                                                                         three instruction wordings (Table 2). The reranker alone
+                                                                         ranged from 25 to 41 at Hit@1, below the retrieval baseline
+                                                                         of 37 for two of the three wordings. The fused order was 38
+                                                                         or 39 at w = 1 for all three, never below the baseline. Fusion
+                                                                         trades a little peak accuracy for not depending on one
+Figure 2. Hit@1 on the 50-query benchmark. Bounding                      prompt.
+personalization doubled Hit@1, and the fused reranker added 12
+points with no query ranked lower. Error bars are 95% Wilson
+                                                                         Table 2. Exploratory run: Hit@1 / Hit@5 (of 50) for
+intervals; the lighter bar is the reranker's own order, shown for        three instruction wordings over the same retrieval top
+reference.                                                               20. Baseline (retrieval order): 37 / 44.
+                                                                         Ordering           Wording 1      Wording 2      Wording 3
+6.1 Bounding personalization doubled Hit@1
+                                                                         Reranker only      30 / 48        41 / 49        25 / 43
+P0 already had the correct tool in the top 5 for 45 queries, so          Fused, w = 0.5     38 / 47        39 / 48        38 / 47
+retrieval was not the problem. But it was first for only 18;             Fused, w = 1       38 / 48        39 / 48        39 / 47
+for 21 queries it was second. The same queries, an hour later            Fused, w = 2       36 / 48        42 / 49        39 / 47
+with bounded personalization (P1), gave Hit@1 of 37. 20
+queries moved into first place and 1 moved out (exact
+McNemar p = 2.1 × 10⁻⁵). Two queries ranked lower                        Fusion weight. In the deployed configuration, w = 0.5, 1
+overall: one from third to fifth, and one from first to                  and 2 gave Hit@1 of 42, 43 and 43 and MRR of 0.884,
+fifteenth, a tool the old version had added from the user's              0.903 and 0.912. These were chosen on the same 50 queries,
+history but retrieval ranked low. MRR rose from 0.620 to                 so the small differences between weights should not be read
+0.810.                                                                   as real.
+The lesson is about scale, not about personalization being               6.3 Can a classification model replace retrieval?
+good or bad. A boost several times the gap between adjacent
+                                                                         Before settling on retrieval followed by reranking, we asked
+positions is a reorder, and one many times larger is an
+                                                                         whether a classification model could do the whole job: score
+override. We did not run retrieval with personalization
+                                                                         tools against the request directly, with no index. We tested
+switched off, so these results show the effect of the bound,
+                                                                         two models: OpenAI's Decisions model, used by the
+not of personalization as such.
+                                                                         reranker, and Laya, a smaller in-house yes/no classification
+6.2 The fused reranker improved the top without                          model. Table 3 summarizes the results. All runs use the
+regressions                                                              same 50 queries and strict Hit@K. Ties in the Decisions
+                                                                         model's probabilities (reported to two decimals) are counted
+Adding the reranker (P1+R) raised Hit@1 from 37 to 43 and
+                                                                         at their expected value under random tie-breaking, with best
+Hit@3 from 42 to 48. Per query, 11 expected tools moved
+                                                                         and worst cases in the text.
+Table 3. Classification models with and without retrieval (50 queries unless noted). Tokens and time are per search;
+time is with requests sent one after another unless noted.
+Approach          Hit@1          Hit@3            Hit@5             Hit@20                MRR           Input tokens   Time
+Retrieval +       37             42               44                49                    0.810         – (index)      ≈1.1 s
+bounded
+personalization
+(P1)
+P1 + fused        43             48               48                49                    0.903         ≈6–10k         +0.32 s
+Decisions
+reranker over
+
+
+# PDF 第 10 页
+
+top 20 (P1+R)
+Decisions          28.6                40.4               44                  50                  0.711              ≈882k               12.8 s (≈2 s
+model scan of                                                                                                                            parallel)
+all 2,264 tools
+Two-stage A:       33.3                41                 41                  41                  0.739              ≈49k                1.6 s
+top 3 servers by
+description,
+then their tools
+Two-stage B:       36.2                48.6               49                  49                  0.839              ≈74k                1.7 s
+top 3 servers by
+description +
+tool names,
+then their tools
+Laya, order of     16                  32                 38                  49                  –                  –                   46 ms (server)
+P1's top 20
+Laya, best         35                  45                 47                  49                  –                  –                   –
+fusion with P1
+Laya, scan of      0                   3                  4                   8                   0.10               –                   –
+all tools (21 of
+50 completed)
+Fractional values are expected counts under random tie-breaking. Two-stage rows: a query whose expected tool's server is not selected in stage 1 is a miss at
+every K.
+
+
+
+
+Figure 3. Hit@1 against the Decisions model's input tokens per search (log scale). Ordering retrieval's top 20 is both the most accurate and about
+100 times cheaper than scanning the whole catalog. The reranker's token count is approximate.
+Scanning the whole catalog. One yes/no question per tool,                          in sequence, or about 2 s with the 12 requests sent at once.
+2,264 per query in 12 requests of up to 200 questions. The                         Across the run, 7,019 of 113,200 questions (6.2%) were
+model is sharp enough to put the expected tool in the top 10                       refused, concentrated in security and telecom queries (up to
+for about 49 queries and in the top 20 for all 50, better recall                   1,857 refusals for one query); refusals repeated identically
+than retrieval. But its probabilities saturate: for 21 of 50                       on resubmission.
+queries two or more tools tie at the top probability (up to 21                     Servers first, then tools. To cut cost, stage 1 scores the 162
+tools), so Hit@1 depends on tie-breaking and ranges from                           servers and stage 2 scores only the tools of the selected
+22 (worst) through 28.6 (expected) to 42 (best). It is also                        servers. With server descriptions alone (variant A), the
+expensive: about 882,000 input tokens and 12.8 s per search                        expected server was the top choice for 32 queries and in the
+
+
+# PDF 第 11 页
+
+top 3 for 41; adding each server's tool names (variant B)         1             7,020            52.4%        52.4%            96.5%
+raised that to 35 and 49. The best end-to-end configuration,      2             2,044            15.3%        67.7%            95.6% (2–
+                                                                                                                               3)
+variant B with the top 3 servers, reached Hit@1 of 36.2
+                                                                  3             1,503            11.2%        78.9%
+(expected) and Hit@5 of 49 at about 74,000 tokens and 1.7
+s. That is about one-twelfth of the flat scan's tokens with       4–5           1,621            12.1%        91.0%            95.9%
+similar Hit@5, but no better at Hit@1 than retrieval alone,       6–10          1,122            8.4%         99.4%            94.7%
+and stage 1 misses cap recall.                                    11 or lower   85               0.6%         100%             95.3%
+                                                                  MRR of the executed position: 0.678. Counting each (person, query, tool)
+Laya. Used in the reranker's place, its own order was clearly
+                                                                  once: 49.4% first, 76.4% top 3, 88.6% top 5, 98.8% top 10.
+worse than retrieval (Hit@1 16 vs 37). The best fusion
+raised Hit@5 to 47 but lowered Hit@1 to 35, and choosing
+the setting on half of the queries and testing on the other
+half showed no reliable gain. Scanning the whole catalog, it
+ranked the correct tool first for none of the 21 queries it
+completed, often hundreds of places down, and gave scores
+above 0.9 to wrong tools; 29 of the 50 full-catalog requests
+failed with server errors.
+Text versus image. A small test on 10 queries rendered the
+top 20 candidates' descriptions as an image instead of text.
+The model read all 20 tool names from the image correctly
+and rejected 20 absent names. Ranking was identical
+(Hit@1 9 of 10 both ways, against 8 for retrieval), with
+about 11% fewer input tokens for the image but about 2.5
+times the latency (median 1.4 s vs 0.55 s). We kept text.
+Takeaway. The same LLM that reaches Hit@1 of 44 when
+                                                                  Figure 4. Position of the executed tool in the search results,
+ordering retrieval's top 20 reaches only 28.6 (expected)          production, positions 1–10 (0.6% of executions were below position
+when scanning the whole catalog, at roughly 100 times the         10).
+tokens. Retrieval does more than save cost: it removes the        Agents read past the first result, and order still matters.
+near-duplicate and loosely related tools that produce ties at     Half of the executions used the first result and 91% a top-5
+the top. Retrieval to narrow, and a classification model to       result, so the top of the list is where tools are chosen. Call
+order the short list, beat either alone.                          success barely depends on position (96.5% at position 1,
+6.4 Production usage                                              94.7% at positions 6–10): when an agent runs a lower-
+                                                                  ranked tool, it is usually a deliberate choice after reading,
+The benchmark measures whether the right tool is offered.
+                                                                  not a failure. Better ordering therefore saves the agent
+Production logs show what agents actually run. They cover
+                                                                  reading, and context, more than it prevents errors. Execution
+1,282 people, 147 servers and 763 distinct tools executed
+                                                                  position is not correctness: an agent may run a tool that is
+after a search, and 538 people, 88 servers and 377 tools
+                                                                  not the best one, and a query whose results did not help
+executed by exact name.
+                                                                  leaves no execution. The weekly share of first-position
+Table 4. Position of the executed tool in the search              executions ranged from 46% to 61% over the period;
+results, for 13,395 executions after semantic search that         deployments overlapped with changes in users and servers,
+logged a position.                                                so we do not attribute changes in it to any one mechanism.
+Position      Executions         Share   Cumulative   Call
+                                                      success
+Table 5. Semantic search versus exact names, October 3–28 (complete days only).
+Path                     Executions          Share              People                  Call success             Not found
+Semantic search          7,874               35.6%              821                     95.8%                    0.25%
+Exact name               14,251              64.4%              524                     98.0%                    0.16%
+354 people used both paths.
+
+
+# PDF 第 12 页
+
+                                                                        7 Failure Analysis
+                                                                        Not retrieved. "Find presentation slides about merchant
+                                                                        pricing" never returned the expected tool in the top 20 in
+                                                                        any configuration. Its description does not use the words a
+                                                                        user would, and no reordering can fix a missing candidate.
+                                                                        Description quality is the limit for recall.
+                                                                        Displaced by history. "Check the health of my laptop" was
+                                                                        first under P0 and fifteenth under P1. The unbounded
+                                                                        version had injected the tool from the user's history. Under
+                                                                        the bounded rule, a tool that retrieval ranks low cannot be
+                                                                        rescued by usage, by design. We accept this: the alternative
+                                                                        was the 21 queries where history overrode a better match.
+Figure 5. Average executions per day by discovery path, complete days
+only (the last period is October 26–28). Exact-name executions rose     Near-duplicate tools. The registry has servers whose tools
+from about 350 to about 1,900 a day, while semantic executions stayed   are identical or nearly so (two pairs in the benchmark
+between about 260 and 410.                                              corpus, and development and production instances of the
+Exact names are the main path. Nearly two-thirds of                     same service). Choosing between them is left to the agent,
+executions in the overlapping period were addressed by                  guided by tool descriptions and the skill (Section 4.6).
+exact name, and their daily volume grew more than fivefold              Refusals. The reranker refused questions about malware
+in four weeks while search-based executions did not grow                analysis and telecom testing more than others. The neutral
+(Figure 5). Exact-name executions also failed less often                score keeps them from being buried, but a model with fewer
+(2.0% vs 4.2%). This is the use Section 4.3 was built for,              refusals on security topics would help in an enterprise
+and it means that for many calls the quality of name                    catalog with many security tools.
+resolution matters more than ranking.
+                                                                        8 Discussion and Limitations
+Supplied names are often not the stored names. In 507 of
+15,851 exact-name executions (3.2%), the tool that ran had              Small, synthetic benchmark. 50 queries written from the
+a different name from the one requested, and 92.7% of those             registry, with one expected tool each. Real requests are
+calls succeeded. In 408 the agent passed a tool name without            vaguer and can be satisfied by several tools. The intervals in
+its server prefix (for example queryTable for a ticketing               Table 1 are wide.
+server's <server>_queryTable) and the gateway                           Same queries for design and evaluation. The instruction
+resolved it to the stored name; in 88 the names differed only           wording and the fusion weight were explored on the same
+by case, separator or a stray leading space. In 11 the tool             50 queries used to report results. The paired tests show the
+resolved to a different server, such as a testing instance              direction of each change is unlikely to be chance, but the
+instead of the internal one; these are the cases the low-               reported levels are optimistic.
+confidence rule of Sections 4.3 and 4.6 exists for. Without             One user. All runs used one account, so personalization
+tolerant resolution, these 496 near-miss calls would have               reflects one usage history.
+failed or needed another search.
+                                                                        Ranking is not task success. Hit@K measures whether the
+6.5 Latency and cost                                                    right tool is offered, not whether the agent picks it and
+The reranker added a median of 324 ms (p95 662 ms,                      completes the task. The production logs (Section 6.4) record
+maximum 735 ms) per query, under its 800 ms timeout. For                what agents ran and whether the call succeeded, not whether
+comparison, a tool_search call without the reranker                     it was the best tool for the request. Sign-in at execution and
+                                                                        the agent-side skill are described but not evaluated here.
+took a median of about 1.06 s end to end from the client.
+Each query sends about 20 questions in one request. Of                  Logs. Discovery method, query and position are reported by
+about 1,000 questions, 18 were refused (1.8%), concentrated             the agent, not observed by the gateway, and only for calls
+in three queries about security analysis and telecom testing;           where the agent filled the optional field, so the logs are a
+refusals score 0.5.                                                     self-reported subset of all executions. The executed names,
+                                                                        mismatch flag and outcome are recorded by the gateway.
+                                                                        The exact-name export was truncated, so its counts cover
+                                                                        October 3–29 only, and the period mixes deployments, users
+
+
+# PDF 第 13 页
+
+and servers, so trends over time are not attributed to any one    M. B. Jones, P. Hunt, A. Parecki. OAuth 2.0 Protected
+change.                                                           Resource Metadata. RFC 9728, IETF, April 2025.
+Generality. The reranker uses OpenAI's Decisions model.           N. F. Liu, K. Lin, J. Hewitt, A. Paranjape, M. Bevilacqua, F.
+The method (pointwise yes/no questions, RRF fusion,               Petroni, P. Liang. Lost in the Middle: How Language
+timeout fallback) only needs a model that returns calibrated      Models Use Long Contexts. TACL 2024.
+probabilities.                                                    Q. McNemar. Note on the Sampling Error of the Difference
+Future work. Beyond a larger log-derived benchmark with           Between Correlated Proportions or Percentages.
+held-out queries, end-to-end task measurements, and               Psychometrika 12(2):153–157, 1947.
+evaluations of sign-in at execution and the agent-side skill,     R. Nogueira, K. Cho. Passage Re-ranking with BERT.
+we plan to show each person which returned tools they have        arXiv:1901.04085, 2019.
+run successfully before, as a tie-breaker between near-
+identical tools, and to extend discovery from tools to other      S. G. Patil, T. Zhang, X. Wang, J. E. Gonzalez. Gorilla:
+                                                                  Large Language Model Connected with Massive APIs.
+kinds of context and to multi-step execution, which we will
+                                                                  arXiv:2305.15334, 2023.
+report separately.
+                                                                  Y. Qin, S. Liang, et al. ToolLLM: Facilitating Large
+9 Conclusion                                                      Language Models to Master 16000+ Real-world APIs.
+Once retrieval puts the right tool in the candidate list, order   arXiv:2307.16789, 2023.
+is what matters, and every signal added to a flat RRF score       Z. Qin, R. Jagerman, K. Hui, et al. Large Language Models
+has to be sized against the gap between adjacent ranks. An        are Effective Text Rankers with Pairwise Ranking
+unbounded usage boost halved Hit@1 relative to the                Prompting. NAACL 2024.
+bounded one. An LLM reranker fused with retrieval raised
+                                                                  N. Sakimura (ed.), J. Bradley, N. Agarwal. Proof Key for
+Hit@1 from 74% to 86% with no regressions, and fusion
+                                                                  Code Exchange by OAuth Public Clients. RFC 7636, IETF,
+kept it from depending on one prompt. Exact-name
+                                                                  September 2015.
+resolution lets agents skip search when they already know
+the tool, and stable descriptions keep permission grants and      O. Saha, A. Wang, S. Manoharan. Hybrid Semantic Tool
+caches valid. Tools stay discoverable before sign-in, and the     Discovery for Enterprise MCP Gateway: Architecture and
+sign-in link arrives at the moment the user needs it. In          Implementation. arXiv:2608.23992, 2026.
+production, agents chose from the top five results 91% of         T. Schick, J. Dwivedi-Yu, R. Dessì, et al. Toolformer:
+the time, and addressed tools by exact name more often than       Language Models Can Teach Themselves to Use Tools.
+by search.                                                        NeurIPS 2023.
+                                                                  S. Sen, A. Kasturi, E. Lumer, A. Gulati, V. K. Subbiah. Is
+References
+                                                                  Grep All You Need? How Agent Harnesses Reshape
+H. Abdollahpouri, R. Burke, B. Mobasher. Managing                 Agentic Search. arXiv:2605.15184, 2026.
+Popularity Bias in Recommender Systems with Personalized
+                                                                  Z. Shi, Y. Wang, L. Yan, P. Ren, S. Wang, D. Yin, Z. Ren.
+Re-ranking. FLAIRS 2019.
+                                                                  Retrieval Models Aren't Tool-Savvy: Benchmarking Tool
+Anthropic. Model Context Protocol Specification, 2024.            Retrieval for Large Language Models. ACL 2025.
+https://spec.modelcontextprotocol.io                              arXiv:2503.01763.
+Anthropic.                 Prompt                    Caching.     W. Sun, L. Yan, X. Ma, et al. Is ChatGPT Good at Search?
+https://platform.claude.com/docs/en/build-with-                   Investigating Large Language Models as Re-Ranking
+claude/prompt-caching                                             Agents. EMNLP 2023.
+G. V. Cormack, C. L. A. Clarke, S. Buettcher. Reciprocal          E. B. Wilson. Probable Inference, the Law of Succession,
+Rank Fusion Outperforms Condorcet and Individual Rank             and Statistical Inference. JASA 22(158):209–212, 1927.
+Learning Methods. SIGIR 2009.
+                                                                  S. Yao, J. Zhao, D. Yu, et al. ReAct: Synergizing Reasoning
+D. Hardt (ed.). The OAuth 2.0 Authorization Framework.            and Acting in Language Models. ICLR 2023.
+RFC 6749, IETF, October 2012.
+M. B. Jones, N. Sakimura, J. Bradley. OAuth 2.0                   Appendix A. Reproducibility
+Authorization Server Metadata. RFC 8414, IETF, June               Configuration values: k = 60, N = 20, f = 0.06, H = 30 days,
+2018.                                                             C = 5, λ = 0.2, minimum uses 2, reranker timeout 800 ms, w
+                                                                  = 1, choice threshold 0.10, at most 200 questions per
+
+
+# PDF 第 14 页
+
+request. Decisions model: gpt-6-luna. The gateway code,
+server registry and evaluation queries are internal to PayPal
+and are not released.
