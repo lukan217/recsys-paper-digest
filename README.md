@@ -8,6 +8,7 @@
 
 每日检查，有符合标准的新内容才出刊。
 
+- [2026-12-07｜阿里 BAD：给生成式推荐加隐式回溯 · B站 MLCC：压缩后再扩展特征交互（2 篇）](digests/2026-12-07/README.md)
 - [2026-12-04｜Shopee 自回归重排：保留业务分数与规则控制 · 快手 Multi-Decoder OneRec：多目标生成召回 等（4 篇）](digests/2026-12-04/README.md)
 - [2026-12-03｜快手 REAL：把搜索相关性标注做成闭环 · 字节 TRM：用语义 Token 替掉排序 ID 等（4 篇）](digests/2026-12-03/README.md)
 - [2026-12-02｜YouTube ARI：用反向索引召回实时直播 · 淘宝 RADA：按履约欠账动态调流量 等（4 篇）](digests/2026-12-02/README.md)
