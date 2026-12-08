@@ -1,0 +1,2506 @@
+# PDF 第 1 页
+
+                                                             O MNI D E BERTA :
+                                            R EPLACING M ODALITY T OWERS WITH O NE E FFICIENT
+                                        E NCODER THAT E MBEDS , D ECIDES AND W RITES ACROSS T EXT,
+                                                          I MAGES AND S PEECH
+
+
+                                                       Mykhailo Shtopko1 , Ihor Stepanov1 , Dmytro Vodianytskyi1 , Oleksandr Lukashov1
+arXiv:2612.11176v1 [cs.CL] 7 Dec 2026
+
+
+
+
+                                                                           1
+                                                                             Knowledgator Engineering, Kyiv, Ukraine
+                                                                  Correspondence: mykhailoshtopko@knowledgator.com
+
+
+
+
+                                                                                            A BSTRACT
+                                                 Multimodal embedding models are usually built from separate towers, with a language model, a vi-
+                                                 sion encoder and an audio encoder that together run hundreds of millions of parameters per input. We
+                                                 present OmniDeBERTa, a family of compact encoders in which text, images and speech pass through
+                                                 one DeBERTa trunk with a feed-forward expert per modality. The encoder is trained from scratch,
+                                                 and the only pre-trained network used in training is a multi-tower teacher, EmbeddingGemma-2,
+                                                 which supervises two depths of the student. A middle layer predicts discrete codes of the teacher’s
+                                                 patch and frame features, and the top layer matches the teacher’s embeddings and their neighbour-
+                                                 hoods. Masked language modelling and cross-modal reconstruction in the same trunk let the encoder
+                                                 also make token-level decisions and write captions and transcripts without a decoder. With 115M
+                                                 active parameters, OmniDeBERTa-300M-A115M-Embedder scores 66.3 on MTEB(eng, v2), 1.2
+                                                 points below the teacher’s public results, reaches 91.5% of the teacher on the English non-OCR
+                                                 tasks of MIEB with 2.7× fewer active parameters per image, and comes within 1.2 points of it on
+                                                 the English speech tasks of MAEB. The 4-layer OmniDeBERTa-100M-A30M-Embedder, with 30M
+                                                 active parameters, keeps 96.7% of the teacher’s MTEB score. OmniDeBERTa-300M-A115M-Base
+                                                 transcribes LibriSpeech with 3.6% and 7.3% WER on test-clean and test-other, close to Whisper
+                                                 small.en, and reaches 79.0 CIDEr zero-shot on NoCaps with selection among six candidates. All
+                                                 Embedders share the teacher’s vector space and, on GPU with our fused kernels, encode images and
+                                                 speech 4–18× faster than the teacher.
+
+                                        Keywords Multimodal Encoder · Knowledge Distillation · Modality Experts · DeBERTa · Text Embeddings · Speech
+                                        Recognition · Image Captioning · MTEB · MIEB · MAEB
+
+                                        1   Introduction
+                                        Embedding models underlie search and retrieval in most current AI systems. They index documents and media for
+                                        search and retrieval-augmented generation [Lewis et al., 2020], deduplicate and cluster collections, and route inputs
+                                        to downstream models. As these systems handle photographs and recorded speech next to text, embedding models
+                                        increasingly map several modalities into one vector space [Radford et al., 2021, Girdhar et al., 2023, Zhu et al., 2024].
+                                        The strongest open models of this kind are assembled from towers, in which a language model, a vision encoder
+                                        and an audio encoder are aligned in a shared space. EmbeddingGemma-2 [Schechter Vera et al., 2026], the teacher
+                                        of this work, combines a 271M-parameter text model with a 168M vision encoder and a 306M audio encoder, so
+                                        that an image passes through the vision encoder and the 137M non-embedding layers of the text model, about 305M
+                                        parameters, and a speech clip through about 442M. Other open omni embedders run 0.75–7.2B parameters per input
+                                        (Table 10). Towers are a natural design when strong unimodal encoders already exist. They become costly on devices
+                                        and in high-throughput serving, where embedding workloads increasingly run, because every modality brings its own
+                                        encoder and a smaller model requires each tower to be compressed and re-aligned separately.
+
+
+# PDF 第 2 页
+
+Knowledgator Engineering © 2026
+
+
+                          Text · MTEB(eng, v2)                        Images · MIEB, English non-OCR               Speech · MAEB, English speech
+                                                                 60
+                                                                                  teacher                     58
+                     70 EmbeddingGemma-300m
+                                                                 56       SigLIP base-384                                   BidirLM-Omni-2.5B
+                                                                                                              56
+        mean score
+
+
+
+                     68                                          52                                                           LCO-Embedding-Omni-7B
+                                           teacher
+                                                                                                              54 jina-embeddings-v5-omni-nano
+                                                                 48
+                     66
+                                      bge-large-en-v1.5                                                                     teacher
+                                                                                                              52
+                                                                 44
+                              Embedder-100M: 96.7% of the                    Embedder-300M: 91.5% of the              Embedder-100M: 96.4% of the
+                     64
+                              teacher with 4.6× fewer active                 teacher with 2.7× fewer active   50       teacher with 15× fewer active
+                           30M      100M    300M                       30M      100M     300M                      30M 100M       1B       10B
+                          active parameters per input                 active parameters per input                  active parameters per input
+
+
+        OmniDeBERTa Embedder-100M / 170M / 300M (30M / 58M / 115M active)                           teacher (EmbeddingGemma-2)              other public models
+
+Figure 1. Quality against the active parameters that a model spends on one input, on text (MTEB), images (English non-OCR
+MIEB) and English speech (MAEB). Our three Embedders keep 96–98% of the teacher’s score on text and speech, Embedder-100M
+with 4.6× (text) and 15× (speech) fewer active parameters, and Embedder-300M keeps 91.5% on images with 2.7× fewer. The
+teacher’s active parameters exclude its embedding table. Grey points are public text-only embedders, CLIP and SigLIP encoders,
+and omni embedders built on language models; CLAP models score 24–26 on speech and lie below the chart.
+
+
+An embedding model, however, only measures how similar two inputs are. Production systems additionally need
+decisions about their inputs, such as classification, token labelling or localisation, and often need text produced from
+them, such as transcripts and captions. In text-only stacks these roles are filled by encoders fine-tuned into classifiers
+and extraction models such as GLiNER [Zaratiana et al., 2024, Stepanov and Shtopko, 2024] and GLiClass [Stepanov
+et al., 2025], and for images and speech by further separate models.
+
+One encoder instead of towers. We present OmniDeBERTa, a family of compact encoders in which text tokens,
+image patches and audio frames pass through one DeBERTa trunk [He et al., 2021] from the first layer on. Thin
+input stems with 1.4M parameters for images and audio together take the place of the towers. Each layer has one
+feed-forward expert per modality with a fixed routing rule, so that each token passes through 115M parameters. The
+model is initialised from scratch and uses no pre-trained vision or audio weights. As summarised in Table 1, a single
+encoder serves three roles.
+
+• It embeds text, images and speech into one vector space shared with the teacher.
+• It decides, since its token states support classification, token labelling, replaced-token detection and phrase segmen-
+  tation with an image or a clip in the same context as the text.
+• It writes, transcribing speech and captioning images by iterative mask filling without a decoder.
+
+
+Table 1. What one OmniDeBERTa encoder does. All tasks run through the same trunk; only the task token and the head differ.
+In the Model column, B denotes Base, E the Embedders and D the Discriminator. The last column marks the capabilities that
+EmbeddingGemma-2 also provides. Mixed queries are encoded as one joint sequence or as the sum of two embeddings, and RTD
+stands for replaced-token detection.
+                     Task                               Input → output                               Mechanism                              Model      Teacher
+                     Embedding                          text, image, clip → vector                   [EMBED] pooler                           B, E        ✓
+                     Cross-modal retrieval              any ↔ any                                    one shared space                         B, E        ✓
+Embed                Zero-shot classification           image or clip → label                        label embeddings                         B, E        ✓
+                     Mixed queries                      image or clip + text → vector                joint or late fusion                     B, E        ✓
+                     Phrase segmentation                image + phrase → mask, boxes                 [SEGMENT] heads                          B
+                     Replaced tokens                    text (+ image or clip) → token labels        RTD head                                 D
+Decide
+                     Classification                     text (+ image or clip) → labels              fine-tuning                             B, D
+                     Masked words                       text (+ image or clip) → words               word head                                B
+                     Speech recognition                 clip → transcript                            [TRANSCRIBE], mask-predict                  B
+Write
+                     Image captioning                   image → caption                              [DESCRIBE], mask-predict                    B
+
+
+
+                                                                                    2
+
+
+# PDF 第 3 页
+
+Knowledgator Engineering © 2026
+
+
+Learning from a multi-tower teacher. A pooled embedding provides one target per example, which is far too little
+to learn what a 16 × 16-pixel patch or a 40 ms audio frame contains. We therefore take two kinds of targets from the
+teacher and attach them at two depths of the student (§4). At layer 12 of 16, the student predicts the k-means codes of
+the teacher’s vision and audio features for masked patches and frames, in the manner of HuBERT [Hsu et al., 2021] and
+BEiT-v2 [Peng et al., 2022]. At the last layer, its pooled vector is matched to the teacher’s embedding with a cosine
+loss, a loss on the pairwise similarities within the batch, and a KL loss against the teacher’s similarity distribution
+over a bank of stored teacher vectors drawn from nearby k-means clusters of the teacher space. The teacher’s outputs
+are computed once and stored as targets, and the student inherits none of its weights. The remaining knowledge
+comes from the student’s own objectives, which are masked language modelling, cross-modal masked reconstruction
+of captions and transcripts, and phrase segmentation.
+
+Beyond the teacher. The student extends its teacher in capabilities and, on several tasks, in quality. Speech recogni-
+tion, captioning, segmentation and token-level fine-tuning are not offered by the teacher at all. On the teacher’s own
+tasks, the 16-layer Embedder matches it on STS (83.1 vs. 82.8) and scores above it on the compositionality (45.4 vs.
+38.6) and vision-centric QA (61.1 vs. 52.1) task types of MIEB. The teacher’s targets are a pooled vector per input
+and a code per patch or frame, and neither encodes word order. We tentatively attribute these gains to the token-level
+objectives that the student trains in its shared trunk (§9).
+
+Contributions.
+
+• We describe a single-trunk encoder for text, images and speech with modality experts and 2-D relative positions
+  inside DeBERTa’s disentangled attention, trained from scratch under a multi-tower teacher with targets split by
+  depth (§3 and §4).
+• We release five models, which we call Base, Embedder-300M, Embedder-170M, Embedder-100M and the Discrim-
+  inator in the rest of the paper (full names in Table 2). The four embedding models share one vector space with the
+  teacher, so vectors of any two of them, or of a model and the teacher, can be compared directly. Section 7 reports
+  their quality, speed and deployment footprint, including 85.4 on GLUE for the Discriminator and int8 encoders of
+  75–269 MB.
+• We analyse the training recipe (§8) and show that the trunk divides its work by depth, that the modality experts
+  specialise strongly enough that they cannot be merged by weight averaging, that checkpoint averaging made a
+  further learning-rate decay unnecessary, that per-vector distillation compresses a student’s embedding space unless
+  relational losses are added, and that in short runs contrastive fine-tuning lowered the quality of a well-distilled
+  student.
+
+
+Table 2. The released models. Active parameters are those a single token passes through (shared attention, relative positions, one
+feed-forward expert and the pooler), without the 32.8M word-embedding table, following the MTEB definition; model names give
+rounded counts. Base also ships the heads for generation and segmentation (1M).
+     Model                                           Layers   Total Active Role
+     OmniDeBERTa-300M-A115M-Base                         16   300M    115M    embeddings, captioning, ASR, segmentation
+     OmniDeBERTa-300M-A115M-Embedder                     16   300M    115M    embedding-only fine-tune of Base
+     OmniDeBERTa-170M-A60M-Embedder                       8   168M     58M    8 of 16 layers, distilled from Embedder-300M
+     OmniDeBERTa-100M-A30M-Embedder                       4   102M     30M    4 of 16 layers, distilled from Embedder-300M
+     OmniDeBERTa-300M-A115M-Discriminator                16   300M    115M    replaced-token detection, for fine-tuning
+
+
+
+2    Related Work
+Multimodal embedding models. CLIP [Radford et al., 2021], ALIGN [Jia et al., 2021] and SigLIP [Zhai et al.,
+2023] align an image tower with a text tower by contrastive training on hundreds of millions to billions of pairs, and
+CLAP models [Elizalde et al., 2023, Wu et al., 2023] do the same for audio. ImageBind [Girdhar et al., 2023] and Lan-
+guageBind [Zhu et al., 2024] bind several modality encoders to one anchor modality. A more recent line of work turns
+multimodal language models into embedders by contrastive fine-tuning (E5-V [Jiang et al., 2024], VLM2Vec [Jiang
+et al., 2025], GME [Zhang et al., 2025a]), and these models inherit the size of the underlying language model. Gem-
+ini Embedding [Lee et al., 2025] and the natively multimodal Gemini Embedding 2 [Shanbhogue et al., 2026] are
+large embedders built on Gemini, and EmbeddingGemma [Schechter Vera et al., 2025] and EmbeddingGemma-
+2 [Schechter Vera et al., 2026] bring strong quality to a smaller scale. EmbeddingGemma-2, our teacher, is built
+on Gemma 4, distilled from Gemini Embedding 2, and keeps separate text, vision and audio towers. Compact variants
+
+
+                                                                3
+
+
+# PDF 第 4 页
+
+Knowledgator Engineering © 2026
+
+
+such as MobileCLIP [Vasu et al., 2024] distil each tower into a smaller tower of the same modality. We instead distil
+all three towers into one shared trunk that shares neither weights nor tokenizer with the teacher.
+
+One model for several roles. Text stacks usually derive embedding models, fine-tunable decision models (clas-
+sifiers, taggers and extraction models such as GLiNER [Zaratiana et al., 2024, Stepanov and Shtopko, 2024] and
+GLiClass [Stepanov et al., 2025]) and generators from different pre-trained backbones, and an encoder that is strong
+in one role is often weak in another. For example, replaced-token-detection encoders are strong for classification but
+weak as embedding backbones [Warner et al., 2025, Shtopko et al., 2026]. Our prior work, GLiFormer [Stepanov
+et al., 2026], combines a shared encoder with task-specific heads for classification and structured extraction, includ-
+ing document understanding through joint encoding of text and projected image patches. The present work studies
+a shared backbone pre-trained for embeddings, decisions and generation across text, images and speech. In vision
+and language, FLAVA [Singh et al., 2022] and BEiT-3 [Wang et al., 2023b] serve retrieval and understanding with
+one model. OFA [Wang et al., 2022] and Florence-2 [Xiao et al., 2024] cast many vision tasks as generation with an
+encoder–decoder, while Unified VLP [Zhou et al., 2020] and BEiT-3 caption with one shared Transformer through
+self-attention masks, after sequence-to-sequence pre-training or caption fine-tuning. None of these models covers
+speech. We are not aware of a compact model that acts at once as an embedding model, a fine-tunable decision model
+and a generator for text, images and speech.
+
+Shared trunks and modality experts. VATT [Akbari et al., 2021] trains one modality-agnostic transformer on
+video, audio and text with contrastive losses, and Omni-C [Lau et al., 2026] trains one dense encoder on images, audio
+and text with contrastive learning within each modality. SLAM [Bapna et al., 2021] and mSLAM [Bapna et al., 2022]
+train one encoder on speech and text with masked prediction for both, as a backbone for fine-tuning rather than as
+an embedding model. VLMo [Bao et al., 2022b] introduced shared self-attention with modality-specific feed-forward
+experts, which BEiT-3 [Wang et al., 2023b] scaled to 1.9B parameters and ONE-PEACE [Wang et al., 2023a] extended
+to audio in a 4B model trained with contrastive and denoising objectives, whereas LIMoE [Mustafa et al., 2022] uses
+learned routing. In early-fusion generative models, MoMa [Lin et al., 2024] assigns tokens to modality-specific expert
+groups by a fixed rule, with learned routing inside each group, and Mixture-of-Transformers [Liang et al., 2025]
+separates all non-embedding parameters by modality while attending over the whole sequence. We use fixed modality
+experts at 115M active parameters, obtain them by sparse upcycling [Komatsuzaki et al., 2023] of a dense multimodal
+model, and study how they specialise.
+
+Masked prediction of teacher-derived targets. BEiT [Bao et al., 2022a] predicts discrete tokens of masked image
+patches and MAE [He et al., 2022] their pixels, while BEiT-v2 [Peng et al., 2022] predicts targets derived from a CLIP
+teacher, which carry much richer semantics. For speech, wav2vec 2.0 [Baevski et al., 2020] masks spans after the
+convolutional front end, HuBERT [Hsu et al., 2021] predicts k-means codes of masked frames, and WavLM [Chen
+et al., 2022] adds denoising. Joint masking of images and captions in M3AE [Geng et al., 2022] and MaskVLM [Kwon
+et al., 2023] shows that the text has to be masked heavily before the model uses the image. Our objective predicts k-
+means codes of a teacher’s vision and audio features for both modalities in one trunk, together with masked words.
+
+Embedding distillation. Embedding models are usually distilled by matching pooled vectors, as in Embed-
+dingGemma and LEAF [Vujanic and Rückstieß, 2026]. Relational distillation [Park et al., 2019, Tung and Mori, 2019]
+matches pairwise similarities. CRD [Tian et al., 2020] contrasts student and teacher representations against a memory
+bank of negatives, and SEED [Fang et al., 2021] and CompRess [Abbasi Koohpayegani et al., 2020] match the student
+to the teacher’s similarity distribution over a queue of teacher vectors. Our bank loss follows SEED and draws the bank
+for each example from teacher vectors in nearby clusters of a pool of about 110M vectors. AM-RADIO [Ranzinger
+et al., 2024] distils several vision teachers into one backbone, and SONAR [Duquenne et al., 2023] distils speech into
+the space of a text teacher. We distil a text, a vision and an audio tower into one trunk. Distilling a student into the
+teacher’s space also makes their vectors interchangeable, which multilingual sentence-embedding distillation [Reimers
+and Gurevych, 2020] exploits and backward-compatible training [Shen et al., 2020] targets explicitly, and §7.5 tests
+this property across Base and the three Embedders.
+
+Weight averaging. Averaging weights along a trajectory, as in SWA [Izmailov et al., 2018] and LAWA [Kaddour,
+2022], or across fine-tuned models [Wortsman et al., 2022] finds better solutions, and with warmup–stable–decay
+schedules [Hu et al., 2024, Hägele et al., 2024] averages of stable-phase checkpoints approach the effect of a decay.
+We confirm this for a multimodal model and test whether a decay adds anything on top of the average.
+
+Non-autoregressive generation. Mask-Predict [Ghazvininejad et al., 2019] decodes by iterative, confidence-
+ordered mask filling, and masked diffusion language models [Sahoo et al., 2024, Nie et al., 2025] formalise this
+view. LLaDA decodes in blocks to avoid predicting the end of the sequence too early, a failure that we also observe.
+
+
+                                                           4
+
+
+# PDF 第 5 页
+
+Knowledgator Engineering © 2026
+
+
+CTC recognisers [Graves et al., 2006] also transcribe with an encoder alone but are trained for recognition only, and
+other non-autoregressive recognisers and diffusion vision–language models rely on dedicated generators. In our model
+the embedding encoder itself fills the masks.
+
+Segmentation from embeddings. CLIPSeg [Lüddecke and Ecker, 2022] localises text queries by comparing text
+and patch embeddings, and MaskFormer [Cheng et al., 2021] and SAM [Kirillov et al., 2023] predict masks from a
+query embedding and per-pixel embeddings. Our segmentation task applies the same mask-query principle inside the
+encoder.
+
+Encoder pre-training. BERT [Devlin et al., 2019], RoBERTa [Liu et al., 2019] and ELECTRA [Clark et al., 2020]
+established masked and replaced-token pre-training. DeBERTa [He et al., 2021, 2023] added disentangled relative
+attention, and ModernBERT [Warner et al., 2025], Ettin [Weller et al., 2026] and mmBERT [Marone et al., 2025]
+scaled the recipe further. Our earlier work, ModernELECTRA [Shtopko et al., 2026], trains compact DeBERTa
+encoders with replaced-token detection against a frozen generator and introduces FlashDeBERTa, a set of fused kernels
+for disentangled attention. The present work builds on its training framework and kernels, extends the kernels with
+2-D positions, and reuses its frozen-generator recipe for the Discriminator.
+
+
+3    Model
+
+OmniDeBERTa is one bidirectional transformer that reads text, images and audio in one sequence (Figure 2). This
+section describes the trunk, the input stems, the 2-D positions of image patches, the modality experts, and the task
+tokens and heads, and Table 3 lists the parameters.
+
+
+                                   Text                                             Image                                              Speech
+       Inputs
+                            words, task prompt                            256 × 256 px, 256 patches                            16 kHz, 128-bin log-mel
+
+
+
+
+                        Factorised embedding                                  Patch projection                                  2 × conv, stride 2
+       Stems
+                            128k × 256 → 768                              + row / column embeddings                             one token per 40 ms
+
+
+
+
+       Token                    [CLS]     [EMBED] | [DESCRIBE] | …       [IMG] p1 … p256 [/IMG]     [AUD] f1 … fT [/AUD]       w1 … w n     [SEP]
+    sequence
+
+
+
+                    Shared trunk
+                                                                                           Shared self-attention
+                    16 layers, d = 768
+                                                               disentangled relative positions · 2-D positions for patches in layers 1, 4, 8, 12
+                    (one layer shown)
+      Shared
+     encoder
+                    fixed routing by modality
+                    115M active per token                   Text FFN                             Image FFN                                Audio FFN
+
+
+
+
+                       Code heads                    Word head                  [EMBED] pooler               Segment heads                    RTD head
+       Heads
+                       read layer 12              MLM, generation                 embedding                  mask and boxes                  Discriminator
+
+
+
+
+     Training          teacher codes               masked words,                teacher vector,                16 × 16 mask,                  replaced or
+      targets        (image and audio)           captions, transcripts        pairwise sim., bank             instance boxes                 original token
+
+                                                                                                                       from the teacher            from the input
+
+Figure 2. Overview of OmniDeBERTa. Text tokens, image patches and audio frames enter one trunk through thin stems (1.4M
+parameters for the two media stems) and share every attention layer. Each layer has one feed-forward expert per modality, chosen by
+a fixed rule. Codes of masked patches and frames are predicted from layer 12; words, the pooled embedding and the segmentation
+masks are read from the last layer. Dashed boxes are training targets; only the codes and the embedding targets come from the
+teacher.
+
+
+
+                                                                            5
+
+
+# PDF 第 6 页
+
+Knowledgator Engineering © 2026
+
+
+3.1   Trunk
+
+The trunk is a post-LayerNorm DeBERTa-v2 encoder [He et al., 2021] with 16 layers, hidden size d = 768, 12 heads
+and a feed-forward width of 3072. We chose DeBERTa for its sample efficiency at small scale [He et al., 2023, Shtopko
+et al., 2026] and for its purely relative positions, which extend naturally to two dimensions and to long inputs. For a
+query token i and a key token j, the attention score is
+                                                      q⊤        ⊤ k
+                                                       i kj + qi rδ(i,j)
+                                              sij =         √            ,                                           (1)
+                                                              2dh
+where dh is the head dimension, rkδ is the key projection of a learned relative-position embedding, and δ(i, j) is the
+bucket of the distance pi − pj between the positions of the two tokens. Each direction has 512 buckets. Distances up
+to 255 receive their own bucket, and longer distances up to the maximum length of 8192 share the remaining logarith-
+mically spaced buckets. DeBERTa adds two position terms to the content score, content-to-position and position-to-
+content, and we keep only the first, which is the second summand of Equation (1). In the ablation of He et al. [2021],
+removing either term lowers MNLI accuracy by only 0.3–0.4 points, while the pair makes attention about 15% more
+expensive than the relative attention of XLNet [Yang et al., 2019].
+The word embedding uses the DeBERTa-v3 vocabulary extended with our special tokens (128,100 entries). It is
+factorised [Lan et al., 2020] into a 256-dimensional table of 32.8M parameters and a projection to 768 dimensions,
+whereas a full-width table would hold 98M parameters, about as many as the whole active path. Dropout is set to zero
+in all pre-training stages and in fine-tuning.
+
+3.2   Input stems
+
+Each modality enters the trunk through a thin, randomly initialised stem, and a learned modality embedding is added
+to every token. The preprocessing follows the teacher, so both models see the same signal.
+
+• Images are resized to 256 × 256 without preserving the aspect ratio, scaled to [−1, 1] and cut into 256 patches of
+  16 × 16 pixels. A linear layer projects each patch. Masked patches are replaced by a learned vector, and learned row
+  and column embeddings are added after masking so that a hidden patch keeps its position. A fixed square input gives
+  exactly 256 tokens per image, needs no padding or cropping, and changes the teacher’s retrieval on 600 Flickr8k
+  images by little against native resolution (text-to-image R@1 84.3 against 85.5, image-to-text 86.3 against 84.5).
+• Audio is represented as a 128-bin log-mel spectrogram at 16 kHz with a 20 ms window and a 10 ms hop, identical to
+  the teacher’s features. Two 3 × 3 convolutions with stride 2 and a linear layer produce one token per 40 ms, which
+  aligns one-to-one with the teacher’s audio tokens. As in wav2vec 2.0 [Baevski et al., 2020], masked frames are
+  replaced after the convolutions.
+• Text uses the factorised word embedding.
+
+The image and audio stems have 1.4M parameters together. A sequence may hold any mix of text, images and clips,
+with each medium wrapped in boundary tokens, as in
+                 [CLS] ⟨task⟩ [IMG] p1 . . . p256 [/IMG] [AUD] f1 . . . fT [/AUD] w1 . . . wn [SEP].
+
+3.3   2-D relative positions
+
+Image patches need two-dimensional positions. A dense 2-D relative bias, as in Swin [Liu et al., 2021] and iRPE [Wu
+et al., 2021], costs B × H × L2 memory per layer for B sequences of length L and H heads and rules out fused
+attention kernels. We therefore keep Equation (1) and change only the positions fed into it. Text and audio tokens keep
+sequential positions, and patch (y, x) of an image whose block starts at position s receives
+                                                  p = s + 32 y + x.                                                  (2)
+Tokens after an image continue from its last patch at s + 495, so positions stay unique within a sequence. Horizontal
+offsets within an image lie between −15 and 15, so any row stride of at least 31 maps every 2-D offset (∆y, ∆x) to
+a distinct integer distance. DeBERTa’s relative-position embeddings thereby become 2-D relative positions without
+new parameters, and offsets of up to seven rows fall within the exact range of ±255, while larger vertical offsets share
+logarithmic buckets. We added per-token positions to the forward and backward kernels of FlashDeBERTa [Shtopko
+et al., 2026], and with sequential positions the extended kernels are bit-identical to the original ones. Layers 1, 4, 8
+and 12 use 2-D positions, which adds 1.8% to the step time, and the other layers use sequential positions.
+
+
+                                                           6
+
+
+# PDF 第 7 页
+
+Knowledgator Engineering © 2026
+
+
+3.4     Modality experts
+
+Each layer has three feed-forward experts of the standard shape, one each for text, images and audio. Tokens are
+routed by a fixed rule, as in VLMo [Bao et al., 2022b] and BEiT-3 [Wang et al., 2023b], without a learned router, load
+balancing or token dropping. We call one training sequence a row and the image or clip it contains its medium. Image
+patches go to the image expert and audio frames to the audio expert. Words, masked slots and blank slots, the slots of a
+caption or transcript that hold no word (§4.5), go to the text expert, including when they form a caption or a transcript,
+and special tokens go to the expert of the row’s medium (the image expert if the row holds an image, otherwise the
+audio expert if it holds a clip, otherwise the text expert). Attention, relative positions and the pooler are shared.
+Because the routing is fixed and special tokens follow the medium of their row, an input of one modality never touches
+the experts of the other two. A deployment that needs only one modality can load the shared layers together with
+the expert and the stem of that modality and leave the remaining weights on disk. A text-only encoder then holds
+148M parameters including the word-embedding table, and an image-only or audio-only encoder, which needs only
+the embeddings of its special tokens, about 115M, against 300M for the full model. Each of them computes exactly
+the same embeddings as the full model.
+The experts are introduced after the first training stage by sparse upcycling [Komatsuzaki et al., 2023] (§6.3). Each
+expert starts as an exact copy of the dense FFN, including its optimiser moments, so the upcycled model initially
+computes the same function as the dense one. Three experts triple the FFN capacity at an unchanged cost per token
+(Table 3).
+
+
+Table 3. Parameters of the 16-layer model. Active parameters are those a single token passes through. The 8- and 4-layer students
+keep the stems and embeddings and half or a quarter of the layers (168M total and 58M active, and 102M and 30M).
+      Part                                                              Parameters    Used by
+      Word embeddings (32.8M table of 128,100 × 256, projection)            33.0M     text tokens
+      Self-attention, 16 layers                                             37.8M     all tokens
+      Relative positions, modality embeddings, pooler                        1.4M     all tokens
+      Text expert, 16 layers                                                75.6M     words; special tokens of text-only rows
+      Image expert, 16 layers                                               75.6M     patches; special tokens of image rows
+      Audio expert, 16 layers                                               75.6M     frames; special tokens of audio rows
+      Image stem (patch projection, row/column embeddings)                   0.6M     images
+      Audio stem (two convolutions, projection)                              0.8M     audio
+      Total (released encoder)                                           300.4M
+      Active per token (without / with word embeddings)              115M / 148M
+      Word and segmentation heads (shipped with Base)                        1.0M     generation, segmentation
+      Code heads                                                             9.1M     training only
+
+
+
+
+3.5     Task tokens, prompts and pooling
+
+The second token of a sequence selects the task. [EMBED] requests an embedding, [DESCRIBE] a caption,
+[TRANSCRIBE] a transcript and [SEGMENT] a phrase mask, and rows without a task token are masked-language-
+modelling rows. The embedding is the final state at [EMBED], passed through a linear layer and L2-normalised, and
+one pooler serves all modalities.
+A dedicated embedding token keeps [CLS] free for other uses. Reading the embedding at [CLS] would give masked-
+language-modelling rows and text-embedding rows the same layout, [CLS] text [SEP], so the pooling loss would
+also shape the [CLS] state of every masked-language-modelling row. With [EMBED], which is initialised as a copy
+of [CLS] when Stage 2 begins (§6.3), [CLS] carries no pooling loss and remains available to downstream classifiers,
+similar to the separate distillation token of DeiT [Touvron et al., 2021].
+Text to be embedded is preceded by the teacher’s own task prompt, written as plain text, for example [CLS] [EMBED]
+task: search result | query: ⟨text⟩ [SEP]. The prompt matches the role of the text (query, document, sen-
+tence similarity, classification or clustering). Student, teacher and client libraries share one prompt dictionary, and a
+student can replace the teacher as a query encoder without code changes. Images and audio are embedded without a
+prompt.
+
+
+                                                               7
+
+
+# PDF 第 8 页
+
+Knowledgator Engineering © 2026
+
+
+3.6   Heads
+
+• The word head is a DeBERTa MLM head on the last layer, tied to the word embeddings. It serves masked language
+  modelling, the reconstruction of captions and transcripts, and generation.
+• Two code heads on layer 12 predict 8192 image codes and 2048 audio codes. The intent is that layers 1–12 encode
+  the modalities, as the teacher’s towers do, and that layers 13–16 map them into the shared space, as the teacher’s
+  text model does. §8.1 confirms this division. The code heads are used only in training.
+• The segmentation heads project the [SEGMENT] state hq and each patch  √ state hj with two small MLPs to 256
+  dimensions, and the logit of patch j is zj = MLPq (hq )⊤ MLPk (hj )/ 256, as in MaskFormer and SAM [Cheng
+  et al., 2021, Kirillov et al., 2023]. A box head predicts the distances from each object patch to the sides of its
+  instance, as in FCOS [Tian et al., 2019], and non-maximum suppression over these boxes separates instances of the
+  same class.
+
+3.7   Implementation
+
+Training runs on FlashDeBERTa [Shtopko et al., 2026], a set of fused Triton kernels for disentangled attention that
+store no L × L matrix. Padding is removed before the first layer and restored after the last, so all layers process
+only the real tokens of the batch. On our mixed batches this makes a training step 1.6× faster and saves 12 GB of
+memory per GPU. For release we wrote a standard implementation for the transformers library with its own image
+processor, audio feature extractor, processor and a mask-predict generate() method. It reproduces the training model
+exactly in fp32 and to a cosine of 0.999 in bf16, and the fused kernels can be enabled after loading for GPU inference
+(Appendix F).
+
+
+4     Training Objectives
+
+All objectives are trained jointly in mixed batches. In Stages 1 and 2, every optimiser step contains masked-language-
+modelling rows, embedding rows for each modality, cross-modal rows for images and audio, and segmentation rows.
+This section defines the objectives, and §6 and Appendix A give their weights and quotas in each stage.
+
+4.1   Teacher targets
+
+The teacher, EmbeddingGemma-2 [Schechter Vera et al., 2026], is used only offline. Every target is computed once
+and stored next to the training data. The teacher receives exactly the input that the student receives, that is, the same
+256 × 256 image, the same audio and the same text with a task prompt. We take two kinds of targets from it.
+
+Pooled embeddings. For every image, clip and text we store the teacher’s normalised 768-dimensional embedding
+t. The teacher’s audio encoder accepts at most 30 s, and for longer clips the target is the teacher’s text embedding of
+the transcript.
+
+Discrete patch and frame codes. For a 256 × 256 image, the teacher’s vision encoder produces a 16 × 16 grid of
+features aligned one-to-one with our patches, and its audio encoder produces one feature per 40 ms, aligned one-to-one
+with our audio tokens. As in HuBERT [Hsu et al., 2021], we quantise these 512-dimensional features with k-means
+into 8192 image codes and 2048 audio codes and store the code of every patch and frame, and as in BEiT [Bao et al.,
+2022a, Peng et al., 2022] the student predicts the codes of masked positions. The codebooks are well used, with a
+perplexity of 7635 for images and 1843 for audio. Storing codes instead of features also keeps the targets compact
+(§5).
+We use neither the teacher’s text token states nor its weights or architecture. The token-level knowledge of text comes
+from masked language modelling.
+
+4.2   Masked language modelling
+
+Text rows are masked as in BERT [Devlin et al., 2019] at a rate of 30% [Wettig et al., 2023], with 80% [MASK], 10%
+random and 10% unchanged tokens. The word head predicts the original tokens. The cross-entropy is averaged over
+all word targets of the batch, which include masked text, masked caption and transcript words, end positions and blank
+slots (§4.5).
+
+
+                                                           8
+
+
+# PDF 第 9 页
+
+Knowledgator Engineering © 2026
+
+
+4.3   Embedding distillation
+
+An embedding row contains one unmasked input, and three losses train the student’s pooled vector s towards the
+teacher’s vector t of the same input. Both vectors are L2-normalised, and N is the number of embedding rows in a
+micro-batch.
+
+Cosine loss.    The first loss is
+                                                                N
+                                                           1 X
+                                                                 1 − s⊤
+                                                                          
+                                                  Lcos =              i ti ,                                                                  (3)
+                                                           N i=1
+which equals half the squared distance between the normalised vectors.
+
+Similarity loss. A per-example loss constrains each vector separately and says nothing about how two inputs relate
+to each other. Following relational distillation [Park et al., 2019], we also match all pairwise cosines within the micro-
+batch, across modalities,
+                                                     1        X                 2
+                                       Lsim =                      s⊤        ⊤
+                                                                    i sj − ti tj    .                                  (4)
+                                                 N (N − 1)
+                                                                 i̸=j
+
+With 63 embedding rows per micro-batch in Stage 2 and 128 in the embedding-only stages, this loss covers 2k–8k
+pairs per micro-batch, including image–caption, clip–transcript and image–clip pairs. It is invariant to a global rotation
+of the student space and thus complements Lcos . Its weight is 10 in pre-training and 30 for the students. For Embedder-
+300M it is set per modality, 10 for text and 60 for images and audio, and a pair takes the weight of the modality of row
+i. These values make its gradient comparable to that of Lcos (§6.4).
+
+Teacher-bank loss. Random batches contain mostly unrelated pairs, so Lsim mainly teaches the coarse structure of
+the space. Fine distinctions, for example between two dog breeds or between two near-duplicate passages, require
+comparisons with close neighbours. We therefore compare each student vector with a bank B of teacher vectors drawn
+from the neighbourhoods of the examples in the teacher space and match the teacher’s similarity distribution over that
+bank (Figure 3),
+                                                                              1 X
+                 ptij ∝ exp(t⊤             psij ∝ exp(s⊤                             KL p̃ti ∥ psi ,
+                                                                                                  
+                              i bj /τ ),               i bj /τ ),   Lbank =                                        (5)
+                                                                              N i
+
+where j ∈ B and p̃t is the teacher distribution, optionally mixed with a one-hot target. Bank entries that duplicate the
+example’s own target are left out. Gradients flow only into si . The bank is fixed, so it needs no refresh, momentum
+encoder or gathering across devices. This is the SEED form [Fang et al., 2021] of contrastive distillation, in which the
+teacher determines how similar each negative should be.
+
+  OFFLINE, ONCE                                  EVERY TRAINING STEP
+  Teacher vectors, clustered                                                                                    Draw teacher vectors
+  spherical k-means per modality, ~3k
+                                                       Example i (e.g. an image)
+                                                          student si, teacher ti                        from its 8 nearest own and 8 text
+  vectors per cluster                                                                                     clusters, plus known positives
+
+
+
+
+                                                        Bank of the step B shared by all rows, up to 16,384 teacher vectors
+
+
+
+
+                                                        teacher ptij ∝ exp(ti⊤bj / τ)                      student psij ∝ exp(si⊤bj / τ)
+                                                     + one-hot on clean pairs (α = 0.3)                         gradient flows only into si
+
+
+
+
+  ● text 131k ● image 33k ● audio 16k                                               Lbank = KL( p̃ ti ‖ psi )
+  clusters                                                 mean of own-modality and cross-modal parts · τ = 0.015 (audio 0.01)
+
+Figure 3. The teacher bank (§4.3). Teacher vectors are clustered offline per modality. Each embedding row of a step draws teacher
+vectors from its nearest clusters and adds its known positives, and the union forms one bank. The student’s similarity distribution
+over the bank is matched to the teacher’s, with temperature τ = 0.015 (0.01 for audio).
+
+
+                                                                 9
+
+
+# PDF 第 10 页
+
+Knowledgator Engineering © 2026
+
+
+We cluster the roughly 530M stored teacher vectors with spherical k-means, separately per modality, into neighbour-
+hoods of about 3k vectors (131k text, 33k image and 16k audio clusters). During training, bank vectors are drawn
+from a fixed random 20% of each cluster, about 110M vectors in total. Each example is linked to its 8 nearest clusters
+in its own modality, and images and audio are also linked to their 8 nearest text clusters. On each GPU, one bank B
+of up to 16,384 teacher vectors is built per optimiser step and shared by all rows of the step. Each embedding row
+contributes an equal share of vectors drawn from its clusters, about 30 per row in Stage 2, and the vectors drawn for
+other rows act as easier negatives. The known positives of an example are always added, because random sampling
+would rarely draw them. These are the caption of an image, the transcript of a clip, the label of a labelled image and
+the other side of a text pair.
+Teacher cosines within a neighbourhood lie in a narrow band, and a common temperature such as 0.05 would make
+the teacher distribution almost flat. We set τ so that the teacher’s perplexity over a bank is in the tens, which gives
+τ = 0.015 for text and images and 0.01 for audio, and each pair of modalities uses the temperature of the row’s
+modality.
+A single softmax over a mixed bank would also suffer from the modality gap. Other images are typically closer to an
+image than any text, and the image’s own caption would receive almost no probability. We therefore split the bank
+into the entries of the row’s own modality and the entries of the modality it is paired with, apply Equation (5) to each
+part and average the two terms. For an image or a clip the second part holds texts, and for a caption or transcript it
+holds images or clips. Other texts have only the first part.
+Finally, for sources whose pairs are reliably correct, such as question–answer and query–passage pairs, duplicate
+questions, entailment pairs, curated labels, and speech with its transcript, we mix a one-hot target into the teacher
+distribution, p̃t = (1 − α) pt + α 1[positive] with α = 0.3, spread evenly over the known positives in the part of the
+bank that holds them. A larger share would turn the loss into a hard InfoNCE [van den Oord et al., 2018] and discard
+the teacher’s knowledge of other correct answers. Noisy sources use the pure teacher distribution.
+
+4.4   Cross-modal masked reconstruction
+
+A cross row holds an image with its caption or a clip with its transcript, and both sides are partly masked, as in
+                          [CLS] [DESCRIBE] [IMG] p1 . . . p256 [/IMG] w1 . . . wn [SEP],
+and audio cross rows start with [TRANSCRIBE] in the same position. Masked words are predicted from the last layer,
+and the code heads predict masked patches or frames from layer 12 with
+                                                  1 X                  (12) 
+                                     Lcode = −            log pθ cj | hj      ,                                (6)
+                                                 |M |
+                                                          j∈M
+
+where M is the set of masked patches or frames and cj are their teacher codes. Limg       aud
+                                                                                code and Lcode denote Equation (6)
+for image patches and audio frames.
+
+Coupled masking. A lightly masked text can be reconstructed without looking at the medium, and a lightly masked
+medium can be reconstructed without looking at the text. We therefore draw one u ∼ U(0, 1) per row and move the
+two masking rates in opposite directions,
+                                   rtext = 0.25 + 0.75 u,        rmedia = 0.75 (1 − u).                                  (7)
+When the text is fully hidden, the medium is fully visible, which corresponds to generation. When most of the medium
+is hidden, most of the text is visible, and the model learns to reconstruct the medium from language. Image patches
+are masked in rectangular blocks as in BEiT [Bao et al., 2022a], and audio frames in spans of 400 ms, a span length
+common in speech pre-training [Baevski et al., 2020, Hsu et al., 2021]. Masked caption and transcript words are
+replaced by [MASK] (90%) or by a random token (10%) and never kept unchanged, so a fully masked text reveals
+nothing.
+
+Content-weighted caption masking. Uniform masking mostly hides frequent words, which the language prior pre-
+dicts without the image. For captions we mask each word with a probability proportional to fw−0.5 , where fw is the
+corpus frequency of the word, clipped to [0.05, 0.8] and rescaled so that the expected rate equals rtext , so that rare
+content words carry a larger share of the image-conditioned signal. Transcripts are masked uniformly.
+
+Long clips. A clip that does not fit next to its full transcript is left out of cross rows instead of being truncated, since
+a truncated clip paired with a complete transcript would teach the model to write words it never heard. A small share
+(5%) of the audio cross rows contains silence or noise with an empty transcript.
+
+
+                                                            10
+
+
+# PDF 第 11 页
+
+Knowledgator Engineering © 2026
+
+
+4.5   Generation by mask filling
+
+Decoding. To caption an image or transcribe a clip, the model reads the medium followed by S masked slots and
+fills them iteratively. Each forward pass fixes the most confident slot, fixed slots are never re-masked, and only the
+leftmost W open slots compete for the next position (block decoding). In a comparison on held-out clips, fixing one
+confident slot per pass gave a WER about a third lower than filling all slots at once and also lower than re-masking
+schemes and strict left-to-right order, and blocks of 16 slots lowered it by a further 8% relative. Appendix B gives the
+full procedure, including the number of slots S. Three additions to training let the model decide the length and the end
+of the text itself.
+
+End positions. A random number of [SEP] targets is appended after the text and masked like words, so the model
+learns where the text ends. For speech, whose length is determined by the audio, half of the rows draw the number
+of end positions from zero up to the whole remaining row and the other half from 0 to 64. Caption generation rows
+draw it from 0 to 64. With a full-length tail, confidence-ordered decoding would fix the last end position first and close
+the caption too early, the early end-of-sequence failure of masked diffusion models such as LLaDA [Nie et al., 2025].
+Block decoding also prevents this failure, because only the leftmost W slots compete.
+
+Blank slots. When there are more slots than words, the extra slots tend to be filled with repeated words. We insert
+up to 10% extra masked slots at random positions of a transcript with the target [BLANK], which decoding removes.
+The model thereby learns to detect slots that hold no word. Together with the 10% of random tokens, this teaches the
+model to handle both substituted and inserted words.
+
+Generation rows. Coupled masking almost never combines a fully visible medium with a partly visible text, al-
+though this is the state of every decoding step after the first. We turn 30% of the cross rows into generation rows, in
+which the medium is fully visible and the text is masked at a rate drawn from U(0.15, 1). Half of these rows imitate
+block decoding, with a visible prefix, a partly masked window of 8–32 tokens after it, and a fully masked remainder.
+At equal training budget, generation rows raise the gap in word accuracy between reconstructing a caption with and
+without its image, at 80% caption masking, from 6.5 to 11.0 points.
+
+4.6   Phrase segmentation
+
+A segmentation row has the form [CLS] [SEGMENT] [IMG] p1 . . . p256 [/IMG] phrase [SEP] and comes with a
+16 × 16 target mask. A patch is positive if at least 30% of it belongs to the object, ignored if it is covered by less than
+30%, and negative if it is not covered at all. As in MaskFormer [Cheng et al., 2021], the loss is a per-patch binary
+cross-entropy plus a soft Dice loss [Milletari et al., 2016] on rows that contain the object, and the box head is trained
+with an L1 loss on log-distances and a GIoU loss [Rezatofighi et al., 2019]. About 38% of the rows are negatives
+whose phrase names an absent object, and half of them are mined with our own model from phrases on which it fires
+falsely, so that the model learns that a described object may not be present. Although it takes a small share of the batch,
+segmentation is the only task that ties words to image regions with explicit supervision.
+
+4.7   Total loss
+
+The training loss is the weighted sum
+              L = Lword + Limg     aud
+                           code + Lcode + Lcos + λsim Lsim + λbank Lbank + λseg Lseg + λbox Lbox ,                     (8)
+where Lword is the cross-entropy over all word targets. Each term is averaged over its targets in the whole optimiser
+step, and Lsim and Lbank , which compare rows with each other, are computed per micro-batch and averaged over
+the micro-batches of the step. The weight of a task therefore does not depend on how its rows are distributed across
+micro-batches. The students add a cosine loss on token states (§6.5), and the Discriminator replaces Lword by a
+replaced-token-detection loss (§6.6). Table 6 lists the weights for each stage.
+
+5     Data
+This section describes the training data by modality, content type, scale and processing. All data is in English. Table 4
+summarises the pre-training pool, and Table 5 the data added in the second stage.
+
+Pre-training pool. The text corpus contains about 900B tokens from fourteen kinds of sources. Most of it is edu-
+cational web text, and the rest consists of documents, code, scientific and biomedical literature, mathematics, legal
+
+
+                                                           11
+
+
+# PDF 第 12 页
+
+Knowledgator Engineering © 2026
+
+
+
+Table 4. Pre-training pool of the first stage. Teacher targets are pooled embeddings and k-means codes of the teacher’s vision or
+audio features, one per patch or 40 ms frame. Sizes count examples unless stated otherwise.
+ Data                                       Size   Content                                                     Teacher targets
+ Text (MLM)                      ≈900B tokens      English web, documents, code, science, law, news, books     –
+ Image–text pairs                      87.9M       mostly long synthetic captions; product titles; artworks    vector, 256 codes
+ Speech–transcript pairs      62.6M (≈180k h)      web-video and audiobook speech, ≤30 s                       vector, 25 codes/s
+ Texts with teacher vectors           289.7M       captions, transcripts, corpus passages                      vector
+ Segmentation                          2.02M       class names and referring phrases; 37.6% negatives          –
+
+
+
+text, news, encyclopaedic text and books. The corpus is split by document length into rows of at most 512, 2048 and
+8192 tokens, and the first stage reads only the short rows. The 87.9M images are paired with English text, mostly long
+and dense synthetic captions together with product titles and artwork descriptions. The 62.6M speech clips, about
+180k hours of at most 30 s each, are paired with transcripts and include speech from web videos and read audiobooks.
+Sources were selected by how well the teacher matches their pairs. On samples of 100 pairs per source, the teacher
+retrieves the correct caption or transcript with an R@1 of 95–100 among the 100 pairs for every selected source. We
+excluded non-speech audio because the teacher’s audio vectors do not align sounds with their descriptions. In addition,
+289.7M texts carry teacher text vectors, comprising all captions and transcripts and 139M passages held out from the
+MLM corpus, and 2.0M segmentation rows pair images with class names or referring phrases and 16 × 16 masks.
+
+
+Table 5. Data added in the second stage and the capability each addition targets. Sizes count examples unless stated otherwise.
+Data                           Size   Content                                                                  Target
+Text pairs                  33.8M     query–passage, title–body, paraphrase and inference, classification      short queries
+Long texts                   1.3M     512–8192 tokens, document prompt                                         long documents
+Long MLM rows            110B tok.    documents of 2k and 8k tokens                                            long context
+Labelled images             11.8M     natural and man-made categories at fine granularity                      fine-grained classes
+Short captions              13.1M     one-sentence captions of images in the pool                              short queries
+Speech clips                1.47M     accented, conversational and question speech (2.3k h)                    spoken queries
+Long speech windows          1.5M     30–60 s windows of consecutive segments (19k h)                          long audio
+Noise and rooms              105 h    noise, sound events, music; 5,000 room responses                         noisy speech
+
+
+
+Second-stage additions. The second stage adds data for short queries, fine-grained classes, spoken queries and long
+inputs (Table 5). Text pairs are encoded by the teacher with the prompt of the role of each side, and image labels also
+enter the bank as positives of their images. Every source was reviewed on samples before use.
+
+Noise augmentation. Half of all audio examples are mixed on the fly with up to two background noises (household
+and environmental noise, sound events, music and babble) at 5–25 dB SNR. Of these, 30% also receive simulated room
+reverberation and 20% telephone or codec degradation. As in WavLM [Chen et al., 2022], all targets are computed
+from the clean clip. We calibrated the noise levels with an off-the-shelf speech recogniser so that the speech remains
+intelligible.
+
+Teacher passes. All teacher targets are computed once in bf16, with compiled vision and language components and
+without padding. The 87.9M images take 17.5 hours and the 62.6M clips about five hours on eight GPUs, and the
+pooled vectors agree with the reference pipeline to a cosine of 0.9999.
+
+Storage and streaming. Source files were streamed into memory, processed and deleted, so the raw collections were
+never stored in full. Images are kept as 256 × 256 JPEG (about 20 KB each on average), speech clips in their original
+compressed codec (about 45 KB per clip on average), and text pre-tokenised and unpadded. Teacher targets are stored
+as 16-bit k-means codes and fp16 pooled vectors. The features of all patches and frames would take about 23 TB for
+the images and 16 TB for the clips, whereas their stored codes and pooled vectors take 0.3 TB. In this form the data
+of both stages occupies about 12 TB on the local disk of the training node, of which the pre-training pool accounts for
+6.6 TB (2.8 TB of audio, 1.8 TB of images, 1.7 TB of text including its teacher vectors, and 0.3 TB of image and audio
+targets). Each task streams from its own shards, and loader processes decode images and audio, resample speech to
+16 kHz, and mask and augment rows ahead of the GPU, where the log-mel features are computed.
+
+
+                                                               12
+
+
+# PDF 第 13 页
+
+Knowledgator Engineering © 2026
+
+
+6     Training
+Training follows a two-stage curriculum. A dense model is first pre-trained from scratch (Stage 1) and then upcycled
+into modality experts and trained on an extended mixture with longer context (Stage 2). Averaged Stage-2 checkpoints
+form the Base model, from which Embedder-300M, the two students and the Discriminator are derived (Figure 4 and
+Table 6).
+
+
+                                                                                                       replaced-
+      Stage 1 · dense       upcycle      Stage 2 · experts         average                               token
+                                                                                        Base                          Discriminator
+ from scratch, 100k steps              250k steps, ≈620B tokens                                        detection
+                                                                                    300M-A115M                         300M-A115M
+      ≈256B tokens                         bank, 8k context
+
+                                                                                          embedding-only fine-tune,
+                                                                                          checkpoint average
+
+
+                             keep                                   keep
+      Embedder-100M         4 layers      Embedder-170M            8 layers      Embedder-300M
+    100M-A30M · 4 layers                 170M-A60M · 8 layers                       300M-A115M
+
+
+Figure 4. Lineage of the released models (highlighted boxes). Both students are distilled from Embedder-300M.
+
+
+
+Table 6. Training stages. Every stage uses 8,192 rows per optimiser step on one node with eight GPUs; tokens count text, patch
+and frame tokens and are approximate. Loss weights refer to the word loss, image and audio codes, cosine, similarity, bank,
+segmentation and box losses.
+Stage                Starts from                     Steps      Tokens        Peak LR   Objectives (weights)
+Stage 1, dense       random init.                    100k         256B        6×10−4    word 1, image codes 1, audio codes 1, cos 1, sim
+                                                                                        10, seg 0.25, box 0.1
+Stage 2, experts     Stage 1, upcycled               250k         620B        3×10−4    as Stage 1, + bank 0.075; seg 0.12, box 0.033
+Embedder-300M        Base                             40k          73B        4×10−5    cos 1, sim 10 (text) / 60 (media), bank 0.075
+Embedder-170M        Embedder-300M, 8 layers          55k          82B        4×10−4    pooled cos 1, token cos 1, sim 30, bank 0.075
+Embedder-100M        Embedder-170M, 4 layers          60k          89B        4×10−4    as Embedder-170M
+Discriminator        Base                             30k          92B        1×10−4    RTD 1, seg 0.12, box 0.033
+
+
+6.1     Setup
+
+All training runs on a single node with eight NVIDIA RTX PRO 6000 Blackwell GPUs (96 GB each), using PyTorch
+FSDP2 [Zhao et al., 2023], bf16 autocast and fp32 master weights. Training the full family took about 18 days on this
+node (about 140 GPU-days), and computing the teacher targets, codebooks and neighbour banks about 31 more hours.
+We use StableAdamW [Wortsman et al., 2023] with β = (0.9, 0.98), ϵ = 10−6    √and  a weight decay of 0.01. Because
+StableAdamW bounds the update of each parameter by 1/ max 1, RMS(g/ v) , no separate gradient clipping is
+used.√The learning rate follows a warmup–stable–decay (WSD) schedule [Hu et al., 2024, Hägele et al., 2024] with a
+1 − · decay to a fraction r of the peak,
+                                  
+                                  t/Tw ,
+                                                                            t < Tw ,
+                   η(t) = ηmax ·    1,                                     T w ≤ t < Tw + Ts ,                  (9)
+                                  r + (1 − r) 1 − p(t − T − T )/T , otherwise,
+                                  
+                                                            w     s    d
+
+with the per-stage values in Table 23. With a WSD schedule, every checkpoint of the stable phase can serve as a
+starting point for upcycling, for an early decay or for checkpoint averaging. Each optimiser step holds 8,192 rows
+assembled from fixed per-task quotas (Figure 5), so every task and every parameter receives gradient in every step.
+
+6.2     Stage 1: dense pre-training
+
+The Stage-1 model is the trunk of §3 with one dense FFN per layer. It is trained on rows of up to 512 tokens with all
+objectives of §4 except the bank loss. Measured in tokens, the mixture consists of 40% masked language modelling,
+30% embedding distillation, 29% cross-modal reconstruction and generation, and 1% segmentation, and 56% of the
+
+
+                                                                     13
+
+
+# PDF 第 14 页
+
+Knowledgator Engineering © 2026
+
+
+
+                      MLM     text emb.         image emb.        image cross         audio emb.    audio cross        segmentation
+
+
+
+            Stage 1                81                         35                 46                35             28         28
+
+
+           Stage 2                75                         41                   57                24            28         28
+
+
+Embedder, students                        112                                               100                           44
+
+
+      Discriminator                                  156                                                60              24
+
+                      0                         64                         128                           192                      256
+                                                       rows per 256 rows of an optimiser step
+Figure 5. Composition of an optimiser step. Each step of 8,192 rows is assembled from fixed quotas per task (numbers are rows
+per 256). Cross rows combine masked reconstruction and generation (§4.4, §4.5), and the narrow segmentation share is 3 rows per
+256 in Stages 1 and 2. Masking settings are listed in Table 24.
+
+
+tokens are text, 27% image patches and 17% audio frames. The peak learning rate of 6×10−4 is the DeBERTa-v3 value
+for this batch size [He et al., 2023] and is reached after a warmup of 6,250 steps that keeps the post-LayerNorm trunk
+stable. The segmentation losses are ramped up between steps 1k and 8k and reach full weight after the learning-rate
+peak, since they depend on visual features that form only during training.
+Since the model can generate text from cross-modal reconstruction alone (§8.2), generation becomes an explicit ob-
+jective early in Stage 1, with end positions, blank slots and generation rows (§4.5).
+
+Transition to Stage 2. Benchmark evaluations of the dense model showed two limits. On tasks that matched its
+data, such as speech retrieval, STS and speech recognition, it was already strong, while it was weak on short labels and
+queries, fine-grained classes and noisy speech. At the same time the shared FFN showed signs of saturation. Image
+retrieval improved only slightly between checkpoints although the model had not completed one pass over the images,
+and the losses of different tasks began to move in opposite directions, which indicates that the tasks competed for the
+same capacity. Stage 2 therefore adds one expert per modality and data aimed at these weaknesses.
+
+6.3   Stage 2: modality experts
+
+Stage 2 continues from the final Stage-1 checkpoint (100k steps, ≈256B tokens) for 250k steps (≈620B tokens), and
+Stage-2 steps are counted from its start. It differs from Stage 1 in four respects.
+
+• Each FFN is upcycled into text, image and audio experts with copied optimiser moments (§3.4).
+• Pooling moves to the [EMBED] token, and text targets use the teacher prompt of their role (§3.5). Image cross rows
+  are marked with [DESCRIBE] and audio cross rows with [TRANSCRIBE], so that generation is requested by a task
+  token, and the share of generation rows among image cross rows rises from 30% to 45%.
+• The bank loss is added (§4.3).
+• Rows may hold up to 8192 tokens, the second-stage data of §5 is added, and half of the audio rows are augmented
+  with noise.
+
+The quotas move rows from MLM and image reconstruction to text and image embeddings (Figure 5). No dataset
+is repeated more than 15 times over the schedule, and rows longer than 512 tokens are sampled at a quarter of their
+share in the corpus, which keeps the step time below three seconds and still teaches the model to use long contexts.
+On held-out documents of about 2.7k tokens, the cosine to the teacher’s document vector rises from 0.77 after Stage 1
+to 0.91 after Stage 2.
+
+Loss weighting. We set the loss weights from the measured contribution of every loss to the gradient norm on the
+shared trunk. This matters most for the bank loss, which is new in Stage 2. Because the bank loss is a KL loss at
+a temperature of 0.015, its gradient scales roughly as 1/τ . At a weight of 1.0 it provides 54% of the total gradient
+norm on the shared trunk, against 14% for the image codes and 4% for MLM, and its gradient is heavy-tailed, with
+per-micro-batch outliers about 20 times its median, so it dominates the shared trunk. The low temperature is needed
+for an informative teacher distribution (§4.3), so we set the weight to 0.075, at which the bank gradient is comparable
+to that of MLM and still provides most of the embedding gradient (§8.3). The upcycled model trains at a peak learning
+
+
+                                                                   14
+
+
+# PDF 第 15 页
+
+Knowledgator Engineering © 2026
+
+
+rate of 3 × 10−4 , half of the Stage-1 value, which He et al. [2024] found to perform on par with the full pre-training
+peak when a dense model is upcycled into experts.
+
+Checkpoint averaging and decay. In the stable phase, equal-weight averages of checkpoints raised Flickr30k R@1
+by 3.6–6.5 points over single checkpoints, and a learning-rate decay started from such an average did not improve it
+further (§8.4). This decay branch started at step 240k from the average of the checkpoints at 150k–230k, at a learning
+rate of 10−4 that falls to 10−5 over 10k steps. Base averages checkpoints separately for two groups of parameters. The
+shared, text and audio parameters are the equal-weight average of 37 checkpoints, 27 from the stable phase (100k–
+230k steps) and 10 from the decay branch, and the image expert, image stem and segmentation heads average the
+decay checkpoints at 245k–250k steps, which gave the best image-to-text retrieval.
+
+6.4   Embedder-300M
+
+Embedder-300M is an embedding-only fine-tune of Base. Every row is an embedding row of text, images or audio,
+and MLM, reconstruction and segmentation are removed. The losses are Lcos , Lsim and Lbank , and the learning rate
+is 4 × 10−5 . The data adds about 3M text pairs for question answering, classification and graded similarity and about
+1M labelled images of fine-grained categories, all with teacher vectors.
+The balance between the losses was again set by measuring gradients. With a larger bank weight, the gradient of the
+bank loss on the image and audio experts was 4–5 times that of Lcos , and the student’s vectors drifted away from the
+teacher’s. We therefore keep the bank weight at 0.075 and anchor the space with a stronger similarity loss, 10 for text
+and 60 for images and audio. Embedder-300M is the equal-weight average of the checkpoints at 35k, 37.5k and 40k
+steps (≈73B tokens). Compared with Base, it gains most on classification, summarisation and retrieval (Table 8).
+The teacher’s own recipe ends with a contrastive stage [Schechter Vera et al., 2026]. In short runs, contrastive fine-
+tuning lowered the scores of our distilled student (§8.3), so Embedder-300M is trained by distillation only.
+
+6.5   Students with 8 and 4 layers
+
+Because all modalities share one trunk, smaller models can be obtained by removing layers. Embedder-170M keeps
+layers 1, 3, 5, 7, 10, 12, 14 and 16 of Embedder-300M, that is, the first and the last layer and an even spread in between,
+and Embedder-100M keeps layers 1, 3, 6 and 8 of Embedder-170M. Removing layers from the post-LayerNorm trunk
+degrades it sharply without further training, so each student is trained against the frozen Embedder-300M with four
+losses.
+• A cosine loss to the pooled vector of Embedder-300M.
+• A cosine loss to the last hidden state of Embedder-300M at every non-padding position, including patches and
+  frames.
+• The similarity loss against the pairwise cosines of Embedder-300M.
+• The bank loss with the targets and bank vectors of EmbeddingGemma-2, which keeps the student tied to the original
+  space and not only to Embedder-300M.
+Without the similarity and bank losses, the student’s embedding space is compressed in a way that the training loss does
+not reveal (§8.3). The student hears augmented audio, while Embedder-300M hears the clean clip. Embedder-170M
+is the average of its checkpoints at 50k, 52.5k and 55k steps (≈82B tokens). Embedder-100M starts from Embedder-
+170M, trains for 60k steps (≈89B tokens) and is the average of its last two checkpoints. Relative to Embedder-300M,
+Embedder-170M keeps 99.5%, 99.8% and 93.7% of the text, speech and image benchmark scores, and Embedder-
+100M keeps 98.4%, 98.6% and 82.3% (§7.4).
+
+6.6   Discriminator
+
+The Discriminator is trained with replaced-token detection [Clark et al., 2020], following the frozen-generator recipe
+of ModernELECTRA [Shtopko et al., 2026]. The generator is the frozen Base, which reads only the text of a row.
+Without the image or the clip, it proposes replacements that are fluent but may contradict the medium, such as “blond”
+for “grey” or “he” for “it”. Words are hidden at a rate of 30% in text rows and 20–40% in caption and transcript rows,
+and the generator fills them by sampling. The Discriminator starts from Base, sees the full row including its image or
+clip, and predicts for every text token whether it was replaced, with a binary replaced-token-detection loss alongside
+the segmentation losses (Table 6). The sampling temperature decreases from 1.5 to 1.0 on a logarithmic schedule, and
+segmentation rows remain in the mixture to preserve the image representations. The Discriminator is trained for 30k
+steps at a learning rate of 10−4 (≈92B tokens).
+
+
+                                                           15
+
+
+# PDF 第 16 页
+
+Knowledgator Engineering © 2026
+
+
+6.7   Training infrastructure
+
+All runs use our pre-training framework, extended for multimodal batches. Stage 2 changed the cost profile of a
+training step. Mixing rows of up to 8192 tokens with short ones, splitting the FFNs into three experts and adding a
+bank of up to 16,384 teacher vectors per step on each GPU exposed overheads that had not been bottlenecks in the
+dense, short-context Stage 1. We profiled each component and removed these overheads, which reduced the Stage-2
+step from 10.8 s to about 2.9 s, or 0.87M tokens per second on eight GPUs. At the same compute per token, the Stage-2
+stack processes 10% more tokens per second than the Stage-1 stack, although its rows are up to 16 times longer. All
+later stages use the same stack.
+• Unpadded attention. All layers process only the real tokens through FlashDeBERTa kernels that store no L × L
+  matrix. Length buckets in the variable-length kernel made an attention layer on mixed long and short rows 2.8×
+  faster and reduced memory per GPU by 29%.
+• Sharded communication. FSDP2 parameter shards are padded to aligned sizes, which moves the parameter all-
+  gathers onto the fast path of NCCL and makes them 13× faster. Gradients are synchronised once per optimiser step
+  instead of once per micro-batch.
+• Optimiser. The update bound of StableAdamW needs the RMS of every full parameter. Each rank computes
+  its partial sums on its shard, and the sums of all parameters are reduced in one collective per step instead of one
+  synchronisation per parameter.
+• Host synchronisation. Sequence boundaries are prepared on the host in advance, and metrics and checks stay on
+  the device, which removes about three quarters of the CPU–GPU synchronisations per step.
+• Data pipeline. Rows stream from compressed shards (§5), and every stream position is a deterministic function of
+  the step, so a run resumes at the exact row after a pre-emption.
+• Load balancing. Rows are assigned to micro-batches by cost, longest first, so all ranks finish their micro-batches at
+  about the same time.
+FP8 matrix multiplication, compiled layers, fused query–key–value projections and a custom routing kernel gave no
+measurable speed-up at this model width and were not used.
+
+7     Results
+We evaluate the released models as embedding models on the full MTEB(eng, v2) [Muennighoff et al., 2023, Enevold-
+sen et al., 2025], MIEB(lite) [Xiao et al., 2025] and MAEB(v1) [El Assadi et al., 2026] benchmarks, as a vector space
+shared with the teacher, as a speech recogniser and a captioner, as a backbone for fine-tuning on GLUE, and in terms
+of speed relative to the teacher.
+
+General protocol. All results use the released checkpoints with the fused attention kernels in bf16, loaded through
+Sentence Transformers and evaluated with the official mteb library (version 2.27) at a pinned model revision. Text
+inputs always receive a teacher prompt (§3.5), and images and audio never do. Scores of other models, including the
+teacher, are taken from the per-task results of the public MTEB results repository unless stated otherwise, since the
+MIEB and MAEB subsets below require per-task scores. The teacher’s own report gives 68.46 on MTEB(eng, v2)
+under its evaluation setup, against 67.53 in the public results. Following the MTEB definition, “active” parameters
+are those that a single input passes through, without the word-embedding table. For tower models we count the
+tower that encodes the input and the part of the language model through which it passes. Benchmark means are the
+official Benchmark.get_score aggregates, and all results come from single runs. We tracked checkpoints on a fast
+development suite of held-out image–caption and clip–transcript pairs, STS-B [Cer et al., 2017], Flickr30k [Young
+et al., 2014] and about 25 of the quicker tasks of MTEB, MIEB and MAEB, and chose the released checkpoints and
+averages on it. Because this suite shares Flickr30k, STS-B and some benchmark tasks with the reported evaluations,
+those results are not strictly held out. The candidate averages differ by about one point on them (Table 21). Text
+prompts were chosen per MTEB task as described below. Figure 1 summarises the scores on the three embedding
+benchmarks.
+
+7.1   Text: MTEB(eng, v2)
+
+Prompts. For each of the 41 tasks we use the teacher’s own prompt for the task type, except for nine tasks on which
+another teacher prompt scored at least 0.3 points higher with Embedder-100M (Appendix D). All four models use the
+same prompt table, since on a grid of 10 tasks the best prompt was the same for all models on 9 of them. Prompt
+selection, measured on Embedder-100M, adds 0.38 points on average, so with the teacher’s default prompt per task
+
+
+                                                         16
+
+
+# PDF 第 17 页
+
+Knowledgator Engineering © 2026
+
+
+type the scores are about 0.4 points lower. The teacher’s public results likewise use one instruction per task. Without
+any prompt, scores drop sharply, for example from 85.5 to 46.6 on STS13 for Base.
+
+Table 7. MTEB(eng, v2), all 41 tasks, averaged over tasks and over task types. Active parameters exclude the word-embedding
+table; for the teacher they are those of its text model, which encodes text queries. Scores of other models are from the public MTEB
+results; text-only models are compact embedders with complete results, sorted by score.
+      Model                                                                  Total    Active     Mean (Task)      Mean (task type)
+      EmbeddingGemma-300m [Schechter Vera et al., 2025]                  308M         106M                69.67               65.11
+      EmbeddingGemma-2 [Schechter Vera et al., 2026] (text model)        271M         137M                67.53               63.16
+      OmniDeBERTa-300M-A115M-Embedder                                    300M         115M                66.30               62.13
+      OmniDeBERTa-170M-A60M-Embedder                                     168M          58M                65.99               61.87
+      OmniDeBERTa-100M-A30M-Embedder                                     102M          30M                65.27               61.16
+      OmniDeBERTa-300M-A115M-Base                                        300M         115M                64.40               60.31
+      jina-embeddings-v5-text-nano                                       212M         113M                71.11               65.22
+      Qwen3-Embedding-0.6B                                               596M         441M                70.47               64.71
+      Tarka-Embedding-350M-V1                                            354M         287M                69.29               63.30
+      harrier-oss-v1-270m                                                268M         100M                67.72               62.06
+      UltraBERT-Embed-150M                                               151M         113M                67.24               62.77
+      Tarka-Embedding-150M-V1                                            156M         106M                66.39               61.35
+      mxbai-embed-large-v1                                               335M         304M                66.26               62.04
+      bge-large-en-v1.5                                                  335M         304M                65.89               61.87
+      bge-base-en-v1.5                                                   109M          86M                65.14               60.77
+      mini-gte                                                            66M          43M                65.06               60.65
+
+
+Results. Table 7 compares our models with the teacher and with text-only embedding models. Embedder-300M
+scores 66.3, 1.2 points below the teacher, and Embedder-170M and Embedder-100M score 0.3 and 1.0 points below
+Embedder-300M. Embedder-100M, with 30M active parameters, thus keeps 96.7% of the teacher’s score and ranks
+above mini-gte and bge-base-en-v1.5, which run 43M and 86M active parameters. Text-only models of a similar
+size remain close or ahead. Tarka-Embedding-150M-V1 scores 0.1 points above Embedder-300M with 106M active
+parameters, and jina-embeddings-v5-text-nano and UltraBERT-Embed-150M score 0.9–4.8 points higher with 113M,
+while our models encode images and speech with the same active parameters. Across task types (Table 8), Embedder-
+300M matches the teacher on STS (83.1 vs. 82.8) and comes within 0.5–0.7 points on pair classification, reranking
+and summarisation. The largest gaps are in classification (−2.4), clustering (−1.7) and retrieval (−1.7).
+
+Table 8. MTEB(eng, v2) by task type.
+            Model                                          Class. Clust.       Retr. Rerank.       STS Pair cls. Summ.
+            EmbeddingGemma-2 (teacher)                     88.82     51.70 51.33         46.03 82.75          86.39   35.09
+            OmniDeBERTa-300M-A115M-Embedder                86.46     50.02    49.59      45.47    83.09       85.72   34.59
+            OmniDeBERTa-170M-A60M-Embedder                 86.25     49.93    49.03      45.21    82.74       85.28   34.66
+            OmniDeBERTa-100M-A30M-Embedder                 85.72     48.62    48.22      45.13    82.33       84.93   33.20
+            OmniDeBERTa-300M-A115M-Base                    83.33     48.50    46.93      44.93    82.43       84.32   31.74
+
+Base, which is trained on all tasks with 30% of its batch spent on MLM, scores 1.9 points below Embedder-300M.
+The embedding-only fine-tune mostly improves classification (+3.1), summarisation (+2.9) and retrieval (+2.7). The
+text-only models that score above Embedder-300M, such as EmbeddingGemma-300m [Schechter Vera et al., 2025],
+jina-embeddings-v5-text-nano and Qwen3-Embedding-0.6B [Zhang et al., 2025b], are trained for text alone.
+
+7.2   Images: MIEB(lite)
+
+Protocol. Reading text in images is outside the scope of our compact visual input, because at 256 px the letters are
+smaller than a patch. The main text therefore reports the English non-OCR part of MIEB(lite), which consists of 36
+tasks in six task types (image classification, image clustering, zero-shot classification, vision-centric QA, composition-
+ality and any-to-any retrieval). Document understanding, visual STS on rendered text in English and other languages,
+and multilingual retrieval are left out. The same filter is applied to every model, and the mean is taken over task types.
+The full MIEB(lite) scores are given in Appendix C. For tasks whose inputs combine an image and a text, the encoding
+(one joint sequence or the sum of the two embeddings) is chosen per task, as MIEB allows. The joint sequence is used
+
+
+                                                                17
+
+
+# PDF 第 18 页
+
+Knowledgator Engineering © 2026
+
+
+for the four CVBench tasks and the sum for all others. Zero-shot labels and text queries use the query prompt, and
+texts that serve as documents in image-to-text tasks use the sentence-similarity prompt. On all 51 tasks of MIEB(lite),
+including those outside this scope, Embedder-300M averages 37.1 against 63.5 for the teacher (Appendix C).
+
+Table 9. MIEB(lite), English non-OCR subset of 36 tasks in six task types, averaged over types. Active parameters are those that
+encode one image. All public models with complete scores on this subset that score above our smallest model are listed.
+       Model                                          Active   Cls. Clust. Zero-shot VC-QA Comp. Retr. Mean
+       EmbeddingGemma-2 (teacher)      ≈305M 72.9                      78.7       64.6      52.1     38.6   38.3    57.5
+       CLIP ViT-L/14 DataComp           304M 75.3                      80.4       69.4      54.9     31.7   31.0    57.1
+       SigLIP base-384                   93M 74.4                      72.2       66.0      55.1     31.0   30.6    54.9
+       CLIP ViT-B/16 DataComp            86M 73.2                      73.6       61.9      56.9     31.4   28.3    54.2
+       OpenAI CLIP ViT-L/14             304M 74.5                      71.3       63.8      44.8     39.4   26.7    53.4
+       OmniDeBERTa-300M-A115M-Embedder  115M 68.1                      74.8       46.8      61.1     45.4   19.4    52.6
+       CLIP ViT-B/32 DataComp            88M 71.0                      70.3       58.2      47.3     33.1   26.3    51.0
+       OpenAI CLIP ViT-B/16              86M 68.8                      63.1       56.6      48.0     39.9   23.6    50.0
+       nomic-embed-vision-v1.5           93M 59.8                      76.9       59.5      48.3     31.0   24.2    50.0
+       OmniDeBERTa-170M-A60M-Embedder    58M 66.4                      71.0       43.1      53.7     42.6   18.9    49.3
+       OmniDeBERTa-300M-A115M-Base      115M 65.7                      74.5       39.2      55.8     41.1   17.4    49.0
+       jina-clip-v1                      86M 64.4                      57.1       52.6      47.4     39.0   27.3    48.0
+       OpenAI CLIP ViT-B/32              88M 65.3                      57.2       52.7      43.3     39.7   21.5    46.6
+       OmniDeBERTa-100M-A30M-Embedder    30M 59.7                      62.6       30.4      53.6     38.1   15.4    43.3
+
+
+Results. Table 9 lists all public models with complete scores on this subset that score above Embedder-100M. With
+115M active parameters per image, Embedder-300M reaches 52.6, which is 91.5% of the teacher’s 57.5 with 2.7×
+fewer active parameters. It lies between the DataComp-trained [Gadre et al., 2023] CLIP ViT-B/32 and ViT-B/16
+(51.0 and 54.2) and below SigLIP base-384 (54.9), all of which use dedicated vision encoders of 86–93M parameters
+trained on billions of image–text pairs. Embedder-170M, with 58M active parameters, scores 49.3, within 0.7 points
+of OpenAI’s CLIP ViT-B/16 and nomic-embed-vision and above jina-clip and OpenAI’s CLIP ViT-B/32. Embedder-
+100M scores 43.3 on images, which is the modality that loses most under layer removal (§7.4).
+Across task types, Embedder-300M scores highest among all compared models on compositionality (45.4, against
+38.6 for the teacher and 39.9 for the best CLIP model) and on vision-centric QA (61.1, against 52.1 for the teacher
+and 56.9 for CLIP ViT-B/16 DataComp). Most of the gain on compositionality comes from the word-order tasks of
+ARO [Yuksekgonul et al., 2023], where Embedder-300M scores 57–62, compared with 30–42 for the teacher and 27–
+55 for CLIP and SigLIP models. The order tasks of ARO can be partly solved from the text alone [Hsieh et al., 2023],
+so this gain mainly reflects a text side that is sensitive to word order, which the teacher’s pooled targets do not provide.
+On depth, distance and counting in CVBench [Tong et al., 2024], where the image and the question are encoded as one
+sequence, Embedder-300M matches or exceeds the teacher. The weakest task types are zero-shot classification (46.8,
+teacher 64.6) and retrieval (19.4, teacher 38.3). The zero-shot gap has two sources. On Oxford Pets [Parkhi et al.,
+2012], a linear probe on the features of Embedder-300M reaches 89.8 (teacher 92.8), whereas zero-shot classification
+from class names reaches only 68.7 (teacher 87.7), so the features separate the breeds while the long-tail names are not
+yet linked to them. On Stanford Cars [Krause et al., 2013], swapping in the teacher’s encoders for those of Base shows
+that both sides contribute but the image side dominates. Encoding the class names with the teacher raises zero-shot
+accuracy by 13 points, and encoding the images with the teacher by 51 points, so for fine-grained vehicles the visual
+features at 256 pixels are the main limitation.
+
+7.3   Speech: MAEB(v1)
+
+Protocol. Since our models are trained on English speech only, the main text reports the English speech part of
+MAEB(v1), which consists of 17 tasks in five types (retrieval, classification, clustering, pair classification and zero-
+shot classification). We leave out the 12 tasks on music, environmental sound and animal sounds and the language
+identification task, and keep only the English subsets of multilingual tasks. The full MAEB(v1) scores are given in
+Appendix C.
+
+Results. On English speech (Table 10), all three Embedders are within 2 points of the teacher (52.9), whose audio
+path runs about 442M parameters per clip. Quality depends little on size, with scores of 51.7, 51.6 and 51.0 at 115M,
+58M and 30M active parameters, and Embedder-100M reaches 96.4% of the teacher with about 15× fewer active
+parameters. Base, which keeps the masked-language-modelling and generation objectives, scores 51.9, slightly above
+the Embedders. Only omni embedders built on multimodal language models, with 0.75–7.2B active parameters per
+
+
+                                                               18
+
+
+# PDF 第 19 页
+
+Knowledgator Engineering © 2026
+
+
+
+Table 10. MAEB(v1), English speech subset of 17 tasks in five task types, averaged over types. Active parameters are those that
+encode one clip, approximate for models built on language models; for the CLAP models it is the audio encoder counted from the
+released weights.
+  Model                                          Active Retrieval Classification Clustering Pair cls. Zero-shot Mean
+  BidirLM-Omni-2.5B                              ≈1.7B          88.4              59.5      6.7     66.7          65.8   57.4
+  LCO-Embedding-Omni-7B                          ≈7.2B          88.9              55.8      0.7     67.3          64.5   55.5
+  jina-embeddings-v5-omni-nano                  ≈0.75B          81.5              50.7      8.1     65.6          60.3   53.2
+  EmbeddingGemma-2 (teacher)                    ≈442M           87.6              53.5      0.3     67.5          55.4   52.9
+  OmniDeBERTa-300M-A115M-Base                     115M          85.6              50.1      0.3     66.8          56.4   51.9
+  OmniDeBERTa-300M-A115M-Embedder                 115M          86.1              49.6      0.3     66.9          55.4   51.7
+  OmniDeBERTa-170M-A60M-Embedder                   58M          86.0              49.4      0.3     66.7          55.6   51.6
+  OmniDeBERTa-100M-A30M-Embedder                   30M          85.0              48.0      0.3     66.4          55.3   51.0
+  CLAP htsat-fused                                    28M        1.2              33.3     31.7     52.0          13.2   26.3
+  MS-CLAP 2023                                        32M        0.9              31.0     21.4     53.6          12.6   23.9
+
+
+
+clip, score higher. CLAP-style audio embedders score 25–28 points below our Embedders because they do not encode
+spoken content, and their speech-to-text retrieval is close to zero. Clustering by speaker emotion or gender is also
+close to zero for both our models and the teacher, since both embed the content of speech and not the speaker.
+
+7.4   Scaling across modalities
+
+The three modalities respond differently to depth (Figure 1). From Embedder-300M to Embedder-100M, the MTEB
+score falls by 1.0 point and the English speech score by 0.7 points, while the English non-OCR MIEB score falls
+by 9.3 points. Text and speech lose little under layer removal, because the word embeddings carry much of the
+information before the first layer, and speech embeddings mostly encode the words that were spoken. An image has
+to be assembled from 256 patches of 16 × 16 pixels, which requires depth. Combined with the shared vector space
+below, this gives a practical deployment pattern in which a 4-layer encoder serves text queries against an index built
+by a larger model (Table 11).
+
+7.5   One vector space with the teacher
+
+Since Base and the three Embedders are distilled into the teacher’s space, their vectors are directly comparable with
+those of the teacher and with each other. We test this on Flickr30k (Karpathy 1k test, 5 captions per image, R@1) with
+every combination of an image encoder and a caption encoder (Table 11).
+
+Table 11. Flickr30k (Karpathy 1k test), R@1, for every pair of an image encoder (rows) and a caption encoder (columns). In the
+column headers, 300M, 170M, 100M and Base stand for OmniDeBERTa-300M-A115M-Embedder, OmniDeBERTa-170M-A60M-
+Embedder, OmniDeBERTa-100M-A30M-Embedder and OmniDeBERTa-300M-A115M-Base. Shaded entries show each model on
+its own. On the same split, SigLIP-B/16 reaches 88.9/73.9 and MobileCLIP2-B 90.8/76.0 (image to text / text to image, measured
+by us).
+                                                            Image → text                           Text → image
+  Image encoder                              Teacher 300M 170M 100M Base                 Teacher 300M 170M 100M Base
+  EmbeddingGemma-2 (teacher)                   96.4     95.3     94.8      94.0   95.1    86.9    84.8     84.6   84.2   83.9
+  OmniDeBERTa-300M-A115M-Embedder              89.8     89.6     88.6      87.5   88.6    79.3    76.8     75.6   75.6   75.0
+  OmniDeBERTa-170M-A60M-Embedder               85.9     83.5     84.2      82.9   82.9    74.5    71.2     70.4   69.6   69.9
+  OmniDeBERTa-100M-A30M-Embedder               68.2     67.0     65.5      63.6   64.2    57.6    54.5     53.4   52.3   52.2
+  OmniDeBERTa-300M-A115M-Base                  88.2     87.7     86.2      85.3   85.0    76.9    73.9     73.0   72.4   71.9
+
+
+Every combination of encoders reaches at least 52 R@1, so the spaces are compatible. With the teacher’s image
+vectors, captions encoded by Embedder-100M lose only 2.4 points (image to text) and 2.7 points (text to image) against
+the teacher’s own captions, so our models can serve as compact query encoders for an existing teacher index without
+re-embedding it. The score is determined mainly by the image encoder. Swapping the caption encoder changes R@1
+by at most 5.4 points, whereas swapping the image encoder changes it by up to 32 points. Used on its own, Embedder-
+300M reaches 89.6/76.8, which on text-to-image retrieval is above SigLIP-B/16 and MobileCLIP2-B [Faghri et al.,
+2025] measured on the same split (Table 11).
+
+
+                                                               19
+
+
+# PDF 第 20 页
+
+Knowledgator Engineering © 2026
+
+
+7.6   Generation with an encoder
+
+Speech recognition. Base transcribes with the [TRANSCRIBE] token and mask-predict decoding, using five masks
+per second of audio plus 12, one token fixed per pass, blocks of 16, removal of [BLANK] and repeated slots, and a
+repetition penalty (Appendix B). We evaluate on the test sets of the Open ASR Leaderboard [Srivastav et al., 2025]
+that are available in its test-only repository (hf-audio/esb-datasets-test-only-sorted), seven of the eight
+leaderboard sets. We apply Whisper’s English text normaliser to both sides and report corpus-level WER per test set
+and their unweighted mean (Table 12). None of these test sets is part of our training data.
+
+
+
+Table 12. English speech recognition, WER (%), on seven test sets of the Open ASR Leaderboard: LibriSpeech clean and other,
+VoxPopuli, AMI, Earnings-22, GigaSpeech and SPGISpeech. Base generates by mask filling without a decoder; the other models
+are dedicated recognisers with autoregressive or transducer decoders. For Base, Params gives the parameters loaded for transcription
+(shared layers, word embeddings, text and audio experts), with those a token passes through in brackets. Numbers for other models
+are from the leaderboard, their model cards and Jeffries et al. [2024].
+       Model                                          Params LS-c       LS-o VoxP.      AMI    Earn. Giga. SPGI Mean
+       Parakeet-TDT-0.6B-v2                            600M     1.69    3.19    5.95   11.16   11.15 9.74       2.17    6.44
+       Canary-1B-flash                                 883M     1.48    2.87    5.63   13.11   12.79 9.85       1.95    6.81
+       Whisper large-v3                               1550M     2.01    3.91    9.54   15.95   11.29 10.02      2.94    7.95
+       Whisper small.en                                244M     3.05    7.25    8.50   17.93   12.97 11.35      3.60    9.24
+       OmniDeBERTa-300M-A115M-Base 225M (115M)                  3.59    7.29    9.38 20.04 13.53 11.67          5.04 10.08
+       Moonshine Base                                  61.5M    3.23 8.18 10.81 17.79          17.65   12.19    5.46   10.76
+       Whisper base.en                                 72.6M    4.25 10.35 9.76 21.13          15.09   12.83    4.26   11.10
+       Moonshine Tiny                                  27.1M    4.52 11.71 13.27 22.77         21.25   14.41    7.70   13.66
+       Whisper tiny.en                                 37.8M    5.66 15.45 12.00 24.24         19.12   14.08    5.93   13.78
+
+
+
+Averaged over the seven test sets (82,057 clips, 165 hours), Base reaches a WER of 10.08%, with 3.59% and 7.29%
+on LibriSpeech [Panayotov et al., 2015] test-clean and test-other. This is close to Whisper small.en [Radford et al.,
+2023] on LibriSpeech (3.05% and 7.25%), and its seven-set mean lies between those of Whisper base.en (11.10%)
+and small.en (9.24%). Whisper small.en and base.en are autoregressive encoder–decoders of comparable or smaller
+size, trained for recognition only, on several hundred thousand hours of speech, whereas Base generates without a
+decoder and was trained on about 180k unique hours of speech. Its mean WER is also lower than that of Moonshine
+Base [Jeffries et al., 2024] and higher than those of Parakeet-TDT-0.6B-v2 and Canary-1B-flash, which have 0.6–0.9B
+parameters.
+Transcribing a 30 s clip with one token per pass takes 162 forward passes, each somewhat more costly than embedding
+the clip (6.1 ms on GPU at batch size 1, Table 16) because the slots lengthen the sequence, and a caption takes 11–13
+passes per candidate. Mask-predict decoding can instead fix every slot whose confidence exceeds a threshold, so that
+easy, clearly spoken segments need few passes and difficult ones more. All results above use one token per pass, and
+we did not measure the quality of such adaptive schedules.
+
+
+Image captioning. Base writes captions with the [DESCRIBE] token. We decode six candidates with 11–13 masks
+and blocks of 4 and 8, and select one by minimum Bayes risk [Kumar and Byrne, 2004], scoring each candidate by
+its mean cosine to the other candidates and to the image embedding, all computed by the model itself. The decoding
+length and the number of candidates were set on 500 COCO val2017 images that are disjoint from all test splits, and
+each test split was scored once. The greedy setting decodes a single candidate. We report zero-shot CIDEr [Vedantam
+et al., 2015], meaning that no captioning benchmark was used in training, with the standard tokenisation, and evaluate
+SmolVLM-500M with the same images and scorer (Table 13).
+With a single greedy candidate, Base is on par with SmolVLM-500M (72.9 and 72.5 CIDEr on COCO and NoCaps,
+against 71.6 and 72.5). Selecting among six candidates adds about 6.5 points and gives 79.0 on the NoCaps [Agrawal
+et al., 2019] validation set and 79.4 on the COCO [Lin et al., 2014] Karpathy test split [Karpathy and Fei-Fei, 2015],
+on par with Flamingo-9B [Alayrac et al., 2022] in its zero-shot setting on COCO. Our caption training data consists
+of long synthetic descriptions that differ from COCO-style captions. On Flickr30k, whose reference captions centre
+on people and actions, our captions score 50.9, below SmolVLM-500M (57.3) and the larger Kosmos-1 and Flamingo
+models. Figure 6 shows examples, and Appendix E gives more.
+
+
+                                                                20
+
+
+# PDF 第 21 页
+
+Knowledgator Engineering © 2026
+
+
+
+Table 13. Zero-shot image captioning, CIDEr. SmolVLM-500M was run by us with the same images and scorer, prompted with
+the COCO caption prompt of lmms-eval and decoded greedily. It tends to write longer captions than the COCO references, which
+CIDEr penalises. The other numbers are published results, where Flamingo is prompted with two text-only examples. For Base,
+Params gives the parameters loaded for captioning, with those a token passes through in brackets.
+               Model                                                           Params       COCO      NoCaps     Flickr30k
+               Kosmos-1 [Huang et al., 2023]                                         1.6B     84.7         –           67.1
+               Flamingo-9B [Alayrac et al., 2022]                                      9B     79.4         –           61.5
+               Flamingo-3B [Alayrac et al., 2022]                                      3B     73.0         –           60.6
+               SmolVLM-500M [Marafioti et al., 2025]                                 0.5B     71.6      72.5           57.3
+               OmniDeBERTa-300M-A115M-Base, greedy                      225M (115M)           72.9      72.5           46.7
+               OmniDeBERTa-300M-A115M-Base, 6 candidates                225M (115M)           79.4      79.0           50.9
+
+
+
+
+NoCaps                            NoCaps                            COCO                                COCO
+Ours                              Ours                              Ours                                Ours
+A group of people playing water   A man in a red robe, holding a    A man riding an elephant down a     A stone clock tower with a few
+polo in a swimming pool.          book.                             road with cars.                     birds flying around it.
+SmolVLM                           SmolVLM                           SmolVLM                             SmolVLM
+In a pool, several swimmers are   A painting of a man holding a     In this picture we can see an       In front of a church tower,
+wearing headgear and holding      sword and wearing a blue shirt    elephant and a man is walking       many birds fly above it, and a
+hands with others.                and pink drapery depicts the      on the road and there are some      clock at the top of the tower
+Human                             letters "Ats" at the top.         vehicles and people on the          shows the time as 1:15.
+Players in a swimming pool        Human                             road.                               Human
+throwing ball among themselves.   The man in the red robe is        Human                               The top of a brick clock tower
+                                  holding a book and a sword.       A man in a black shirt rides an     surrounded by birds.
+                                                                    elephant as a man walks near it
+                                                                    down a street.
+
+Figure 6. Zero-shot captions of Base on NoCaps and COCO (minimum Bayes risk over six candidates), with SmolVLM-500M
+and the first human reference.
+
+
+7.7   Phrase segmentation
+
+With the [SEGMENT] token, Base marks the image patches that a phrase refers to. Figure 7 shows masks for referring
+phrases on COCO validation images, including a phrase that names an absent object, for which the model predicts no
+mask. Phrases that differ only in a spatial relation, such as the left and the right cat, select different instances. We
+report no segmentation benchmark. In this work, segmentation mainly serves to tie words to image regions during
+pre-training, and Appendix E gives further examples.
+
+7.8   Fine-tuning: GLUE
+
+Protocol. We fine-tune the text encoder of the Discriminator on the GLUE dev sets [Wang et al., 2019] with mean
+pooling over non-special tokens and a linear head. We sweep the learning rate over {1, 3, 5, 8, 10} × 10−5 , the
+batch size over {16, 32} and the number of epochs over {2, 3, 4} for large tasks and {2, 5, 10, 12} for small ones,
+with a weight decay of 0.01, bf16 and a single seed, and report the best dev score of each sweep. As in Modern-
+ELECTRA [Shtopko et al., 2026], RTE, MRPC and STS-B start from an MNLI-adapted checkpoint interpolated back
+towards the pre-trained weights (0.9 fine-tuned plus 0.1 original).
+
+Results. The Discriminator averages 85.4 (Table 14), above BERT-base (84.7), 1.0 point below RoBERTa-base and
+0.6 points below EdgeCoder-31M, our text-only encoder trained with a full replaced-token-detection stage of ≈1T
+
+
+                                                                   21
+
+
+# PDF 第 22 页
+
+Knowledgator Engineering © 2026
+
+
+      “the cat on the left”           “the cat on the right”        “the teddy bear at the bottom”       “a dog” (no match)
+
+
+
+
+Figure 7. Phrase segmentation with Base on COCO validation images. Patches with a predicted probability above 0.5 are shaded.
+For a phrase that names an absent object, no patch is selected.
+
+
+Table 14. GLUE dev results. Our row is the best of a hyperparameter sweep with a single seed (§7.8); baselines are as reported
+by Ettin [Weller et al., 2026], ModernBERT [Warner et al., 2025] and ModernELECTRA [Shtopko et al., 2026]. CoLA reports
+Matthews correlation and the other tasks accuracy, with STS-B Pearson correlation for our row; baseline rows follow their sources,
+whose conventions for MRPC and STS-B differ slightly; parameters count the text path including word embeddings. A best-of-
+sweep score with one seed is an upper estimate relative to the median over seeds that some baselines report.
+ Model                                              Params CoLA SST-2 MRPC STS-B QQP MNLI QNLI RTE Avg
+ OmniDeBERTa-300M-A115M-Discriminator                148M      60.8    92.2      90.7     91.6   91.6   85.6   91.5 79.1 85.4
+ BERT-base [Devlin et al., 2019]                     110M      59.0    93.1      89.5     89.4   91.4   85.4   91.6   78.2    84.7
+ EdgeCoder-31M [Shtopko et al., 2026]                 31M      64.9    92.2      91.8     90.2   91.1   84.5   90.3   82.7    86.0
+ RoBERTa-base [Liu et al., 2019]                     125M      63.6    94.8      90.2     91.2   91.9   87.6   92.8   78.7    86.4
+ Ettin-Enc-68m [Weller et al., 2026]                  68M      64.8    94.4      92.2     91.1   91.9   87.0   92.9   83.8    87.2
+ DeBERTaV3-base [He et al., 2023]                    184M         –       –         –        –      –      –      –      –    88.1
+ ModernBERT-base [Warner et al., 2025]               149M      65.1    96.0      92.2     91.8   92.1   89.1   93.9   87.4    88.4
+
+
+
+tokens [Shtopko et al., 2026]. It is on par with BERT-base and EdgeCoder-31M on SST-2, MRPC, STS-B, QQP,
+MNLI and QNLI and is behind EdgeCoder-31M on CoLA and RTE, the tasks that gain most from a long replaced-
+token-detection stage. The Discriminator received a 30k-step stage of this kind on top of about 880B tokens of
+multimodal pre-training (§6.2–§6.3).
+
+7.9   Speed and memory
+
+We measure the forward pass of our Embedders and of the teacher on one RTX PRO 6000 GPU in bf16 and on 32
+threads of an AMD EPYC 9B45 CPU in fp32, at the best batch size of each model after three warm-up passes. Our
+models use the fused attention kernels on GPU and the standard implementation on CPU. The teacher runs in bf16 on
+GPU and in fp32 on CPU, as its model card recommends, with PyTorch SDPA attention, since FlashAttention does
+not support its 512-dimensional attention heads and fails on its audio encoder. All models receive the same 256 × 256
+images and the same audio, and texts are cut to the stated number of tokens for each model’s own tokenizer. The
+teacher encodes images at its fastest setting, a budget of 70 tokens, and at its default budget of 280 tokens it is 4–5×
+slower. Its quality scores are those of the default budget, so this comparison favours the teacher. Our tokenizer needs
+4.5–5% fewer tokens for the same English text, so tokens per second slightly understate our advantage per document.
+The gains are largest on images and speech, where our models replace a separate tower (Table 15). On GPU, Embedder-
+300M encodes images 4.7× and 30 s clips 4.3× faster than the teacher, and Embedder-100M 17.7× and 11.2× faster.
+On text, Embedder-300M has a path of about the teacher’s size (115M against 137M non-embedding parameters),
+and its advantage comes from the fused kernels, growing from 1.4× at 128 tokens to 3.3× at 8192 tokens. Because
+all modalities share one trunk with 64-dimensional heads, one set of fused kernels serves text, images and speech.
+On CPU, with standard fp32 implementations for both models, the speed-ups are 1.2–1.4× on text and about 3× on
+images and speech for Embedder-300M, and 5–11× for Embedder-100M.
+The same holds for single inputs and memory (Table 16). A 30 s clip takes 6.1 ms on GPU with Embedder-300M
+against 26.9 ms with the teacher, and an image 6.1 ms against 21.0 ms. The teacher’s 512-dimensional heads leave
+SDPA on its unfused path, which stores the L × L attention matrix, while our kernels never do, so peak memory on
+long texts is 3.6–3.7× lower than the teacher’s, 17.1 GB against 62.8 GB for a batch of 64 texts of 8192 tokens.
+
+
+                                                               22
+
+
+# PDF 第 23 页
+
+Knowledgator Engineering © 2026
+
+
+
+Table 15. Throughput at the best batch size of each model, with the speed-up over the teacher in brackets. Text in tokens per
+second, images per second, and speech as the inverse real-time factor RTFx (seconds of audio per second). GPU results use one
+RTX PRO 6000 in bf16 and CPU results 32 threads in fp32. Columns 300M, 170M and 100M stand for OmniDeBERTa-300M-
+A115M-Embedder, OmniDeBERTa-170M-A60M-Embedder and OmniDeBERTa-100M-A30M-Embedder.
+                            Input                    Teacher             300M              170M                 100M
+                            Text, 128 tokens              290k     410k (1.4×)        833k (2.9×)      1.64M (5.6×)
+                            Text, 512 tokens              245k     500k (2.0×)        987k (4.0×)      1.93M (7.9×)
+                            Text, 2048 tokens             164k     425k (2.6×)        841k (5.1×)     1.66M (10.1×)
+                   GPU
+                            Text, 8192 tokens              70k     231k (3.3×)        460k (6.5×)       914k (13.0×)
+                            Images                         376    1,767 (4.7×)       3,471 (9.2×)      6,663 (17.7×)
+                            Speech, 30 s (RTFx)            3.6k   15.7k (4.3×)       26.5k (7.3×)      40.4k (11.2×)
+                            Text, 128 tokens              4.8k     6.7k (1.4×)       13.4k (2.8×)       25.4k (5.3×)
+                            Text, 512 tokens              4.9k     7.0k (1.4×)       14.0k (2.8×)       27.2k (5.5×)
+                   CPU      Text, 2048 tokens             3.9k     4.7k (1.2×)        8.4k (2.2×)       19.3k (4.9×)
+                            Images                           9       27 (3.0×)          53 (5.9×)       100 (11.1×)
+                            Speech, 30 s (RTFx)             76      242 (3.2×)         453 (6.0×)        802 (10.6×)
+
+
+Table 16. Latency of a single input and peak GPU memory at batch size 64. Columns as in Table 15.
+                                                  Input                 Teacher       300M     170M      100M
+                                                  Text, 512 tokens            13.2      5.6      3.3          2.0
+                         GPU latency,             Text, 8192 tokens          118.6     38.7     19.7         10.1
+                         batch 1 (ms)             Image                       21.0      6.1      3.6          2.3
+                                                  Speech, 30 s                26.9      6.1      3.8          2.5
+
+                         CPU latency,             Text, 512 tokens           130.1    108.4     57.0         28.6
+                                                  Image                      170.4     70.2     37.3         19.3
+                         batch 1 (ms)
+                                                  Speech, 30 s               481.8    184.0     95.9         53.3
+                                                  Text, 512 tokens             5.2      1.7      1.4          1.3
+                         Peak GPU memory,         Text, 2048 tokens           16.8      4.7      4.5          4.3
+                                                  Text, 8192 tokens           62.8     17.1     16.9         16.8
+                         batch 64 (GB)
+                                                  Images                       2.4      1.2      1.0          0.8
+                                                  Speech, 30 s                 7.3      5.2      4.9          4.8
+
+
+7.10   Quantised and per-modality deployment
+
+For CPU deployment we export each Embedder as three ONNX graphs, one per modality (§3.4). The text graph
+holds the shared layers, the word embeddings and the text expert. Each image and audio graph also contains the text
+path, so that a medium can be encoded alone or jointly with a text in one sequence, and a query that combines an
+image or a clip with a text runs through the same graph. Every graph is released in fp32, fp16, int8 with weight-only
+quantisation, and int8 for both weights and activations. Plain per-tensor quantisation of the activations costs up to 16
+points on STS-B, because the inputs of the FFN down-projections carry per-token outliers up to about 1000 times their
+mean. We apply SmoothQuant [Xiao et al., 2023] with α = 0.7, which moves the outliers into the weights, and give
+the down-projections per-token activation scales. The scaling is not folded into the LayerNorms, since the trunk is
+post-LayerNorm. Calibration uses a small set of training examples.
+
+Table 17. ONNX Runtime on CPU: Flickr30k R@1 (image to text, text to image) and STS-B (Spearman) for the fp32 graphs, int8
+weights only and int8 weights and activations with SmoothQuant, and the speed-up of the latter over fp32 at 8 threads (text, images,
+10 s clips). The values differ slightly from the bf16 GPU results of Table 11 because of the different runtime.
+                                          fp32               int8, weights      int8, SmoothQuant         Speed-up
+                Model               I→T T→I STS I→T T→I STS I→T T→I STS Text Img. Aud.
+                Embedder-300M 88.3 76.5 87.0 88.2                 76.4 87.0 88.5        75.5   86.9    1.8     1.8   1.6
+                Embedder-170M 83.5 71.0 86.5 83.2                 71.0 86.5 82.5        71.0   86.4    1.3     1.4   1.1
+                Embedder-100M 62.0 52.4 86.0 62.6                 52.2 86.0 62.2        52.5   85.9    2.0     1.5   <1
+
+The int8 models take about a third of the fp32 size, and quality changes by at most 1.0 point of R@1 in either retrieval
+direction and 0.1 points on STS-B (Table 17). With 8 CPU threads, int8 inference is 1.3–2.0× faster than fp32 on text
+
+
+                                                                   23
+
+
+# PDF 第 24 页
+
+Knowledgator Engineering © 2026
+
+
+
+Table 18. Size of the released ONNX graphs in MB (fp32 / fp16 / int8 with SmoothQuant). Each image and audio graph also
+contains the text path.
+                                              Model                          Text                                   Image                       Audio
+                                              Embedder-300M            592 / 296 / 190     897 / 449 / 269                                  897 / 449 / 268
+                                              Embedder-170M            365 / 183 / 114     519 / 260 / 153                                  519 / 260 / 153
+                                              Embedder-100M             251 / 126 / 75      330 / 165 / 96                                   330 / 165 / 95
+
+
+
+and 1.4–1.8× on images. On 10 s clips, it is 1.6× faster for Embedder-300M and 1.1× for Embedder-170M, while for
+Embedder-100M it is slower than fp32, so we recommend the fp32 or weight-only graph for its audio path. Table 18
+gives the size of every graph. The int8 graphs of Embedder-100M take 75 MB for text and under 100 MB for images
+and audio, and on CPU this model encodes an image in 19 ms and a 30 s clip in 53 ms in fp32 (Table 16).
+
+
+8                     Analysis
+
+This section examines why a single trunk can replace the teacher’s towers and which parts of the recipe make it work.
+We look at how the trunk organises its work, how generation arises from reconstruction, what the distillation losses
+contribute, and how the optimisation behaves on long runs. Measurements in this section are taken on checkpoints
+throughout training with the development suite of §7, which runs in reduced precision and gives somewhat lower
+numbers than the final benchmarks.
+
+8.1                    How the trunk divides its work
+
+The objectives assign different depths to different roles. The code heads read layer 12, so layers 1–12 are pushed to
+encode each modality as the teacher’s towers do, while the embedding is read at the top, where layers 13–16 must bring
+the modalities into one space. Figure 8 shows that the trunk adopts this division. Image–caption and clip–transcript
+pairs become retrievable from the trunk states only in the upper layers. For speech the transition is abrupt, with R@1
+rising from 11 at layer 12 to 70 at layer 13, and images and captions align more gradually from layer 11 on. The
+similarity of the image states to the teacher’s image space grows steadily up to layer 12, where the image codes are
+predicted.
+
+                            Cross-modal retrieval from trunk states                                                                  Similarity to the teacher's space
+                                                                                             linear CKA with teacher vectors
+
+
+
+
+                      100                 code heads (layer 12)        clip → transcript                                       0.7
+R@1 among 2,048 (%)
+
+
+
+
+                      80                                                                                                       0.6
+                                                                                                                                                                                 audio
+                                                                                                                               0.5
+                      60
+                                                                                                                               0.4
+                      40
+                                                                                                                               0.3
+                      20                   image → caption                                                                                                            captions
+                                                                                                                               0.2           images
+                       0                                           shared space
+                                                                                                                               0.1
+                            0         4            8              12            16                                                   0          4              8           12        16
+                                                 layer                                                                                                        layer
+Figure 8. Layer-wise probe of a Stage-1 checkpoint. The left panel shows image–caption and clip–transcript retrieval (R@1 among
+2,048 pairs) from mean-pooled states of each layer (layer 0 is the embedding output), and the right panel the linear CKA [Kornblith
+et al., 2019] between these states and the teacher’s vectors. Speech aligns with text abruptly at layer 13, just above the layer that
+predicts the teacher’s codes.
+
+The feed-forward layers follow the same pattern. In the dense Stage-1 model, each of the first four layers contains
+hundreds of neurons that respond only to images or only to audio and act as built-in media encoders, the middle layers
+are mostly shared, and the last layer is dominated by text neurons. The modality experts of Stage 2 make this structure
+explicit, and they specialise quickly. After 25k Stage-2 steps, the relative distance ∥Wimg − Wtext ∥/∥Wtext ∥ between
+the FFN weights of the image and text experts is 0.43 on average and up to 0.65 in the upper layers. The audio expert
+moves away from the text expert by the same amount on average, and the image and audio experts also diverge from
+
+
+                                                                                      24
+
+
+# PDF 第 25 页
+
+Knowledgator Engineering © 2026
+
+
+each other. The MLM perplexity of text fell from 8.7 at the end of Stage 1 to 7.0 in Stage 2, consistent with the text
+expert no longer sharing its capacity with images and audio.
+The specialisation is strong enough that the experts cannot be folded back by weight averaging into one dense FFN.
+Averaging the three experts of each layer, which would give a cheaper single-expert model, reduces Flickr30k R@1
+from 72.4/60.3 to 7.9/4.9 and STS-B from 84.7 to 70.5, because the average of three specialised FFNs suits none of
+the modalities. Smaller models are instead obtained by removing layers (§6.5).
+
+8.2   Generation emerges from cross-modal reconstruction
+
+Cross-modal reconstruction asks the word head to predict hidden caption or transcript words from the visible medium.
+At a high masking rate this is conditional generation, and masked language modelling with a variable masking rate is
+a form of masked diffusion [Sahoo et al., 2024]. Consistent with this view, the model wrote captions and verbatim
+transcripts from fully masked text before generation was a training objective. The generation objectives of §4.5, added
+on an early Stage-1 checkpoint, turned this ability into a reliable one within 10k steps. They cut the WER of free-
+length speech recognition, where the model also decides where the transcript ends, roughly threefold, and the model
+came to rely on the audio rather than on the language prior. With 80% of a transcript hidden, it recovered 65% of the
+words from the correct clip, up from 43%, and only 3% from a mismatched clip, down from 10%.
+
+8.3   What the distillation losses contribute
+
+Measured by gradient norms on the shared trunk, the bank loss provides 56% of the gradient of the three embedding
+losses at its released weight of 0.075 (the 54% in §6.3 is the share of the total gradient at weight 1.0), against about
+25% for the cosine loss and 12% for the similarity loss, and its gradient is almost orthogonal to theirs. The shares are
+of norms and need not sum to 100%. The bank thus supplies information that the per-example losses lack, the order
+of an example’s neighbours in the teacher space, while the cosine loss anchors each vector to the teacher’s (§6.4).
+
+Per-vector losses compress the student’s space. In this ablation an 8-layer student is distilled from Embedder-
+300M. Trained only with cosine losses on its pooled vector and token states, it reaches a cosine of about 0.9 to
+Embedder-300M and still retrieves poorly (Table 19). Adding random noise of the same cosine to the vectors of
+Embedder-300M lowers audio-to-transcript R@1 only from 99.5 to 98.8, so the student’s error is systematic. Its space
+is compressed, as different images and different clips are more similar to each other than in the teacher’s space, and
+the gap between matched and random clip–transcript pairs shrinks from 0.26 to 0.11. Embedding spaces have a few
+shared directions of high variance [Ethayarajh, 2019, Gao et al., 2019], while most of the discriminative information
+lies in many directions of low variance. A per-vector loss is dominated by the shared directions and can be minimised
+while the others shrink, whereas losses on relations between examples are sensitive to exactly this compression. With
+the similarity and bank losses, the student is better on every task at the same step, by 34 points on audio-to-transcript
+R@1 and up to 14 points on Flickr30k.
+
+Short contrastive fine-tuning lowers the quality of a distilled student. During distillation, the student’s image
+vector is compared only with the teacher’s vectors and never with the student’s own caption vector, so a final contrastive
+stage, as in the teacher’s recipe [Schechter Vera et al., 2026], is a natural candidate. We tested InfoNCE on true pairs
+as an auxiliary loss and as the main loss, with negatives gathered across devices, from a queue and from the bank,
+and with the regularisers of the teacher’s recipe. Every variant lowered STS, Flickr30k and zero-shot classification
+within a few hundred steps, even at a small learning rate, and image-to-image retrieval fell as well, which shows that
+the image space itself moved (Table 20). Once the student is close to its teacher, the distillation losses yield small
+gradients and the contrastive term dominates, pulling the student away from a geometry it already reproduces through
+one-hot targets on noisy pairs. The bank loss already acts as a contrastive loss with targets set by the teacher, so it
+covers the role intended for InfoNCE. Our runs were short, and the teacher’s recipe applies contrastive training over a
+much longer stage, which we did not reproduce.
+
+8.4   Optimisation on long runs
+
+In the stable phase of Stage 2, single checkpoints stopped improving while the training losses still fell, which follows
+from the state of the optimiser. For independent zero-mean gradients, the ratio m2 /v of Adam’s squared first moment
+to its second moment equals (1 − β1 )/(1 + β1 ) ≈ 0.053, and the measured ratio per parameter group was 0.011–0.054,
+at or below this pure-noise value, so noise dominates the gradient of each step. The squared displacement of the
+weights over 10k steps was also only 1.6–1.8 times that over 5k steps, where steady drift would give a factor of 4 and
+
+
+                                                           25
+
+
+# PDF 第 26 页
+
+Knowledgator Engineering © 2026
+
+
+
+Table 19. Per-vector against relational distillation. An 8-layer student after 2.5k steps, trained with per-vector losses only and with
+the similarity and bank losses added, compared with Embedder-300M, from which it is distilled, and with Embedder-300M plus
+random noise matched to the student’s cosine. Measured with the development suite (§8).
+                                                       Embedder-300M          + noise     Per-vector       + relational
+                     Audio → transcript R@1                            99.5      98.8            59.1             93.3
+                     Flickr30k R@1, image → text                       84.5         –            35.8             49.6
+                     Flickr30k R@1, text → image                       73.1         –            34.2             41.7
+                     Mean cosine, different images                     0.60         –            0.72                –
+                     Mean cosine, different clips                      0.67         –            0.84                –
+                     Matched minus random, clips                       0.26         –            0.11                –
+
+
+Table 20. Embedder-300M after 250 steps of contrastive fine-tuning, with InfoNCE as the main loss and with the regularisers of
+EmbeddingGemma-2’s recipe. Measured with the development suite (§8).
+                                                                 Distilled     + InfoNCE        + InfoNCE, teacher recipe
+              STS-B (Spearman)                                         82.9             48.2                              79.0
+              Flickr30k R@1, image → text                              84.5             65.9                              75.5
+              Flickr30k R@1, text → image                              73.1             59.2                              66.4
+              Oxford Pets, zero-shot                                   64.5             18.5                              36.2
+              CUB-200 [Wah et al., 2011], image → image                66.8             46.1                              62.4
+
+
+
+a random walk a factor of 2. The weights therefore fluctuate around a centre, and an average of checkpoints estimates
+that centre.
+Equal-weight averages over windows of 40–80k steps improve Flickr30k R@1 by 3–5 points over single stable-phase
+checkpoints at no training cost (Table 21), and in a separate measurement they lowered the WER on LibriSpeech test-
+clean by about 15% relative. A short decay started from the best average, over 4% of the stage, does not improve on the
+average itself, but its checkpoints add diversity, and Base, which averages stable-phase and decay checkpoints (§6.3),
+gives the best image-to-text retrieval in Table 21. Weighted averages do not improve on equal weights, so all released
+models use equal weights. In this setting, averaging takes the place of the decay phase of a warmup–stable–decay
+schedule.
+
+Table 21. Equal-weight checkpoint averages in the Stage-2 stable phase, compared with single checkpoints and with a learning-rate
+decay started from the best average.
+                                                                                Flickr30k R@1
+                 Model                                                   Image → text      Text → image          STS-B
+                 Single checkpoints, 170k–225k steps                      76.3–79.2            65.9–67.0        83.7–84.8
+                 Average, 150k–190k                                         81.6                 69.9             85.6
+                 Average, 150k–210k                                         82.8                 70.4             84.8
+                 Average, 150k–230k                                         82.8                 70.9             85.4
+                 Decay from the 150k–230k average                           81.2                 69.7             83.7
+                 OmniDeBERTa-300M-A115M-Base (released)                       83.6               70.3              84.9
+
+
+
+
+9    Discussion and Limitations
+
+Contributions of teacher and student. The teacher provides two kinds of information. Its discrete codes indicate
+what each patch and frame contains, and its pooled vectors and their neighbourhoods indicate where each input belongs
+in the shared space. The student inherits no weights and receives no token-level targets for text from the teacher. Word
+order, token-level semantics, the binding of words to image regions and sounds, and the ability to write are trained by
+the student’s own objectives in the shared trunk. We attribute to them the task types on which the student surpasses
+the teacher (compositionality and vision-centric QA) as well as the capabilities the teacher lacks. Without matched
+ablations this attribution remains a hypothesis. In particular, the order tasks of ARO can be partly solved from the text
+alone [Hsieh et al., 2023], so the gain there need not reflect grounding.
+
+
+                                                                  26
+
+
+# PDF 第 27 页
+
+Knowledgator Engineering © 2026
+
+
+Implications for compact multimodal models. The results suggest a different way to build multimodal encoders for
+devices and high-throughput services. Instead of compressing a tower per modality, one trunk can learn all modalities
+from the targets of a strong tower-based teacher, with modality experts providing capacity at no extra cost per token.
+One pre-trained trunk then serves embedding, fine-tuned decisions and generation, and one Base checkpoint can
+replace several deployed models. Because quality depends on depth differently per modality (§7.4), depth can be
+chosen per use case, and because the vector space is shared, small encoders can query an index built by a large model
+without re-embedding it.
+
+Controlled ablations. Each released model comes from one training trajectory. We did not train a tower-based
+model of the same size and budget, nor variants without the cross-modal, segmentation or teacher-code objectives.
+Our explanations for the student’s advantages over the teacher and for the value of a shared trunk rest on layer-wise
+retrieval, cross-model retrieval and the per-task profile rather than on matched ablations. A tower baseline with the
+same budget and ablations of the auxiliary objectives at a smaller scale are the natural next experiments.
+
+Dependence on the teacher. The embedding space is the teacher’s, so distillation cannot help where the teacher’s
+vectors are weak, and the bank loss also transfers the teacher’s ranking errors. The student also stays below the teacher
+where world knowledge matters, such as rare names of species, products and aircraft.
+
+Scope.
+• Images are fixed at 256 × 256 pixels and 256 tokens to keep the encoder fast. Text in images cannot be read at this
+  resolution, and the document and rendered-text tasks of MIEB are outside the scope of the model.
+• Text, captions and speech are in English, and non-speech audio such as music and environmental sound is not
+  covered.
+• Text is limited to the trained length of 8192 tokens, and audio clips to 60 s, so longer recordings should be split into
+  segments.
+• The model transcribes speech and writes short descriptions. It does not follow instructions or answer open questions.
+
+The Discriminator. The Discriminator received a short replaced-token-detection stage on top of a model trained
+mostly for embeddings. A longer replaced-token-detection stage is the natural next step to close its gap on CoLA and
+RTE (§7.8).
+
+10    Conclusion
+We presented OmniDeBERTa, a family of compact encoders in which text, images and English speech share one
+DeBERTa trunk. The trunk is trained from scratch, without pre-trained vision or audio weights, under a multi-tower
+teacher that supervises two depths, with discrete codes of the teacher’s features at a middle layer and its embeddings
+and their neighbourhoods at the top. Word order, grounding and the ability to write are trained by the student’s own
+objectives. Embedder-300M stays within 1.2 points of the teacher on text and English speech and reaches 91.5% of
+it on images with 2.7× fewer active parameters per image, and Embedder-100M keeps over 96% of the teacher’s
+text and speech scores with up to 15× fewer active parameters. All Embedders share the teacher’s vector space and
+encode images and speech 4–18× faster on GPU, Embedder-300M surpasses the teacher on compositionality and
+vision-centric QA, and the int8 encoders of Embedder-100M take under 100 MB per modality.
+The same pre-training makes the encoder a backbone for multimodal decisions and a generator that transcribes Lib-
+riSpeech close to Whisper small.en and captions images at 79 CIDEr zero-shot on NoCaps, with selection among six
+candidates, in both cases without a decoder. One Base checkpoint can replace several deployed models. The five
+models are available in the collection https://huggingface.co/collections/knowledgator/omnideberta-
+6b16979f305fbb0d598921eb and load with trust_remote_code=True (Appendix F).
+
+Acknowledgements
+The computing resources for training the models in this work were provided through a grant from Google for Startups.
+
+References
+Soroush Abbasi Koohpayegani, Ajinkya Tejankar, and Hamed Pirsiavash. CompRess: Self-supervised learning by
+  compressing representations. In Advances in Neural Information Processing Systems, 2020.
+
+
+                                                           27
+
+
+# PDF 第 28 页
+
+Knowledgator Engineering © 2026
+
+
+Harsh Agrawal et al. nocaps: novel object captioning at scale. In IEEE/CVF International Conference on Computer
+ Vision, 2019.
+Hassan Akbari, Liangzhe Yuan, Rui Qian, Wei-Hong Chuang, Shih-Fu Chang, Yin Cui, and Boqing Gong. VATT:
+  Transformers for multimodal self-supervised learning from raw video, audio and text. In Advances in Neural
+  Information Processing Systems, 2021.
+Jean-Baptiste Alayrac et al. Flamingo: a visual language model for few-shot learning. In Advances in Neural Infor-
+  mation Processing Systems, 2022.
+Alexei Baevski, Yuhao Zhou, Abdelrahman Mohamed, and Michael Auli. wav2vec 2.0: A framework for self-
+  supervised learning of speech representations. In Advances in Neural Information Processing Systems, 2020.
+Hangbo Bao, Li Dong, Songhao Piao, and Furu Wei. BEiT: BERT pre-training of image transformers. In International
+  Conference on Learning Representations, 2022a.
+Hangbo Bao, Wenhui Wang, Li Dong, Qiang Liu, Owais Khan Mohammed, Kriti Aggarwal, Subhojit Som, Songhao
+  Piao, and Furu Wei. VLMo: Unified vision-language pre-training with mixture-of-modality-experts. In Advances
+  in Neural Information Processing Systems, 2022b.
+Ankur Bapna, Yu-An Chung, Nan Wu, et al. SLAM: A unified encoder for speech and language modeling via speech-
+  text joint pre-training. arXiv preprint arXiv:2110.10329, 2021.
+Ankur Bapna, Colin Cherry, Yu Zhang, et al. mSLAM: Massively multilingual joint pre-training for speech and text.
+  arXiv preprint arXiv:2202.01374, 2022.
+Daniel Cer, Mona Diab, Eneko Agirre, Iñigo Lopez-Gazpio, and Lucia Specia. SemEval-2017 task 1: Semantic textual
+  similarity multilingual and crosslingual focused evaluation. In Proceedings of the 11th International Workshop on
+  Semantic Evaluation, 2017.
+Sanyuan Chen et al. WavLM: Large-scale self-supervised pre-training for full stack speech processing. IEEE Journal
+  of Selected Topics in Signal Processing, 16, 2022.
+Bowen Cheng, Alexander G. Schwing, and Alexander Kirillov. Per-pixel classification is not all you need for semantic
+  segmentation. In Advances in Neural Information Processing Systems, 2021.
+Kevin Clark, Minh-Thang Luong, Quoc V. Le, and Christopher D. Manning. ELECTRA: Pre-training text encoders
+  as discriminators rather than generators. In International Conference on Learning Representations, 2020.
+Jacob Devlin, Ming-Wei Chang, Kenton Lee, and Kristina Toutanova. BERT: Pre-training of deep bidirectional
+  transformers for language understanding. In Conference of the North American Chapter of the Association for
+  Computational Linguistics, 2019.
+Paul-Ambroise Duquenne, Holger Schwenk, and Benoît Sagot. SONAR: Sentence-level multimodal and language-
+  agnostic representations. arXiv preprint arXiv:2308.11466, 2023.
+Adnan El Assadi, Isaac Chung, et al. MAEB: Massive audio embedding benchmark. arXiv preprint arXiv:2602.16008,
+  2026.
+Benjamin Elizalde, Soham Deshmukh, Mahmoud Al Ismail, and Huaming Wang. CLAP: Learning audio concepts
+  from natural language supervision. In IEEE International Conference on Acoustics, Speech and Signal Processing,
+  2023.
+Kenneth Enevoldsen et al. MMTEB: Massive multilingual text embedding benchmark. In International Conference
+  on Learning Representations, 2025.
+Kawin Ethayarajh. How contextual are contextualized word representations? Comparing the geometry of BERT,
+  ELMo, and GPT-2 embeddings. In Proceedings of EMNLP-IJCNLP, 2019.
+Fartash Faghri, Pavan Kumar Anasosalu Vasu, Cem Koc, et al. MobileCLIP2: Improving multi-modal reinforced
+  training. arXiv preprint arXiv:2508.20691, 2025.
+Zhiyuan Fang, Jianfeng Wang, Lijuan Wang, Lei Zhang, Yezhou Yang, and Zicheng Liu. SEED: Self-supervised
+  distillation for visual representation. In International Conference on Learning Representations, 2021.
+Samir Yitzhak Gadre et al. DataComp: In search of the next generation of multimodal datasets. In Advances in Neural
+  Information Processing Systems, Datasets and Benchmarks Track, 2023.
+Jun Gao, Di He, Xu Tan, Tao Qin, Liwei Wang, and Tieyan Liu. Representation degeneration problem in training
+  natural language generation models. In International Conference on Learning Representations, 2019.
+Xinyang Geng, Hao Liu, Lisa Lee, Dale Schuurmans, Sergey Levine, and Pieter Abbeel. Multimodal masked autoen-
+  coders learn transferable representations. arXiv preprint arXiv:2205.14204, 2022.
+
+
+                                                        28
+
+
+# PDF 第 29 页
+
+Knowledgator Engineering © 2026
+
+
+Marjan Ghazvininejad, Omer Levy, Yinhan Liu, and Luke Zettlemoyer. Mask-predict: Parallel decoding of conditional
+ masked language models. In Conference on Empirical Methods in Natural Language Processing, 2019.
+Rohit Girdhar, Alaaeldin El-Nouby, Zhuang Liu, Mannat Singh, Kalyan Vasudev Alwala, Armand Joulin, and Ishan
+  Misra. ImageBind: One embedding space to bind them all. In IEEE/CVF Conference on Computer Vision and
+  Pattern Recognition, 2023.
+Alex Graves, Santiago Fernández, Faustino Gomez, and Jürgen Schmidhuber. Connectionist temporal classification:
+  Labelling unsegmented sequence data with recurrent neural networks. In International Conference on Machine
+  Learning, 2006.
+Alexander Hägele, Elie Bakouch, Atli Kosson, Loubna Ben Allal, Leandro von Werra, and Martin Jaggi. Scaling
+  laws and compute-optimal training beyond fixed training durations. In Advances in Neural Information Processing
+  Systems, 2024.
+Ethan He, Abhinav Khattar, Ryan Prenger, Vijay Korthikanti, Zijie Yan, Tong Liu, Shiqing Fan, Ashwath Aithal,
+  Mohammad Shoeybi, and Bryan Catanzaro. Upcycling large language models into mixture of experts. arXiv
+  preprint arXiv:2410.07524, 2024.
+Kaiming He, Xinlei Chen, Saining Xie, Yanghao Li, Piotr Dollár, and Ross Girshick. Masked autoencoders are
+  scalable vision learners. In IEEE/CVF Conference on Computer Vision and Pattern Recognition, 2022.
+Pengcheng He, Xiaodong Liu, Jianfeng Gao, and Weizhu Chen. DeBERTa: Decoding-enhanced BERT with disentan-
+  gled attention. In International Conference on Learning Representations, 2021.
+Pengcheng He, Jianfeng Gao, and Weizhu Chen. DeBERTaV3: Improving DeBERTa using ELECTRA-style pre-
+  training with gradient-disentangled embedding sharing. In International Conference on Learning Representations,
+  2023.
+Cheng-Yu Hsieh, Jieyu Zhang, Zixian Ma, Aniruddha Kembhavi, and Ranjay Krishna. SugarCrepe: Fixing hackable
+  benchmarks for vision-language compositionality. In Advances in Neural Information Processing Systems, Datasets
+  and Benchmarks Track, 2023.
+Wei-Ning Hsu, Benjamin Bolte, Yao-Hung Hubert Tsai, Kushal Lakhotia, Ruslan Salakhutdinov, and Abdelrah-
+ man Mohamed. HuBERT: Self-supervised speech representation learning by masked prediction of hidden units.
+ IEEE/ACM Transactions on Audio, Speech, and Language Processing, 29, 2021.
+Shengding Hu et al. MiniCPM: Unveiling the potential of small language models with scalable training strategies.
+  arXiv preprint arXiv:2404.06395, 2024.
+Shaohan Huang et al. Language is not all you need: Aligning perception with language models. In Advances in Neural
+  Information Processing Systems, 2023.
+Pavel Izmailov, Dmitrii Podoprikhin, Timur Garipov, Dmitry Vetrov, and Andrew Gordon Wilson. Averaging weights
+  leads to wider optima and better generalization. In Conference on Uncertainty in Artificial Intelligence, 2018.
+Nat Jeffries, Evan King, Manjunath Kudlur, Guy Nicholson, James Wang, and Pete Warden. Moonshine: Speech
+  recognition for live transcription and voice commands. arXiv preprint arXiv:2410.15608, 2024.
+Chao Jia, Yinfei Yang, Ye Xia, Yi-Ting Chen, Zarana Parekh, Hieu Pham, Quoc V. Le, Yunhsuan Sung, Zhen Li,
+  and Tom Duerig. Scaling up visual and vision-language representation learning with noisy text supervision. In
+  International Conference on Machine Learning, 2021.
+Ting Jiang et al. E5-V: Universal embeddings with multimodal large language models.                arXiv preprint
+  arXiv:2407.12580, 2024.
+Ziyan Jiang, Rui Meng, Xinyi Yang, Semih Yavuz, Yingbo Zhou, and Wenhu Chen. VLM2Vec: Training vision-
+  language models for massive multimodal embedding tasks. In International Conference on Learning Representa-
+  tions, 2025.
+Jean Kaddour. Stop wasting my time! Saving days of ImageNet and BERT training with latest weight averaging.
+  arXiv preprint arXiv:2209.14981, 2022.
+Andrej Karpathy and Li Fei-Fei. Deep visual-semantic alignments for generating image descriptions. In IEEE Con-
+  ference on Computer Vision and Pattern Recognition, 2015.
+Alexander Kirillov et al. Segment anything. In IEEE/CVF International Conference on Computer Vision, 2023.
+Aran Komatsuzaki, Joan Puigcerver, James Lee-Thorp, Carlos Riquelme Ruiz, Basil Mustafa, Joshua Ainslie, Yi Tay,
+  Mostafa Dehghani, and Neil Houlsby. Sparse upcycling: Training mixture-of-experts from dense checkpoints. In
+  International Conference on Learning Representations, 2023.
+
+
+                                                       29
+
+
+# PDF 第 30 页
+
+Knowledgator Engineering © 2026
+
+
+Simon Kornblith, Mohammad Norouzi, Honglak Lee, and Geoffrey Hinton. Similarity of neural network representa-
+  tions revisited. In International Conference on Machine Learning, 2019.
+Jonathan Krause, Michael Stark, Jia Deng, and Li Fei-Fei. 3D object representations for fine-grained categorization.
+  In IEEE International Conference on Computer Vision Workshops, 2013.
+Shankar Kumar and William Byrne. Minimum Bayes-risk decoding for statistical machine translation. In Proceedings
+  of HLT-NAACL, 2004.
+Gukyeong Kwon, Zhaowei Cai, Avinash Ravichandran, Erhan Bas, Rahul Bhotika, and Stefano Soatto. Masked
+  vision and language modeling for multi-modal representation learning. In International Conference on Learning
+ Representations, 2023.
+Zhenzhong Lan, Mingda Chen, Sebastian Goodman, Kevin Gimpel, Piyush Sharma, and Radu Soricut. ALBERT:
+  A lite BERT for self-supervised learning of language representations. In International Conference on Learning
+  Representations, 2020.
+Kin Wai Lau, Yasar Abbas Ur Rehman, Lai-Man Po, and Pedro Porto Buarque de Gusmão. Omni-C: Compressing
+  heterogeneous modalities into a single dense encoder. arXiv preprint arXiv:2603.05528, 2026.
+Jinhyuk Lee et al. Gemini embedding: Generalizable embeddings from Gemini. arXiv preprint arXiv:2503.07891,
+   2025.
+Patrick Lewis, Ethan Perez, Aleksandra Piktus, Fabio Petroni, Vladimir Karpukhin, Naman Goyal, Heinrich Küttler,
+  Mike Lewis, Wen-tau Yih, Tim Rocktäschel, Sebastian Riedel, and Douwe Kiela. Retrieval-augmented generation
+  for knowledge-intensive NLP tasks. In Advances in Neural Information Processing Systems, 2020.
+Weixin Liang, Lili Yu, Liang Luo, et al. Mixture-of-transformers: A sparse and scalable architecture for multi-modal
+ foundation models. Transactions on Machine Learning Research, 2025.
+Tsung-Yi Lin, Michael Maire, Serge Belongie, et al. Microsoft COCO: Common objects in context. In European
+  Conference on Computer Vision, 2014.
+Xi Victoria Lin, Akshat Shrivastava, Liang Luo, et al. MoMa: Efficient early-fusion pre-training with mixture of
+  modality-aware experts. arXiv preprint arXiv:2407.21770, 2024.
+Yinhan Liu, Myle Ott, Naman Goyal, Jingfei Du, Mandar Joshi, Danqi Chen, Omer Levy, Mike Lewis, Luke Zettle-
+  moyer, and Veselin Stoyanov. RoBERTa: A robustly optimized BERT pretraining approach. arXiv preprint
+  arXiv:1907.11692, 2019.
+Ze Liu, Yutong Lin, Yue Cao, Han Hu, Yixuan Wei, Zheng Zhang, Stephen Lin, and Baining Guo. Swin transformer:
+  Hierarchical vision transformer using shifted windows. In IEEE/CVF International Conference on Computer Vision,
+  2021.
+Timo Lüddecke and Alexander Ecker. Image segmentation using text and image prompts. In IEEE/CVF Conference
+  on Computer Vision and Pattern Recognition, 2022.
+Andrés Marafioti et al.   SmolVLM: Redefining small and efficient multimodal models.                arXiv preprint
+  arXiv:2504.05299, 2025.
+Marc Marone, Orion Weller, William Fleshman, Eugene Yang, Dawn Lawrie, and Benjamin Van Durme. mmBERT:
+ A modern multilingual encoder with annealed language learning. arXiv preprint arXiv:2509.06888, 2025.
+Fausto Milletari, Nassir Navab, and Seyed-Ahmad Ahmadi. V-Net: Fully convolutional neural networks for volumetric
+  medical image segmentation. In International Conference on 3D Vision, 2016.
+Niklas Muennighoff, Nouamane Tazi, Loïc Magne, and Nils Reimers. MTEB: Massive text embedding benchmark.
+  In Conference of the European Chapter of the Association for Computational Linguistics, 2023.
+Basil Mustafa, Carlos Riquelme, Joan Puigcerver, Rodolphe Jenatton, and Neil Houlsby. Multimodal contrastive
+  learning with LIMoE: the language-image mixture of experts. In Advances in Neural Information Processing
+  Systems, 2022.
+Shen Nie et al. Large language diffusion models. arXiv preprint arXiv:2502.09992, 2025.
+Vassil Panayotov, Guoguo Chen, Daniel Povey, and Sanjeev Khudanpur. Librispeech: An ASR corpus based on public
+  domain audio books. In IEEE International Conference on Acoustics, Speech and Signal Processing, 2015.
+Wonpyo Park, Dongju Kim, Yan Lu, and Minsu Cho. Relational knowledge distillation. In IEEE/CVF Conference on
+ Computer Vision and Pattern Recognition, 2019.
+Omkar M. Parkhi, Andrea Vedaldi, Andrew Zisserman, and C. V. Jawahar. Cats and dogs. In IEEE Conference on
+ Computer Vision and Pattern Recognition, 2012.
+
+
+                                                        30
+
+
+# PDF 第 31 页
+
+Knowledgator Engineering © 2026
+
+
+Zhiliang Peng, Li Dong, Hangbo Bao, Qixiang Ye, and Furu Wei. BEiT v2: Masked image modeling with vector-
+  quantized visual tokenizers. arXiv preprint arXiv:2208.06366, 2022.
+Alec Radford, Jong Wook Kim, Chris Hallacy, Aditya Ramesh, Gabriel Goh, Sandhini Agarwal, Girish Sastry,
+  Amanda Askell, Pamela Mishkin, Jack Clark, Gretchen Krueger, and Ilya Sutskever. Learning transferable visual
+  models from natural language supervision. In International Conference on Machine Learning, 2021.
+Alec Radford, Jong Wook Kim, Tao Xu, Greg Brockman, Christine McLeavey, and Ilya Sutskever. Robust speech
+  recognition via large-scale weak supervision. In International Conference on Machine Learning, 2023.
+Mike Ranzinger, Greg Heinrich, Jan Kautz, and Pavlo Molchanov. AM-RADIO: Agglomerative vision foundation
+ model – reduce all domains into one. In IEEE/CVF Conference on Computer Vision and Pattern Recognition, 2024.
+Nils Reimers and Iryna Gurevych. Making monolingual sentence embeddings multilingual using knowledge distilla-
+  tion. In Conference on Empirical Methods in Natural Language Processing, 2020.
+Hamid Rezatofighi, Nathan Tsoi, JunYoung Gwak, Amir Sadeghian, Ian Reid, and Silvio Savarese. Generalized
+  intersection over union: A metric and a loss for bounding box regression. In IEEE/CVF Conference on Computer
+ Vision and Pattern Recognition, 2019.
+Subham Sekhar Sahoo et al. Simple and effective masked diffusion language models. In Advances in Neural Informa-
+  tion Processing Systems, 2024.
+Henrique Schechter Vera, Sahil Dua, Biao Zhang, Daniel Salz, Ryan Mullins, et al. EmbeddingGemma: Powerful and
+  lightweight text representations. arXiv preprint arXiv:2509.20354, 2025.
+Henrique Schechter Vera, Sahil Dua, Jovan Andonov, et al. EmbeddingGemma 2: Unified and efficient multimodal
+  representations. arXiv preprint arXiv:2610.37364, 2026.
+Madhuri Shanbhogue et al. Gemini Embedding 2: A native multimodal embedding model from Gemini. arXiv preprint
+ arXiv:2605.27295, 2026.
+Yantao Shen, Yuanjun Xiong, Wei Xia, and Stefano Soatto. Towards backward-compatible representation learning. In
+  IEEE/CVF Conference on Computer Vision and Pattern Recognition, 2020.
+Mykhailo Shtopko, Ihor Stepanov, Dmytro Vodianytskyi, and Oleksandr Lukashov. ModernELECTRA: Replaced-
+ token detection with boundary-window reconstruction for compact encoders that classify and embed. arXiv preprint
+ arXiv:2611.31495, 2026.
+Amanpreet Singh, Ronghang Hu, Vedanuj Goswami, Guillaume Couairon, Wojciech Galuba, Marcus Rohrbach, and
+ Douwe Kiela. FLAVA: A foundational language and vision alignment model. In IEEE/CVF Conference on Com-
+ puter Vision and Pattern Recognition, 2022.
+Vaibhav Srivastav et al. Open ASR leaderboard: Towards reproducible and transparent multilingual and long-form
+  speech recognition evaluation. arXiv preprint arXiv:2510.06961, 2025.
+Ihor Stepanov and Mykhailo Shtopko. GLiNER multi-task: Generalist lightweight model for various information
+  extraction tasks. arXiv preprint arXiv:2406.12925, 2024.
+Ihor Stepanov, Mykhailo Shtopko, Dmytro Vodianytskyi, Oleksandr Lukashov, Alexander Yavorskyi, and Mykyta
+  Yaroshenko. GLiClass: Generalist lightweight model for sequence classification tasks. arXiv preprint
+  arXiv:2508.07662, 2025.
+Ihor Stepanov, Mykhailo Shtopko, Dmytro Vodianytskyi, Oleksandr Lukashov, and Mykyta Yaroshenko. GLiFormer:
+  A generalist multitask transformer encoder. Knowledgator Engineering, 2026. URL https://www.knowledgator.
+  com/research/gliformer.pdf.
+Yonglong Tian, Dilip Krishnan, and Phillip Isola. Contrastive representation distillation. In International Conference
+  on Learning Representations, 2020.
+Zhi Tian, Chunhua Shen, Hao Chen, and Tong He. FCOS: Fully convolutional one-stage object detection. In
+  IEEE/CVF International Conference on Computer Vision, 2019.
+Shengbang Tong, Ellis Brown, Penghao Wu, et al. Cambrian-1: A fully open, vision-centric exploration of multimodal
+  LLMs. In Advances in Neural Information Processing Systems, 2024.
+Hugo Touvron, Matthieu Cord, Matthijs Douze, Francisco Massa, Alexandre Sablayrolles, and Hervé Jégou. Training
+  data-efficient image transformers & distillation through attention. In International Conference on Machine Learning,
+  2021.
+Frederick Tung and Greg Mori. Similarity-preserving knowledge distillation. In IEEE/CVF International Conference
+  on Computer Vision, 2019.
+
+
+                                                         31
+
+
+# PDF 第 32 页
+
+Knowledgator Engineering © 2026
+
+
+Aaron van den Oord, Yazhe Li, and Oriol Vinyals. Representation learning with contrastive predictive coding. arXiv
+  preprint arXiv:1807.03748, 2018.
+Pavan Kumar Anasosalu Vasu, Hadi Pouransari, Fartash Faghri, Raviteja Vemulapalli, and Oncel Tuzel. MobileCLIP:
+  Fast image-text models through multi-modal reinforced training. In IEEE/CVF Conference on Computer Vision and
+  Pattern Recognition, 2024.
+Ramakrishna Vedantam, C. Lawrence Zitnick, and Devi Parikh. CIDEr: Consensus-based image description evalua-
+  tion. In IEEE Conference on Computer Vision and Pattern Recognition, 2015.
+Robin Vujanic and Thomas Rückstieß. LEAF: Knowledge distillation of text embedding models with teacher-aligned
+  representations. In Annual Meeting of the Association for Computational Linguistics, 2026.
+Catherine Wah, Steve Branson, Peter Welinder, Pietro Perona, and Serge Belongie. The Caltech-UCSD birds-200-2011
+  dataset. Technical Report CNS-TR-2011-001, California Institute of Technology, 2011.
+Alex Wang, Amanpreet Singh, Julian Michael, Felix Hill, Omer Levy, and Samuel R. Bowman. GLUE: A multi-task
+  benchmark and analysis platform for natural language understanding. In International Conference on Learning
+  Representations, 2019.
+Peng Wang et al. OFA: Unifying architectures, tasks, and modalities through a simple sequence-to-sequence learning
+  framework. In International Conference on Machine Learning, 2022.
+Peng Wang et al. ONE-PEACE: Exploring one general representation model toward unlimited modalities. arXiv
+  preprint arXiv:2305.11172, 2023a.
+Wenhui Wang et al. Image as a foreign language: BEiT pretraining for vision and vision-language tasks. In IEEE/CVF
+ Conference on Computer Vision and Pattern Recognition, 2023b.
+Benjamin Warner, Antoine Chaffin, Benjamin Clavié, Orion Weller, Oskar Hallström, Said Taghadouini, Alexis Gal-
+  lagher, Raja Biswas, Faisal Ladhak, Tom Aarsen, Nathan Cooper, Griffin Adams, Jeremy Howard, and Iacopo
+  Poli. Smarter, better, faster, longer: A modern bidirectional encoder for fast, memory efficient, and long context
+  finetuning and inference. In Annual Meeting of the Association for Computational Linguistics, 2025.
+Orion Weller, Kathryn Ricci, Marc Marone, Antoine Chaffin, Dawn Lawrie, and Benjamin Van Durme. Seq vs seq:
+  An open suite of paired encoders and decoders. In International Conference on Learning Representations, 2026.
+Alexander Wettig, Tianyu Gao, Zexuan Zhong, and Danqi Chen. Should you mask 15% in masked language modeling?
+  In Conference of the European Chapter of the Association for Computational Linguistics, 2023.
+Mitchell Wortsman, Tim Dettmers, Luke Zettlemoyer, Ari Morcos, Ali Farhadi, and Ludwig Schmidt. Stable and low-
+ precision training for large-scale vision-language models. In Advances in Neural Information Processing Systems,
+ 2023.
+Mitchell Wortsman et al. Model soups: Averaging weights of multiple fine-tuned models improves accuracy without
+ increasing inference time. In International Conference on Machine Learning, 2022.
+Kan Wu, Houwen Peng, Minghao Chen, Jianlong Fu, and Hongyang Chao. Rethinking and improving relative position
+  encoding for vision transformer. In IEEE/CVF International Conference on Computer Vision, 2021.
+Yusong Wu, Ke Chen, Tianyu Zhang, Yuchen Hui, Taylor Berg-Kirkpatrick, and Shlomo Dubnov. Large-scale con-
+  trastive language-audio pretraining with feature fusion and keyword-to-caption augmentation. In IEEE International
+  Conference on Acoustics, Speech and Signal Processing, 2023.
+Bin Xiao et al. Florence-2: Advancing a unified representation for a variety of vision tasks. In IEEE/CVF Conference
+  on Computer Vision and Pattern Recognition, 2024.
+Chenghao Xiao et al. MIEB: Massive image embedding benchmark. arXiv preprint arXiv:2504.10471, 2025.
+Guangxuan Xiao, Ji Lin, Mickael Seznec, Hao Wu, Julien Demouth, and Song Han. SmoothQuant: Accurate and
+  efficient post-training quantization for large language models. In International Conference on Machine Learning,
+  2023.
+Zhilin Yang, Zihang Dai, Yiming Yang, Jaime Carbonell, Ruslan Salakhutdinov, and Quoc V. Le. XLNet: Generalized
+  autoregressive pretraining for language understanding. In Advances in Neural Information Processing Systems,
+  2019.
+Peter Young, Alice Lai, Micah Hodosh, and Julia Hockenmaier. From image descriptions to visual denotations: New
+  similarity metrics for semantic inference over event descriptions. Transactions of the Association for Computational
+  Linguistics, 2, 2014.
+
+
+                                                         32
+
+
+# PDF 第 33 页
+
+Knowledgator Engineering © 2026
+
+
+Mert Yuksekgonul, Federico Bianchi, Pratyusha Kalluri, Dan Jurafsky, and James Zou. When and why vision-language
+  models behave like bags-of-words, and what to do about it? In International Conference on Learning Representa-
+  tions, 2023.
+Urchade Zaratiana, Nadi Tomeh, Pierre Holat, and Thierry Charnois. GLiNER: Generalist model for named entity
+  recognition using bidirectional transformer. In Conference of the North American Chapter of the Association for
+  Computational Linguistics, 2024.
+Xiaohua Zhai, Basil Mustafa, Alexander Kolesnikov, and Lucas Beyer. Sigmoid loss for language image pre-training.
+  In IEEE/CVF International Conference on Computer Vision, 2023.
+Xin Zhang et al. GME: Improving universal multimodal retrieval by multimodal LLMs. In IEEE/CVF Conference on
+  Computer Vision and Pattern Recognition, 2025a.
+Yanzhao Zhang, Mingxin Li, Dingkun Long, et al. Qwen3 Embedding: Advancing text embedding and reranking
+  through foundation models. arXiv preprint arXiv:2506.05176, 2025b.
+Yanli Zhao, Andrew Gu, Rohan Varma, et al. PyTorch FSDP: Experiences on scaling fully sharded data parallel.
+  Proceedings of the VLDB Endowment, 16(12), 2023.
+Luowei Zhou, Hamid Palangi, Lei Zhang, Houdong Hu, Jason Corso, and Jianfeng Gao. Unified vision-language
+  pre-training for image captioning and VQA. In Proceedings of the AAAI Conference on Artificial Intelligence,
+  2020.
+Bin Zhu et al. LanguageBind: Extending video-language pretraining to n-modality by language-based semantic
+  alignment. In International Conference on Learning Representations, 2024.
+
+
+
+
+                                                       33
+
+
+# PDF 第 34 页
+
+Knowledgator Engineering © 2026
+
+
+A       Configuration and Hyperparameters
+Table 22 lists the architecture, Table 23 the optimisation of each stage and Table 24 the masking and sampling settings.
+The per-task composition of each step is shown in Figure 5.
+
+Table 22. Model configuration. The 8- and 4-layer students keep the same settings with fewer layers.
+Setting                                   Value
+Layers, hidden size, heads, FFN width     16, 768, 12, 3072
+Normalisation                             post-LayerNorm, ϵ = 10−7
+Attention                                 disentangled, content-to-position term only, shared key projection
+Relative positions                        512 buckets per direction, exact up to ±255, logarithmic up to 8192
+2-D positions                             layers 1, 4, 8, 12 (8-layer: 1, 6; 4-layer: 1, 3), row stride 32
+Vocabulary and embedding                  128,100 tokens, factorised 256 → 768
+Experts                                   text, image and audio FFN in every layer, fixed routing
+Image input                               256 × 256 pixels, 16 × 16 patches, row and column embeddings
+Audio input                               128-bin log-mel at 16 kHz, two 3 × 3 convolutions with stride 2, 25 tokens/s
+Teacher-code heads                        on layer 12, 8192 image and 2048 audio codes (pre-training only)
+Segmentation heads                        two MLPs to 256 dimensions, scaled dot product; FCOS-style box head
+Pooler                                    [EMBED] state, linear 768 → 768, L2 normalisation
+Dropout                                   0
+
+
+
+
+Table 23. Optimisation. All stages use StableAdamW with β = (0.9, 0.98), ϵ = 10−6 and weight decay 0.01, bf16 autocast, 8,192
+rows per step and a warmup–stable–decay schedule with square-root decay.
+Stage               Peak LR      Warmup                  Steps                Final phase                               Micro-batch
+                          −4
+Stage 1             6×10          6,250                  100k                 stable phase, then upcycling                256 × 4
+Stage 2             3×10−4        1,500                  250k                 checkpoint averaging; decay branch          128 × 8
+                                                                              from the average at 240k,
+                                                                              10−4 → 10−5 over 10k steps
+Embedder-300M       4×10−5         500                   40k                  average of the last three checkpoints       128 × 8
+Students            4×10−4        1,000     55k (8 layers) / 60k (4 layers)   checkpoint averaging                        128 × 8
+Discriminator       1×10−4         500                   30k                  decay to 0.1× over the last 20%             128 × 8
+
+
+
+Table 24. Masking and sampling settings.
+Setting                  Value
+MLM rows                 30% of tokens; 80% [MASK], 10% random, 10% unchanged
+Cross rows               coupled rates, text 0.25 + 0.75u, media 0.75(1 − u)
+Cross-text corruption    90% [MASK], 10% random token
+Image masks              rectangular blocks of 4–85 patches, aspect ratio 0.3–3.3
+Audio masks              spans of 400 ms, applied after the convolutions
+Generation rows          30% of cross rows (45% of image cross rows in Stage 2); text masked at U(0.15, 1); half are block rows
+                         with windows of 8–32 tokens
+Caption word weights     ∝ count−0.5 , clipped to [0.05, 0.8]
+End positions            caption generation rows U{0, . . . , 64}; transcripts U{0, . . . , 64}, or up to the end of the row (at most
+                         512 tokens) in half of the rows
+[BLANK] slots            transcripts only, up to 10% of the words
+Audio negatives          5% of audio cross rows (silence or noise, empty transcript)
+Teacher bank             up to 16,384 vectors per step and GPU, drawn equally per embedding row from its 8 nearest clusters, and
+                         for images and audio also from their 8 nearest text clusters; τ = 0.015 (audio 0.01), α = 0.3
+
+
+
+
+                                                                 34
+
+
+# PDF 第 35 页
+
+Knowledgator Engineering © 2026
+
+
+B     Input Formats and Decoding
+Special tokens and row formats. Table 25 lists the special tokens added to the DeBERTa-v3 vocabulary, and Ta-
+ble 26 the formats of the training rows. At inference, the same formats are used without masking.
+
+Table 25. Special tokens.
+                     Token                              Role
+                     [CLS], [SEP], [PAD]                start, end, padding; [SEP] also ends generated text
+                     [MASK]                             masked word or generation slot
+                     [IMG], [/IMG], [AUD], [/AUD]       boundaries of an image or a clip
+                     [EMBED]                            pooled embedding
+                     [DESCRIBE]                         image → caption
+                     [TRANSCRIBE]                       speech → transcript
+                     [SEGMENT]                          phrase → patch mask
+                     [BLANK]                            target of a slot that holds no word
+
+
+
+Table 26. Row formats. p: image patches, f : audio frames, k: number of end positions.
+Row                            Format
+Masked language modelling      [CLS] text [SEP], up to 8192 tokens
+Text embedding                 [CLS] [EMBED] prompt text [SEP]
+Image embedding                [CLS] [EMBED] [IMG] p1 . . . p256 [/IMG] [SEP]
+Speech embedding               [CLS] [EMBED] [AUD] f1 . . . fT [/AUD] [SEP]
+Image cross                    [CLS] [DESCRIBE] [IMG] . . . [/IMG] caption [SEP]×k
+Speech cross                   [CLS] [TRANSCRIBE] [AUD] . . . [/AUD] transcript with [BLANK] slots [SEP]×k
+Segmentation                   [CLS] [SEGMENT] [IMG] . . . [/IMG] phrase [SEP], with a 16 × 16 target mask
+
+
+Decoding.     Captions and transcripts are generated by confidence-ordered mask filling.
+
+1. Append S [MASK] slots after the image or clip, with S = 5 · seconds + 12 for a transcript and 11–13 for a caption.
+2. In each forward pass, fix the most confident prediction among the leftmost W open slots, with W = 16 for
+   transcripts and W ∈ {4, 8} for captions. Fixed slots are never re-masked.
+3. A [SEP] may be placed only after the last fixed word, and every slot after a placed [SEP] is also [SEP]. Decoding
+   ends once all slots before the first [SEP] are fixed.
+4. Remove [BLANK] slots and immediate repetitions, with a repetition penalty within ±6 tokens.
+5. For captions, decode six candidates (three lengths, each with W = 4 and W = 8) and select one by minimum Bayes
+   risk, keeping the candidate with the highest mean cosine to the other candidates and to the image embedding.
+
+Each forward pass fixes one token and re-encodes the image or clip, so the cost of decoding grows with the length of
+the output.
+
+
+
+
+                                                               35
+
+
+# PDF 第 36 页
+
+Knowledgator Engineering © 2026
+
+
+C    Full Benchmark Results
+The main text reports the English non-OCR part of MIEB(lite) and the English speech part of MAEB(v1), which
+match the scope of the models. Tables 27 and 28 give the official aggregates on the full benchmarks, including
+OCR and document images, multilingual text and non-speech audio. In the column headers, Base, 300M, 170M
+and 100M stand for OmniDeBERTa-300M-A115M-Base, OmniDeBERTa-300M-A115M-Embedder, OmniDeBERTa-
+170M-A60M-Embedder and OmniDeBERTa-100M-A30M-Embedder.
+
+Table 27. MIEB(lite), all 51 tasks, by task type. † Rendered text, documents or non-English text, outside the scope of the models
+(§9).
+                           Task type                     Teacher       Base   300M    170M     100M
+                           Image classification           72.91       65.68   68.08   66.42    59.65
+                           Image clustering               78.72       74.54   74.81   71.03    62.62
+                           Zero-shot classification       64.56       39.19   46.80   43.07    30.41
+                           Vision-centric QA              52.13       55.81   61.11   53.67    53.63
+                           Compositionality               38.61       41.13   45.39   42.65    38.07
+                           Any-to-any retrieval           38.32       17.39   19.39   18.91    15.37
+                           Visual STS, English†           81.49       14.96   20.74   21.31    10.26
+                           Visual STS, multilingual†      76.77       18.96   15.10   17.29    16.49
+                           Document understanding†        67.13        4.66    6.31    5.06     3.70
+                           Multilingual retrieval†        64.60       10.95   13.04   11.61     8.88
+                           Mean over task types           63.52       34.33   37.08   35.10    29.91
+
+
+
+Table 28. MAEB(v1), all 30 tasks, by task type, including music, environmental and animal sound and non-English speech, which
+are outside the scope of the models.
+                            Task type                   Teacher       Base    300M    170M    100M
+                            Classification               52.34        41.59   41.75   40.30   38.73
+                            Multilabel classification    38.75        14.35   14.68   14.09   14.40
+                            Pair classification          67.46        66.79   66.87   66.72   66.45
+                            Clustering                    2.68         0.66    1.25    2.33    1.35
+                            Retrieval                    53.01        38.37   41.76   39.74   34.16
+                            Reranking                    66.46        61.09   61.91   57.30   55.24
+                            Zero-shot classification     55.43        56.40   55.44   55.58   55.31
+                            Mean over tasks              49.31        39.78   40.90   39.69   37.24
+                            Mean over task types         48.02        39.89   40.52   39.44   37.95
+
+
+
+
+                                                                 36
+
+
+# PDF 第 37 页
+
+Knowledgator Engineering © 2026
+
+
+D    Prompts
+Text embeddings. All prompts are the teacher’s own. The default per MTEB task type is the teacher’s prompt for
+that type (Table 29). On nine tasks another teacher prompt was better by at least 0.3 points with Embedder-100M, and
+we use it for all models (Table 30). On the remaining 32 tasks the default was kept.
+
+Table 29. Default prompts by MTEB task type. Each prompt is followed by the text.
+                     Task type                             Prompt
+                     Retrieval and reranking, queries      task: search result | query:
+                     Retrieval and reranking, documents    title: none | text:
+                     STS, pair classification              task: sentence similarity | query:
+                     Classification                        task: classification | query:
+                     Clustering                            task: clustering | query:
+                     Summarisation                         task: sentence similarity | query:
+
+
+
+Table 30. MTEB tasks with a non-default prompt (gain over the default with Embedder-100M). Prompts are given by task name,
+for example “question answering” stands for task: question answering | query:.
+                                 Task                             Prompt                Gain
+                                 BIOSSES                          search result         +3.4
+                                 SprintDuplicateQuestions         search result         +3.3
+                                 ClimateFEVERHardNegatives        question answering    +2.2
+                                 ArguAna                          sentence similarity   +2.0
+                                 STS22.v2                         search result         +1.7
+                                 STS12                            search result         +0.8
+                                 FEVERHardNegatives               question answering    +0.8
+                                 Banking77Classification          search result         +0.7
+                                 MindSmallReranking               sentence similarity   +0.5
+
+
+Image and audio benchmarks. The same rule applies to all models and tasks. Class names for zero-shot classifi-
+cation and text queries use task: search result | query: , texts that serve as documents in image-to-text and
+audio-to-text tasks use task: sentence similarity | query: , and images and audio have no prompt. On ten
+image and audio tasks, selecting a prompt per task would add only 0.09–0.20 points, so we use this single rule.
+
+
+
+
+                                                             37
+
+
+# PDF 第 38 页
+
+Knowledgator Engineering © 2026
+
+
+E     Qualitative Examples
+Figures 9 and 10 show further captions and phrase masks of Base, disjoint from the examples in Figures 6 and 7.
+Captions use the decoding of Appendix B, and masks are thresholded at 0.5.
+
+
+
+
+NoCaps                            NoCaps                            COCO                             COCO
+Ours                              Ours                              Ours                             Ours
+A white ceiling fan with three    A woman wearing sunglasses        A teddy bear holding a hockey    A group of people walking down
+blades and a light fixture.       holding a disco ball, smiling     stick on a rink.                 a rainy street carrying
+SmolVLM                           joyfully.                         SmolVLM                          umbrellas.
+A white fan with a light in the   SmolVLM                           A group of teddy bears are       SmolVLM
+middle.                           MPAEF Presents Rock Foundation    dressed in ski gear and posing   A woman is walking with several
+Human                             One Night Only! April 24th,       for a picture.                   others under an umbrella in the
+A white ceiling fan with three    2010.                             Human                            rain, and there are trash
+blades on a white background.     Human                             the teddy bear is holding a      receptacles and a building with
+                                  a person in sunglasses is in a    hockey stick.                    a yellow and red macaroni and
+                                  poster smiling.                                                    cheese mural.
+                                                                                                     Human
+                                                                                                     A group of people walking down
+                                                                                                     a rain soaked street holding
+                                                                                                     umbrellas.
+
+Figure 9. Further zero-shot captions of Base on NoCaps and COCO, with SmolVLM-500M and the first human reference. They
+include a poster with large text, which the model does not read at 256 pixels, and an object on a blank background.
+
+
+
+          “remote control”                    “the woman”                       “the mirror”                   “the television”
+
+
+
+
+Figure 10. Further phrase masks of Base on COCO validation images.
+
+
+
+
+                                                                   38
+
+
+# PDF 第 39 页
+
+Knowledgator Engineering © 2026
+
+
+F      Released Models and Usage
+All models are in the collection https://huggingface.co/collections/knowledgator/omnideberta-
+6b16979f305fbb0d598921eb, under the following Hub IDs.
+
+• knowledgator/OmniDeBERTa-300M-A115M-Base
+• knowledgator/OmniDeBERTa-300M-A115M-Embedder
+• knowledgator/OmniDeBERTa-170M-A60M-Embedder
+• knowledgator/OmniDeBERTa-100M-A30M-Embedder
+• knowledgator/OmniDeBERTa-300M-A115M-Discriminator
+
+Table 31 summarises their inputs and interfaces.
+
+Table 31. Inputs and usage of the released models.
+Item                             Value
+Loading                          Sentence Transformers or transformers, with trust_remote_code=True
+Embedding (Base, Embedders)      768 dimensions, L2-normalised, compared by cosine; read at [EMBED]
+Text                             up to 8192 tokens, longer inputs are truncated; teacher prompts of Appendix D
+Images                           any size, resized to 256 × 256 without preserving the aspect ratio, 256 tokens
+Audio                            16 kHz mono; clips of up to 60 s as trained, longer recordings split into segments
+Mixed inputs                     an image or a clip together with a text in one sequence
+Generation (Base)                [TRANSCRIBE] and [DESCRIBE] through generate() (Appendix B)
+Segmentation (Base)              [SEGMENT] with a phrase, 16 × 16 patch mask and boxes
+Fine-tuning (Discriminator)      sequence and token classification heads on the text encoder (§7.8)
+Fused GPU kernels                optional, flashify(model) from the FlashDeBERTa package after loading, bf16
+ONNX (Embedders)                 one graph per modality, fp32, fp16, int8 and SmoothQuant int8 (§7.10)
+Evaluation stack                 PyTorch 2.9, transformers 5.23, Sentence Transformers 6.2, mteb 2.27.1
+
+
+
+
+                                                              39

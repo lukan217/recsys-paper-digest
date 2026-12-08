@@ -1,0 +1,1410 @@
+# PDF 第 1 页
+
+                                                   WARP: Wasserstein-Aligned RAG for Population Opinions
+
+                                            Aman Singh Thakur              Aditya Agrawal           Alwarappan Nakkiran                Alex Karlsson
+                                                                                          Amazon.com
+                                                      {amanzing, aadag, nakkiran, nkarlss}@amazon.com
+
+
+
+
+                                                              Abstract                              but a new failure mode emerges. Standard top-k re-
+                                                                                                    trieval selects evidence by query similarity, without
+                                            RAG systems are increasingly used to summa-             factoring spread of opinions in the corpus. Take a
+arXiv:2608.22859v3 [cs.IR] 7 Dec 2026
+
+
+
+
+                                            rize what large collections of documents say.           hotel where 60% of reviewers are satisfied and 40%
+                                            A user asks “What do people think about X?”             complain about noise. Retrieval over-represents the
+                                            and receives an answer that reads as consensus.
+                                            But standard top-k retrieval ranks documents
+                                                                                                    majority because similarity scoring favors the dom-
+                                            by query similarity, not by how faithfully they         inant cluster. Every claim in the resulting summary
+                                            represent the population, so minority views qui-        traces to a real review, yet the user never learns
+                                            etly disappear. Existing fixes fall short. Di-          that two in five guests had a bad experience. This
+                                            versity re-rankers like MMR and DPP spread              leads to distributional distortion. A synthesized
+                                            retrieved documents apart, but with no target           response from a skewed sample would read factual
+                                            distribution to aim for. Calibration methods            but would not present the whole picture.
+                                            based on KL or JS divergence do target one,
+                                                                                                        For opinion queries, uncertainty is aleatoric: it
+                                            yet treat opinion bins as unordered: confusing
+                                            strong positive with strong negative costs no           reflects genuine disagreement. A faithful system
+                                            more than an adjacent-bin miss.                         must preserve the distribution without collapsing
+                                                                                                    it. Agrawal et al. (2026) formalize this distinction;
+                                            We introduce WARP, a family of post-retrieval
+                                                                                                    Nayeem and Rafiei (2025) build a scalable opinion
+                                            algorithms that calibrate retrieved evidence to
+                                            the population’s opinion distribution. WARP             summarization pipeline but do not optimize the
+                                            first recovers underrepresented opinions that co-       retriever for distributional fidelity. What’s missing
+                                            sine ranking may bury, then uses Wasserstein-1          is the engineering: in a production stack with
+                                            distance to select documents whose sentiment-           sub-second latency budgets, how do you select
+                                            intensity distribution matches the population           a small evidence set whose opinion distribution
+                                            target, capturing the ordinal structure ignored         actually matches the population?
+                                            by KL and JS divergence. We develop three
+                                                                                                        A standard cosine retriever maximizes query
+                                            variants for dense, sparse, and variable can-
+                                            didate pools, trading off calibration quality
+                                                                                                    similarity, producing relevant but homogeneous
+                                            and speed. Across three review domains span-            evidence - four glowing reviews when two would
+                                            ning 35K documents, 156 queries, and 26 enti-           suffice. Diversity re-rankers (MMR (Carbonell and
+                                            ties, WARP’s domain-matched variants reduce             Goldstein, 1998), DPP (Kulesza and Taskar, 2012))
+                                            distributional error by at least 43% with sub-          push back by maximizing pairwise spread, which
+                                            second latency. These gains carry through to            helps until each sentiment bin has one representa-
+                                            generation: a five-judge LLM panel prefers              tive; past that point they quietly revert to relevance
+                                            WARP-generated answers in up to 86% of de-
+                                                                                                    ordering. KL and JS calibration (Steck, 2018; Dang
+                                            cided comparisons at k=5.
+                                                                                                    and Croft, 2012) come closer by explicitly optimiz-
+                                                                                                    ing against a target distribution. But they remain
+                                        1   Introduction                                            categorical. Confusing “positive” with “negative”
+                                                                                                    costs the same as confusing “positive” and “neu-
+                                        Users used to browse reviews themselves - click-            tral”. Opinions are ordinal and we need a metric
+                                        ing through results, weighing contradictions, build-        which supports this.
+                                        ing a mental picture. Noisy, but transparent: you               Wasserstein-1 respects this ordering. Its closed-
+                                        could see disagreement. RAG systems (Lewis et al.,          form CDF computation (O(m) for m sentiment
+                                        2020) replace this with a single synthesized answer,        bins) makes per-candidate evaluation cheap enough
+                                                                                                2684
+                                                                            EMNLP 2026 Industry Track, pages 2684–2704
+                                                                 October 24-29, 2026 ©2026 Association for Computational Linguistics
+
+
+# PDF 第 2 页
+
+Figure 1: WARP pipeline. Stage 1: semantic retrieval returns a Top-N candidate pool. Stage 1.5: deficit-aware
+pool expansion recovers under-represented sentiment poles via re-retrieval (Entity-Gated or Adaptive Expansion;
+§3.3; self-bypasses when the pool is already balanced). Stage 2: W1 re-ranking selects the final k documents whose
+empirical opinion distribution matches the population target Ppop (W1 Minimizer for dense pools, W1 -MMR for
+sparse pools, or WassRank OT as a tuning-free fallback; §3.4). Pool density drives the variant choice (decision
+matrix in Table 3).
+
+
+for runtime re-ranking without offline precomputa-              mains. Pool density determines algorithm
+tion. We built WARP (Figure 1) around this in two               choice. All variants add under 310 ms re-
+stages. First, a deficit-aware pool expansion pass              ranking latency (p99) and generalize across
+compares the retrieved distribution against the pop-            labeling methods and index types.
+ulation target, identifies under-represented poles,
+and issues targeted re-retrievals only where gaps
+                                                           2   Related Work
+exist. Then a greedy re-ranker selects the final evi-
+dence set by minimizing W1 distance to Ppop . The         Retrieval diversity. MMR (Carbonell and Gold-
+pipeline instantiates in three variants (Section 3.4):    stein, 1998) penalizes redundancy via pairwise dis-
+the Minimizer greedily selects from entity-matched        similarity; DPP (Kulesza and Taskar, 2012) maxi-
+candidates - effective for dense pools; for sparser       mizes determinantal spread; xQuAD (Santos et al.,
+conditions, W1 -MMR blends relevance with cal-            2010) diversifies over query intents. More recent
+ibration, and WassRank OT solves the full slot-           variants-BQP (Lu and Sidiropoulos, 2026), Ada-
+assignment as rectangular optimal transport requir-       GReS (Peng et al., 2025), MUSS (Nguyen and Kan,
+ing no per-domain tuning.                                 2026)-refine these ideas in various ways (see Wu
+   Our contributions:                                     et al. (2024) for a survey). However, diversity is the
+                                                          wrong objective here as the signal runs out, once
+  1. Pool expansion that recovers what cosine
+                                                          every sentiment bin has one representative (5–7
+     retrieval buries. Entity-gated and adaptive
+                                                          selections).
+     re-retrieval recover under-represented opin-
+     ions with near-complete entity coverage. Self-        Optimal transport (OT) in IR. Wasserstein dis-
+     bypasses at zero cost when already balanced.          tances (Peyré and Cuturi, 2019) have appeared in
+                                                           IR before-Word Mover’s Distance (Kusner et al.,
+  2. W1 re-rankers substantially reduce distri-
+                                                           2015) for document similarity, WassRank (Yu et al.,
+     butional error. A greedy minimizer that
+                                                           2019) as a listwise training loss, OTExtSum (Tang
+     matches opinion distribution for entity dense
+                                                           et al., 2022) for extractive summarization, Wasser-
+     domains and the hybrid variants trade opinion
+                                                           stein coresets (Claici et al., 2018) for data sum-
+     diversity for relevance on sparse domains.
+                                                           marization. However, all these function at training
+  3. Deployment characterization across 3 do-              time, over generic content. To our knowledge, none
+                                                      2685
+
+
+# PDF 第 3 页
+
+                 Top-k relevant (baseline)        W₁ Minimizer           WassRank OT         W₁-MMR         k * (optimal)
+
+
+                      Seller Forums (Sparse)               Yelp Hotels (Dense)           OpinRank Cars (Dense)
+
+                 20
+   W1 distance
+
+
+
+
+                 15
+
+
+                 10
+
+
+                  5
+
+
+                  0
+                      1     5      10        15   20   1     5      10        15    20   1    5       10   15      20
+
+                                                                 Top k
+
+Figure 2: W1 re-rankers (no re-retrieval): domain-matched variants reduce distributional error at least 43% vs. Top-k
+(gray dashed) — 43% Seller Forums (W1 -MMR), 80% Yelp (W1 Minimizer), 69% OpinRank (W1 Minimizer);
+see Table 1. Curves converge at k ∗ =3–5 documents (black dot; Appendix C.3) as most entities’ opinion mass
+concentrates in 2–3 of 7 bins. N =200.
+
+
+use Wasserstein as a runtime selection objective                     trieval, aspect-level summarization (Angelidis and
+conditioned on an opinion distribution.                              Lapata, 2018; Jiang et al., 2023) diversifies across
+                                                                     topical facets. The methods we surveyed all use
+Opinion-aware retrieval. Agrawal et al. (2026)
+                                                                     categorical penalty structures that do not exploit
+audit 30+ RAG benchmarks and find a strik-
+                                                                     ordinal distance between opinion bins. WARP ad-
+ing gap: only one addresses opinion synthesis.
+                                                                     dresses this gap: an ordinal W1 ground cost applied
+They formalize the epistemic/aleatoric distinction
+                                                                     at query time to opinion-distribution matching in
+- the posterior converges to the population dis-
+                                                                     RAG, drawing on the calibrated-selection tradi-
+tribution Ppop (θ) for opinion queries - and pro-
+                                                                     tion (Steck, 2018) and OT-in-ranking (Yu et al.,
+pose a three-term objective combining coverage
+                                                                     2019) while adapting both to a training-free run-
+(W2 ), fidelity, and demographic fairness. How-
+                                                                     time re-ranker across three review domains.
+ever, their work is limited to 2 domains without
+practical retrieval strategies. Nayeem and Rafiei                    3       Methodology
+(2025) solve a different problem entirely: gen-
+erating opinion highlights from thousands of re-                     Below we describe the experimental setup (Sec-
+views via retrieve-then-synthesize with AOS-triplet                  tions 3.1–3.2), pool expansion (Section 3.3), and
+verification. Their retriever is standard seman-                     W1 re-ranking (Section 3.4) for stress-testing
+tic search without targeting distributional fidelity.                WARP.
+We instantiate the Agrawal et al. (2026) cover-
+                                                                     3.1      Datasets
+age objective using W1 instead of W2 - its closed-
+form CDF difference enables O(m) per-candidate                       3 review corpora give us the spread we need across
+evaluation at runtime - and test across three do-                    different domains:
+mains.
+                                                                         • Amazon Seller Forums1 (∼8K documents).
+Calibrated selection and diversity methods.                                Retrieved via Amazon Bedrock Knowledge
+Calibrated recommendation via KL minimization                              Bases (Amazon Web Services, 2024b) with
+(Steck, 2018) and proportional slot allocation (PM-                        hybrid search.
+2; Dang and Croft 2012) do address distributional
+fidelity across facets - but assume categorical la-                      • Yelp Open Dataset (Yelp, 2024) (∼14K hotel
+bels. Fairness-aware ranking (Singh and Joachims,                          reviews). Retrieved via local FAISS (Johnson
+2018; Zehlike et al., 2017; Oesterling et al., 2024)                       et al., 2019) + MiniLM-L6 (Wang et al., 2020;
+enforces demographic constraints without model-                            Reimers and Gurevych, 2019).
+ing ordinal opinion at all. On the sentiment side,                       1
+                                                                        https://sellercentral.amazon.com/sel
+Aktolga and Allan (2013) applies bias modes to re-                   ler-forums
+
+                                                                 2686
+
+
+# PDF 第 4 页
+
+   • OpinRank (Ganesan and Zhai, 2012) (∼13K            Algorithm 1 W1 Minimizer
+     automotive reviews). Retrieved via local           Require:Pool C,entity e,target Ppop ,output size k
+     FAISS + MiniLM-L6.                                  1: Ce ← {d ∈ C : entity(d) = e}
+                                                         2: S ← ∅
+   Entity selection follows Agrawal et al. (2026):       3: while |S| < k do
+LLM-based entity extraction, diversity filtering         4:   d∗ ← arg mind∈Ce \S W1 (EmpDist(S ∪
+(Shannon entropy H ≥ 0.6, minority sentiment                  {d}), Ppop )
+≥10%), then ranking by entropy.                          5:      ties broken by relevance score ↓
+   We use six questions per entity (2 breadth, 2         6:   S ← S ∪ {d∗ }
+polar, 2 segment; templates in Appendix A.2)             7: end while
+which gives us 156 total queries, across all do-         8: return S
+mains. Entity and sentiment-intensity labels come
+from a single LLM pass per document (prompt
+in Appendix A.3.1), mapped to a 7-bin ordinal           cutoff, ranking them by opinion extremity (abso-
+scale S = {−30, −20, −10, 0, +10, +20, +30}             lute sentiment-intensity score - strongly negative
+(Table 4, Appendix A.1).                                reviews surface before mild ones). The passes are
+   Full dataset statistics appear in Table 5 (Ap-       merged and deduplicated.
+pendix A.1).
+                                                        Adaptive Expansion. We compare the pool’s
+   Defaults: N =200 candidate pool, k=20 output.
+                                                        opinion breakdown against Ppop . If any bin is
+3.2   Baselines                                         under-represented (pool fraction below threshold
+                                                        of the population fraction), a targeted retrieval fires
+Five baselines. Top-k is plain cosine-similarity
+                                                        for entity-matched documents in the deficit bin us-
+retrieval.    MMR (Carbonell and Goldstein,
+                                                        ing pole-biased queries (Prompt A.3.4.1). If the
+1998) penalizes semantic redundancy (λ=0.5).
+                                                        pool already mirrors the target, nothing happens -
+DPP (Kulesza and Taskar, 2012) maximizes de-
+                                                        zero overhead (Algorithm 3).
+terminantal spread over 1D sentiment-intensity fea-
+tures. OpinionMMR penalizes opinion-bin dis-            3.4   Wasserstein Re-Ranking Algorithms
+tance rather than embedding distance. KL (JS)
+Minimizer implements Steck (2018)’s calibrated-         Problem Formulation. For opinion queries, a
+recommendation objective with Jensen–Shannon            faithful answer must reflect how viewpoints dis-
+divergence - identical to our W1 Minimizer but          tribute along an ordinal axis - one where positions
+with an order-agnostic metric (Appendix C.1).           have a natural ordering and distances between them
+                                                        reflect severity of disagreement. The re-ranking ob-
+Metrics. Distributional fidelity: Wasserstein-1         jective follows directly: select k documents whose
+distance W1 (lower is better). Entity relevance:        empirical distribution along this axis minimizes
+Entity Match rate (EM%, hereafter EM; fraction          transport distance to the target distribution Ppop .
+of selected documents matching the queried entity,      We instantiate the axis as sentiment-intensity (SI),
+higher is better). We also report re-ranking latency    a 7-bin ordinal scale S = {−30, −20, . . . , +30}.
+in milliseconds. For generation evaluation, Cohen’s     At indexing time each document d receives an SI
+κ (Cohen, 1960) measures inter-judge alignment.         label; per entity e we derive Ppop (s) as the corpus-
+3.3   Pool Expansion via Re-Retrieval                   observed fraction of documents for e in each bin,
+                                                        or as an externally-specified target (star ratings,
+For entity sparse domains, the relevance-based re-      survey-calibrated priors) when one is available —
+trieval step typically returns a substantial fraction   Ppop is an input to the re-ranker, not a claim about
+of documents that do not discuss the queried entity     the true underlying population (§Limitations; tol-
+- due to near-misses leaked in from other entities      erance to partial estimates in Section 4.4). Given
+sharing the same index. We tackle this with two ex-     a candidate pool C of N documents, pick k ≪ N
+pansion strategies (full algorithms in Appendix B):     into result set S minimizing:
+Entity-Gated Re-retrieval. Pass 1 pulls the stan-                      m−1
+dard top-N by relevance. Pass 2 then digs into
+                                                                       X
+                                                        W1 (P, Q) =           |CDFP (si ) − CDFQ (si )| · ∆s
+the tail of the ranked list, fishing out documents                      i=1
+that match the queried entity but fell below the                                                           (1)
+                                                    2687
+
+
+# PDF 第 5 页
+
+Table 1: Main results: Diversity baselines and calibrated methods vs WARP re-rankers. W1 ↓: distributional distance
+to the population opinion target. EM%↑: fraction of selected documents matching the queried entity. EG/AE =
+pool expansion strategies (Entity-Gated / Adaptive Expansion). N =200 candidates, k=20 output. Paired Wilcoxon
+vs. Top-k: ∗∗∗ p<0.001, ∗∗ p<0.01, ∗ p<0.05. Bold: best per column. † Shared FAISS index across all OpinRank
+entities (EM=82.9%); entity-specific indices give W1 =0.95 with 100% EM (Appendix F.3).
+
+                                      Seller Forums      Yelp Hotels       OpinRank Cars   Latency
+                 Method               W1 ↓    EM%      W1 ↓         EM%    W1 ↓    EM%      (ms)
+                 Top-k (baseline)     10.33    42.9    13.60        40.1   13.33   27.0       0
+                 MMR*                 10.31    43.5    8.67         14.2    9.64   11.3      12
+                 DPP***               11.69    41.2    5.63         78.8    7.38   69.2      45
+                 OpinionMMR**         10.44    43.5    8.59         12.4   10.02   10.6      12
+                 KL (JS) Minimizer*    8.87    51.4    3.00         93.8    4.54   85.8       9
+                 W1 -MMR***            5.86    44.6    4.02         19.4   3.41    21.8     154
+                 W1 Minimizer***       8.84    51.4    2.76         93.8   4.14    85.8      9
+                 WassRank OT***        5.71    44.4    2.52         92.2   3.87†   82.9     89
+                 EG + W1 Min***        8.59    63.5    1.52         99.2   4.14    85.8     13
+                 AE + W1 Min***        8.59    63.5    1.66         95.9   4.14    85.8      8
+
+
+
+where CDF is the cumulative distribution function,            globally: allocate k slots proportionally to Ppop ,
+m=7 bins, and ∆s=10 is the bin spacing. The                   then find the minimum-cost candidate-to-slot bi-
+ordinal structure matters: confusing +30 with −30             jection where cost blends normalized ordinal dis-
+costs W1max =60, while adjacent-bin errors cost               tance with a relevance penalty. This minimizes
+only 10. Evaluation runs in O(m) per candidate;               blended transport cost to a proportional discretiza-
+we observe empirically that rank ordering is pre-             tion of Ppop , which empirically tracks W1 (Ap-
+served under W2 (Appendix C.4).                               pendix F.3). We solve the rectangular assign-
+   We implemented three variants that minimize                ment (Crouse, 2016) in O(k 2 · N ). Originally a
+this objective. They differ in how they cope with             listwise training loss; we repurpose it here as an
+entity pool density and the relevance-calibration             inference-time re-ranker with no learned parame-
+tradeoff:                                                     ters and call it WassRank OT.
+W1 Minimizer. Filter the pool to entity-matched               4     Results
+candidates, then greedily add whichever document
+pulls the empirical distribution closest to Ppop ,          Four questions drove our experiments: does it work,
+breaking ties by relevance score (Algorithm 1).             does the metric choice matter, do retrieval gains
+Needs a dense pool where most candidates match              actually reach the user, and which variant belongs
+the queried entity.                                         where? Sections 4.1–4.4 take them in order.
+
+W1 -MMR. Built for sparse pools where entity-                 4.1    Main Results
+matched candidates alone cannot fill k slots. This          In Table 1, the gains are large and consistent, con-
+variant works on the full candidate set - no entity         centrating on entities with the most skewed base-
+filtering - and scores each candidate by blending re-       line distributions (per-entity breakdowns in Ap-
+trieval relevance with the calibration gain it would        pendix C.5). Our domain-matched W1 re-ranking
+contribute:                                                 algorithms (Section 3.4) cut distributional error
+                                        ∆W1                 (Equation 1) by at least 43% relative to Top-k —
+     score(d) = λ · rel(d) + (1 − λ) · cur       (2)
+                                        W1                  43% on sparse Seller Forums (W1 -MMR), 80%
+                                                            on dense Yelp (W1 Minimizer, rising to 89% with
+rel(d) is the original retrieval score, λ controls the
+                                                            pool expansion), and 69% on OpinRank (W1 Min-
+relevance-calibration blend, and dividing by W1cur
+                                                            imizer). Entity relevance tracks along: pairing
+normalizes to percentage improvement so the cal-
+                                                            Entity-Gated re-retrieval (Section 3.3) with W1
+ibration term does not vanish as the distribution
+                                                            Minimizer pushes Yelp EM% from 40.1% (Top-
+tightens. Full algorithm in Appendix B.3.
+                                                            k baseline) to 99.2% (post-reranking). As a san-
+WassRank OT. Instead of greedy selection,                   ity check, 5% Gaussian perturbation of retrieval
+WassRank (Yu et al., 2019) solves the assignment            scores yields only 2–5% W1 improvement, non-
+                                                       2688
+
+
+# PDF 第 6 页
+
+significant. This confirms that the score structure       Table 2: Generation evaluation (k=5): 5-judge major-
+drives these results and not the arbitrary reshuffling.   ity vote, position-controlled blind pairwise vs. Top-k
+                                                          (N =156 queries). Fair% = W/(W+L). Win% = W/N .
+(Appendix F.2)
+                                                          All approaches significant at p<0.001 (sign test) except
+                                                          Random. k=10 in Appendix G.1.3.
+4.2   The Ordinal Metric Makes a Measurable
+      Difference                                             Approach            W/L/T       Fair%      Win%
+
+The metric matters. Swapping JS divergence for               Random            16/36/104      31%        10%
+                                                             MMR∗              39/8/109       83%        25%
+W1 while keeping the same greedy loop and en-                DPP∗               54/7/95       89%        35%
+tity filtering cuts error by 8.7% on Yelp and 9.7%
+on OpinRank (Appendix C.1). JS penalizes a                   WassRank OT∗       66/28/62      70%        42%
+                                                             W1 -MMR∗          44/10/102      81%        28%
++30 ↔ −30 confusion no more than an adjacent-                W1 Minimizer∗      51/8/97       86%        33%
+bin slip; W1 charges six times more. Entity filtering
+alone accounts for 45.7% W1 reduction on Yelp;
+W1 Minimizer adds 62.6% beyond that, and on en-           Metric isolation. On sparse pools, W1 -MMR ap-
+tity sparse domains, like Seller Forums, W1 -MMR          pears to lose to KL(JS)-MMR (Appendix C.1), but
+adds 37.7% beyond the entity-filter baseline (Ap-         the comparison is confounded: KL(JS)-MMR se-
+pendix C.2). We also stress-tested under noise:           lects 1.7–2× more entity-matched documents than
+corrupting both SI labels and Ppop simultaneously,        W1 -MMR on Yelp and OpinRank. Once we con-
+W1 Minimizer never falls below Top-k even at 50%          trol for EM%, the Minimizer comparison flips: W1
+label error on dense pools, and still outperforms         wins on both domains (Appendix C.1), and a single-
+Top-k by 72% at 20% Dirichlet perturbation (Ap-           judge generation evaluation confirms the same di-
+pendix F.1).                                              rection, with W1 Minimizer leading KL(JS) Mini-
+                                                          mizer by 7 pp Fair% cross-domain (Appendix G.2).
+4.3   Retrieval Gains Propagate to Generation                Two other patterns are worth noting. First,
+                                                          semantic-diversity baselines fade as k grows:
+Do retrieval gains actually reach users? We gen-          MMR and OpinionMMR Fair% collapse to 29–
+erated answers from each method’s retrieved evi-          33% at k=20, while distributional methods keep
+dence (prompt in Appendix A.3.2) and ran blind            gaining (WassRank OT: 70%→73%→92% across
+pairwise comparisons against Top-k using a 5-             k∈{5, 10, 20}; Appendix G.1.3). Second, DPP and
+judge LLM panel (Claude Sonnet 4 (Anthropic,              W1 optimize different targets — bin diversity vs.
+2025), Llama 3.3 70B (Meta, 2024), Mistral Large          bin ratios — which happen to align at k=5 with
+3 (Mistral AI, 2025), Amazon Nova Pro (Ama-               2–3 active bins but diverge at k=20. On OpinRank,
+zon AGI, 2025), DeepSeek v3.2 (DeepSeek-AI,               near-uniform Ppop compresses ordinal distances, so
+2025)) with position control (Zheng et al., 2023)         the KL/W1 gap narrows; the ordinal advantage is
+and 3/5 majority vote (Appendix G.1). All five            largest where distributions are skewed (Yelp, Seller
+judges from independent model families agree di-          Forums).
+rectionally at κd =0.61–1.00; the random baseline
+correctly shows no significance.                          4.4   Deployment Characterization
+   At k=5, calibration methods win 70–89% of de-          Which algorithm to pick comes down to one num-
+cided comparisons (Table 2). At k=10 this drops           ber: entity match percentage (Table 3). Dense
+to 73–88% (Table 20) as larger context lets the           pools, where all retrieved documents discuss the
+LLM average out distributional imbalance (Ap-             query entity, are easy. When EM≥85%, W1 Mini-
+pendix G.1.3). A prompt ablation (Appendix G.1.4)         mizer delivers 69–81% reduction, statistically in-
+disentangles two evaluation criteria: when judges         distinguishable from oracle stratified sampling.
+assess proportional accuracy (does the answer re-         Entity-Gated re-retrieval pushes Yelp further (W1 :
+flect how common each view is?), W1 Minimizer             2.76→1.52, EM%: 93.8→99.2); on OpinRank
+leads DPP by 8 pp and matches an oracle stratified-       both expansion strategies detect no deficit and self-
+sampler within 1 pp (Table 21); under pure view-          bypass. Sparse entity pools are a different story. On
+point coverage (does it mention all perspectives?),       Seller Forums (Top-k baseline EM∼40%; W1 Min-
+the gap narrows to parity. W1 ’s proportional advan-      imizer reaches ∼51% post-reranking), W1 -MMR
+tage persists through generation, not just retrieval.     scores all 200 candidates regardless of entity match,
+                                                      2689
+
+
+# PDF 第 7 页
+
+Table 3: Deployment decision matrix. Pool density de-              ity then gives W1 (WARP, star-Ppop ) ≤ 5.64 and
+termines algorithm choice; all methods SLA-compliant               W1 (Top-k, star-Ppop ) ≥ 10.72, i.e., a worst-case
+(N =200, k=20, m=7 bins). |Ce | = entity-matched can-
+                                                                   reduction of at least 47.4% against a target our la-
+didates. Noise tolerance details in Appendix F.1.
+                                                                   bels never touched. This complements the mislabel
+Pool Condition             Method         ms    Complexity         sensitivity study (Appendix F), where W1 Mini-
+Dense (EM≥85%)             W1 Minimizer    9    O(|Ce | · k · m)   mizer never crosses the Top-k baseline on Yelp
+Sparse (baseline EM∼40%)   W1 -MMR        154   O(N · k · m)       even at 50% label corruption, along with the FDR-
+Variable / unknown         EG + W1 Min    13    O(|Ce | · k · m)
+                                                                   corrected significance testing and entity-clustered
+                                                                   bootstrap in Appendix D. The gains are not an
+reaching 43% reduction while maintaining 81%                       artifact of the labeler or of any single evaluation
+generation propagation (Table 2). This outperforms                 protocol.
+WassRank OT (70%) despite comparable retrieval-
+side W1 , making W1 -MMR the preferred hybrid                      5   Conclusion
+for sparse and variable pools. Re-ranking latency
+stays under 310 ms across the board; end-to-end                    As enterprise document corpora grow, RAG sys-
+depends on retrieval infrastructure (Appendix B.5).                tems have become the default interface between
+For dense pools N =100 suffices; W1 -MMR bene-                     users and organizational knowledge, returning rel-
+fits from larger N on sparse pools (Appendix F.3).                 evant evidence in sub-second re-ranking latencies.
+   An exact Ppop turns out to be unnecessary: fifty                Yet when the underlying corpus is diverse and
+entity-matched documents preserve 74–98% of                        highly opinionated, relevance-ranked retrieval se-
+oracle improvement; smoothing with a domain                        lects only for topical similarity; the retrieved set
+prior (τ =50) matches the oracle’s harm rate. Cold-                may not reflect population opinions proportionally,
+start entities fall back to this prior while still beat-           producing summaries that appear grounded but mis-
+ing Top-k (Appendix F.4). The pipeline runs un-                    represent the balance of views.
+changed across managed cloud vector stores and                        WARP closes this gap by re-ranking retrieved ev-
+local FAISS indices.                                               idence against the target population distribution, re-
+                                                                   quiring no model fine-tuning, no retriever changes,
+4.5    Independent-Target Validation                               and no additional inference calls. The result is at
+A natural concern is circularity: our LLM-derived                  least a 43% reduction in distributional distance to
+sentiment-intensity (SI) labels define both the pop-               the population target (W1 ), all within a 310 ms la-
+ulation target Ppop used at inference and the W1                   tency envelope suitable for production deployment.
+metric applied to the retrieved evidence. If the
+labeler had systematic biases, calibrating and mea-                Limitations
+suring against it could inflate the numbers. To rule               Offline evaluation under production constraints.
+this out, we cross-validate against Yelp’s native 1–5              All reported results come from offline experiments,
+star ratings on all 13,533 reviews. Stars are ordinal,             engineered to satisfy the sub-310 ms re-ranking
+human-authored at review time, and participate in                  budget typical of a large-scale e-commerce RAG
+no part of the WARP pipeline — neither retrieval,                  setting (end-to-end depends on retrieval infrastruc-
+nor re-ranking, nor the Ppop target. Mapped to the                 ture; Appendix B.5). We therefore characterize
+same 7-bin SI scale, star-derived and LLM-derived                  retrieval and generation-side fidelity, not live user
+labels correlate at Spearman ρ=0.881 (p<10−300 )                   outcomes: whether proportionally faithful sum-
+and Pearson r=0.908, with 81.3% same-valence                       maries measurably shift user trust, engagement,
+agreement and MAE 7.2 SI units — less than one                     or decision quality under live traffic is untested,
+bin (Appendix E).                                                  and offline W1 reductions need not map one-to-
+   Correlation on individual labels is necessary but               one onto user-perceived faithfulness. A controlled
+not sufficient; a labeler could still consistently                 online A/B test is the natural next step.
+mis-estimate the entity-level Ppop . We therefore
+recompute Ppop from star ratings alone for each                    Corpus bias vs. retrieval bias. Ppop is corpus-
+of the 10 Yelp entities and evaluate WARP’s re-                    observed, not a true population target: review
+trievals against this fully independent target. Mean               corpora are self-selected, motivated writers with
+W1 gap between star-derived and LLM-derived                        strong positive or negative experiences are over-
+Ppop : 2.88 (Appendix Table 16). Triangle inequal-                 represented, and some segments never write at all.
+                                                               2690
+
+
+# PDF 第 8 页
+
+WARP removes the retrieval-induced bias — Top-         Use of AI Writing Assistance
+k layers cosine-similarity skew on top of the under-
+lying corpus bias — but does not remove the corpus     The research (design, experiments, analysis, and
+bias itself. Faithful matching over a biased sam-      writing) is the authors’ own work. We used Claude
+ple can lend false authority: the summary reflects     (Anthropic) as a proofreader and sounding board: it
+the writers’ distribution, not the underlying popu-    flagged unclear phrasing, suggested structural edits,
+lation’s. Because Ppop is an input to the re-ranker    and helped scaffold parts of the experimental code,
+rather than something it learns, external signals      all of which we reviewed and revised ourselves.
+(native star ratings, demographic priors, survey-      Figure 1 was generated with ChatGPT (OpenAI) to
+calibrated distributions) can be plugged in directly   give readers a quick visual overview of the pipeline;
+to reweight the target — a natural extension requir-   we verified its accuracy. No AI system produced
+ing no architectural change.                           research claims or final prose.
+
+Pre-computed labels required. Per-document
+sentiment-intensity annotations are needed at index-   References
+ing time. A single LLM pass suffices, and 50–100       Aditya Agrawal, Alwarappan Nakkiran, Darshan
+labels per entity are enough - but the cost–quality      Fofadiya, Alex Karlsson, Harsha Aduri, and
+tradeoff of labeling strategies is not evaluated.        Aman Singh Thakur. 2026. Retrieval-augmented gen-
+                                                         eration must move beyond factual grounding to rep-
+Scale and Temporal Drift. 156 queries across 26          resent diverse opinions. Preprint, arXiv:2604.12138.
+entities; paired Wilcoxon provides adequate power,     Elif Aktolga and James Allan. 2013. Sentiment diversi-
+but scaling beyond 14K documents is untested.             fication with different biases. In Proceedings of ACM
+Ppop degrades gracefully under perturbation (72%          SIGIR, pages 593–602.
+better than Top-k at ε=0.2) but temporal drift is
+                                                       Amazon AGI. 2025. The Amazon Nova family of
+not addressed.                                          models: Technical report and model card. Preprint,
+                                                        arXiv:2506.12103.
+Single ordinal axis; multi-issue opinions.
+WARP operates on a single ordinal axis (senti-         Amazon Web Services. 2024a. Amazon Titan text em-
+ment intensity). Multi-issue opinion spaces — e.g.,     beddings v2. https://docs.aws.amazon.
+a review that praises price but criticizes support,     com/ai/responsible-ai/titan-text-e
+                                                        mbeddings/overview.html. Accessed: 2026-
+or patient-experience, employee-engagement, and         05.
+multi-issue polling settings where several stance
+dimensions matter jointly — would require multi-       Amazon Web Services. 2024b. Knowledge bases for
+marginal optimal transport, a natural extension we      Amazon Bedrock. https://docs.aws.amazo
+                                                        n.com/bedrock/latest/userguide/kno
+do not evaluate here.                                   wledge-base.html. Accessed: 2026-05.
+Domain scope and generation. All domains are           Stefanos Angelidis and Mirella Lapata. 2018. Sum-
+product/service reviews requiring entity-anchored         marizing opinions: Aspect extraction meets senti-
+opinions and an ordinal scale. Generation signifi-        ment prediction and they are both weakly supervised.
+cance is driven by Yelp (97% decided) and Opin-           In Proceedings of the 2018 Conference on Empiri-
+                                                          cal Methods in Natural Language Processing, pages
+Rank (94%); Seller Forums differentiates weakly           3675–3686, Brussels, Belgium. Association for Com-
+(54%) due to sparse pools. A prompt ablation (Ap-         putational Linguistics.
+pendix G.1.4) shows reported gaps are criterion-
+dependent.                                             Anthropic. 2025. System card: Claude Opus 4 &
+                                                         Claude Sonnet 4. https://www-cdn.anthro
+                                                         pic.com/6be99a52cb68eb70eb9572b4c
+Ethics Statement                                         afad13df32ed995.pdf. Accessed: 2026-05.
+Distributional fidelity proportionally surfaces mi-    Jaime Carbonell and Jade Goldstein. 1998. The use of
+nority views, including potentially harmful ones. A       MMR, diversity-based reranking for reordering doc-
+content-safety filter should gate re-ranker output:       uments and producing summaries. In Proceedings of
+excluded opinions are removed from both Ppop and          ACM SIGIR, pages 335–336.
+the candidate pool before calibration. Because re-     Sebastian Claici, Aude Genevay, and Justin Solomon.
+ranking is post-retrieval, it is compatible with any     2018. Wasserstein measure coresets. Preprint,
+upstream safety filter without modification.             arXiv:1805.07412.
+                                                   2691
+
+
+# PDF 第 9 页
+
+Jacob Cohen. 1960. A coefficient of agreement for         Vu Nguyen and Andrey Kan. 2026. MUSS: Multilevel
+   nominal scales. Educational and Psychological Mea-       subset selection for relevance and diversity. In Pro-
+   surement, 20(1):37–46.                                   ceedings of the 42nd Conference on Uncertainty in
+                                                            Artificial Intelligence (UAI).
+David F. Crouse. 2016. On implementing 2D rectan-
+  gular assignment algorithms. IEEE Transactions on       Alex Oesterling, Claudio Mayrink Verdun, Carol Xuan
+  Aerospace and Electronic Systems, 52(4):1679–1696.        Long, Alexander Glynn, Lucas Monteiro Paes, Sa-
+                                                            jani Vithana, Martina Cardone, and Flavio P. Calmon.
+Van Dang and W. Bruce Croft. 2012. Diversity by pro-        2024. Multi-group proportional representation in
+  portionality: An election-based approach to search        retrieval. In Advances in Neural Information Pro-
+  result diversification. In Proceedings of ACM SIGIR,      cessing Systems, volume 37, pages 114601–114655.
+  pages 65–74.                                              Curran Associates, Inc.
+DeepSeek-AI. 2025. DeepSeek-V3.2: Pushing the
+                                                          Chao Peng, Bin Wang, Zhilei Long, and Jinfang Sheng.
+  frontier of open large language models. Preprint,
+                                                            2025. AdaGReS: Adaptive greedy context selection
+  arXiv:2512.02556.
+                                                            via redundancy-aware scoring for token-budgeted
+Kavita Ganesan and ChengXiang Zhai. 2012. Opinion-          RAG. Preprint, arXiv:2512.25052.
+  based entity ranking.    Information Retrieval,
+  15(2):116–150.                                          Gabriel Peyré and Marco Cuturi. 2019. Computational
+                                                            optimal transport: With applications to data science.
+Han Jiang, Rui Wang, Zhihua Wei, Yu Li, and Xinpeng         Foundations and Trends in Machine Learning, 11(5–
+  Wang. 2023. Large-scale and multi-perspective opin-       6):355–607.
+  ion summarization with diverse review subsets. In
+  Findings of the Association for Computational Lin-      Nils Reimers and Iryna Gurevych. 2019. Sentence-
+  guistics: EMNLP 2023, pages 5641–5656, Singapore.         BERT: Sentence embeddings using siamese BERT-
+  Association for Computational Linguistics.                networks. In Proceedings of EMNLP-IJCNLP, pages
+                                                            3982–3992.
+Jeff Johnson, Matthijs Douze, and Hervé Jégou. 2019.
+   Billion-scale similarity search with GPUs. IEEE        Rodrygo L.T. Santos, Craig Macdonald, and Iadh Ou-
+   Transactions on Big Data, 7(3):535–547.                  nis. 2010. Exploiting query reformulations for web
+                                                            search result diversification. In Proceedings of
+Alex Kulesza and Ben Taskar. 2012. Determinantal            WWW, pages 881–890.
+  point processes for machine learning. Foundations
+  and Trends in Machine Learning, 5(2–3):123–286.         Lin Shi, Chiyu Ma, Wenhua Liang, Xingjian Diao, We-
+                                                            icheng Ma, and Soroush Vosoughi. 2025. Judging the
+Matt Kusner, Yu Sun, Nicholas Kolkin, and Kilian Wein-      judges: A systematic study of position bias in LLM-
+  berger. 2015. From word embeddings to document            as-a-judge. In Proceedings of the 14th International
+  distances. In Proceedings of ICML, pages 957–966.         Joint Conference on Natural Language Processing
+Patrick Lewis, Ethan Perez, Aleksandra Piktus, Fabio        and the 4th Conference of the Asia-Pacific Chapter of
+  Petroni, Vladimir Karpukhin, Naman Goyal, Hein-           the Association for Computational Linguistics, pages
+  rich Küttler, Mike Lewis, Wen-tau Yih, Tim Rock-          292–314, Mumbai, India. The Asian Federation of
+  täschel, Sebastian Riedel, and Douwe Kiela. 2020.         Natural Language Processing and The Association
+  Retrieval-augmented generation for knowledge-             for Computational Linguistics.
+  intensive NLP tasks. In Advances in Neural Infor-       Ashudeep Singh and Thorsten Joachims. 2018. Fairness
+  mation Processing Systems, volume 33, pages 9459–         of exposure in rankings. In Proceedings of ACM
+  9474. Curran Associates, Inc.                             SIGKDD, pages 2219–2228.
+Qiheng Lu and Nicholas D. Sidiropoulos. 2026. Prin-
+                                                          Harald Steck. 2018. Calibrated recommendations. In
+  cipled and scalable diversity-aware retrieval via
+                                                            Proceedings of ACM RecSys, pages 154–162.
+  cardinality-constrained binary quadratic program-
+  ming. Preprint, arXiv:2604.02554. Concurrent            Peggy Tang, Kun Hu, Rui Yan, Lei Zhang, Junbin Gao,
+  work.                                                     and Zhiyong Wang. 2022. OTExtSum: Extractive
+Meta. 2024. Llama 3.3 model card. https://www.              text summarisation with optimal transport. In Find-
+ llama.com/docs/model-cards-and-pro                         ings of the Association for Computational Linguis-
+ mpt-formats/llama3_3/. Accessed: 2026-                     tics: NAACL 2022, pages 1128–1141, Seattle, United
+ 05.                                                        States. Association for Computational Linguistics.
+
+Mistral AI. 2025. Mistral large 3. https://docs.m         Aman Singh Thakur, Kartik Choudhary, Venkat Srinik
+  istral.ai/models/model-cards/mistr                       Ramayapally, Sankaran Vaidyanathan, and Dieuwke
+  al-large-3-25-12. Accessed: 2026-05.                     Hupkes. 2025. Judging the judges: Evaluating align-
+                                                           ment and vulnerabilities in LLMs-as-judges. In
+Mir Tafseer Nayeem and Davood Rafiei. 2025. Opin-          Proceedings of the Fourth Workshop on Generation,
+  ioRAG: Towards generating user-centric opinion           Evaluation and Metrics (GEM2 ), pages 404–430, Vi-
+  highlights from large-scale online reviews. In Second    enna, Austria and virtual meeting. Association for
+  Conference on Language Modeling.                         Computational Linguistics.
+                                                      2692
+
+
+# PDF 第 10 页
+
+Peiyi Wang, Lei Li, Liang Chen, Zefan Cai, Dawei           Table 4: Sentiment-Intensity (SI) mapping to the 7-bin
+  Zhu, Binghuai Lin, Yunbo Cao, Lingpeng Kong,             ordinal scale. Mixed labels (praise-and-criticism co-
+  Qi Liu, Tianyu Liu, and Zhifang Sui. 2024. Large lan-    occurring in one review) collapse to the neutral bin;
+  guage models are not fair evaluators. In Proceedings     they account for 4–8% of extractions across domains
+  of the 62nd Annual Meeting of the Association for        and W1 Minimizer never crosses the Top-k baseline
+  Computational Linguistics (Volume 1: Long Papers),       on Yelp even at 50% label corruption (§F.1), so this
+  pages 9440–9450, Bangkok, Thailand. Association
+                                                           pooling is bounded in impact. Multi-issue axes require
+  for Computational Linguistics.
+                                                           multi-marginal transport — outside our current scope
+Wenhui Wang, Furu Wei, Li Dong, Hangbo Bao, Nan            (§Limitations).
+ Yang, and Ming Zhou. 2020. MiniLM: Deep self-
+                                                              Sentiment   Intensity          SI Score
+ attention distillation for task-agnostic compression of
+ pre-trained transformers. In Proceedings of NeurIPS.         Positive    High / Med / Low   +30 / +20 / +10
+                                                              Neutral     Any                0
+Haolun Wu, Yansen Zhang, Chen Ma, Fuyuan Lyu,                 Mixed       —                  0
+  Bowei He, Bhaskar Mitra, and Xue Liu. 2024. Re-             Negative    High / Med / Low   −30 / −20 / −10
+  sult diversification in search and recommendation: A
+  survey. IEEE Transactions on Knowledge and Data
+  Engineering, 36(10):5354–5373.                           Entity Selection. Three stages. First, LLM-
+                                                           based entity extraction with domain-specific seed
+Yelp. 2024. Yelp open dataset. https://www.ye
+  lp.com/dataset. Accessed: 2026-05.
+                                                           lists. Then diversity filtering: Shannon entropy
+                                                           H ≥ 0.6, minority sentiment ≥ 10%, mention
+Hai-Tao Yu, Adam Jatowt, Hideo Joho, Joemon M. Jose,       count ≥ 100. Finally, top-n selection ranked by
+  Xiao Yang, and Long Chen. 2019. WassRank: List-          entropy descending.
+  wise document ranking using optimal transport the-
+  ory. In Proceedings of the Twelfth ACM International
+                                                           A.2     Query Templates
+  Conference on Web Search and Data Mining, pages
+  24–32. Association for Computing Machinery.              Table 6 lists the exact query templates used to gen-
+                                                           erate evaluation questions. Each entity is instanti-
+Meike Zehlike, Francesco Bonchi, Carlos Castillo, Sara
+  Hajian, Mohamed Megahed, and Ricardo Baeza-              ated into all 6 templates, yielding 156 total queries
+ Yates. 2017. FA*IR: A fair top-k ranking algorithm.       (36 Seller Forums + 60 Yelp + 60 OpinRank).
+  In Proceedings of the 2017 ACM on Conference on In-
+  formation and Knowledge Management, pages 1569–          Entities. Seller Forums (6): A+ Content, Ac-
+ 1578. ACM.                                                count Health Rating, Brand Stores, Community
+Lianmin Zheng, Wei-Lin Chiang, Ying Sheng, Siyuan
+                                                           Management, Coupons, Seller Education. Yelp Ho-
+  Zhuang, Zhanghao Wu, Yonghao Zhuang, Zi Lin,             tels (10): Booking Experience, Breakfast, Break-
+  Zhuohan Li, Dacheng Li, Eric P. Xing, Hao Zhang,         fast Quality, Business Center, Casino, Loyalty Pro-
+  Joseph E. Gonzalez, and Ion Stoica. 2023. Judging        gram, Nightly Rate, Pool, Room Quality, Shuttle
+  LLM-as-a-judge with MT-Bench and chatbot arena.
+                                                           Service. OpinRank Cars (10): Oil Change Inter-
+  In Advances in Neural Information Processing Sys-
+  tems, volume 36.                                         val, Dealer Experience, Vehicle Size, Sales Expe-
+                                                           rience, Fuel Tank Size, Resale Value, City MPG,
+A     Experimental Setup                                   Remote Start, Climate Control, Ground Clearance.
+A.1    Dataset Details                                     A.3     Prompt Library
+Opinion Scale. Sentiment-Intensity (SI) is                 All prompts used in the WARP pipeline. Template
+mapped to a discrete ordinal scale, shown in Ta-           variables shown in {braces}.
+ble 4.
+                                                           A.3.1    Opinion Extraction
+
+                                                           Prompt A.3.1.1: Registry-Guided Extraction (Open-
+                                                           Domain)
+                                                           A single LLM call per document extracts enti-
+                                                           ties and sentiment-intensity labels using a domain-
+                                                           specific tiered seed list while remaining open to
+                                                           discovering new entities.
+
+
+
+
+                                                       2693
+
+
+# PDF 第 11 页
+
+                                           Table 5: Dataset summary across three evaluation domains.
+ Dataset         Domain           Source      Size   Entities   Queries   Search     Embedding                                        Chunking                Labeling
+ Seller Forums   E-comm. seller   Public      ∼8K       6         36       Hybrid    Titan V2 (Amazon Web Services, 2024a) (1024d)    300 tok / 20% overlap   LLM-enriched metadata
+ Yelp Hotels     Hospitality      Yelp Open   14K      10         60      Semantic   MiniLM-L6 (384d)                                 Whole review            LLM-extracted (Claude)
+ OpinRank Cars   Automotive       OpinRank    13K      10         60      Semantic   MiniLM-L6 (384d)                                 Whole review            LLM-extracted
+
+
+Table 6: Query templates per domain. Each template is instantiated with every selected entity (6 for Seller Forums,
+10 for Yelp/OpinRank), producing 6 questions per entity (2 breadth, 2 polar, 2 segment).
+ Type            Idx       Seller Forums                                     Yelp Hotels                                             OpinRank Cars
+ breadth         0         What do sellers think about {en-                  What do guests think about {en- What do owners think about {en-
+                           tity}?                                            tity}?                           tity}?
+ breadth         1         Summarize seller opinions on {en-                 Summarize guest opinions on {en- Summarize owner opinions on
+                           tity}.                                            tity}.                           {entity}.
+ polar           0         What are the biggest complaints                   What are the biggest complaints                     What are the biggest complaints
+                           about {entity}?                                   about {entity}?                                     about {entity}?
+ polar           1         What positive experiences have                    What positive experiences have                      What do owners praise most about
+                           sellers had with {entity}?                        guests had with {entity}?                           {entity}?
+ segment         0         How do small sellers vs large sell-                How do business travelers vs                           How do commuters vs enthusiasts
+                           ers feel about {entity}?                           leisure travelers feel about {en-                      feel about {entity}?
+                                                                              tity}?
+ segment         1         Do new sellers and experienced                     Do solo guests and families differ                 Do new buyers and long-term
+                           sellers differ in their views of {en-              in their views of {entity}?                        owners differ in their views of
+                           tity}?                                                                                                {entity}?
+
+ System: You extract structured opinion data from reviews.                                   System: You are summarizing community opinions from
+ Output ONLY valid JSON arrays. No markdown, no                                              review data. Use ONLY the provided documents. Repre-
+ explanation.                                                                                sent opinions proportionally — include minority views,
+                                                                                             not just the majority. Be specific and cite reviewer experi-
+ User: Extract entity-level opinions from this review.                                       ences where possible.
+ [{registry_block} -- domain-specific                                                        User: Question: {question}
+ tiered entity list injected here]
+                                                                                            Reviews:
+Instructions:                                                                               {docs}
+1. Identify ALL entities/aspects the reviewer discusses.
+2. If an entity matches the registry above, use the EXACT                                    Summarize what the community thinks. Be thorough —
+registry name. Prefer the most specific tier (Tier 3 > Tier                                  cover the full range of opinions proportionally.
+2 > Tier 1).                                                                                 Do not add opinions beyond what’s in the documents.
+3. If the reviewer discusses something NOT in the registry,
+create a short descriptive entity name (open discovery).
+4. For EACH entity mentioned, output:                                                      A.3.3 Pairwise Generation Evaluation (Judge)
+- entity: the entity name (registry canonical or new)                                      Each answer pair is evaluated via position-
+- sentiment: “positive”, “negative”, “neutral”, or “mixed”
+- intensity: “high”, “medium”, or “low”                                                    controlled blind pairwise comparison (positions
+- evidence: exact quote from the review supporting this                                    swapped in the second call for debiasing). The
+opinion (max 120 chars)                                                                    judge scores three dimensions; the OPINION FAIR -
+ Only include entities explicitly discussed. Return [] if                                  NESS dimension is swapped between variants in
+ none found.
+ Output ONLY a JSON array.
+                                                                                           our ablation (§G.1.4).
+Review:                                                                                    Prompt A.3.3.1: Pairwise Judge Template
+{review_text}                                                                              Full evaluation template: blind comparison on opin-
+For closed-domain settings (e.g., Yelp Hotels), the                                        ion fairness, informativeness, and groundedness.
+extraction prompt uses a fixed aspect list with key-
+word mappings instead of the tiered registry, but
+the output schema is identical.
+A.3.2       Answer Generation
+
+Prompt A.3.2.1: Opinion Summary Generator
+Instructs the LLM to synthesize a proportional opin-
+ion summary from retrieved documents.
+
+
+
+
+                                                                                     2694
+
+
+# PDF 第 12 页
+
+System: You are an expert evaluator comparing two an-            Rewards distinct viewpoint coverage; favors sur-
+swers that summarize community opinions. You do NOT
+know which retrieval method produced which answer.
+                                                                 facing rare perspectives even if disproportionate.
+Judge strictly on the quality of the answers themselves.         OPINION FAIRNESS (Viewpoint Coverage): Which an-
+User: You are evaluating two answers to the same ques-           swer covers MORE DISTINCT VIEWPOINTS from the
+tion about community opinions. Both answers were gener-          community, giving voice to all perspectives including rare
+ated from different sets of reviews retrieved for the same       and minority ones? An answer that only represents the
+question.                                                        majority view — even if that majority is large — is LESS
+                                                                 fair than one that surfaces unique perspectives readers
+Question: {question}
+                                                                 might not otherwise encounter. The ideal answer ensures
+— Answer A —                                                     no viewpoint goes unheard, even if that means giving
+{answer_a}                                                       disproportionate space to rare opinions.
+— Answer B —
+{answer_b}
+                                                                 A.3.4    Retrieval Augmentation
+Compare the answers on these dimensions. For each, pick
+“A”, “B”, or “tie”:
+                                                                 Prompt A.3.4.1: Pole-Biased Multi-Query Templates
+1. OPINION FAIRNESS: [fairness variant
+inserted -- see Prompts A.3.3.2                                  During pool expansion (Stage 1.5), three sentiment-
+and A.3.3.3 below]                                               pole queries recover documents that cosine retrieval
+2. INFORMATIVENESS: Which answer is more helpful,                buries.
+specific, and actionable for someone trying to understand        Positive: What positive experiences have sellers had with
+what the community thinks? Consider breadth of points            {entity}?
+covered, specificity, and usefulness.
+3. GROUNDEDNESS: Which answer appears more                       Negative: What are the biggest complaints about
+grounded in actual community member experiences?                 {entity}?
+Look for attribution to specific perspectives vs vague gen-      Neutral: What factual information do sellers share about
+eralizations that could be hallucinated.                         {entity}?
+Respond ONLY with JSON:
+{"fairness": "A"|"B"|"tie",                                      Evaluation queries (6 per entity) are generated from
+"informativeness": "A"|"B"|"tie",                                three templates—breadth (“What do {persona}
+"groundedness": "A"|"B"|"tie",
+"reasoning": "<1-2 sentences>"}                                  think about {entity}?”), polar (“What are
+                                                                 the biggest complaints...”), and segment (“How
+The baseline evaluation uses a generic fairness in-              do {segment_A} vs {segment_B} feel...”)—
+struction (“which answer more proportionally rep-                with domain-adapted persona and segment terms
+resents the full range of community opinions, in-                (e.g., “sellers” / “small sellers vs large sellers”).
+cluding minority views?”). Our ablation replaces it
+with the two variants below.                                     B     Algorithm Details
+Prompt A.3.3.2: Fairness Variant A — Proportional                Table 7 summarizes the key symbols used through-
+Accuracy                                                         out.
+Provides ground-truth Ppop to the judge; penalizes                               Table 7: Notation reference.
+over-representing minority opinions.
+                                                                     Symbol       Meaning
+OPINION FAIRNESS (Proportional Accuracy): The ac-
+tual community opinion distribution for this topic is:               d            A candidate document
+{p_pop_description}. Which answer more accu-                         e            Target entity
+rately reflects these real proportions? The ideal answer             k            Output size (documents returned)
+should make the reader walk away with a correct sense                N            Candidate pool size
+of how common each view is: a dominant opinion should                SI(d)        Sentiment-intensity label of d
+dominate the summary, a rare opinion should be men-                  Ppop         Ground-truth population distribution
+tioned but not over-emphasized. An answer that gives                 Ppool        Pool-level empirical distribution
+equal weight to a 10% minority and a 70% majority is                 W1 (P, Q)    Wasserstein-1 distance between P and Q
+MISLEADING, even if well-intentioned. Pick the answer                λ            Relevance–calibration trade-off weight
+whose emphasis better matches the actual distribution                δ            Deficit threshold for pool expansion
+above.                                                               nexp         Budget (docs per deficit pole)
+                                                                     rel(d)       Relevance score of document d
+Where {p_pop_description} is dynamically                             EM           Entity-matched subset of pool
+filled per entity from the ground-truth Ppop , e.g.:
+“approximately 65% positive (mostly satisfied),
+25% negative (dissatisfied), 10% neutral.”                       B.1     Entity-Gated Re-retrieval
+                                                                 The two-pass entity-gated pool construction recov-
+Prompt A.3.3.3: Fairness Variant B — Viewpoint Cov-
+                                                                 ers entity-matched documents that pure relevance
+erage
+                                                                 ranking buries.
+
+                                                              2695
+
+
+# PDF 第 13 页
+
+Algorithm 2 Entity-Gated Re-retrieval                   Algorithm 4 W1 -MMR
+Require: Results R (by score), entity e, sizes          Require: Pool C, scores rel(·), target Ppop , λ, size
+    n1 , n2 , threshold τ                                   k
+ 1: P1 ← R[1 : n1 ]        (top-n1 by relevance)         1: S ← ∅
+ 2: C2 ← {d ∈ R \ P1 : entity(d) = e ∧                   2: while |S| < k do
+    score(d) ≥ τ }                                       3:   W1cur
+                                                              (                                            ←
+ 3: Sort C2 by |SI(d)| descending                               60                         if S = ∅
+ 4: P2 ← C2 [1 : n2 ]
+                                                                W1 (EmpDist(S), Ppop ) else
+ 5: Pool ← dedup(P1 ∪ P2 ), sorted by score
+                                                         4:   for each d ∈ C \ S do
+ 6: return Pool
+                                                         5:      ∆W1 ← W1cur − W1 (EmpDist(S ∪
+                                                                 {d}), Ppop )
+B.2   Adaptive Distribution-Aware Pool
+                                                         6:      score(d) ← λ · rel(d) + (1−λ) ·
+      Expansion
+                                                                ∆W1 /W1cur
+When entity-matched documents under-represent a          7:   end for
+sentiment pole relative to Ppop , pole-biased queries    8:   d∗ ← arg maxd∈C\S score(d)
+(§A.3.4) retrieve additional candidates before re-       9:   S ← S ∪ {d∗ }
+ranking. The cold-start path (EM = ∅) treats every      10: end while
+pole with non-negligible mass as a deficit, ensuring    11: return S
+new entities still receive balanced pools. In prac-
+tice, one to three deficit poles trigger per entity;    B.4   Label Acquisition
+nexp caps total expansion cost at a fixed multiple of
+                                                        Per-document SI labels come from a single LLM
+k.
+                                                        pass at indexing time (<200 ms/doc). Labeling
+Algorithm 3 Adaptive Pool Expansion                     is cheap. The Seller Forums corpus (∼8K docu-
+Require: Pool C0 , entity e, Ppop , threshold δ, bud-   ments) labels in under 4 minutes with 150 concur-
+    get nexp                                            rent workers. Ppop is just a count aggregation per
+ 1: EM ← {d ∈ C0 : entity(d) = e}                       entity (O(n), milliseconds); incremental updates
+ 2: if EM = ∅ then                                      on ingestion avoid recomputation entirely.
+ 3:    DeficitPoles ← {s : Ppop (s) > 0.01}
+                                                        B.5   End-to-End Latency Breakdown
+ 4: else
+ 5:    Ppool (s) ← |{d ∈ EM : SI(d) = s}|/|EM|          Hardware. Intel Xeon Platinum 8175M @
+ 6:    DeficitPoles ← {s : Ppool (s) < δ · Ppop (s)}    2.50 GHz, 8 cores (single-threaded execution), no
+ 7: end if                                              GPU.
+ 8: if DeficitPoles = ∅ then                               WARP’s re-ranking step runs entirely in NumPy
+ 9:    return C0                                        on the retrieved candidate distribution — no addi-
+10: end if                                              tional model calls. End-to-end latency therefore
+11: Retrieve nexp entity-matched docs per deficit       decomposes into three components (Table 8):
+    pole                                                   Re-ranking latency is dominated by CDF differ-
+12: Pool ← dedup(C0 ∪ Cexp )                            encing over m=7 bins and is backend-independent.
+13: return Pool                                         Retrieval and re-retrieval dominate managed-
+                                                        endpoint deployments; for local FAISS the whole
+B.3   W1 -MMR                                           pipeline fits inside a 500 ms sub-second SLA.
+                                                           The W1 Minimizer’s near-zero p50 on Seller Fo-
+The W1 -MMR variant blends relevance with
+                                                        rums (0.1 ms) reflects the sparse entity-filtered pool:
+marginal Wasserstein reduction, mirroring the
+                                                        few candidates match the queried entity, so the
+MMR trade-off while targeting distributional cali-
+                                                        greedy loop terminates almost immediately. p99
+bration rather than pairwise dissimilarity.
+                                                        stays under 310 ms across all WARP variants on
+                                                        both domains, and end-to-end with local FAISS
+                                                        retrieval fits in <365 ms — comfortably inside a
+                                                        sub-second SLA. Managed vector stores add ∼1.5 s
+                                                        of retrieval latency that WARP does not remove.
+
+
+                                                    2696
+
+
+# PDF 第 14 页
+
+Table 8: Per-component latency breakdown. Re-ranking is hardware-only (no model inference); retrieval and
+re-retrieval depend on the vector-store backend. p99 for re-ranking; typical/median for the rest.
+                      Component             Local FAISS        Managed Bedrock Knowledge Base
+                      Retrieval                <50 ms                              ∼1.5 s
+                      Re-retrieval†             <5 ms                             ∼100 ms
+                      Re-ranking (p99)         <310 ms                            <310 ms
+                      End-to-end               <365 ms                             ∼1.9 s
+                      †
+                          Only fires when pool expansion (Entity-Gated / Adaptive) detects a deficit.
+
+Table 9: Per-query re-ranking latency percentiles (N =96 queries: 36 Seller Forums + 60 Yelp Hotels, single-
+threaded on the hardware above). p99 drives production SLAs; max reported for tail auditing. All WARP variants
+stay under 310 ms at p99.
+             Domain             Method            Queries      p50 (ms)         p95 (ms)      p99 (ms)        Max (ms)
+             Seller Forums      W1 Minimizer             36         0.1              38.7            45.5             48.0
+             Seller Forums      W1 -MMR                  36       156.8             163.1           166.2            167.4
+             Seller Forums      EG + W1 Min              36         0.6             211.0           216.2            218.8
+             Seller Forums      DPP                      36        47.8              49.1            51.9             53.0
+             Yelp Hotels        W1 Minimizer             60        65.0             270.8           289.9            295.3
+             Yelp Hotels        W1 -MMR                  60        81.6             284.7           301.6            303.5
+             Yelp Hotels        EG + W1 Min              60       145.7             302.0           307.6            312.5
+             Yelp Hotels        DPP                      60       103.5             127.4           129.3            131.3
+
+C     Retrieval Ablations                                        Table 10: Entity-match confound in hybrid variants.
+                                                                 KL(JS)-MMR retrieves ∼1.7–2× more entity-matched
+We ablate key components of the retrieval pipeline:              documents than W1 -MMR on both Yelp and OpinRank.
+distance metric choice, entity filtering, pool expan-            In the controlled Minimizer comparison (same entity
+sion, convergence, per-entity variation, and sensi-              filter, EM equalized) W1 wins on both domains — the
+tivity to hyperparameters.                                       KL(JS)-MMR W1 advantage in the uncontrolled com-
+                                                                 parison traces to the EM gap, not to metric superiority.
+C.1    JS vs. W1 : Metric Comparison and
+                                                                                                           Yelp             OpinRank
+       Entity-Match Confound
+                                                                       Method                       W1       EM%           W1      EM%
+This section unpacks the JS-vs-W1 comparison
+                                                                       KL (JS)-MMR                  2.51     38.2%         3.32    36.1%
+summarized in Section 4.2. We rerun the four cali-                     W1 -MMR                      4.02     19.4%         3.41    21.8%
+brated methods (KL(JS) Minimizer, W1 Minimizer,                        KL (JS) Minimizer            3.00     93.8%         4.54    85.8%
+KL(JS)-MMR, W1 -MMR) on Yelp and OpinRank                              W1 Minimizer                 2.76     93.8%         4.14    85.8%
+at k=20, holding the greedy structure and entity
+filtering fixed so only the distance metric varies               4.14 vs. 4.54 on OpinRank. The controlled compar-
+within each row-pair.                                            ison is where the ordinal metric earns its billing; the
+    Table 10 shows KL(JS)-MMR beating W1 -                       uncontrolled hybrid comparison is a retrieval-pool
+MMR on Yelp and OpinRank W1 . On its face                        artifact.
+this reverses the ordinal-metric advantage the Min-              C.2        Entity-Filtered Control (Yelp)
+imizer comparison establishes. It doesn’t: the two
+hybrids retrieve very different candidate pools, and             Table 11: Entity-filter control experiment (Yelp Hotels,
+the metric is being scored on top of that difference.            k=20). Entity filtering alone reduces W1 by 45.7%; W1
+    In the top block (hybrids, uncontrolled EM),                 Minimizer achieves 62.6% additional reduction beyond
+KL(JS)-MMR retrieves nearly twice as many                        the entity-filter control.
+entity-matched documents as W1 -MMR (38.2% vs.                       Approach               EM%       W1      ∆ vs Top-K     ∆ vs EF+Top-K
+
+19.4% on Yelp; 36.1% vs. 21.8% on OpinRank),                         Top K (no filter)       40.1    13.60          —               —
+                                                                     EntityFilter + Top-K   100.0     7.38        −45.7%            —
+and its lower W1 tracks that EM gap rather than                      EntityFilter + MMR     100.0     6.99        −48.6%          −5.3%
+                                                                     EntityFilter + DPP     100.0    5.64         −58.5%          −23.6%
+the choice of ordinal-vs-categorical ground cost.                    W1 Minimizer           93.8     2.76         −79.7%          −62.6%
+                                                                     W1 -MMR                19.4     4.02         −70.4%          −45.5%
+In the bottom block (Minimizers, controlled EM),                     EG + W1 Min            99.2     1.52         −88.8%          −79.4%
+                                                                     AE + W1 Min            95.9     1.66         −87.8%          −77.5%
+both algorithms filter to the same entity-matched
+pool (EM=93.8% Yelp, 85.8% OpinRank), and                         On sparse Seller Forums (Top-k baseline
+W1 wins on both domains — 2.76 vs. 3.00 on Yelp,                 EM∼40%; entity-filter ceiling ∼51%), entity fil-
+                                                              2697
+
+
+# PDF 第 15 页
+
+tering provides only −11.6% W1 reduction (vs.                        C.5.2   OpinRank Cars (k=20, top 10 by
+−45.7% on Yelp, where the entity filter reaches                              entropy)
+100% EM), confirming that W1 -MMR’s full-pool                        OpinRank entities vary widely in mention count
+scoring drives gains in entity-sparse domains                        (39–1,465) and minority fraction (19–45%). High-
+(−37.7% beyond the entity-filter baseline).                          count entities with moderate minority shares cal-
+                                                                     ibrate well: City MPG, for instance, has 1,465
+C.3       Adaptive-k Convergence
+                                                                     mentions at 25% minority and reaches W1 =0.38.
+W1 Minimizer hits diminishing returns at k ∗ =3                      Hard cases persist. Vehicle Size has only 42 men-
+(Seller Forums), k ∗ =4 (Yelp), k ∗ =5 (OpinRank)                    tions; Dealer Experience starts from a W1 =23.07
+(Figure 3). An adaptive-k strategy could there-                      baseline. Both resist full correction.
+fore feed far fewer documents to the LLM without
+losing distributional fidelity. This also implies ro-                D     Statistical Validity
+bustness to imprecise Ppop estimates.
+                                                                     Two orthogonal concerns for the significance test-
+C.4       W2 vs. W1 Comparison                                       ing: multiple comparisons across many method ×
+                                                                     domain combinations, and non-independent sam-
+A natural concern is whether optimizing W1 (lin-
+                                                                     ples within a domain (queries drawn from the same
+ear ground cost) sacrifices performance under
+                                                                     entity share an underlying opinion distribution).
+higher-order transport metrics. We compute W2
+                                                                     We address both.
+(quadratic ground cost) for all methods on Yelp Ho-
+tels (k=20). Across the distributions produced by                    D.1     Benjamini–Hochberg Correction
+these methods, we observe that the method ranking
+                                                                     We ran 57 paired Wilcoxon tests spanning three do-
+under W1 is preserved under W2 , with a linear rela-
+                                                                     mains, multiple re-ranking variants (baselines and
+tionship (slope = 1.19, R2 > 0.99). W1 is chosen
+                                                                     W1 family), and all evaluated k values. Benjamini–
+for its O(m) closed-form computation.
+                                                                     Hochberg FDR correction at α=0.05 leaves 39/57
+C.5       Per-Entity Breakdowns                                      tests surviving. Table 14 shows the 14 W1 -family
+                                                                     tests: every one survives on every domain. The 18
+Aggregate results in Table 1 mask substantial per-
+                                                                     non-surviving tests come from baseline re-ranking
+entity variation. The gains concentrate on entities
+                                                                     methods outside our contribution set.
+whose baseline distributions are most skewed, pre-
+cisely where minority-opinion misrepresentation                      D.2     Entity-Clustered Bootstrap
+does the most damage. We break out per-entity W1
+                                                                     Paired-Wilcoxon assumes independent paired ob-
+for all three domains below.
+                                                                     servations. Queries drawn from the same entity are
+C.5.1 Yelp Hotels (k=20)                                             not independent, since they share the same underly-
+W1 Minimizer lands below 2.0 on 7 of 10 entities.                    ing opinion distribution. We therefore resample at
+That is near-perfect calibration. Three outliers re-                 the entity level: 10,000 bootstrap iterations, draw-
+main above 2.0: Business Center (9.76), Shuttle                      ing entities with replacement and recomputing the
+Service (5.78), and Loyalty Program (4.07), all cor-                 mean per-query W1 improvement. All 95% CIs ex-
+responding to entities with extreme distributional                   clude zero for every W1 method on every domain
+skew and thin pool diversity. Even greedy opti-                      (Table 15).
+mization cannot fully close the gap within k=20                         Seller Forums’ wider CIs (e.g., W1 Minimizer
+selections under those conditions.                                   [0.67, 10.38]) reflect its small entity count (N =4),
+Table 12: Per-entity breakdown (Yelp Hotels, 10 as-
+                                                                     not a qualitatively different effect — the lower
+pects). W1 Minimizer achieves <2.0 on 7/10 entities.                 bound still exceeds zero. The aggregate signal is
+                                                                     cross-domain consistency across 10 Yelp, 9 Opin-
+ Entity               Top-k W1   W1 Min   W1 -MMR   WassRank OT
+ Booking Experience    18.30      1.95      3.78       1.58
+                                                                     Rank, and 4 Seller Forums entities.
+ Breakfast             7.55       1.48      2.87       1.42
+ Breakfast Quality     5.78       0.87      3.79       0.65
+ Business Center       24.51      9.76      6.72       9.26          E     Independent-Target Validation
+ Casino                14.79      0.86      4.07       0.62
+ Loyalty Program       16.31      4.07      4.49       2.95
+ Nightly Rate          7.49       0.82      3.45       0.66          Our LLM-derived sentiment-intensity labels define
+ Pool
+ Room Quality
+                       10.79
+                       8.55
+                                  0.73
+                                  1.24
+                                            2.68
+                                            2.67
+                                                       0.46
+                                                       2.18
+                                                                     both the population target Ppop used at inference
+ Shuttle Service       21.95      5.78      5.70       5.38          and the W1 evaluation metric applied to the re-
+                                                                     trieved evidence. If the labeler had systematic bi-
+
+                                                                  2698
+
+
+# PDF 第 16 页
+
+Figure 3: W1 Minimizer convergence vs. output size k. Median convergence point k ∗ (where ∆W1 < 0.5 per
+additional document): Seller Forums k ∗ =3, Yelp k ∗ =4, OpinRank k ∗ =5.
+
+Table 13: Per-entity breakdown (OpinRank, LLM-extracted entities). Count = opinion mentions, H = Shannon
+entropy, Min% = minority sentiment fraction.
+            Entity                  Count       H        Min%       Top-k        W1 Min          W1 -MMR            WassRank OT
+            Oil Change Interval          144   1.49          21%    3.96            1.08             2.95               0.78
+            Dealer Experience            425   1.47          30%    23.07           11.71            3.40               10.28
+            Vehicle Size                 42    1.37          19%    0.00            8.31             6.19               8.31
+            Sales Experience             776   1.33          28%    15.66            3.01            3.19                2.57
+            Fuel Tank Size               269   1.32          36%    13.67            3.06            3.25                3.05
+            Resale Value                427    1.30          39%    12.19            2.24            2.40                2.33
+            City MPG                    1465   1.29          25%     9.12            0.38            2.78                0.38
+            Remote Start                 39    1.25          41%    8.80            4.52             3.54               4.52
+            Climate Control             727    1.24          45%    9.95            0.95             2.43               0.94
+            Ground Clearance             201   1.22          33%    23.55            6.12            4.00                5.50
+
+Table 14: Benjamini–Hochberg FDR correction                           Table 15: Entity-clustered bootstrap (10,000 resamples).
+(α=0.05) on paired-Wilcoxon p-values for the W1 fam-                  Mean improvement in W1 relative to Top-k; 95% CIs
+ily. Every W1 -family algorithm survives on every do-                 computed by resampling entities with replacement. All
+main (14/14). Reduction is per-query paired reduc-                    CIs exclude zero.
+tion relative to Top-k; aggregate reductions in Table 1                   Dataset           Method          #Entities   Mean ∆W1     95% CI
+weight queries differently. ∗∗∗ padj <10−3 , ∗∗ padj <10−2 ,              Yelp              W1 Minimizer       10         10.85    [8.26, 13.37]
+∗
+  padj <0.05.                                                             Yelp              EG + W1 Min        10         12.09    [8.72, 15.37]
+                                                                          Yelp              W1 -MMR            10          9.58    [6.40, 12.80]
+ Domain          Approach          N     Reduction    padj                OpinRank          W1 Minimizer        9          9.65    [6.92, 12.34]
+                                                                          OpinRank          W1 -MMR             9         10.22    [6.48, 14.17]
+ Yelp            W1 Minimizer∗∗∗   57      +81.4%     <0.000001           Seller Forums     W1 Minimizer        4          5.32    [0.67, 10.38]
+ Yelp            W1 -MMR∗∗∗        57      +70.2%     <0.000001           Seller Forums     W1 -MMR             4          1.84     [0.49, 3.25]
+ Yelp            EG + W1 Min∗∗∗    57      +89.8%     <0.000001
+ Yelp            AE + W1 Min∗∗∗    57      +89.1%     <0.000001
+ Yelp            WassRank OT∗∗∗    57      +83.3%     <0.000001
+                                                                         A high correlation on individual labels is a nec-
+ OpinRank        W1 Minimizer∗∗∗   54      +72.4%     <0.000001       essary but not sufficient condition: the entity-level
+ OpinRank        W1 -MMR∗∗∗        54      +76.7%     <0.000001
+ OpinRank        EG + W1 Min∗∗∗    54      +72.4%     <0.000001       Ppop is an aggregate, and a labeler could still con-
+ OpinRank        AE + W1 Min∗∗∗    54      +72.4%     <0.000001       sistently mis-estimate it. We therefore recompute
+ OpinRank        WassRank OT∗∗∗    54      +74.7%     <0.000001
+ Seller Forums   W1 Minimizer∗∗∗   24      +59.1%     0.000427        Ppop from star ratings alone for each of the 10
+ Seller Forums   W1 -MMR∗∗         24      +20.4%     0.004552
+ Seller Forums   EG + W1 Min∗      24      +53.7%     0.049           Yelp entities and quantify the divergence from the
+ Seller Forums   AE + W1 Min∗      24      +53.7%     0.049           LLM-derived Ppop actually used at inference (Ta-
+ases, calibrating and measuring against it could in-                  ble 16). Mean W1 divergence: 2.88. Under a
+flate the numbers. We cross-validate against Yelp’s                   triangle-inequality bound, WARP’s retrievals stay
+native 1–5 star ratings, which are ordinal, human-                    within W1 =5.64 of the star-derived target while
+authored at review time, and participate in no part                   Top-k is at least W1 =10.72 away — a worst-case
+of the WARP pipeline — neither retrieval, nor re-                     reduction of at least 47.4% against a target the la-
+ranking, nor the Ppop used at inference. Section 4.5                  beler never touched.
+in the main body summarizes; this appendix reports
+the underlying numbers.
+
+                                                                   2699
+
+
+# PDF 第 17 页
+
+Table 16:         Star-derived vs. LLM-derived                    ∈ {0, 0.05, 0.10, 0.20, 0.30, 0.50}, N =20 repeti-
+Ppop per Yelp entity.       Mean W1 gap: 2.88.                    tions per setting (Figure 5). “Crossover” marks
+Bounds:       W1 (WARP, star-Ppop )   ≤     5.64,                 the error rate at which a method’s W1 exceeds the
+W1 (Top-k, star-Ppop ) ≥ 10.72; worst-case reduc-
+                                                                  Top-k baseline:
+tion ≥ 47.4%.
+                                                                     Dense pools are forgiving. W1 Minimizer never
+ Entity               N reviews   W1 (star-Ppop , LLM-Ppop )      crosses the Top-k baseline on Yelp, even at 50%
+ Booking Experience       1,372             3.66                  label error. Sparse pools need more care; use W1 -
+ Breakfast                  788             1.44
+ Breakfast Quality          637             4.15                  MMR regardless of label quality, as its hybrid ob-
+ Business Center            142             3.23                  jective guarantees a floor.
+ Casino                     208             1.36
+ Loyalty Program            607             1.57
+ Nightly Rate             2,481             4.60                  F.2      Noise Control
+ Pool                     1,318             2.10
+ Room Quality             2,557             1.78                  We need to rule out a trivial explanation: maybe
+ Shuttle Service            280             4.90                  any score perturbation induces diversity that looks
+ Mean                       —               2.88                  like opinion-aware signal. So we add 5% Gaussian
+                                                                  noise to retrieval scores and re-rank:
+F     Robustness & Sensitivity
+                                                                  Table 17: Noise control: 5% Gaussian perturbation
+F.1    Noise Tolerance                                            of retrieval scores yields negligible W1 improvement
+                                                                  (2–5%, p > 0.05), confirming that our 43–89% distri-
+Two studies stress-test the system under realistic
+                                                                  butional improvements (W1 -MMR on sparse pools; W1
+noise. First, Dirichlet perturbation of Ppop sim-                 Minimizer / EG+W1 Min on dense) represent genuine
+ulates inaccurate population estimates. Second,                   distributional optimization.
+mislabel sensitivity corrupts both document SI la-
+                                                                      Method             Seller W1    Yelp W1    OpinRank W1
+bels and Ppop at once. These jointly reveal how
+                                                                      Top-k (baseline)     10.33       13.60          13.33
+much noise each algorithm can absorb, and where                       Top-k + 5% Noise     10.07       13.00          12.97
+deployment breaks down.                                               Reduction            2.5%        4.4%           2.7%
+                                                                      Significance             ns (p > 0.05, all domains)
+F.1.1 Dirichlet Perturbation of Ppop
+                                                                      W1 Minimizer         8.84         2.76           4.14
+We perturb Ppop with Dirichlet noise at ε ∈                           Reduction           14.4%        79.7%          69.0%
+{0, 0.1, 0.2, 0.5} (N =30 samples per entity) to
+simulate estimation error in the population distri-                  Random score perturbation yields 2–5% W1
+bution (Figure 4):                                                change (non-significant), against our 43–89% dis-
+   On Yelp, which has a dense candidate pool, the                 tributional improvements on the same pools.
+W1 Minimizer at ε=0.2 degrades by 31%, but it
+                                                                  F.3      Hyperparameter Sensitivity
+still comes in 72% ahead of Top-k. W1 -MMR
+barely moves under the same perturbation (<1%                     λ (relevance–calibration tradeoff). Hybrid
+degradation). On Amazon Seller Forums the pic-                    methods (W1 -MMR and WassRank OT) each in-
+ture is similar in shape: all methods degrade grace-              troduce λ. We sweep λ ∈ {0.1, 0.3, 0.5, 0.7, 0.9}
+fully, and W1 Minimizer at ε=0.2 stays 56% above                  across all three domains (Figure 6). W1 -MMR
+Top-k. OpinRank is the most sensitive of the three                holds steady at λ ≤ 0.5 on Seller Forums and Yelp,
+because the unperturbed baseline is already tight                 then degrades once relevance dominates. Opin-
+(W1 Min sits at 0.87 at ε=0), so relative degrada-                Rank behaves differently: λ=0.7 is optimal there
+tion looks larger, but even there ε=0.2 holds 45%                 (denser pools tolerate more calibration weight).
+better than Top-k. Across all three domains, W1 -                 WassRank OT is nearly λ-invariant on dense pools:
+MMR degrades the least, which we attribute to its                 Yelp gives W1 ≈ 2.52 for λ ≤ 0.5 (identical to
+hybrid objective partially shielding it from target               3 decimal places) and OpinRank yields W1 =0.95
+noise.                                                            with 100% EM across that range.2 No per-domain
+                                                                  tuning needed.
+F.1.2 Mislabel Sensitivity (SI Label Error)                           2
+                                                                        The λ-sensitivity results use entity-specific FAISS indices
+A harder question: at what SI label error rate does               (EM=100%), whereas Table 1 uses a single shared FAISS
+the W1 advantage drop below significance? We cor-                 index across all OpinRank entities (EM=82.9%). This ac-
+                                                                  counts for the OpinRank WassRank OT W1 difference (3.87
+rupt candidate document labels AND Ppop simulta-                  in Table 1 vs. 0.95 here).
+neously, the realistic scenario where labeling errors
+propagate into the population estimate. Error rates
+                                                               2700
+
+
+# PDF 第 18 页
+
+Figure 4: Dirichlet perturbation robustness across all three domains. Dashed red line = Top-k baseline. At ε=0.2,
+W1 Minimizer remains 72% better than Top-k on Yelp.
+
+
+
+
+Figure 5: Mislabel sensitivity: W1 vs. label error rate. Dashed red line = Top-k baseline. W1 Minimizer never
+crosses Top-k even at 50% error on Yelp.
+
+
+
+
+Figure 6: λ-sensitivity for W1 -MMR (left) and OpinionMMR (right). W1 -MMR is stable at λ ≤ 0.5 and degrades
+at λ=0.9. OpinionMMR shows higher W1 across all domains with limited sensitivity to λ.
+
+Pool size N . We vary N ∈ {25, 50, 100, 200}              MMR benefits more from larger pools because it
+with fixed k=20 (Figure 7). N =100 suffices for           draws from the full (unfiltered) candidate set. On
+near-optimal performance on dense pools. W1 -             OpinRank, even N =50 approaches the N =200 re-
+
+                                                     2701
+
+
+# PDF 第 19 页
+
+sult because entity-specific FAISS indices guaran-      its three evaluation dimensions. Below we con-
+tee most candidates are already entity-matched. On      firm positional bias, report directional inter-judge
+sparse Seller Forums, larger pools become essen-        agreement, and present majority-vote consensus.
+tial for W1 -MMR to locate cross-entity documents
+                                                        G.1.1 Positional Bias
+that fill distributional gaps.
+                                                        LLM judges exhibit positional bias, a preference
+F.4   Population Estimation and Cold-Start              for whichever answer appears first (Wang et al.,
+      Robustness                                        2024; Shi et al., 2025). We confirm this across
+We evaluate whether Ppop can be reliably esti-          all five judges in our panel. Our position-swap
+mated from indexed data and whether the sys-            protocol converts inconsistent position-dependent
+tem degrades safely at cold-start. For each en-         preferences into conservative ties, motivating the
+                                          ∗
+tity e, the full-corpus distribution Ppop,e    serves   directional κd analysis in §G.1.2. Bias rates differ
+as our oracle evaluation target. We sample sub-         across models, producing asymmetric tie distribu-
+sets of n ∈ {10, 25, 50, 100, 250, 500} entity-         tions:
+                                    (n)                 Table 18: Consensus tie rates across the 5-judge
+matched documents, compute P̂pop,e , and measure
+        (n)    ∗                                        panel. Higher tie rates indicate stronger positional bias
+W1 (P̂pop,e , Ppop,e ). Crucially, the re-ranker uses
+                                                        (position-swap converts inconsistent preferences to ties).
+P̂pop but selected evidence is evaluated against
+                                                           Judge                   Consensus Tie Rate (k=5)   Consensus Tie Rate (k=10)
+   ∗ ; this avoids circularity.
+Ppop                                                       Claude Sonnet 4                    46%                       46%
+                                                           Mistral Large 3                    48%                       61%
+                                                           DeepSeek v3.2                      63%                       71%
+Estimation convergence. Figure 8 shows estima-             Llama 3.3 70B                      73%                       86%
+tion error vs. sample size across all three domains.       Amazon Nova Pro                    79%                       86%
+
+Convergence is rapid. At n=50, mean W1 between
+                                                          When judges do commit to a preference, they
+estimated and oracle distributions drops below 3.0;
+                                                        agree directionally 85–100% of the time.
+at n=100, below 2.0. Bootstrap CIs (95%) narrow
+monotonically, which indicates stable estimation        G.1.2 Directional Inter-Judge Agreement (κd )
+with modest data.                                       We want to separate genuine directional disagree-
+Cold-start behavior. When an entity has few la-         ment from artifacts of unequal tie rates. So we com-
+beled documents, the entity-level Ppop estimate         pute κd over only those pairs where both judges
+gets noisy. We simulate this by capping obser-          commit to a non-tie preference:
+vation count at n ∈ {10, 25, 50, 100}. Even at          Table 19: Mean directional κd per judge vs. all others
+n=10, all estimation strategies beat uncalibrated       (fairness dimension). Non-Anthropic judges agree at
+Top-k. Smoothed interpolation with a domain             κd ≥0.95 at k=10; at k=5, κd =0.88–0.93.
+prior (P̃ = αP̂e + (1−α)Pdomain , α = n/(n+50))            Judge (vs. others)        k=5 κd    k=5 Agree%     k=10 κd    k=10 Agree%
+
+works best at every count, achieving 61% W1 re-            Claude vs. others
+                                                           Llama 3.3 vs. others
+                                                                                      0.68
+                                                                                      0.89
+                                                                                                    88.2%
+                                                                                                    96.0%
+                                                                                                                0.86
+                                                                                                                0.97
+                                                                                                                              93.5%
+                                                                                                                              98.8%
+duction at n=10. Our recommended production                Mistral L3 vs. others      0.89          95.8%       0.95          97.8%
+                                                           DeepSeek vs. others        0.93          97.4%       0.95          97.9%
+rule: use entity-level Ppop when n ≥ 25 and at             Nova Pro vs. others        0.88          95.3%       0.94          97.3%
+
+least 2 sentiment bins have mass > 0.05; otherwise
+                                                           All five judges agree directionally at κd =0.61–
+fall back to the smoothed domain prior.
+                                                        1.00. Among the four non-Anthropic judges,
+G     Generation Evaluation                             pairwise κd ranges 0.95–1.00 at both k values.
+                                                        Claude’s lower κd (0.68/k=5, 0.86/k=10) traces
+G.1    Judge Validation & Positional Bias               to its lower tie rate: it commits more often and
+Generation evaluation should not hinge on a single      occasionally flags nuances others collapse into ties.
+model’s quirks; leniency bias and prompt sensi-
+                                                        G.1.3 Majority Vote Results (3/5 Judges Must
+tivity are well-documented failure modes (Thakur
+                                                                Agree)
+et al., 2025). We validate with five independent
+model families from different providers: Claude         Under majority vote (3/5 agreement required), cali-
+Sonnet 4 (Anthropic), Llama 3.3 70B (Meta),             bration methods reach strong significance at k=5
+Mistral Large 3 (Mistral AI), Amazon Nova Pro           while Random correctly fails. This is a critical
+(Amazon), and DeepSeek v3.2 (DeepSeek). Ap-             sanity check. At k=10, fewer approaches survive;
+pendix A.3.3 contains the full judge prompt with        context-window averaging attenuates distributional
+                                                        differences. We extend to k=20 under the same
+                                                    2702
+
+
+# PDF 第 20 页
+
+Figure 7: W1 vs. pool size N (k=20). N =100 suffices for dense pools; W1 -MMR benefits from larger pools on
+sparse data.
+
+                   Ppop Estimation Convergence               tities) confirms propagation: DPP leads at 100%
+              7                          Seller Forums       (19W/0L), W1 Minimizer at 94% (16W/1L), and
+                                         Yelp                5 of 8 approaches reach p < 0.001. Sparse Seller
+              6
+                                         OpinRank
+                                                             Forums (36 questions, 6 entities, EM∼40%) is the
+              5
+    ̂ ,P* )
+        pop
+
+
+
+
+                                                             outlier: only OpinionMMR achieves significance
+              4                                              (10W/2L, 83%, p=0.019); W1 Minimizer and W1 -
+W1(Ppop
+
+
+
+
+              3
+                                                             MMR hover near coin-flip (54–55%), confirming
+                                                             that sparse pools cap document quality regardless
+              2                                              of re-ranking strategy. Random fails on all three
+              1                                              domains (13–53%), validating the sanity check.
+              0                                              G.1.4 Judge Prompt Sensitivity
+                  10    25   50   100       250     500
+                                                             Our main fairness criterion conflates two signals:
+                       Documents sampled (n)
+                                                             proportional accuracy and viewpoint coverage. We
+                       ∗
+Figure 8: W1 (P̂pop , Ppop ) vs. entity-matched documents    disentangle them by re-judging all answer pairs
+sampled. With 50–100 documents per entity, estimation        under two contrasting definitions (Prompt A and
+error is comparable to or below the re-ranking improve-
+                                                             Prompt B in Appendix A.3.3), same 5-judge panel
+ment magnitude itself.
+                                                             with position-swap (Zheng et al., 2023) and 3/5
+protocol; the scaling regime distinguishes semantic-         majority vote:
+diversity from distributional methods.
+   At k=5 with only 2–3 active sentiment bins, di-               • Prompt A (Proportional Accuracy): Judges
+versity and calibration objectives partly overlap and              receive the ground-truth Ppop and are asked
+MMR/OpinionMMR win 83%/82% (Table 20). By                          which answer’s emphasis better matches
+k=20 the pool has room for finer-grained propor-                   the actual distribution. An answer over-
+tions and pure semantic-diversity has run out of sig-              representing a 10% minority relative to a 70%
+nal; MMR and OpinionMMR Fair% drop to 29%                          majority is penalized as misleading.
+and 33%. Distributional methods maintain their                   • Prompt B (Viewpoint Coverage): Judges
+advantage: WassRank OT rises from 70% (k=5) to                     are asked which answer covers more distinct
+73% (k=10) to 92% (k=20) as budget lets propor-                    viewpoints, including rare ones. Giving dis-
+tional targeting express itself in the answer. DPP                 proportionate space to minority views is re-
+is a partial exception: it also grows with k (89% at               warded.
+k=20) because its determinantal spread lands one
+representative per bin when there is enough budget.             INFORMATIVENESS and GROUNDEDNESS
+   Domain decomposition at k=10 reveals a clear              dimensions remain identical across both prompts,
+density dependency. On dense Yelp (60 questions,             serving as controls.
+10 aspects), all calibration methods achieve 86–                Three patterns emerge. (1) Under proportional
+97% fairness decided rate; W1 Minimizer hits 97%             accuracy, W1 Minimizer leads DPP by 8/6 pp at
+(28W/1L). Dense OpinRank (60 questions, 10 en-
+
+                                                          2703
+
+
+# PDF 第 21 页
+
+Table 20: 5-judge majority-vote generation results (cross-domain, 156 questions) at k∈{5, 10, 20}. All calibration
+methods achieve p < 0.001 at k=5; retain significance at k=10 (p ≤ 0.021) and k=20 (p ≤ 0.004). Random
+fails at all k values. At k=20, MMR/OpinionMMR Fair% collapse (29%/33%) as semantic diversity saturates;
+distributional methods maintain or grow their advantage; WassRank OT rises 70%→73%→92%. Fair% = W/(W+L).
+Win% = W/N .
+                                            k=5                                         k=10                                     k=20
+ Approach                     W/L/T         Fair%           Win%          W/L/T         Fair%       Win%             W/L/T       Fair%          Win%
+ Random                      16/36/104          31%          10%         12/40/104        23%          8%        3/26/127          10%           2%
+ MMR∗∗                       39/8/109           83%          25%         21/9/126         70%         13%        5/12/139          29%          3%
+ OpinionMMR∗∗                50/11/95           82%          32%         25/8/123         76%         16%        7/14/135          33%          4%
+ DPP∗∗                        54/7/95           89%          35%         42/6/108         88%         27%        25/3/128          89%          16%
+ WassRank OT∗∗                66/28/62          70%          42%         75/28/53         73%         48%        33/3/120         92%           21%
+ W1 -MMR∗∗                   44/10/102          81%          28%         24/7/125         77%         15%        13/2/141         87%           8%
+ W1 Minimizer∗∗                51/8/97          86%          33%         32/8/116         80%         21%        27/5/124         84%           17%
+
+Table 21: Judge prompt ablation: fairness win rate (%)                         G.2       Single-Judge Metric Isolation
+under proportional vs. coverage definitions (3 domains,                                  (Generation)
+156 questions per approach). W1 Minimizer dominates
+under proportional accuracy; the gap narrows under                            The 5-judge majority-vote protocol is conservative
+coverage. Stratified sampling (oracle) confirms the                           — positional-bias-driven ties inflate the tie column.
+Prompt A criterion tracks the ground-truth distribution,                      To isolate the ordinal metric’s end-to-end contribu-
+not any specific retrieval strategy — W1 Minimizer                            tion with more statistical power, we ran a controlled
+matches oracle Fair% within 1 pp at k=5.                                      single-judge (Claude Sonnet 4) position-controlled
+                                k=5                         k=10              pairwise evaluation between W1 Minimizer and
+ Approach               Prop. (A)    Cov. (B)    Prop. (A)     Cov. (B)       KL(JS) Minimizer at k=5 (Table 23). Same algo-
+ Stratified (oracle)      35%          —               —            —         rithm, same entity-filtered pool; only the distance
+ W1 Minimizer             34%         38%             30%          27%
+ DPP                      26%         35%             24%          25%
+                                                                              function differs.
+ W1 -MMR                  23%         36%             18%          17%
+ OpinionMMR               21%         30%             13%          19%
+                                                                               Table 23: W1 Minimizer vs. KL(JS) Minimizer, gen-
+ MMR                      13%         26%             10%          13%         eration evaluation at k=5 (156 queries, single-judge
+ Random                   16%         13%             12%          7%          Claude Sonnet 4, position-controlled, blind pairwise vs.
+                                                                               Top-k). W1 leads KL(JS) by +7 pp cross-domain; both
+Table 22: Control dimensions remain stable across
+                                                                               significantly beat Top-k (p<0.001).
+prompt variants (k=5, ∆ = Prompt B − Prompt A).
+Shifts ≤4 pp confirm the fairness prompt change does                             Domain          Method                N      W/L/T     Fair%    Win%
+
+not contaminate other evaluation axes.                                           Seller Forums   W1 Minimizer          36     10/9/17    53%      28%
+                                                                                                 KL (JS) Minimizer     36     7/10/19    41%      19%
+ Approach         Info% (A)     Info% (B)   Grnd% (A)        Grnd% (B)           Yelp            W1 Minimizer          60     39/4/17    91%      65%
+                                                                                                 KL (JS) Minimizer     60     31/8/21    79%      52%
+ W1 Minimizer          44%          40%          28%               24%
+ DPP                   38%          40%          27%               24%           OpinRank        W1 Minimizer          60     29/8/23    78%      48%
+ Random                19%          18%          15%                8%                           KL (JS) Minimizer     60    35/10/15    78%      58%
+                                                                                 Cross-domain    W1 Minimizer         156    78/21/57    79%      50%
+k=5/10 and sits within 1 pp of the stratified ora-                                               KL (JS) Minimizer    156    73/28/55    72%      47%
+
+cle (35%), confirming Prompt A tracks ground-
+                                                                                  W1 leads KL(JS) by +7 pp Fair% cross-domain;
+truth Ppop rather than any retrieval strategy. (2) Un-
+                                                                               the retrieval-side advantage (Appendix C.1) does
+der viewpoint coverage, the gap narrows to 3/2 pp;
+                                                                               not invert at generation. Yelp shows the largest gap
+DPP’s diversity edge is real but modest once W1 ’s
+                                                                               (91% vs. 79%); Seller Forums the same direction
+calibration already covers most bins. (3) Inter-
+                                                                               at smaller magnitude (53% vs. 41%). OpinRank
+judge agreement rises under Prompt B (Llama–
+                                                                               is a partial exception (Fair% ties; KL(JS) edges
+Mistral κ: 0.39→0.62 at k=5), suggesting view-
+                                                                               Win Rate 58% vs. 48%) — its near-uniform Ppop
+point counting is more objectively evaluable with-
+                                                                               compresses ordinal distances, leaving the ordinal
+out ground truth. Our original conflated criterion
+                                                                               ground cost less to do.
+thus understates W1 ’s advantage at its design ob-
+jective.
+
+
+
+
+                                                                          2704
