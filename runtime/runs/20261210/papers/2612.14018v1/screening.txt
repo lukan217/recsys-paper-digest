@@ -1,0 +1,1847 @@
+# PDF 第 1 页
+
+                                        Mapping Retailer Assortments onto Aid Categories:
+                                         Multilingual Product Categorisation on the CPU
+                                                 for Cash and Voucher Assistance
+
+                                                                           Mark Nowak
+arXiv:2612.14018v1 [cs.CL] 8 Dec 2026
+
+
+
+
+                                                                       Conflux Laboratory
+                                                                   mnowak@confluxlab.org
+                                                              ORCID iD: 0009-0000-2233-1714
+
+                                                                        10 December 2026
+
+                                                                               Abstract
+
+                                             Restricted cash and voucher assistance delivered through retailers requires every
+                                          item of each retailer’s assortment to be mapped onto the programme’s goods cat-
+                                          egories, repeatedly, at tens of thousands of items per retailer. Titles are multilin-
+                                          gual and noisy, category lists differ between programmes, no labelled data exist in
+                                          the target lists, and deployment is limited to CPU servers. We present catsort,
+                                          a 118-million-parameter multilingual bi-encoder that scores titles against centred
+                                          prototypes of textual category cards with a hubness correction, so a new catalogue
+                                          needs one encoding pass and no retraining. It was trained on one million titles
+                                          in 126 languages, labelled for GS1 GPC, UNSPSC, ISO 18245 merchant category
+                                          codes and the Google Product Taxonomy by open-weight language-model judges.
+                                          On 2,002-item gold sets it reaches accuracy@1 of 0.37, 0.34 and 0.34 for GPC, UN-
+                                          SPSC and MCC, and 0.32 on merchant Google labels; accuracy@5 is 0.50 to 0.64,
+                                          and the quarter of answers with the largest margin reaches 0.53 to 0.68. Hubness
+                                          correction raised zero-shot accuracy from 0.150 to 0.221, hard negatives gained nine
+                                          times what 4.7 times more machine-translated data gained, filtering suspect labels
+                                          hurt while correcting them helped, and rerankers lost 5.5 to 6.6 points under label
+                                          noise. The 118 MB INT8 model runs at 60 to 120 titles per second per CPU core; we
+                                          show how dynamic quantisation makes embeddings depend on batch composition
+                                          and processor architecture, and how to contain both. Labels and gold sets come
+                                          from language models; accuracy on an aid goods taxonomy is not yet measured.
+
+
+# PDF 第 2 页
+
+1     Introduction
+Cash and voucher assistance (CVA) gives people affected by crises the means to buy
+what they need from local markets instead of receiving goods in kind [CALP Network
+2026; CALP Network 2023]. Much of it is unrestricted cash. A large share, however,
+is restricted: value vouchers that may be spent only on certain categories of goods,
+commodity vouchers that entitle the holder to a quantity of a named product, and in-
+kind distributions run through contracted retailers [CALP Network 2026; World Food
+Programme 2014]. In every restricted modality the programme must decide, item by
+item, what a retailer is allowed to sell against the voucher, and in practice that decision
+is taken by mapping the retailer’s assortment onto the programme’s list of eligible goods.
+   This paper is about that mapping. We describe where it arises in the programme
+cycle and why it is too large for manual work, and we present catsort, a multilingual
+product classifier built to automate it on ordinary CPU servers.
+
+
+1.1    The mapping problem in market-based assistance
+The process below is generic. We reconstructed it from the requirements and source code
+of programme-management and retailer-management systems used to deliver CVA, and
+we describe the principle rather than any particular implementation.
+    A programme is designed first: its modality, its target population, the value or quant-
+ity of assistance and, for restricted modalities, an eligible-goods basket. The basket is
+expressed over a goods taxonomy shared across programmes, with top-level sectors such
+as food, hygiene and water, sanitation and hygiene (WASH) items, household items,
+clothing, fuel, health, education, shelter materials and livelihood inputs, sub-categories
+such as grains and flour or menstrual hygiene, and generic products such as maize meal,
+rice or vegetable oil. A value voucher permits or restricts whole categories or selected gen-
+eric products (“from dairy, milk only”); a commodity voucher names one generic product
+with a quantity in kilograms, litres or pieces and, optionally, a price band. Retailers are
+then contracted, which is the operational end of retailer and market assessment [CALP
+Network 2024; World Food Programme 2014], and each one supplies its assortment, typ-
+ically as a spreadsheet exported from its own stock system. A single retailer may hold
+tens of thousands of products; the systems we examined allow up to 65,535 per merchant.
+    Before that retailer can redeem a single voucher, every item in its assortment has to be
+linked to the programme’s taxonomy, and for commodity vouchers to a generic product
+in a compatible unit. An item that is not linked fails every non-empty eligibility rule: it
+can still be sold, but not against restricted assistance. The link has to be made again
+when a new retailer joins, when an assortment is refreshed, and when the programme
+changes its rules mid-cycle, which the systems allow and apply at once. Errors cost in
+
+                                             1
+
+
+# PDF 第 3 页
+
+two directions. A restricted item linked to an eligible category leaks assistance to goods
+the programme or its donors excluded; an eligible item left unlinked or mislinked blocks
+people from buying what they are entitled to. In the systems we examined the link was
+made by hand, one product at a time, from a drop-down list. Figure 1 places this step
+in the programme cycle.
+                                                            new retailer, assortment refresh, rule change mid-cycle
+
+
+  Programme                                  Assortment          Item-to-category
+                           Retailer                                                         Redemption
+    design                                     import                mapping
+eligible basket over
+                         contracting          spreadsheet,
+                                                                                          each item checked
+                       market assessment                           by hand today           against the rules
+ an aid taxonomy                           up to 65,535 items
+
+
+                                                            catsort: top-5 categories
+                                                             and a margin per item;
+                                                               high margin linked
+                                                                 automatically,
+                                                          low margin sent to a reviewer
+
+Figure 1: Where assortment mapping sits in a restricted CVA programme. Every item
+must be linked to the programme’s taxonomy before it can be redeemed against a voucher,
+and the link is redone whenever a retailer joins, an assortment changes or the rules change.
+
+    Several category lists coexist in this setting. The programme’s aid taxonomy is one;
+each retailer’s own store categories are another; standard classifications cover the same
+goods for other purposes, such as GS1’s Global Product Classification for trade [GS1
+2026], UNSPSC for procurement [United Nations Global Marketplace 2026], COICOP for
+consumption statistics [United Nations Statistics Division 2018] and ISO 18245 merchant
+category codes for payments [International Organization for Standardization 2023]. The
+scale is easy to underestimate. National supermarket chains serve as voucher providers in
+countries with large CVA caseloads (in Türkiye, for example, several national chains are
+contracted by humanitarian agencies for card- and voucher-based assistance [Cash-Based
+Interventions Technical Working Group (CBI TWG) Türkiye 2025]), and one such chain’s
+assortment, written in the national language with brand names, pack sizes and abbrevi-
+ations, runs to tens of thousands of lines. Mapping it by hand onto an aid taxonomy is
+weeks of work that goes stale as the assortment changes.
+
+
+1.2      Why the task is hard
+Product titles as retailers write them mix brand, product, variant, size and pack in
+one string, abbreviate freely (BRD WHT 800G) and come in whatever language and
+script the market uses. The target list is a design choice of each programme and differs
+between programmes and countries, so a classifier with a fixed output layer would have
+to be retrained for each. No labelled data exist in a programme’s taxonomy when the
+programme starts. Categories overlap: in an audit of our model’s disagreements with
+
+
+                                                      2
+
+
+# PDF 第 4 页
+
+its evaluation labels, a fifth were cases where both answers were defensible (Section 9.7).
+Finally, the mapping runs inside the implementing organisation’s systems, on CPU servers
+without accelerators and with modest memory.
+
+
+1.3     Approach and contributions
+We treat categorisation as retrieval. One multilingual bi-encoder embeds product titles
+and short textual descriptions of categories into the same space, and a title is assigned
+to the nearest category after a correction for hubness. Because a category is represented
+by its text, a new list, such as an aid taxonomy, needs only to be encoded once; no
+weights change. We train the encoder on four standard catalogues at once (the Google
+Product Taxonomy, GS1 GPC, UNSPSC and ISO 18245 MCC) so that it learns product
+semantics rather than one label set, using about a million titles in 126 languages labelled
+by open-weight language models, and we ship it as a 118 MB INT8 model in a Rust
+library with Python and Java bindings. The contributions are:
+    1. a formulation of assortment-to-programme mapping in restricted CVA as catalogue-
+       agnostic retrieval with an abstention margin, and a description of where it sits in
+       the programme cycle;
+    2. a CPU-deployable multilingual classifier for four standard catalogues and for custom
+       catalogues without retraining, reaching accuracy@1 of 0.34 to 0.37 and accuracy@5
+       of 0.60 to 0.64 on gold sets for GPC, UNSPSC and MCC, with accuracy above 0.53
+       in the top quarter of answers by margin;
+    3. a labelling pipeline with language-model judges and what it taught: whole-tree
+       prompts fail, shortlists work, judges do not reproduce themselves, and correcting
+       noisy labels helps where filtering them hurts;
+    4. evidence on what moved quality (hubness correction, multi-catalogue training, hard
+       negatives) and what did not (more machine-translated text, rerankers);
+    5. measurements of the CPU path, including two sources of non-determinism in dy-
+       namically quantised encoders (batch composition and processor architecture) and
+       how to contain them.
+
+
+2     Related work
+Cash and voucher assistance and markets. The humanitarian literature defines the
+modalities and their restrictions [CALP Network 2026], tracks the growth of cash [CALP
+Network 2023] and records agencies’ commitments to scale it [UNHCR 2022]. Com-
+parisons of cash, vouchers and in-kind aid are plentiful [Hidrobo et al. 2014; Gentilini
+
+
+                                             3
+
+
+# PDF 第 5 页
+
+2016; Doocy and Tappis 2017], as are evaluations of large programmes such as the Emer-
+gency Social Safety Net for refugees in Türkiye [Cetinoglu and Yilmaz 2021; Özler et
+al. 2021; Robson et al. 2024]. Market analysis is a minimum standard that precedes
+the choice of modality and of retailers [CALP Network 2024], and operational guidance
+covers voucher design, retailer selection and contracting [World Food Programme 2014].
+The retail channel is large: of the USD 3.3 billion one agency transferred as cash-based
+assistance in 2022, USD 1.1 billion went through retailers against vouchers [WFP Office
+of the Inspector General 2023]. Supply-chain studies place the retailer inside the CVA
+chain [Maghsoudi et al. 2023], and digital delivery is being studied in its own right [Callen
+et al. 2025]. In all of this work the mapping of a retailer’s assortment onto the eligible
+basket appears, if at all, as an operational detail; we found no study of it.
+
+Product categorisation. Classifying product titles into a retailer’s taxonomy is an
+established industrial problem [Shen et al. 2012; Kozareva 2015; Cevahir and Murakami
+2016]. Walmart’s Chimera combined learned classifiers with rules and crowd workers [Sun
+et al. 2014], and the SIGIR eCom 2018 challenge set a public benchmark on Rakuten’s
+catalogue [Lin et al. 2018]. Hierarchical classification has its own methods and met-
+rics [Silla and Freitas 2011]; multilingual catalogues have been handled by translating
+titles first [Tan et al. 2020]. Neighbouring tasks supply data and techniques: the Web
+Data Commons corpus of product offers [Primpeli et al. 2019], contrastive product match-
+ing [Peeters and Bizer 2022], the multilingual shopping-queries benchmark [Reddy et
+al. 2022] and bi-encoders for semantic product search and extreme multi-label match-
+ing [Nigam et al. 2019; Chang et al. 2021]. Almost all of this work fixes one label set,
+the retailer’s own, and trains a classification head for it. Our setting differs in the one
+respect that matters: the label set is chosen by a programme after the model is trained.
+
+Embedding-based and zero-shot classification. Current text-embedding models
+descend from sentence-level bi-encoders [Reimers and Gurevych 2019] trained with in-
+batch negatives [Henderson et al. 2017; Oord et al. 2018]; they include E5 and its multi-
+lingual variant [L. Wang, N. Yang, Huang, Jiao et al. 2022; L. Wang, N. Yang, Huang, L.
+Yang et al. 2024], which build on XLM-R and MiniLM [Conneau, Khandelwal et al. 2020;
+W. Wang et al. 2020] and are compared on MTEB [Muennighoff et al. 2023]. Other routes
+to multilingual sentence embeddings are dual-encoder pre-training and distillation [Feng
+et al. 2022; Reimers and Gurevych 2020]. Mined hard negatives improve dense retriev-
+ers [Karpukhin et al. 2020; Xiong et al. 2020; Robinson et al. 2020], at the risk of false
+negatives that must be filtered out [Qu et al. 2021]; our hierarchy and also-acceptable
+guards are filters of that kind. Assigning an input to the nearest class prototype is the
+idea of prototypical networks [Snell et al. 2017], and scoring texts against descriptions of
+labels is a standard form of zero-shot classification [Yin et al. 2019], also used with dual
+
+
+                                             4
+
+
+# PDF 第 6 页
+
+encoders for very large label sets [Gupta et al. 2023]. Neural confidence scores are poorly
+calibrated [Guo et al. 2017]; our margin is used as a reject rule in the sense of selective
+classification [Geifman and El-Yaniv 2017], not as a probability.
+
+Hubness. In high-dimensional spaces a few points appear among the nearest neigh-
+bours of very many queries [Radovanović et al. 2010], and in zero-shot label retrieval
+those hubs absorb predictions [Dinu et al. 2014]. Remedies include rescaling distances
+by neighbourhood statistics or mutual proximity [Schnitzer et al. 2012], centring [Suzuki
+et al. 2013; Hara et al. 2015], cross-domain similarity local scaling (CSLS) [Conneau,
+Lample et al. 2017] and querybank normalisation [Bogolin et al. 2022]; Feldbauer and
+Flexer (2019) compare many of them, and Nielsen and Hansen (2023) show gains in
+sentence-embedding spaces. Contextual embeddings are also anisotropic, and removing
+the common mean helps [Ethayarajh 2019; Mu et al. 2017]. Our correction combines
+global centring with the prototype-side term of CSLS, estimated once on a reference
+sample of titles.
+
+Language models as annotators. Language models can match or exceed crowd work-
+ers and, on some tasks, experts at text annotation [Gilardi et al. 2023; Törnberg 2023].
+As judges they show biases of position and self-preference [Zheng et al. 2023; P. Wang
+et al. 2023], and their outputs vary between runs even under nominally deterministic
+settings [Atil et al. 2024]; sampling several answers and taking a vote is the usual way to
+turn that variation to use [X. Wang et al. 2022]. The judges we used were open-weight
+models [OpenAI 2025; A. Yang et al. 2025]. Training on such labels is learning with noisy
+labels [Song et al. 2023]: label errors can be estimated and corrected [C. Northcutt et al.
+2021], and errors in test sets distort the comparison of models [C. G. Northcutt et al.
+2021]. Two older results bear on our evaluation. Several annotators can be combined
+by modelling each one’s error rates [Dawid and Skene 1979], and annotators shown a
+pre-annotation tend to keep it [Fort and Sagot 2010], which is why our gold sets were
+labelled blind and why the one non-blind audit is reported as an indication only.
+
+Product taxonomies. The four catalogues we train on are maintained for trade, pro-
+curement, payments and advertising [GS1 2026; United Nations Global Marketplace 2026;
+International Organization for Standardization 2023; Google 2026]; COICOP serves con-
+sumption statistics [United Nations Statistics Division 2018], and retail platforms publish
+their own [Shopify 2026]. Comparing and mapping such schemes is an old problem in
+business-to-business data integration [Fensel et al. 2001; Hepp et al. 2007], and SKOS
+gives a standard form for concept schemes and the mappings between them [Miles and
+Bechhofer 2009].
+
+
+
+                                            5
+
+
+# PDF 第 7 页
+
+Efficient inference. Integer quantisation for inference [Jacob et al. 2018] has been
+applied to BERT-style encoders with small losses [Zafrir et al. 2019; Kim et al. 2021]
+and is surveyed by Gholami et al. (2021); distillation gives small encoders of the kind
+we use [Sanh et al. 2019; W. Wang et al. 2020]. We run the model with ONNX
+Runtime [ONNX Runtime developers 2026]. This literature reports the accuracy cost
+of quantisation; it says little about the dependence of dynamically quantised embeddings
+on batch composition and processor architecture that we measured.
+
+
+3     Task and requirements
+The input is one product title as it occurs in a retailer’s data: a shop listing, a price-list
+line, a till receipt or a procurement item, in any language and script. The output is
+a ranked list of categories from a catalogue the caller names, each with a score, and a
+confidence for the list as a whole. The caller may name several catalogues for the same
+title.
+    Four standard catalogues are built in (Table 1). The Google Product Taxonomy is
+the list merchants use to describe goods to advertising platforms [Google 2026]. GS1’s
+Global Product Classification (GPC) classifies goods at the level of the brick, a class of
+products that share essential properties [GS1 2026]. UNSPSC is the classification used by
+public and corporate procurement, here indexed at the level of the class [United Nations
+Global Marketplace 2026]. ISO 18245 defines merchant category codes (MCC), which
+payment networks attach to merchants rather than to goods [International Organization
+for Standardization 2023]. We use MCC per product, as the kind of merchant that
+typically sells it (milk to grocery stores, a hammer to hardware stores), which ties a
+product list to a merchant’s business line.
+
+          Table 1: Built-in catalogues and the level at which they are indexed.
+
+            Catalogue                             Indexed level       Prototypes
+            Google Product Taxonomy (2021) every node                       5,595
+            GS1 GPC (May 2026)             brick and above                  6,463
+            UNSPSC                         class and above                 16,780
+            ISO 18245 MCC                  code                             1,003
+
+    Four requirements shaped the design. First, a catalogue that is not built in, such as
+a programme’s aid goods taxonomy or a refined version of a standard one, must work
+without retraining; this rules out a classification head over a fixed label set. Second,
+a title in any language must reach the right category, whose description is in English.
+Third, inference runs on CPU-only servers with memory that grows with the catalogues
+requested, not with all of them. Fourth, every answer carries a confidence that a caller can
+
+                                              6
+
+
+# PDF 第 8 页
+
+threshold, because in the target setting an unattended wrong answer and an unanswered
+item have different costs.
+
+
+4      Method
+Figure 2 shows the whole path from a category tree and a title to an accepted or reviewed
+answer; the subsections follow it from left to right.
+once per catalogue, no weights change
+
+                                Card text                                               Prototypes
+    Category tree               passage:                                              pc , centred to p̃c   m(q) ≥ θscript ?
+   any catalogue,             taxonomy=. . .       Shared encoder f float32              (Eq. 2); hub           yes: link
+ built-in or custom          path, definition,     multilingual E5-small                    term hc         no: human review
+                                 aliases            tokeniser, ≤ 64 tokens             from sample R
+                                                               ↓
+                                                     12 transformer layers                        P̃ , h
+                                                       118 M parameters                           stored
+                                                               ↓
+                               Normaliser,
+                                                     mean pooling, 384-d
+                                 query                                                       Score
+    Retailer title                                             ↓              INT8
+                                                                                                               Top-k list
+                                 NFKC,                                                   (︁ s(q, c) )︁=       margin m(q)
+    Milch 3,5% 1l            quantities, script;   ℓ2 normalisation (Eq. 1)   f (q)   cos f (q), p̃c − hc
+                                                                                                                (Eq. 4)
+                                  query:                                                   (Eq. 3)
+                              task=gpc |. . .
+
+once per title, on the CPU
+
+
+Figure 2: Architecture of catsort. Category cards and product titles pass through the
+same encoder; cards are encoded once per catalogue in float32 and stored with their
+centre and hub terms, titles are encoded at request time by the INT8 graph. The margin
+between the two best categories decides whether an answer is accepted or sent for review.
+
+
+4.1       Categories as text
+Every category becomes a short text, its card, made of the catalogue name, the path from
+the root to the node, the definition where the catalogue supplies one, and known aliases.
+A product becomes a query that names the catalogue being asked about:
+        query: task=gpc | Milch 3,5% 1l
+        passage: taxonomy=gpc | path=Food/Beverage > Milk/Butter/Cream/Yogurts/
+        Cheese/Eggs/Substitutes > Milk/Milk Substitutes > Milk (Perishable) | def=. . .
+
+(The second line is the card of the GPC brick for perishable milk; its definition is truncated
+here.) The query: and passage: prefixes are those the base encoder was trained with [L.
+Wang, N. Yang, Huang, Jiao et al. 2022]. The task field lets one encoder answer different
+questions about the same title; nothing in the model is specific to a catalogue. Titles
+are normalised before encoding, by one specification implemented identically in every
+runtime: Unicode NFKC folding, removal of invisible and control characters, unification
+of quotes and dashes, canonical quantities (“1 L”, “1,0 l” and “1 litre” all become “1l”),
+and relocation of article numbers to the end of the title, where they remain a weak signal
+
+                                                               7
+
+
+# PDF 第 9 页
+
+rather than noise in the middle. Case is preserved, because the encoder can use it. The
+normaliser also reports the dominant writing system among 24 scripts.
+
+
+4.2    Encoder
+The encoder is multilingual E5-small [L. Wang, N. Yang, Huang, L. Yang et al. 2024], a
+12-layer transformer with 384-dimensional mean-pooled, length-normalised outputs and
+about 118 million parameters, of which most sit in the multilingual vocabulary. For an
+input x with tokens t1 , . . . , tT , attention mask at and last-layer states ht , the embedding
+is the masked mean, normalised to unit length:
+                                                  ∑︁T
+                                h̄                 t=1    at ht
+                       f (x) =      ,        h̄ = ∑︁T           ,     T ≤ 64,               (1)
+                               ∥h̄∥                     t=1 at
+
+
+so that a dot product between two embeddings is their cosine similarity. Inputs are
+truncated at 64 tokens; evaluation titles average 32 tokens and 3.6 per cent are truncated.
+We chose the small model for the deployment budget, not for accuracy; Section 10.2
+discusses what that choice costs.
+
+
+4.3    Prototypes and scoring
+Each category c is represented by the embedding of its card, pc = f (cardc ), computed
+once. Raw cosine similarity between a query and these prototypes performs poorly on
+a large taxonomy. On Google with the base encoder, accuracy@1 was 0.150: short,
+generic cards from the upper levels sat near the centre of the embedding space and
+attracted arbitrary queries, so that first-level nodes were predicted 13.7 times more often
+than they occur and the average winning card was 76 characters long against 110 for
+the taxonomy. This is the hubness phenomenon of high-dimensional nearest-neighbour
+search [Radovanović et al. 2010; Feldbauer and Flexer 2019]. We apply two corrections.
+Prototypes are centred on their mean µ and renormalised,
+
+                                      pc − µ                  1 ∑︂
+                             p̃c =            ,         µ=           pc ,                   (2)
+                                     ∥pc − µ∥                |C| c∈C
+
+and each prototype’s mean similarity to a reference sample R of product titles is subtrac-
+ted from its score,
+                             (︂         )︂                      1 ∑︂      (︂         )︂
+                s(q, c) = cos f (q), p̃c − hc ,         hc =           cos f (r), p̃c .     (3)
+                                                               |R| r∈R
+
+The second term is the prototype-side half of cross-domain similarity local scaling
+(CSLS) [Conneau, Lample et al. 2017], with the mean taken over the whole reference
+sample rather than over a nearest-neighbour set. R must not overlap the evaluation data;
+
+                                                  8
+
+
+# PDF 第 10 页
+
+a few thousand training titles suffice, and the correction stops changing at about 3,000.
+Together the two corrections raised zero-shot Google accuracy@1 from 0.150 to 0.221,
+and calibrating on a disjoint sample gave the same result as calibrating on the evaluation
+queries (0.221 against 0.220). Averaging scores along the path from the root, an obvious
+way to use the hierarchy, lowered accuracy to 0.078, because shallow ancestors dilute the
+signal of the leaf. The hierarchy is therefore used only to back off to a parent, not for
+scoring.
+        The answer is the list of categories ranked by s, and the confidence is the margin
+
+                                  m(q) = s(q, c(1) ) − s(q, c(2) ),                          (4)
+
+the gap between the best and second-best category. A small margin means the model
+hesitated between neighbours, which is where most errors are. A new catalogue requires
+its cards to be written, encoded once, and its centre and hub terms computed from a
+reference sample; no weights change.
+
+
+5         Data and labels
+5.1        Titles
+No corpus of product titles labelled against GPC, UNSPSC or MCC exists, and only one
+public corpus is labelled against Google. Training titles therefore came from unlabelled
+pools. The Web Data Commons product corpus, schema.org offers extracted from the
+Common Crawl [Primpeli et al. 2019], supplied 24.8 million titles in 15.4 million clusters of
+offers for the same product, 857,000 of which span two or more languages. Its normalised
+download variant turned out to have every non-ASCII character removed, which damaged
+between 40 and 75 per cent of tokens in German, French, Polish, Swedish, Czech and
+Hungarian and removed every non-Latin script; we replaced it with the non-normalised
+variant, which restored 933,828 Cyrillic, 180,978 Japanese kana and 130,853 Han-script
+titles. Further sources were public procurement item lines from seven countries (the
+United States, Peru, Paraguay, Australia, Colombia, Chile and the Dominican Republic),
+the Shopify product catalogue [Shopify 2026], Amazon’s shopping queries data set [Reddy
+et al. 2022], Open Food Facts,1 and synthetic titles for categories with few real examples.
+All evaluation products were removed from every training file by normalised title and by
+offer cluster.
+   The main training corpus holds 1,003,002 rows in 126 languages (Table 3); English
+accounts for 476,000, followed by Spanish, German, French, Italian and Russian. For the
+Google catalogue it is complemented by 38,355 Shopify products with merchant labels,
+    1
+        https://world.openfoodfacts.org
+
+
+                                                 9
+
+
+# PDF 第 11 页
+
+112,620 synthetic titles for 3,536 sparse categories, and 185,855 Open Food Facts products
+mapped to Google through a category crosswalk.
+    Table 2 states which model produced which part of the data. Synthetic titles make
+up 30.6 per cent of the main corpus. They were written by the open-weight gpt-oss-
+120b [OpenAI 2025] in 18 languages, from a prompt holding the target category’s card
+and its siblings, and then labelled by the same model as judge over the full tree, so
+the label is the judge’s reading of the title rather than the category it was written for.
+The 112,620 synthetic Google titles came from an earlier round with Qwen3-Coder-30B-
+A3B [A. Yang et al. 2025], in English and Russian, and keep the category they were
+written for. Claude Opus 5.5 (Anthropic) was used only to build the evaluation sets and
+to audit training labels (Section 7); none of its answers is a training label.
+
+                    Table 2: Provenance of the data and of its labels.
+
+ Part                                               Size   Produced by
+ Web titles (Web Data                      578,386 rows    titles from the web; labels by
+ Commons)                                                  gpt-oss-120b
+ Procurement item lines, seven             117,463 rows    public records; labels by
+ countries                                                 gpt-oss-120b
+ Synthetic titles, main corpus             307,153 rows    written and labelled by
+                                                           gpt-oss-120b
+ Label correction pass            599,969 labels changed   gpt-oss-120b
+ Synthetic Google titles                    112,620 rows   written by
+                                                           Qwen3-Coder-30B-A3B
+ Shopify products                           38,355 rows    merchant labels
+ Open Food Facts products                  185,855 rows    category crosswalk (retrieval,
+                                                           then a language model
+                                                           adjudicates)
+ Gold sets for GPC, UNSPSC               2,002 products    Claude Opus 5.5 (6,006
+ and MCC                                                   decisions)
+ Tail gold sets                          1,107 decisions   Claude Opus 5.5
+ Audit of training labels                  937 decisions   Claude Opus 5.5
+ Hand audit of disagreements                  103 items    one human annotator
+
+
+Table 3: Labelled rows and distinct codes per catalogue in the main training corpus
+(1,003,002 rows; a row may carry labels for several catalogues).
+
+               Catalogue                    Labelled rows    Distinct codes
+               Google Product Taxonomy             316,030             5,498
+               GS1 GPC                             598,443             6,327
+               UNSPSC                              510,564             5,309
+               MCC                                 248,293               361
+
+
+
+
+                                           10
+
+
+# PDF 第 12 页
+
+5.2    Labelling with language-model judges
+Labels were produced by open-weight large language models acting as judges [Gilardi et
+al. 2023; Zheng et al. 2023], served on two local GPU nodes and on rented accelerators.
+Three design decisions came from measurement on 103 hand-adjudicated disagreements
+(Section 9.4). Putting a whole category tree into the prompt failed: a 30-billion-parameter
+mixture-of-experts model reading the 5,595-node Google tree agreed with the human
+verdict on 3.9 per cent of cases and invented codes of the right shape in consecutive
+runs. Showing the retriever’s top 50 instead raised agreement to 45.6 per cent, and
+declaring the shortlist codes as an enumeration in the output grammar made catalogue-
+wide invention impossible. Every answer echoes its title, which catches answers that drift
+to a neighbouring product in a batched request.
+    For the four-catalogue corpus the judge was a 120-billion-parameter open-weight
+model [OpenAI 2025] reading the full trees, with a medium reasoning budget (a low
+budget lost six correct answers in 103 and doubled refusals). The judge is not determ-
+inistic: at temperature zero, re-running an unchanged prompt returned the same code
+for 57 of 88 titles, a consequence of batch-dependent arithmetic in a mixture-of-experts
+model served with continuous batching [Atil et al. 2024]. Every prompt comparison was
+therefore run with both arms fresh. A fill round topped up every card to about 40 labelled
+titles, using procurement lines, matching web titles and synthetic titles.
+    Finally, a shortlist correction pass asked the judge to choose again between the label
+in the corpus and the previous model’s five best candidates. It replaced 57 per cent of
+GPC, 52 per cent of UNSPSC, 49 per cent of MCC and 48 per cent of Google labels
+and, on audited training rows, raised agreement with an independent labeller by 8 to 25
+points (Section 9.3). The final corpus takes the corrected labels for Google, GPC and
+MCC and the original ones for UNSPSC, where correction measured worse on the head
+of the distribution.
+
+
+6     Training
+Training has two stages, both with the multiple-negatives ranking loss [Henderson et al.
+2017; Reimers and Gurevych 2019], a softmax over the in-batch similarity matrix in which
+each query’s own card is the positive and every other card in the batch is a negative. For
+a batch of B pairs (qi , ci ) the loss is
+                               (︂                         )︂
+             B
+          1 ∑︂             exp λ cos(f (qi ), f (ci ))                                              B
+                                                                                                    ⋃︂
+    L=−           log ∑︁            (︂                           )︂ ,   CB = {c1 , . . . , cB } ∪         N (qj ),   (5)
+          B i=1        c∈CB exp          λ cos(f (qi ), f (c))                                      j=1
+
+
+
+
+                                                         11
+
+
+# PDF 第 13 页
+
+with scale λ = 20, the library default [Reimers and Gurevych 2019]; the mined sets N (qj )
+stay empty until the second stage. In the first stage the model saw 1,293,061 query–
+card pairs for four epochs at a learning rate of 2 × 10−5 in bfloat16. Two batching rules
+matter. A batch never contains the same card twice, because with only a few hundred
+MCC cards a repeated card would serve as a false negative for its own products, and
+no card contributes more than 500 pairs, so that a few very common categories do not
+dominate.
+    The second stage adds mined hard negatives [Karpukhin et al. 2020; Xiong et al.
+2020]. For each pair, three negatives are drawn from the top 100 categories retrieved by
+the first-stage model, subject to three guards: no ancestor, descendant or sibling of the
+positive; a score no higher than 0.85 times the positive’s; and no code the judge recorded
+as also acceptable. With f1 the first-stage encoder, Top100 (q) its hundred best categories,
+c+ the labelled category and Acc(q) the codes recorded as also acceptable, the negatives
+are drawn from
+          {︂
+                            / Anc(c+ ) ∪ Desc(c+ ) ∪ Sib(c+ ) ∪ Acc(q),
+ N (q) ⊆ c ∈ Top100 (q) : c ∈
+                               (︂            )︂           (︂                 )︂ }︂
+                            cos f1 (q), f1 (c) ≤ 0.85 cos f1 (q), f1 (c+ )       ,   |N (q)| = 3.
+                                                                                               (6)
+
+In an earlier Google-only run these guards rejected 48 per cent of all candidates, 4.7
+million on hierarchy and 11.4 million on score. The second stage runs two epochs at
+1 × 10−5 . The final model was trained on one rented H200 accelerator; earlier models
+were trained on a single NVIDIA GB10 node. Figure 3 summarises the data and training
+pipeline.
+
+
+7    Evaluation
+Google is evaluated on 3,000 products from the Shopify catalogue with their merchant-
+assigned categories, which are noisy and often stop at a coarse level. GPC, UNSPSC
+and MCC are evaluated on 2,002 multilingual products in 22 languages, with non-food
+goods over-represented. Each was labelled blind by an independent and stronger language
+model, Claude Opus 5.5 (Anthropic), run as a set of agents; it saw the title, five to seven
+shuffled candidates without their sources (every judge answer and an encoder’s top five)
+and could search the whole catalogue; it chose a code outside every candidate in 14 to
+21 per cent of the 6,043 decisions of this pass (5,106 on evaluation products, the rest
+on audited training rows). Three hundred disputed products had been arbitrated the
+same way beforehand, which completes the 6,006 decisions of the gold sets. Because an
+encoder’s top five were among the candidates, the gold sets may lean towards encoder
+answers. The 652 products (934 decisions) in which the labeller went outside every
+
+                                              12
+
+
+# PDF 第 14 页
+
+                                                               Shortlist
+             Title pools          Judge labels                                   Training corpus
+                                                              correction            1.0 M rows,
+               web offers,           gpt-oss-120b,          judge re-chooses      126 languages;
+              procurement              full trees;               among           corrected Google,
+            lines, synthetic     fill rounds to ≈40           the label and         GPC, MCC,
+                  titles            titles per card             a model’s
+                                                                                 original UNSPSC
+                                                                  top 5
+
+                                                         an earlier
+                                                      model’s top 5
+               Stage 1               Mining                     Stage 2              Release
+            Eq. 5, in-batch         top 100 of                                     ONNX, INT8
+                                                            Eq. 5 plus 3 hard
+              negatives;            the stage-1                                       queries
+                                                           negatives per pair;
+              4 epochs,           index, guarded                                  (7-bit weights);
+                                                           2 epochs, 1 × 10−5
+              2 × 10−5                (Eq. 6)                                    float32 prototypes
+
+
+
+                                  Claude Opus 5.5, blind: gold and
+                                   tail sets, audit of training rows
+                                  evaluation only, never a training label
+
+
+Figure 3: Data and training pipeline. Labels come from an open-weight judge and are
+corrected once with a trained model’s shortlist; the encoder is trained in two contrastive
+stages and exported for the CPU. The independent labeller builds evaluation data only.
+
+candidate are free of that bias, and we report hierarchical F1 and accuracy@5 on them
+(accuracy@1 is close to zero by construction). Rare categories are evaluated on a tail set
+of products whose categories had fewer than 40 real training examples, labelled the same
+way (500 each for GPC and UNSPSC, 107 for MCC).
+   We report accuracy@1 and accuracy@5, hierarchical F1 over the ancestor sets of the
+predicted and reference codes [Silla and Freitas 2011], and, for multilingual behaviour,
+cross-lingual agreement: the share of product pairs, the same product in two languages,
+that receive the same code. Cohen’s kappa [Cohen 1960] stays within 0.02 of raw agree-
+ment in every comparison because the label space is large, so we report raw agreement.
+For n products with reference codes yi , ranked answers ŷi,1 , ŷi,2 , . . . and A(y) the set of a
+code and its ancestors below the root,
+                                           n
+                                        1 ∑︂   [︂                             ]︂
+                               acc@k =        1 yi ∈ {ŷi,1 , . . . , ŷi,k } ,                       (7)
+                                        n i=1
+               i |A(ŷi,1 ) ∩ A(yi )|               |A(ŷi,1 ) ∩ A(yi )|
+             ∑︁                                  ∑︁
+                                                                                     2 hP hR
+        hP =                          , hR = i ∑︁                            , hF1 =         ,        (8)
+                    i |A(ŷi,1 )|                       i |A(yi )|
+                  ∑︁
+                                                                                     hP + hR
+
+so hierarchical F1 gives partial credit to an answer in the right branch, and accuracy@5
+is the share of products whose correct category appears among five suggestions. One
+standard error is about 1.0 point on the gold sets, 0.8 points on Shopify, 2 points on the
+GPC and UNSPSC tails and 5 points on the MCC tail. Most comparisons come from
+single training runs.
+
+
+
+
+                                                      13
+
+
+# PDF 第 15 页
+
+8     Deployment on the CPU
+The encoder is exported to ONNX and quantised dynamically to INT8 [Jacob et al. 2018;
+ONNX Runtime developers 2026], with weights restricted to seven bits in the released
+version for reasons given in Section 9.9. Weights are quantised once, symmetrically per
+output channel k; activations are quantised at run time, asymmetrically to eight bits,
+from the range of the whole input tensor X:
+
+                                                          max|Wk |
+Ŵk = sk round(Wk /sk ) ,                          sk =             ,
+                                                           2b−1 − 1
+          (︂         )︂                                   max(0, max X) − min(0, min X)
+  X̂ = sX qX − zX , qX = round(X/sX ) + zX , sX =                                          ,
+                                                                         255
+                                                                                         (9)
+with b = 8, or b = 7 in the released version, and zX the zero point that maps min(0, min X)
+to zero. Because sX is taken over the whole tensor, padding included, a title’s embedding
+depends on the other titles in its batch (Section 9.9). Category prototypes are computed
+by the float32 model and stored with the centre and hub vectors of Equations 2 and 3:
+encoding the long GPC cards with the INT8 graph cost six points of GPC accuracy,
+whereas queries are short. A single Rust library carries normalisation, tokenisation, the
+ONNX runtime (linked statically) and prototype search, and is wrapped for Python and
+the Java virtual machine, so that a consumer installs neither Python nor a separate
+inference runtime. Golden-vector tests hold the three runtimes to identical normalisation
+(359 of 359 cases), identical search results (codes exact, scores within 2 × 10−5 ) and
+identical embeddings within 10−4 on one processor architecture. Titles are encoded one
+at a time by default (Section 9.9). For Google, margin thresholds are calibrated per
+writing system as coverage–accuracy curves, keyed by the script that the normaliser
+detects in the title, so that no language identifier has to ship with the model.
+
+
+9     Results
+9.1    Accuracy of the final model
+Table 4 reports the final model against the model trained with the same recipe on the
+same corpus with uncorrected labels. On the three gold sets the final model reaches
+accuracy@1 of 0.369 (GPC), 0.339 (UNSPSC) and 0.335 (MCC); on the 3,000 Shopify
+products with merchant-assigned Google categories it reaches 0.323. The corrected labels
+change the head of the distribution by at most 1.4 points and help the tail most in GPC:
+GPC tail accuracy rises from 0.360 to 0.402 and UNSPSC tail from 0.298 to 0.320, while
+the MCC tail moves from 0.542 to 0.551, well inside its standard error of five points.
+    The released INT8 artefact, encoding one product at a time, gives accuracy@1 and
+
+
+                                            14
+
+
+# PDF 第 16 页
+
+Table 4: Accuracy@1 of the final model and of the same recipe trained on uncorrected
+labels. Float32 weights. One standard error is about 1.0 point on the gold sets, 2 points
+on the GPC and UNSPSC tails, 5 points on the MCC tail and 0.8 points on Shopify.
+
+                Evaluation set                                           n    Uncorrected labels             Final model
+                GPC, gold                       2,002                                             0.355              0.369
+                UNSPSC, gold                    2,002                                            0.340                0.339
+                MCC, gold                       2,002                                            0.337                0.335
+                GPC, tail                         500                                             0.360              0.402
+                UNSPSC, tail                      500                                             0.298              0.320
+                MCC, tail                         107                                             0.542              0.551
+                Google, Shopify merchant labels 3,000                                             0.315              0.323
+
+accuracy@5 of 0.351 and 0.631 on GPC, 0.328 and 0.597 on UNSPSC, 0.327 and 0.638 on
+MCC, and 0.327 and 0.504 on Google. Hierarchical F1 lies between 0.46 and 0.56. For
+a reviewer working from a list of five suggestions, the correct category is on the screen
+for 60 to 63 per cent of products in the three standard catalogues and for about half of
+them in Google. On the 652 gold products (934 decisions) where the independent labeller
+chose a code outside every candidate it had been shown (a subset free of the anchoring
+discussed in Section 7), hierarchical F1 is 0.237 for GPC, 0.128 for UNSPSC and 0.206
+for MCC.
+
+
+9.2             What moved accuracy
+Figure 4 and Table 5 follow the model through its training history on the gold sets.
+
+
+                          GPC                 UNSPSC                     MCC                Google
+              0.4
+
+
+              0.3
+ accuracy@1
+
+
+
+
+              0.2
+
+
+              0.1
+
+
+              0.0
+                          n   ly             ue   s            e   g.              rpus           ne g .             ted)
+                    gle-o              talog              rd n           fill co              ard               rrec
+                Goo                4 ca               + ha                           fill + h
+                                                                                                      nal ( c o
+                                                                                                    fi
+
+Figure 4: Accuracy@1 through the training history: GPC, UNSPSC and MCC on the
+2,002-item gold sets, Google on 3,000 Shopify products with merchant labels.
+
+    Training on four catalogues at once raised accuracy in GPC, UNSPSC and MCC by
+60 to 100 per cent while Google stayed where it was (0.306 against 0.305), so one encoder
+
+                                                                        15
+
+
+# PDF 第 17 页
+
+Table 5: Accuracy@1 on the gold sets through the training history (float32). Each row
+starts from the model above it unless stated. A later evaluation of the fill-corpus model
+with hard negatives gave 0.359, 0.336 and 0.335; we could not trace the difference, which
+is within about one standard error.
+
+     Model                                                          GPC      UNSPSC          MCC   Google
+     Google-only training                                           0.137         0.154 0.149       0.306
+     Four catalogues, contrastive stage                             0.272         0.246 0.273       0.305
+       + hard negatives                                             0.333         0.314 0.302      0.319
+     Four catalogues, fill corpus                                   0.296         0.284 0.278       0.303
+       + hard negatives                                             0.362        0.342 0.339        0.314
+     Final: corrected labels + hard negatives                      0.369          0.339 0.335       0.323
+
+serves several catalogues without paying for it on the first. The hard-negative stage added
+between 5.8 and 6.8 points on the head of each catalogue from either corpus, with one
+exception: MCC on the smaller corpus gained 2.9. Data volume did much less. In a
+learning-curve run that added 25, 50, 75 and 100 per cent of the fill corpus, GPC gold
+accuracy moved within one point between the 25 and 100 per cent arms (0.295, 0.297,
+0.294 and 0.302), and the fill corpus on its own moved MCC gold by 0.5 points against
+3.7 once the hard-negative stage was applied to it (Figure 5).
+
+                                       0.38
+
+                                       0.36
+                  accuracy@1 on gold
+
+
+
+
+                                                   100% + hard negatives
+                                       0.34
+
+                                       0.32
+
+                                       0.30
+
+                                       0.28
+
+                                       0.26           GPC           UNSPSC             MCC
+
+                                              25         50                75           100
+                                                   share of the fill corpus used (%)
+
+
+Figure 5: Learning curve on the gold sets: accuracy@1 after training on 25 to 100 per
+cent of the fill corpus (contrastive stage only), and after adding the hard-negative stage
+to the full corpus (stars).
+
+   The tail behaves differently. The fill rounds raised GPC tail accuracy by 5.2 points
+and UNSPSC tail by 10.6, although the judge’s own labels in those rare categories agree
+with the independent labeller only 23 per cent (GPC), 33 per cent (UNSPSC) and 54 per
+cent (MCC) of the time. A label that is wrong at code level still points the encoder at
+the right neighbourhood of the taxonomy.
+
+
+
+
+                                                             16
+
+
+# PDF 第 18 页
+
+9.3    Labels: correction against filtering
+Two ways of dealing with judge noise were tested with the same training recipe. Filtering
+removes rows whose label the current model ranks tenth or lower among all categories;
+on the audited training rows this drops 18 per cent of the judge’s labels, 85 per cent
+of which are wrong, and keeps 94 per cent of the correct ones. Every filtered variant
+lost accuracy (Table 6): GPC fell from 0.302 to between 0.266 and 0.282, MCC from
+0.282 to between 0.258 and 0.265. Even the synthetic titles, whose labels agree with the
+independent labeller only 30 per cent of the time, were worth 0.6 to 0.8 points.
+
+Table 6: Filtering suspect labels by encoder rank. Accuracy@1 on the gold sets and on
+Shopify; same recipe for all rows.
+
+  Training corpus                                    GPC     UNSPSC      MCC     Google
+  Full corpus (control)                             0.302        0.286 0.282      0.308
+  Judge and synthetic labels filtered at rank 10     0.282       0.286 0.264       0.305
+    and fill and procurement labels at rank 20       0.266       0.271 0.258       0.297
+  Judge labels filtered, synthetic rows removed      0.280      0.291 0.265        0.306
+  Synthetic rows removed, nothing filtered           0.294       0.280 0.275       0.307
+
+    Correction worked where filtering failed. The shortlist pass, in which the judge chooses
+again between the corpus label and the previous model’s five best candidates, raised the
+judge’s agreement with the independent labeller on training rows from 0.338 to 0.580 for
+GPC, from 0.344 to 0.596 for UNSPSC and from 0.473 to 0.555 for MCC, and replaced
+roughly half of all labels (Figure 6). Because both the correction pass and the gold sets
+draw candidates from an encoder, part of any gain on gold may be shared anchoring.
+Two checks are free of it. On Shopify’s merchant labels the corrected corpus gains 1.2
+points; on the outside-the-list subset GPC hierarchical F1 rises from 0.200 to 0.226 and
+accuracy@5 from 0.111 to 0.168, and MCC from 0.212 to 0.225 and from 0.114 to 0.199.
+UNSPSC is the exception: correction lowered its head accuracy by 1.8 points while raising
+its tail by 3.2, which is why the final corpus keeps UNSPSC’s original labels and takes the
+corrected ones for the other three catalogues. In an intermediate run that corrected only
+GPC, MCC and Google labels, the UNSPSC tail still gained 2.8 points over uncorrected
+training, which suggests that corrected GPC labels taught the shared encoder something
+about the neighbouring catalogue.
+
+
+9.4    Judges
+The design of the labelling prompt mattered more than the choice of model. On the
+103 hand-adjudicated disagreements, the same 30-billion-parameter mixture-of-experts
+judge [A. Yang et al. 2025] agreed with the human verdict 3.9 per cent of the time when
+given the whole Google tree and 45.6 per cent when given the retriever’s top 50; at a
+
+                                            17
+
+
+# PDF 第 19 页
+
+                                             (a) judge labels by source                                                              (b) correction pass
+                         0.7                                                                                              0.7
+                                                   GPC               UNSPSC               MCC
+                         0.6                                                                                              0.6
+agreement (exact code)
+
+
+                         0.5                                                                                              0.5
+                         0.4                                                                                              0.4
+                         0.3                                                                                              0.3
+                         0.2                                                                                              0.2
+                         0.1                                                                                              0.1
+                         0.0                                                                                              0.0
+                                evaluation original        web        procurement synthetic                                      before             after
+                                  items    judge rows    fill rows        rows      rows
+
+Figure 6: Agreement of the judge’s labels with the independent labeller. (a) By source of
+the training row and on evaluation items; synthetic and web rows carry no MCC label.
+(b) On audited training rows before and after the shortlist correction pass.
+
+shortlist of 200 it fell back to 19.4 per cent because answers drifted to a neighbouring
+product’s list. With 103 cases the standard error is about 4.9 points, so only the whole-
+tree against shortlist gap and the collapse at 200 are statistically meaningful. The shortlist
+size trades recall against prompt length (Figure 7): the retriever’s top 50 contain the
+reference category for 70 per cent of Google rows at about 1,085 prompt tokens, against
+91 per cent at 1,000 candidates and 121,431 tokens for the whole tree.
+
+                                            (a) retriever recall                                                                (b) judge, 103 cases
+                         1.0                                                                                        0.6
+                                                                                     agreement with human verdict
+
+
+
+
+                                                                                                                    0.5
+                         0.8
+                                                                                                                    0.4
+recall@k
+
+
+
+
+                         0.6                                                                                        0.3
+                                                            k = 50: recall 0.70,                                    0.2
+                         0.4                                1,085 prompt tokens
+                                                                                                                    0.1
+                         0.2                                                                                        0.0
+                               100           101            102                103                                          top 50      top 200 whole tree
+                                              shortlist size k
+
+Figure 7: Shortlists for the judge. (a) Recall@k of the Google-only retriever on 9,587
+Google evaluation rows; 50 candidates cost about 1,085 prompt tokens against 121,431
+for the whole taxonomy. (b) Agreement of a 30-billion-parameter judge with the human
+verdict on 103 hard cases, by what it was shown.
+
+   The production judge, given the full tree, agreed with the independent labeller on
+0.507 (GPC), 0.494 (UNSPSC) and 0.607 (MCC) of evaluation items, and on 0.584,
+0.553 and 0.592 in shortlist mode. Re-running an unchanged prompt at temperature zero
+
+
+                                                                         18
+
+
+# PDF 第 20 页
+
+over 100 already-labelled titles returned the same code for 57 of 88, which sets a noise
+floor of roughly 35 per cent for any comparison that does not re-run both arms.
+
+
+9.5    Where multilingual quality came from
+Before the four-catalogue work, two levers were compared on Google with cross-lingual
+agreement as the measure: the share of product pairs, the same product described in two
+languages, that receive the same code. Expanding machine-translated training pairs [Ku-
+dugunta et al. 2023] 4.7-fold, from 574,047 pairs over 13 languages to 1,264,667 over 98,
+moved agreement@1 from 0.2720 to 0.2782 and took 134 minutes of training against 47.5.
+A hard-negative stage moved it by 0.055 from either starting point (0.2720 to 0.3289 and
+0.2782 to 0.3335) in 42 minutes, with Cyrillic agreement up 2.5 points at 3.1 standard
+errors. English accuracy did not change within noise in either experiment.
+   Agreement is a ranking property, and the standing gap between accuracy@1 and
+accuracy@5 is a ranking failure; hard negatives attack ranking directly, whereas parallel
+text repeats a decision the labels never contained. The audit of the translated data points
+the same way. Of 322 languages attempted beyond the base encoder’s training set, 23
+per cent produced usable translations, against 92 per cent for the 61 languages inside it.
+Judging translations on cross-lingual sentence similarity alone would have inverted that
+verdict, because untranslated output is maximally similar to its source: Shona scored
+0.938 while keeping 91 per cent of its English words.
+   How results are averaged also decides which model looks better. Latin script holds
+90.9 per cent of the available cross-lingual pairs, so the micro average is close to Latin
+quality, and in one comparison the micro and macro-over-scripts averages ranked two
+models in opposite order.
+
+
+9.6    Rerankers
+With accuracy@1 at 0.306 and accuracy@5 at 0.490 for the Google-only model, a cross-
+encoder reranker over the retriever’s shortlist looked like the largest remaining lever.
+Three attempts that differed in objective, training distribution and initialisation all lost
+(Table 7).
+   Three configurations landing within a point of each other suggest a property of the
+data rather than of the hyper-parameters. Our reading, which we did not test directly, is
+that a cross-encoder fits each product–category pair and memorises the arbitrary choice
+the labels make between defensible siblings, whereas a contrastive bi-encoder averages it
+out.
+
+
+
+
+                                            19
+
+
+# PDF 第 21 页
+
+Table 7: Cross-encoder rerankers over the retriever’s shortlist, Google, 3,000 Shopify
+products.
+
+ Configuration                                               Accuracy@1   Against retrieval
+ Retrieval alone                                                0.3060                   –
+ Pointwise binary cross-entropy, mined negatives                 0.2513               −5.5
+ Listwise loss, real shortlists                                  0.2410               −6.5
+ Listwise loss, real shortlists, fine-tuned initialisation       0.2397               −6.6
+
+9.7    What accuracy@1 measures
+An earlier Google-only model disagreed with its evaluation labels on 69.4 per cent of rows.
+We adjudicated 103 of those disagreements, stratified by taxonomic distance between the
+two answers and reweighted to the full set. The model was wrong in 61.5 per cent of
+them; both answers were defensible (parent and child, or siblings) in 19.2 per cent; the
+label was wrong and the model right in 15.0 per cent; and 4.3 per cent of titles could
+not be answered by anyone. Counting label errors in the model’s favour lifts accuracy@1
+from the measured 0.306 to 0.410, and counting defensible ties as well lifts it to 0.543.
+A product labelled Sunchokes whose title reads “Grilled Marinated Whole Artichokes”
+and which the model placed under Artichokes is typical of the second and third groups;
+“Mini Stretcher Bars” placed under Nutrition Bars is typical of the first. The audit had
+one judge who could see the model’s answer, so it indicates where the measurement is
+weak rather than replacing it.
+
+
+9.8    Confidence
+The margin between the first and second scores separates reliable from unreliable answers
+in every catalogue (Figure 8). In the top quarter of products by margin, accuracy@1 is
+0.677 for Google, 0.619 for GPC, 0.589 for UNSPSC and 0.531 for MCC; in the bottom
+quarter it is between 0.133 and 0.210. Answering automatically only the top quarter
+roughly doubles accuracy (GPC from 0.353 to 0.619), and answering half of the products
+gives about 0.49 for GPC and 0.48 for Google.
+    A single threshold does not serve every script equally. On an earlier multilingual
+Google set, a threshold set for 50 per cent coverage raised Latin-script accuracy from 0.210
+to 0.320 and Arabic-script accuracy from 0.096 to 0.145, but would answer most Latin
+titles and few Arabic ones; per-script thresholds keep coverage within 12.4 per cent of its
+target inside Latin script and 5.8 per cent inside Arabic. The released Google prototypes
+therefore carry one coverage curve per script, keyed by the script the normaliser detects
+in the title.
+
+
+
+
+                                              20
+
+
+# PDF 第 22 页
+
+                            0.7        Google
+                            0.6        GPC
+                                       UNSPSC
+                            0.5        MCC
+               accuracy@1   0.4
+                            0.3
+                            0.2
+                            0.1
+                            0.0
+                             lowest 25%       25-50%         50-75%    top 25%
+                                               top-1 margin quartile
+
+Figure 8: Accuracy@1 of the released model by quartile of the top-1 margin, on the
+evaluation sets of each catalogue.
+
+9.9    Running on the CPU
+Quantisation. On the final model, dynamic INT8 cost nothing measurable on Google:
+accuracy@1 was 0.3223 in float32, 0.3240 in INT8 at batch size one and 0.3197 at batch
+size 64. Across the four catalogues the released INT8 artefact is 0.3 to 1.6 points below
+float32 (GPC 1.6, Google 0.7, MCC 0.6, UNSPSC 0.4) at a quarter of the size, 118 MB
+against about 470 MB. Two attempts at static quantisation failed outright, with cosine
+similarity to the float embedding of −0.03 and 0.44.
+
+Embeddings depend on the batch. Dynamic quantisation derives each activation’s
+scale from the tensor’s range at run time, padding included, so a title’s embedding depends
+on the longest title in its batch. The same title encoded alone and inside a batch agreed
+to a cosine of 0.935 for a short string and 0.994 for a long one; the float graph gives 1.000.
+Short titles (till receipts and point-of-sale lines) are distorted most, because they carry
+the most padding. Encoding one title at a time removes the effect and costs little: on six
+ARM cores, batch sizes of 1, 8, 32, 64 and 256 gave 82.5, 92.0, 89.7, 70.2 and 80.0 titles
+per second, so batching buys at most 11 per cent.
+
+Answers depend on the CPU. The same INT8 graph gives slightly different answers
+on different processors, because quantised matrix kernels take different instruction paths.
+Against an AMD EPYC reference, an Intel Xeon with AVX-512 VNNI agreed on the
+top-1 answer for 79.5 to 82.9 per cent of products and an ARM64 Graviton3 for 79.0 to
+83.2 per cent with 8-bit weights. Quantising weights to seven bits raised the agreement
+to 99.0–99.3 per cent and 95.6–96.6 per cent (99.5 to 100 per cent within the top three)
+without changing accuracy; the float32 graph agrees exactly.
+
+
+                                                     21
+
+
+# PDF 第 23 页
+
+Speed and memory. On a 35 W desktop processor (Intel Core i5-12500T), with one
+thread and one title at a time, the Rust runtime classified 118 titles per second against
+MCC, 115 against Google, 99 against GPC and 86 against UNSPSC, starting in 0.6 to
+0.7 s and peaking at 412 to 455 MB of resident memory (Figure 9). The encoder and
+runtime account for about 400 MB; prototypes add from 1.5 MB (MCC) to about 27 MB
+(UNSPSC). Each further catalogue costs a full encoding, because the query names its
+catalogue, so all four together run at 27 titles per second. Batching 32 titles was slower
+(68 titles per second on Google), and so was giving one encoder twelve threads (71).
+
+                                            120
+                                                                                         500
+
+
+
+
+                                                                                             peak resident memory (MB)
+             titles per second (1 thread)
+
+
+
+
+                                            100
+                                                                                         400
+                                            80
+                                                                                         300
+                                            60
+                                            40                                           200
+
+                                            20                                           100
+                                             0                                           0
+                                                  MCC   Google   GPC   UNSPSC all four
+
+Figure 9: Throughput (bars, one thread, one title at a time) and peak resident memory
+(line) by catalogue selection, Intel Core i5-12500T.
+
+    On servers, throughput comes from one single-threaded encoder per core. With the
+released model on eight-vCPU cloud instances, one worker served 72 to 79 GPC requests
+per second at a median latency of 11.7 to 12.7 ms, and eight workers served 343 (AMD
+EPYC), 424 (Intel Xeon) and 551 (Graviton3) requests per second, between 0.15 and
+0.37 US dollars per million requests. On a 16-core EPYC, throughput grew from 63
+to 786 requests per second between one and sixteen workers. The float32 graph, which
+would give identical answers on every processor, serves 37 to 67 per cent fewer requests
+and needs about 250 MB more per encoder.
+
+
+10     Discussion
+10.1    Using the model in a programme cycle
+The model fits the cycle of Section 1.1 at one point: after a programme has fixed its
+eligible-goods basket and before a contracted retailer can redeem, and again whenever
+an assortment or a rule changes. We propose, without having evaluated it end to end,
+the following use. The programme’s goods taxonomy is written as cards (category path,
+
+
+                                                                 22
+
+
+# PDF 第 24 页
+
+a one-line definition and a few example products) and encoded once. The retailer’s
+assortment is classified against it. Answers above a margin threshold are accepted; the
+rest go to a person together with the model’s five best candidates, and with accuracy@5
+above 0.6 in the standard catalogues the right category is usually already on that person’s
+screen. Accepted links are stored, and only new or changed items are classified on the
+next refresh.
+   The threshold is where programme policy enters. Letting a restricted item through
+and blocking an eligible one have different costs, and different programmes will weigh
+them differently; the margin turns that judgement into one number. Answering only the
+top quarter of items by margin roughly doubled accuracy in every catalogue we measured.
+    The standard catalogues are useful beside the aid taxonomy. An MCC answer de-
+scribes the kind of merchant that sells an item, which can be checked against the business
+line a retailer declares at onboarding. GPC and UNSPSC answers give a route to cross-
+walks with consumption statistics and procurement systems [United Nations Statistics
+Division 2018; United Nations Global Marketplace 2026].
+   What we have not measured is the model’s accuracy on an aid goods taxonomy.
+No labelled set exists for one, and the requirement that a catalogue unseen in training
+works without retraining has not been tested on any held-out catalogue. That is the first
+experiment the application needs.
+
+
+10.2     What the CPU constraint costs
+The model is imperfect, and part of the reason is where it has to run. The deployment
+target, CPU servers inside the implementing organisation’s infrastructure with modest
+memory, fixed the model class before any experiment: a 118-million-parameter encoder,
+384 dimensions, 64 tokens, titles only, INT8, one title at a time.
+    The cost of the CPU path itself turned out to be small. Quantisation lost between 0.3
+and 1.6 points, and the deterministic setting (one title at a time) was also the fast one.
+The larger cost is capacity. Larger encoders and cross-encoder rerankers were the obvious
+levers; the rerankers lost, for reasons that have more to do with label noise than with size,
+and larger encoders were not trained, so we cannot say how much accuracy the size limit
+costs. We expect a larger encoder, or a language model in the loop, to raise accuracy@1
+and to break the budget of roughly 60 to 120 titles per second per core in about 0.4 GB.
+The language-model judges that produced our labels agree with an independent labeller
+on 55 to 60 per cent of shortlist decisions on accelerators. That suggests a hybrid in
+which the CPU model handles the bulk and the low-margin remainder goes to a person
+or, where infrastructure allows, to a larger model.
+
+
+
+                                             23
+
+
+# PDF 第 25 页
+
+10.3     Label noise sets the ceiling
+Every label in this work, training and evaluation alike, came from a language model. The
+production judge agrees with a stronger, independent labeller on half to three fifths of
+evaluation items, and reproduces only about two thirds of its own codes on a second run.
+The gold sets were labelled from candidate lists that included an encoder’s top five. Four
+consequences follow. Differences of a point or two in flat accuracy cannot be read. True
+accuracy is probably well above measured accuracy: the hand audit put it between 0.41
+and 0.54 where 0.306 was measured, although with one judge who could see the model’s
+answer. Rerankers, which fit individual pairs, fail where a contrastive objective averages
+over noise. And it pays to correct labels rather than to drop suspect ones, because a
+wrong code usually points to a neighbouring category, which is still a useful direction for
+an embedding [Song et al. 2023]. The single most valuable missing asset is a human gold
+set: about 3,000 items labelled by two independent annotators with agreement measured
+by Cohen’s kappa [Cohen 1960].
+
+
+10.4     Lessons that transfer
+Several findings are not specific to products. Hubness correction is not optional for pro-
+totype retrieval over thousands of categories; without it the upper levels of the tree win.
+A mid-sized language-model judge should not be shown a whole tree, and even the 120-
+billion-parameter judge, which could read one, agreed more often with the independent
+labeller when it chose from a shortlist (0.584 against 0.507 on GPC); the shortlist should
+be enforced by the output grammar, the judge should echo the item it is answering, and
+both arms of any comparison should be re-run, because its own answers move. Its self-
+reported confidence was useless in one run, where 198 of 198 judgements came back as
+high. Data must be audited before labelling: a “normalised” download of a large web
+corpus had silently removed every accented letter. How results are averaged over scripts
+can reverse a ranking between two models. And a dynamically quantised encoder is not
+a pure function of its input: its output depends on what else is in the batch and on the
+processor’s instruction set, which matters for anyone who compares embeddings across
+machines or caches them.
+
+
+10.5     Limitations
+  1. No human-annotated gold set exists; all labels are produced by language models,
+     and the gold sets are anchored on an encoder’s candidates, with the outside-the-list
+     subset as a partial control.
+  2. Accuracy on an aid goods taxonomy, and on any catalogue held out of training, is
+     unmeasured.
+
+                                            24
+
+
+# PDF 第 26 页
+
+  3. The model has not been evaluated on real retailer assortments from humanitarian
+     operations; Turkish, Arabic and Ukrainian are among 126 training languages but
+     have no dedicated evaluation.
+  4. Only titles are used; descriptions, images, prices and units are not, so the unit check
+     required by commodity vouchers stays outside the model.
+  5. The hand audit had one judge who saw the model’s answer, 103 items and an earlier
+     Google-only model.
+  6. Larger encoders, quantisation-aware training and vocabulary pruning (projected to
+     shrink the encoder from 113 to 69 MB) were not carried out.
+  7. Most comparisons come from single runs without repeated seeds.
+  8. The weights are proprietary and not released; the training data include web-crawled
+     titles and share-alike databases that could not be redistributed, and catalogue texts
+     carry their publishers’ terms.
+
+
+10.6    Responsible use
+The model decides, or helps decide, what people may buy with assistance. Errors that
+block eligible goods fall on recipients, who rarely see why a purchase was refused. We
+therefore regard it as decision support for the staff who map assortments, gated by a
+margin and backed by human review, not as an unattended enforcement mechanism. No
+personal data are involved: the inputs are product titles and catalogue texts.
+
+
+11     Conclusion
+Restricted assistance delivered through retailers depends on a step that is rarely de-
+scribed: every item of every contracted retailer’s assortment has to be mapped onto the
+programme’s goods categories, and mapped again whenever the assortment or the rules
+change. At the size of a national supermarket chain’s assortment, the step is too large
+for manual work.
+   We built catsort to automate it. One multilingual encoder of 118 million parameters
+scores product titles against textual cards of categories, so a programme’s own taxonomy
+can be added by encoding its cards, without retraining. Trained on about a million titles
+in 126 languages labelled by language-model judges, it reaches accuracy@1 of 0.34 to
+0.37 and accuracy@5 of 0.60 to 0.64 on gold sets for GS1 GPC, UNSPSC and ISO 18245
+MCC, 0.32 on merchant labels for the Google Product Taxonomy, and above 0.53 in the
+quarter of answers with the largest margin. It runs on a CPU at 60 to 120 titles per
+second per core in about 0.4 GB of memory.
+
+
+                                            25
+
+
+# PDF 第 27 页
+
+   Hubness correction, training on several catalogues at once, hard negatives and the
+correction of noisy labels moved accuracy. More machine-translated text, filtering of
+suspect labels and cross-encoder rerankers did not. Two results are still unmeasured:
+accuracy on an aid goods taxonomy, and accuracy on any catalogue held out of training.
+Adding a programme’s taxonomy without retraining is therefore a property of the design,
+not yet a measured result. Three things are needed next: a human-annotated gold set
+with two annotators, an evaluation against a real aid goods taxonomy and real retailer
+assortments, and a measured comparison with a larger encoder against the CPU budget.
+    The code, model and data are proprietary and kept in private repositories; the
+training corpus also contains web-crawled and share-alike material that could not be
+redistributed. The model and the data are held on Hugging Face as private reposit-
+ories, https://huggingface.co/confluxlab/catsort and https://huggingface.co/
+datasets/confluxlab/catsort-data; they are not publicly accessible, and access is
+granted only by agreement with Conflux Laboratory.
+
+
+
+
+                                          26
+
+
+# PDF 第 28 页
+
+References
+Atil, Berk, Sarp Aykent, Alexa Chittams, Lisheng Fu, Rebecca J. Passonneau, Evan
+  Radcliffe, Guru Rajan Rajagopal, Adam Sloan, Tomasz Tudrej, Ferhan Ture, Zhe Wu,
+  Lixinyu Xu and Breck Baldwin [6th Aug. 2024]. Non-Determinism of "Deterministic"
+  LLM Settings. url: https://arxiv.org/abs/2408.04667. Pre-published.
+Bogolin, Simion-Vlad, Ioana Croitoru, Hailin Jin, Yang Liu and Samuel Albanie [June
+  2022]. ‘Cross Modal Retrieval with Querybank Normalisation’. In: 2022 IEEE/CVF
+  Conference on Computer Vision and Pattern Recognition (CVPR). 2022 IEEE/CVF
+  Conference on Computer Vision and Pattern Recognition (CVPR). IEEE. url: https:
+  //doi.org/10.1109/cvpr52688.2022.00513.
+Callen, Michael, Miguel Fajardo-Steinhäuser, Michael G. Findley and Tarek Ghani [Nov.
+  2025]. ‘Can Digital Aid Deliver During Humanitarian Crises?’ In: Management Science
+  71.11. url: https://doi.org/10.1287/mnsc.2024.06469.
+CALP Network [Nov. 2023]. The State of the World’s Cash 2023: Cash and Voucher
+  Assistance in Humanitarian Aid. CALP Network. url: https://www.calpnetwork.
+  org/wp-content/uploads/2023/11/The-State-of-the-Worlds-Cash-2023-1.pdf
+  [visited on 08/12/2026].
+– [Apr. 2024]. Minimum Standard for Market Analysis (MISMA). CALP Network. url:
+  https://www.calpnetwork.org/wp-content/uploads/2020/03/calp-misma-en-
+  web-1.pdf [visited on 08/12/2026].
+– [2026]. Glossary of Terms. The CALP Network. url: https://www.calpnetwork.
+  org/resources/glossary-of-terms/ [visited on 08/12/2026].
+Cash-Based Interventions Technical Working Group (CBI TWG) Türkiye [30th Oct.
+  2025]. Summary Note on Financial Service Providers in Türkiye 2025. Technical note.
+  Ankara: UNHCR Operational Data Portal. url: https : / / data . unhcr . org / fr /
+  documents/download/119383 [visited on 08/12/2026].
+Cetinoglu, Talita and Volkan Yilmaz [July 2021]. ‘A Contextual Policy Analysis of a Cash
+  Programme in a Humanitarian Setting: The Case of the Emergency Social Safety Net
+  in Turkey’. In: Disasters 45.3. url: https://doi.org/10.1111/disa.12438.
+Cevahir, Ali and Koji Murakami [Dec. 2016]. ‘Large-Scale Multi-Class and Hierarch-
+  ical Product Categorization for an E-Commerce Giant’. In: Proceedings of COLING
+  2016, the 26th International Conference on Computational Linguistics: Technical Pa-
+  pers. Osaka, Japan: The COLING 2016 Organizing Committee. url: https://aclan
+  thology.org/C16-1051/ [visited on 08/12/2026].
+Chang, Wei-Cheng, Daniel Jiang, Hsiang-Fu Yu, Choon Hui Teo, Jiong Zhang, Kai Zhong,
+  Kedarnath Kolluri, Qie Hu, Nikhil Shandilya, Vyacheslav Ievgrafov, Japinder Singh
+  and Inderjit S. Dhillon [14th Aug. 2021]. ‘Extreme Multi-Label Learning for Semantic
+  Matching in Product Search’. In: Proceedings of the 27th ACM SIGKDD Conference
+
+
+                                          27
+
+
+# PDF 第 29 页
+
+  on Knowledge Discovery &amp; Data Mining. KDD ’21: The 27th ACM SIGKDD
+  Conference on Knowledge Discovery and Data Mining. ACM. url: https://doi.org/
+  10.1145/3447548.3467092.
+Cohen, Jacob [Apr. 1960]. ‘A Coefficient of Agreement for Nominal Scales’. In: Edu-
+  cational and Psychological Measurement 20.1. url: https : / / doi . org / 10 . 1177 /
+  001316446002000104.
+Conneau, Alexis, Kartikay Khandelwal, Naman Goyal, Vishrav Chaudhary, Guillaume
+  Wenzek, Francisco Guzmán, Edouard Grave, Myle Ott, Luke Zettlemoyer and Veselin
+  Stoyanov [2020]. ‘Unsupervised Cross-Lingual Representation Learning at Scale’. In:
+  Proceedings of the 58th Annual Meeting of the Association for Computational Linguist-
+  ics. Proceedings of the 58th Annual Meeting of the Association for Computational
+  Linguistics. Association for Computational Linguistics. url: https://doi.org/10.
+  18653/v1/2020.acl-main.747.
+Conneau, Alexis, Guillaume Lample, Marc’Aurelio Ranzato, Ludovic Denoyer and Hervé
+  Jégou [11th Oct. 2017]. Word Translation Without Parallel Data. url: https://arxiv.
+  org/abs/1710.04087. Pre-published.
+Dawid, A. P. and A. M. Skene [1979]. ‘Maximum Likelihood Estimation of Observer
+  Error-Rates Using the EM Algorithm’. In: Applied Statistics 28.1. url: https://doi.
+  org/10.2307/2346806.
+Dinu, Georgiana, Angeliki Lazaridou and Marco Baroni [20th Dec. 2014]. Improving Zero-
+  Shot Learning by Mitigating the Hubness Problem. url: https://arxiv.org/abs/
+  1412.6568. Pre-published.
+Doocy, Shannon and Hannah Tappis [June 2017]. ‘Cash-Based Approaches in Human-
+  itarian Emergencies: A Systematic Review’. In: Campbell Systematic Reviews: Better
+  Evidence for a Better World 13.1. url: https://doi.org/10.4073/csr.2017.17.
+Ethayarajh, Kawin [2019]. ‘How Contextual Are Contextualized Word Representations?
+  Comparing the Geometry of BERT, ELMo, and GPT-2 Embeddings’. In: Proceed-
+  ings of the 2019 Conference on Empirical Methods in Natural Language Processing
+  and the 9th International Joint Conference on Natural Language Processing (EMNLP-
+  IJCNLP). Proceedings of the 2019 Conference on Empirical Methods in Natural Lan-
+  guage Processing and the 9th International Joint Conference on Natural Language Pro-
+  cessing (EMNLP-IJCNLP). Association for Computational Linguistics. url: https:
+  //doi.org/10.18653/v1/d19-1006.
+Feldbauer, Roman and Arthur Flexer [Apr. 2019]. ‘A Comprehensive Empirical Compar-
+  ison of Hubness Reduction in High-Dimensional Spaces’. In: Knowledge and Informa-
+  tion Systems 59.1. url: https://doi.org/10.1007/s10115-018-1205-y.
+Feng, Fangxiaoyu, Yinfei Yang, Daniel Cer, Naveen Arivazhagan and Wei Wang [2022].
+  ‘Language-Agnostic BERT Sentence Embedding’. In: Proceedings of the 60th Annual
+  Meeting of the Association for Computational Linguistics (Volume 1: Long Papers).
+
+                                          28
+
+
+# PDF 第 30 页
+
+  Proceedings of the 60th Annual Meeting of the Association for Computational Lin-
+  guistics (Volume 1: Long Papers). Association for Computational Linguistics. url:
+  https://doi.org/10.18653/v1/2022.acl-long.62.
+Fensel, D., Ying Ding, B. Omelayenko, E. Schulten, G. Botquin, M. Brown and A. Flett
+  [July 2001]. ‘Product Data Integration in B2B E-Commerce’. In: IEEE Intelligent Sys-
+  tems 16.4. url: https://doi.org/10.1109/5254.941358 [visited on 08/12/2026].
+Fort, Karën and Benoît Sagot [July 2010]. ‘Influence of Pre-Annotation on POS-Tagged
+  Corpus Development’. In: Proceedings of the Fourth Linguistic Annotation Workshop.
+  Uppsala, Sweden: Association for Computational Linguistics. url: https://aclanth
+  ology.org/W10-1807/ [visited on 08/12/2026].
+Geifman, Yonatan and Ran El-Yaniv [23rd May 2017]. Selective Classification for Deep
+  Neural Networks. url: https://arxiv.org/abs/1705.08500. Pre-published.
+Gentilini, Ugo [8th June 2016]. The Other Side of the Coin: The Comparative Evidence
+  of Cash and in-Kind Transfers in Humanitarian Situations? Washington, DC: World
+  Bank. url: https://doi.org/10.1596/978-1-4648-0910-1.
+Gholami, Amir, Sehoon Kim, Zhen Dong, Zhewei Yao, Michael W. Mahoney and Kurt
+  Keutzer [25th Mar. 2021]. A Survey of Quantization Methods for Efficient Neural Net-
+  work Inference. url: https://arxiv.org/abs/2103.13630. Pre-published.
+Gilardi, Fabrizio, Meysam Alizadeh and Maël Kubli [25th July 2023]. ‘ChatGPT Out-
+  performs Crowd Workers for Text-Annotation Tasks’. In: Proceedings of the National
+  Academy of Sciences 120.30. url: https://doi.org/10.1073/pnas.2305016120.
+Google [2026]. Google Product Category [Google_product_category]. Google Merchant
+  Center Help. url: https : / / support . google . com / merchants / answer / 6324436
+  [visited on 08/12/2026].
+GS1 [2026]. Global Product Classification (GPC). GS1. url: https://www.gs1.org/
+  standards/gpc [visited on 08/12/2026].
+Guo, Chuan, Geoff Pleiss, Yu Sun and Kilian Q. Weinberger [14th June 2017]. On Cal-
+  ibration of Modern Neural Networks. url: https://arxiv.org/abs/1706.04599.
+  Pre-published.
+Gupta, Nilesh, Devvrit Khatri, Ankit S Rawat, Srinadh Bhojanapalli, Prateek Jain and
+  Inderjit Dhillon [16th Oct. 2023]. Dual-Encoders for Extreme Multi-Label Classification.
+  url: https://arxiv.org/abs/2310.10636. Pre-published.
+Hara, Kazuo, Ikumi Suzuki, Masashi Shimbo, Kei Kobayashi, Kenji Fukumizu and Miloš
+  Radovanović [21st Feb. 2015]. ‘Localized Centering: Reducing Hubness in Large-Sample
+  Data’. In: Proceedings of the AAAI Conference on Artificial Intelligence 29.1. url:
+  https://doi.org/10.1609/aaai.v29i1.9629.
+Henderson, Matthew, Rami Al-Rfou, Brian Strope, Yun-hsuan Sung, Laszlo Lukacs, Ruiqi
+  Guo, Sanjiv Kumar, Balint Miklos and Ray Kurzweil [1st May 2017]. Efficient Natural
+
+
+
+                                           29
+
+
+# PDF 第 31 页
+
+  Language Response Suggestion for Smart Reply. url: https://arxiv.org/abs/1705.
+  00652. Pre-published.
+Hepp, Martin, Joerg Leukel and Volker Schmitz [Sept. 2007]. ‘A Quantitative Analysis
+  of Product Categorization Standards: Content, Coverage, and Maintenance of eCl@ss,
+  UNSPSC, eOTD, and the RosettaNet Technical Dictionary’. In: Knowledge and In-
+  formation Systems 13.1. url: https://doi.org/10.1007/s10115-006-0054-2.
+Hidrobo, Melissa, John Hoddinott, Amber Peterman, Amy Margolies and Vanessa Mor-
+  eira [Mar. 2014]. ‘Cash, Food, or Vouchers? Evidence from a Randomized Experi-
+  ment in Northern Ecuador’. In: Journal of Development Economics 107. url: https:
+  //doi.org/10.1016/j.jdeveco.2013.11.009.
+International Organization for Standardization [2023]. ISO 18245:2023 Retail Financial
+  Services — Merchant Category Codes. International Standard. Geneva: International
+  Organization for Standardization. url: https://www.iso.org/standard/79450.html
+  [visited on 08/12/2026].
+Jacob, Benoit, Skirmantas Kligys, Bo Chen, Menglong Zhu, Matthew Tang, Andrew
+  Howard, Hartwig Adam and Dmitry Kalenichenko [June 2018]. ‘Quantization and
+  Training of Neural Networks for Efficient Integer-Arithmetic-Only Inference’. In: 2018
+  IEEE/CVF Conference on Computer Vision and Pattern Recognition. 2018 IEEE/CVF
+  Conference on Computer Vision and Pattern Recognition (CVPR). IEEE. url: https:
+  //doi.org/10.1109/cvpr.2018.00286.
+Karpukhin, Vladimir, Barlas Oguz, Sewon Min, Patrick Lewis, Ledell Wu, Sergey Edunov,
+  Danqi Chen and Wen-tau Yih [2020]. ‘Dense Passage Retrieval for Open-Domain Ques-
+  tion Answering’. In: Proceedings of the 2020 Conference on Empirical Methods in Nat-
+  ural Language Processing (EMNLP). Proceedings of the 2020 Conference on Empirical
+  Methods in Natural Language Processing (EMNLP). Association for Computational
+  Linguistics. url: https://doi.org/10.18653/v1/2020.emnlp-main.550.
+Kim, Sehoon, Amir Gholami, Zhewei Yao, Michael W. Mahoney and Kurt Keutzer
+  [5th Jan. 2021]. I-BERT: Integer-Only BERT Quantization. url: https : / / arxiv .
+  org/abs/2101.01321. Pre-published.
+Kozareva, Zornitsa [2015]. ‘Everyone Likes Shopping! Multi-Class Product Categoriza-
+  tion for e-Commerce’. In: Proceedings of the 2015 Conference of the North American
+  Chapter of the Association for Computational Linguistics: Human Language Technolo-
+  gies. Proceedings of the 2015 Conference of the North American Chapter of the Asso-
+  ciation for Computational Linguistics: Human Language Technologies. Association for
+  Computational Linguistics. url: https://doi.org/10.3115/v1/n15-1147.
+Kudugunta, Sneha, Isaac Caswell, Biao Zhang, Xavier Garcia, Christopher A. Choquette-
+  Choo, Katherine Lee, Derrick Xin, Aditya Kusupati, Romi Stella, Ankur Bapna and Or-
+  han Firat [9th Sept. 2023]. MADLAD-400: A Multilingual And Document-Level Large
+  Audited Dataset. url: https://arxiv.org/abs/2309.04662. Pre-published.
+
+                                          30
+
+
+# PDF 第 32 页
+
+Lin, Yiu-Chang, Pradipto Das and Ankur Datta [2018]. ‘Overview of the SIGIR 2018
+  eCom Rakuten Data Challenge’. In: Proceedings of the SIGIR 2018 Workshop on eCo-
+  mmerce (eCom 2018). Vol. 2319. CEUR Workshop Proceedings. url: https://ceur-
+  ws.org/Vol-2319/ecom18DC_paper_13.pdf [visited on 08/12/2026].
+Maghsoudi, Amin, Russell Harpring, Wojciech D. Piotrowicz and Graham Heaslip [Jan.
+  2023]. ‘Cash and Voucher Assistance along Humanitarian Supply Chains: A Literature
+  Review and Directions for Future Research’. In: Disasters 47.1. url: https://doi.
+  org/10.1111/disa.12520.
+Miles, Alistair and Sean Bechhofer [18th Aug. 2009]. SKOS Simple Knowledge Organiz-
+  ation System Reference. W3C Recommendation. World Wide Web Consortium. url:
+  https://www.w3.org/TR/skos-reference/ [visited on 08/12/2026].
+Mu, Jiaqi, Suma Bhat and Pramod Viswanath [5th Feb. 2017]. All-but-the-Top: Simple
+  and Effective Postprocessing for Word Representations. url: https://arxiv.org/
+  abs/1702.01417. Pre-published.
+Muennighoff, Niklas, Nouamane Tazi, Loic Magne and Nils Reimers [2023]. ‘MTEB:
+  Massive Text Embedding Benchmark’. In: Proceedings of the 17th Conference of the
+  European Chapter of the Association for Computational Linguistics. Proceedings of
+  the 17th Conference of the European Chapter of the Association for Computational
+  Linguistics. Association for Computational Linguistics. url: https://doi.org/10.
+  18653/v1/2023.eacl-main.148.
+Nielsen, Beatrix M. G. and Lars Kai Hansen [30th Nov. 2023]. Hubness Reduction Im-
+  proves Sentence-BERT Semantic Spaces. url: https://arxiv.org/abs/2311.18364.
+  Pre-published.
+Nigam, Priyanka, Yiwei Song, Vijai Mohan, Vihan Lakshman, Weitian (Allen) Ding,
+  Ankit Shingavi, Choon Hui Teo, Hao Gu and Bing Yin [25th July 2019]. ‘Semantic
+  Product Search’. In: Proceedings of the 25th ACM SIGKDD International Conference
+  on Knowledge Discovery &amp; Data Mining. KDD ’19: The 25th ACM SIGKDD
+  Conference on Knowledge Discovery and Data Mining. ACM. url: https://doi.org/
+  10.1145/3292500.3330759.
+Northcutt, Curtis, Lu Jiang and Isaac Chuang [14th Apr. 2021]. ‘Confident Learning: Es-
+  timating Uncertainty in Dataset Labels’. In: Journal of Artificial Intelligence Research
+  70. url: https://doi.org/10.1613/jair.1.12125.
+Northcutt, Curtis G., Anish Athalye and Jonas Mueller [26th Mar. 2021]. Pervasive Label
+  Errors in Test Sets Destabilize Machine Learning Benchmarks. url: https://arxiv.
+  org/abs/2103.14749. Pre-published.
+ONNX Runtime developers [2026]. ONNX Runtime. Microsoft. url: https://onnxrunt
+  ime.ai/ [visited on 08/12/2026].
+
+
+
+
+                                           31
+
+
+# PDF 第 33 页
+
+Oord, Aaron van den, Yazhe Li and Oriol Vinyals [10th July 2018]. Representation Learn-
+  ing with Contrastive Predictive Coding. url: https://arxiv.org/abs/1807.03748.
+  Pre-published.
+OpenAI [8th Aug. 2025]. Gpt-Oss-120b & Gpt-Oss-20b Model Card. url: https : / /
+  arxiv.org/abs/2508.10925. Pre-published.
+Özler, Berk, Çiğdem Çelik, Scott Cunningham, P. Facundo Cuevas and Luca Parisotto
+  [Nov. 2021]. ‘Children on the Move: Progressive Redistribution of Humanitarian Cash
+  Transfers among Refugees’. In: Journal of Development Economics 153. url: https:
+  //doi.org/10.1016/j.jdeveco.2021.102733.
+Peeters, Ralph and Christian Bizer [25th Apr. 2022]. ‘Supervised Contrastive Learning for
+  Product Matching’. In: Companion Proceedings of the Web Conference 2022. WWW
+  ’22: The ACM Web Conference 2022. ACM. url: https : / / doi . org / 10 . 1145 /
+  3487553.3524254.
+Primpeli, Anna, Ralph Peeters and Christian Bizer [13th May 2019]. ‘The WDC Training
+  Dataset and Gold Standard for Large-Scale Product Matching’. In: Companion Pro-
+  ceedings of The 2019 World Wide Web Conference. WWW ’19: The Web Conference.
+  ACM. url: https://doi.org/10.1145/3308560.3316609.
+Qu, Yingqi, Yuchen Ding, Jing Liu, Kai Liu, Ruiyang Ren, Wayne Xin Zhao, Daxi-
+  ang Dong, Hua Wu and Haifeng Wang [2021]. ‘RocketQA: An Optimized Training
+  Approach to Dense Passage Retrieval for Open-Domain Question Answering’. In: Pro-
+  ceedings of the 2021 Conference of the North American Chapter of the Association for
+  Computational Linguistics: Human Language Technologies. Proceedings of the 2021
+  Conference of the North American Chapter of the Association for Computational Lin-
+  guistics: Human Language Technologies. Association for Computational Linguistics.
+  url: https://doi.org/10.18653/v1/2021.naacl-main.466.
+Radovanović, Miloš, Alexandros Nanopoulos and Mirjana Ivanović [2010]. ‘Hubs in Space:
+  Popular Nearest Neighbors in High-Dimensional Data’. In: Journal of Machine Learn-
+  ing Research 11.86. url: https://jmlr.org/papers/v11/radovanovic10a.html
+  [visited on 08/12/2026].
+Reddy, Chandan K., Lluís Màrquez, Fran Valero, Nikhil Rao, Hugo Zaragoza, Sambaran
+  Bandyopadhyay, Arnab Biswas, Anlu Xing and Karthik Subbian [14th June 2022].
+  Shopping Queries Dataset: A Large-Scale ESCI Benchmark for Improving Product
+  Search. url: https://arxiv.org/abs/2206.06588. Pre-published.
+Reimers, Nils and Iryna Gurevych [2019]. ‘Sentence-BERT: Sentence Embeddings Us-
+  ing Siamese BERT-Networks’. In: Proceedings of the 2019 Conference on Empirical
+  Methods in Natural Language Processing and the 9th International Joint Conference
+  on Natural Language Processing (EMNLP-IJCNLP). Proceedings of the 2019 Confer-
+  ence on Empirical Methods in Natural Language Processing and the 9th International
+
+
+
+                                           32
+
+
+# PDF 第 34 页
+
+   Joint Conference on Natural Language Processing (EMNLP-IJCNLP). Association for
+   Computational Linguistics. url: https://doi.org/10.18653/v1/d19-1410.
+Reimers, Nils and Iryna Gurevych [2020]. ‘Making Monolingual Sentence Embeddings
+   Multilingual Using Knowledge Distillation’. In: Proceedings of the 2020 Conference
+   on Empirical Methods in Natural Language Processing (EMNLP). Proceedings of the
+   2020 Conference on Empirical Methods in Natural Language Processing (EMNLP).
+   Association for Computational Linguistics. url: https://doi.org/10.18653/v1/
+   2020.emnlp-main.365.
+Robinson, Joshua, Ching-Yao Chuang, Suvrit Sra and Stefanie Jegelka [9th Oct. 2020].
+   Contrastive Learning with Hard Negative Samples. url: https://arxiv.org/abs/
+   2010.04592. Pre-published.
+Robson, Matthew, Frank Vollmer, Basak Berçin Doğan and Nils Grede [July 2024]. ‘Dis-
+   tributional Impacts of Cash Transfers on the Multidimensional Poverty of Refugees:
+   The Emergency Social Safety Net in Turkey’. In: World Development 179. url: https:
+   //doi.org/10.1016/j.worlddev.2024.106599.
+Sanh, Victor, Lysandre Debut, Julien Chaumond and Thomas Wolf [2nd Oct. 2019].
+   DistilBERT, a Distilled Version of BERT: Smaller, Faster, Cheaper and Lighter. url:
+   https://arxiv.org/abs/1910.01108. Pre-published.
+Schnitzer, Dominik, Arthur Flexer, Markus Schedl and Gerhard Widmer [2012]. ‘Local
+   and Global Scaling Reduce Hubs in Space’. In: Journal of Machine Learning Re-
+   search 13.92. url: https : / / jmlr . org / papers / v13 / schnitzer12a . html [visited
+   on 08/12/2026].
+Shen, Dan, Jean-David Ruvini and Badrul Sarwar [29th Oct. 2012]. ‘Large-Scale Item
+   Categorization for e-Commerce’. In: Proceedings of the 21st ACM International Con-
+   ference on Information and Knowledge Management. CIKM’12: 21st ACM Interna-
+   tional Conference on Information and Knowledge Management. ACM. url: https:
+   //doi.org/10.1145/2396761.2396838.
+Shopify [2026]. Shopify’s Standard Product Taxonomy. GitHub. url: https://github.
+   com/Shopify/product-taxonomy [visited on 08/12/2026].
+Silla, Carlos N. and Alex A. Freitas [Jan. 2011]. ‘A Survey of Hierarchical Classification
+   across Different Application Domains’. In: Data Mining and Knowledge Discovery 22.1–
+   2. url: https://doi.org/10.1007/s10618-010-0175-9.
+Snell, Jake, Kevin Swersky and Richard S. Zemel [15th Mar. 2017]. Prototypical Networks
+   for Few-Shot Learning. url: https://arxiv.org/abs/1703.05175. Pre-published.
+Song, Hwanjun, Minseok Kim, Dongmin Park, Yooju Shin and Jae-Gil Lee [Nov. 2023].
+   ‘Learning From Noisy Labels With Deep Neural Networks: A Survey’. In: IEEE Trans-
+   actions on Neural Networks and Learning Systems 34.11. url: https://doi.org/10.
+   1109/tnnls.2022.3152527.
+
+
+
+                                           33
+
+
+# PDF 第 35 页
+
+Sun, Chong, Narasimhan Rampalli, Frank Yang and AnHai Doan [Aug. 2014]. ‘Chimera’.
+  In: Proceedings of the VLDB Endowment 7.13. url: https://doi.org/10.14778/
+  2733004.2733024.
+Suzuki, Ikumi, Kazuo Hara, Masashi Shimbo, Marco Saerens and Kenji Fukumizu [2013].
+  ‘Centering Similarity Measures to Reduce Hubs’. In: Proceedings of the 2013 Confer-
+  ence on Empirical Methods in Natural Language Processing. Proceedings of the 2013
+  Conference on Empirical Methods in Natural Language Processing. Association for
+  Computational Linguistics. url: https://doi.org/10.18653/v1/d13-1058.
+Tan, Liling, Maggie Yundi Li and Stanley Kok [30th Sept. 2020]. ‘E-Commerce Product
+  Categorization via Machine Translation’. In: ACM Transactions on Management In-
+  formation Systems 11.3. url: https://doi.org/10.1145/3382189.
+Törnberg, Petter [13th Apr. 2023]. ChatGPT-4 Outperforms Experts and Crowd Workers
+  in Annotating Political Twitter Messages with Zero-Shot Learning. url: https : / /
+  arxiv.org/abs/2304.06588. Pre-published.
+UNHCR [2022]. UNHCR Policy on Cash-Based Interventions 2022–2026. Geneva: UN-
+  HCR. url: https://data.unhcr.org/en/documents/details/95365 [visited on
+  08/12/2026].
+United Nations Global Marketplace [2026]. United Nations Standard Products and Ser-
+  vices Code (UNSPSC). UNGM. url: https://www.ungm.org/public/unspsc [visited
+  on 08/12/2026].
+United Nations Statistics Division [2018]. Classification of Individual Consumption Ac-
+  cording to Purpose (COICOP) 2018. New York: United Nations, No. 99. url: https:
+  //unstats.un.org/unsd/classifications/unsdclassifications/COICOP_2018_-
+  _pre-edited_white_cover_version_-_2018-12-26.pdf [visited on 08/12/2026].
+Wang, Liang, Nan Yang, Xiaolong Huang, Binxing Jiao, Linjun Yang, Daxin Jiang, Ran-
+  gan Majumder and Furu Wei [7th Dec. 2022]. Text Embeddings by Weakly-Supervised
+  Contrastive Pre-Training. url: https://arxiv.org/abs/2212.03533. Pre-published.
+Wang, Liang, Nan Yang, Xiaolong Huang, Linjun Yang, Rangan Majumder and Furu Wei
+  [8th Feb. 2024]. Multilingual E5 Text Embeddings: A Technical Report. url: https:
+  //arxiv.org/abs/2402.05672. Pre-published.
+Wang, Peiyi, Lei Li, Liang Chen, Zefan Cai, Dawei Zhu, Binghuai Lin, Yunbo Cao, Qi
+  Liu, Tianyu Liu and Zhifang Sui [29th May 2023]. Large Language Models Are Not Fair
+  Evaluators. url: https://arxiv.org/abs/2305.17926. Pre-published.
+Wang, Wenhui, Furu Wei, Li Dong, Hangbo Bao, Nan Yang and Ming Zhou [25th Feb.
+  2020]. MiniLM: Deep Self-Attention Distillation for Task-Agnostic Compression of Pre-
+  Trained Transformers. url: https://arxiv.org/abs/2002.10957. Pre-published.
+Wang, Xuezhi, Jason Wei, Dale Schuurmans, Quoc Le, Ed Chi, Sharan Narang, Aakank-
+  sha Chowdhery and Denny Zhou [21st Mar. 2022]. Self-Consistency Improves Chain of
+
+
+
+                                          34
+
+
+# PDF 第 36 页
+
+  Thought Reasoning in Language Models. url: https://arxiv.org/abs/2203.11171.
+  Pre-published.
+WFP Office of the Inspector General [Oct. 2023]. Internal Audit of WFP’s Supply Chain
+  Cash-Based Transfers, Retail and Markets Unit. Internal audit report. Rome: World
+  Food Programme, AR/23/14. url: https://docs.wfp.org/api/documents/WFP-
+  0000154643/download/ [visited on 08/12/2026].
+World Food Programme [2014]. Cash and Vouchers Manual. Manual, second edition.
+  Rome: World Food Programme. url: https://www.calpnetwork.org/wp-content/
+  uploads/2020/01/cash-and-vouchers-manual-wfp-second-edition.pdf [visited
+  on 08/12/2026].
+Xiong, Lee, Chenyan Xiong, Ye Li, Kwok-Fung Tang, Jialin Liu, Paul Bennett, Junaid
+  Ahmed and Arnold Overwijk [1st July 2020]. Approximate Nearest Neighbor Negative
+  Contrastive Learning for Dense Text Retrieval. url: https://arxiv.org/abs/2007.
+  00808. Pre-published.
+Yang, An, Anfeng Li, Baosong Yang, Beichen Zhang, Binyuan Hui, Bo Zheng, Bowen Yu,
+  Chang Gao, Chengen Huang, Chenxu Lv, Chujie Zheng, Dayiheng Liu, Fan Zhou, Fei
+  Huang, Feng Hu, Hao Ge, Haoran Wei, Huan Lin, Jialong Tang, Jian Yang, Jianhong
+  Tu, Jianwei Zhang, Jianxin Yang, Jiaxi Yang, Jing Zhou, Jingren Zhou, Junyang Lin,
+  Kai Dang, Keqin Bao, Kexin Yang, Le Yu, Lianghao Deng, Mei Li, Mingfeng Xue,
+  Mingze Li, Pei Zhang, Peng Wang, Qin Zhu, Rui Men, Ruize Gao, Shixuan Liu, Shuang
+  Luo, Tianhao Li, Tianyi Tang, Wenbiao Yin, Xingzhang Ren, Xinyu Wang, Xinyu
+  Zhang, Xuancheng Ren, Yang Fan, Yang Su, Yichang Zhang, Yinger Zhang, Yu Wan,
+  Yuqiong Liu, Zekun Wang, Zeyu Cui, Zhenru Zhang, Zhipeng Zhou and Zihan Qiu
+  [14th May 2025]. Qwen3 Technical Report. url: https : / / arxiv . org / abs / 2505 .
+  09388. Pre-published.
+Yin, Wenpeng, Jamaal Hay and Dan Roth [2019]. ‘Benchmarking Zero-Shot Text Classi-
+  fication: Datasets, Evaluation and Entailment Approach’. In: Proceedings of the 2019
+  Conference on Empirical Methods in Natural Language Processing and the 9th Interna-
+  tional Joint Conference on Natural Language Processing (EMNLP-IJCNLP). Proceed-
+  ings of the 2019 Conference on Empirical Methods in Natural Language Processing
+  and the 9th International Joint Conference on Natural Language Processing (EMNLP-
+  IJCNLP). Association for Computational Linguistics. url: https://doi.org/10.
+  18653/v1/d19-1404.
+Zafrir, Ofir, Guy Boudoukh, Peter Izsak and Moshe Wasserblat [14th Oct. 2019].
+  Q8BERT: Quantized 8Bit BERT. url: https : / / arxiv . org / abs / 1910 . 06188.
+  Pre-published.
+Zheng, Lianmin, Wei-Lin Chiang, Ying Sheng, Siyuan Zhuang, Zhanghao Wu, Yonghao
+  Zhuang, Zi Lin, Zhuohan Li, Dacheng Li, Eric P. Xing, Hao Zhang, Joseph E. Gonzalez
+
+
+
+                                         35
+
+
+# PDF 第 37 页
+
+and Ion Stoica [9th June 2023]. Judging LLM-as-a-Judge with MT-Bench and Chatbot
+Arena. url: https://arxiv.org/abs/2306.05685. Pre-published.
+
+
+
+
+                                     36
+
+
+# PDF 第 38 页
+
+A         Training settings
+                       Table 8: Training settings of the final model.
+
+Setting                Contrastive stage                   Hard-negative stage
+Base model             multilingual E5-small               output of the contrastive stage
+Loss                   multiple-negatives ranking          multiple-negatives ranking
+Training pairs         1,293,061                           same corpus plus 0.28 million
+                                                           Google-only rows
+Negatives              in-batch                            in-batch plus 3 mined per pair
+Mining pool            –                                   top 100 of the stage-one index
+Mining guards          –                                   hierarchy; score ratio 0.85;
+                                                           also-acceptable codes
+Epochs                 4                                   2
+Learning rate          2 × 10−5                            1 × 10−5
+Precision              bfloat16                            bfloat16
+Maximum input          64 tokens                           64 tokens
+length
+Batch rules            no repeated text; at most 500       as stage one
+                       pairs per card
+
+
+
+
+B      Rules for language-model judges
+The rules below were each adopted after a measurement described in Sections 5.2 and 9.4.
+    1. Show a shortlist of about 50 candidates from a retriever rather than the whole tree; a
+       30-billion-parameter judge failed on whole trees, and a 120-billion-parameter judge
+       read them but agreed less often than from a shortlist.
+    2. Declare the shortlist codes as an enumeration in the output grammar, so that a
+       code outside it cannot be decoded.
+    3. Require the judge to echo each title it answers, to catch answers attached to the
+       wrong item of a batch.
+    4. Build the instructions for each request from the catalogues it actually carries; an
+       instruction to leave a catalogue empty when nothing fits, harmless across four cata-
+       logues, became permission not to answer when only one was sent (empty answers
+       fell from 9.7 per cent to zero once it was replaced by “climb to the nearest correct
+       parent or answer with low confidence”).
+    5. Keep the model’s reasoning; a lower reasoning budget lost six correct answers in
+       103 and doubled refusals.
+    6. Set the output-token limit high enough that no answer is cut off, and check the
+       server’s count of truncated responses rather than the client’s.
+
+
+                                             37
+
+
+# PDF 第 39 页
+
+    7. Re-run both arms of every comparison, because the judge reproduces only about
+       two thirds of its own codes.
+
+
+C        Data sources and terms
+                   Table 9: Sources of training titles and their terms.
+
+Source                                                 Rows    Terms
+Web Data Commons product titles (Common Crawl)       411,455   Common Crawl terms; titles
+                                                               only
+  near-duplicates inheriting a label                  90,608   as above
+  further titles labelled directly                    76,323   as above
+Synthetic titles from an open-weight model           307,153   no third-party rights
+                                                               claimed
+California public procurement                         32,623   open data, attribution
+Chile public procurement                              18,556   public information,
+                                                               attribution
+Colombia public procurement                           18,204   open data
+Peru public procurement                               15,067   CC BY 4.0
+Paraguay public procurement                           13,616   CC BY 4.0
+Australian public procurement                          9,738   CC BY 3.0 AU
+Dominican Republic public procurement                  9,659   ODbL 1.0
+Shopify product catalogue                             38,355   Apache 2.0
+Open Food Facts                                      185,855   ODbL 1.0
+
+
+    The rows above Shopify sum to the 1,003,002 rows of the main corpus; Shopify
+and Open Food Facts are the Google-only additions. The base encoder is re-
+leased under the MIT licence.          The category catalogues keep their publishers’
+terms; the ISO 18245 code list was read from a purchased copy of the stand-
+ard. Code, model weights and data are held in private repositories of the author’s
+laboratory and can be made available on request, subject to the terms above.
+The model is at https://huggingface.co/confluxlab/catsort and the data at
+https://huggingface.co/datasets/confluxlab/catsort-data; both repositories are
+private, so the links open only for accounts that have been granted access.
+
+
+
+
+                                             38

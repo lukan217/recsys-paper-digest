@@ -1,0 +1,1576 @@
+# PDF 第 1 页
+
+                                                                Cartridges at Scale: Training Modular
+                                                              KV Caches over Large Document Collections
+
+                                                           Momchil Hardalov       Gonzalo Iglesias Adrià de Gispert
+                                                                                  Amazon AGI
+                                                                     {momchilh, gjii, agispert}@amazon.com
+
+
+
+                                                                                                                                  Joint training enables
+                                                             Abstract                                            90                 selective attention
+                                                                                                                                   across all cartridges
+                                                                                                                                                                                    Oracle (Text)
+                                                                                                                 80
+                                            Large Language Models can reason over long
+arXiv:2606.04557v2 [cs.CL] 9 Dec 2026
+
+
+
+
+                                            contexts, yet prefilling millions of tokens                          70
+
+
+
+
+                                                                                                  Accuracy (%)
+                                            is wasteful as much of the content remains                           60                                Trained in Isolation, Prompt: Oracle Cartridge
+                                                                                                                                                   Trained in Isolation, Prompt: 20 Cartridges
+                                            static across queries. Cartridges (Eyuboglu                                                            Joint Training, Prompt: 20 Cartridges
+                                                                                                                 50
+                                            et al., 2026) address this by distilling docu-
+                                            ment collections into reusable key-value (KV)                        40         Isolated carts                                            No Context
+                                                                                                                           catastrophically
+                                                                                                                               interfere
+                                            caches that eliminate prefilling while preserv-                      30
+                                            ing accuracy. A critical limitation of this ap-
+                                                                                                                 20
+                                            proach is that cartridges are monolithic and                              0   2000         4000          6000         8000        10000         12000
+                                            non-compositional: encoding an entire collec-                                                       Training Step
+                                            tion into a single KV block does not scale,
+                                            and naively mixing cartridges trained in iso-           Figure 1: Performance of per-document trained Car-
+                                            lation collapses performance to near chance.            tridges on LongHealth (Adams et al. (2025), docs: 20
+                                            We introduce Cartridges at Scale (CAS), a               patient notes, ∼232K tokens). Oracle – only the patient
+                                            training framework for scalable multi-cartridge         Cartridge is presented in the prompt; Full – all cartridges
+                                            learning with dynamic distractor mixing and             are presented. Details in § 4, Training Regime.
+                                            a memory-efficient budget manager that ro-
+                                            tates hundreds of per-document cartridges be-
+                                            tween GPU and persistent storage. Our ap-              access to document collections—such as enter-
+                                            proach scales to collections exceeding a mil-          prise knowledge bases, patient records, and le-
+                                            lion tokens, improving over a monolithic car-          gal corpora—repeatedly processing the same docu-
+                                            tridge by 10–31 points at comparable token             ments for each query is prohibitively expensive.
+                                            budgets. Oracle cartridge accuracy falls within
+                                            2–6 points of full in-context learning even at
+                                                                                                      Retrieval-augmented generation (RAG, Lewis
+                                            high compression. We also show that the recipe         et al. (2020); Guu et al. (2020)) mitigates this by re-
+                                            and its self-study data transfer across model          trieving only the most relevant text chunks at query
+                                            sizes. When paired with retrieval for cartridge        time, but each retrieved chunk is a fragment of
+                                            selection, CAS matches or exceeds conven-              the original document, forcing the model to reason
+                                            tional RAG accuracy while consuming 3–4×               over incomplete information.
+                                            fewer prompt tokens. Our code is available
+                                                                                                      Prior work has proposed reducing KV-cache size
+                                            at https://github.com/amazon-science/
+                                            cas-cartridges-at-scale.                               via token eviction or merging (Zhang et al., 2023;
+                                                                                                   Kang et al., 2024; Liu et al., 2025a), or compress-
+                                        1   Introduction                                           ing text into soft (Mu et al., 2023; Rakotonirina
+                                                                                                   and Baroni, 2024; Cheng et al., 2024; Louis et al.,
+                                        Large language models (LLMs) can reason over               2025) or discrete (Jiang et al., 2023; Pan et al.,
+                                        information in their context window (Snell et al.,         2024) token representations. These approaches of-
+                                        2025; OpenAI, 2024, 2025b; Guo et al., 2025;               ten require expensive runtime prefills, rely on a
+                                        Google, 2025; Anthropic, 2025; OpenAI, 2025a;              separate encoder, or lose information from long
+                                        Amazon AGI, 2025), however this capability                 documents (Łajewska et al., 2025).
+                                        comes at a cost that scales with context length—              More recently, researchers have explored en-
+                                        both in latency (prefill time) and memory (KV              coding documents into compact, reusable repre-
+                                        cache size). For applications requiring persistent         sentations that can be loaded into the model KV
+
+                                                                                              1
+
+
+# PDF 第 2 页
+
+cache at inference time without additional compu-                abling joint training of hundreds of cartridges
+tational cost (Devoto et al., 2025; Kim et al., 2025;            within a fixed GPU memory budget.
+Zweiger et al., 2026). Cartridges (Eyuboglu et al.,
+2026) proposed training a small set of key-value             • We propose improved self-study data generation
+vectors per document collection via context dis-               via proportional-to-length sampling and batched
+tillation, achieving 10–100× compression while                 multi-question generation, reducing synthesis
+preserving the model’s ability to answer questions             cost by up to 20× while improving fact cover-
+about the encoded content; at nearly every stor-               age; the synthesized data can be reused to train
+age budget, they are also more accurate than keep-             cartridges for models of the same family.
+ing documents in context or in the model param-              • We demonstrate that per-document cartridges
+eters (Rakotonirina et al., 2026). However, their              consistently outperform a single monolithic car-
+approach relies on a single monolithic cartridge               tridge by up to 30 points across five diverse
+per collection, which does not scale to real-world             benchmarks, with compression tolerance rang-
+document collections: loading all documents into               ing from near-lossless at 100× for short techni-
+one cache bloats the prefix with irrelevant tokens,            cal documents to up to 5% relative performance
+while information-dense content (e.g., financial ta-           drop for table-heavy financial filings.
+bles, clinical notes, technical specifications) cannot
+be highly compressed without loss. Moreover, a               • We show that Cartridge RAG matches or exceeds
+single monolithic cartridge is inflexible to future            Text RAG accuracy at up to 4× fewer prompt
+changes: updating or adding a single document                  tokens, combining the efficiency of compressed
+requires re-encoding the entire KV cache. The                  KV caches with the selectivity of dense retrieval.
+natural alternative—one cartridge per document—
+exposes a more fundamental flaw: as Figure 1
+                                                             2     Cartridges at Scale (CAS) Training
+shows, mixing cartridges trained in isolation leads
+to model collapse—each cartridge performs well in            Background. Our work builds on the Cartridge
+the oracle setting (one correct cartridge loaded), but       framework of (Eyuboglu et al., 2026). A Cartridge
+loading all cartridges simultaneously drops perfor-          Z ∈ RL×p×d×2 is a compact, trainable KV cache
+mance to near-chance, as the model never learned             that encodes a context of nC tokens as a fixed-size
+to selectively attend across independently trained           prefix of length p ≪ nC that is injected into the
+KV prefixes.                                                 model’s attention layers L (of size d), yielding
+    In this work, we introduce CAS, a framework for          compression ratios of 10–100× while integrating
+training and deploying cartridges at scale over col-         directly into existing inference servers.
+lections of hundreds of documents and millions of               The Cartridge is trained via a context-distillation
+tokens. CAS proposes a training regime based on              objective using training data generated through
+dynamic cartridge rotation and mixing that closes            Self-Study: the corpus is chunked into subcor-
+the performance gap of isolated training (Fig. 1)            pora c̃, and the LLM generates synthetic question–
+while remaining feasible within current GPU mem-             answer pairs about each chunk using diverse seed
+ory constraints. We further show that CAS inte-              prompts (Eyuboglu et al., 2026). The loss min-
+grates naturally with dense retrieval for cartridge          imizes the KL divergence between a teacher (a
+selection, enabling a practical deployment path that         model with the subcorpus in context) and a student
+matches or exceeds text RAG efficiency. Our con-             (the same model augmented with the Cartridge).
+tributions are as follows:                                   All model parameters remain frozen—only the key-
+                                                             value vectors in Z receive gradients.
+• We show that independently trained cartridges
+  suffer catastrophic interference at inference time,        2.1    Training with Multiple Cartridges
+  collapsing to near-chance performance, and that            Although Eyuboglu et al. (2026) discuss that inde-
+  joint training with distractor cartridges removes          pendently trained Cartridges can be combined by
+  this degradation.                                          concatenating their KV caches, this composition
+                                                             was never explicitly tested. Figure 1 shows that
+• We propose CAS, a scalable training framework              mixing caches trained in isolation—independently
+  with GPU ↔ persistent storage swapping, op-                and without awareness of other Cartridges that may
+  timizer offloading, and prioritized rotation, en-          coexist at inference time—leads to model collapse.
+
+                                                         2
+
+
+# PDF 第 3 页
+
+(a) Self-Study. For each document                  (b) Training. Each document di is as-          (c) Inference. A selection function ac-
+di , we sample a list of questions us-             signed a dedicated cartridge. A bud-           tivates k cartridges from the store. The
+ing MQ . Subsequently, the answers                 get manager keeps only B cartridges            selected cartridges are concatenated
+along with the logits from the target              on GPU and rotates the pool every R            and prepended to the query tokens be-
+teacher MA are collected.                          steps.                                         fore decoding.
+
+                                     Figure 2: Cartridges at Scale (CAS) End-to-End Pipeline.
+
+
+Additionally, naive scaling to very large Cartridge                           Pool rotation. Every R optimizer steps, we ro-
+sizes is not feasible since training over large docu-                         tate the active cartridges in the GPU pool: a fraction
+ment collections has high memory requirements.1                               ϕ of the pool is evicted and replaced with new car-
+   To address these limitations, we introduce CAS,                            tridges from persistent storage. Evicted cartridges
+a training and inference framework that supports                              receive no gradients until they are moved back to
+the use of N cartridges simultaneously (Figure 2).                            GPU. Setting R = 1 and ϕ = 1 rotates the entire
+                                                                              pool at every step, maximizing diversity but incur-
+Mixed-visibility training. Mixed-visibility train-
+                                                                              ring the highest data-transfer overhead. Larger R
+ing is key for learning KV representations that al-
+                                                                              or smaller ϕ amortize this overhead by increasing
+low the frozen model to selectively attend to the
+                                                                              the duration for which cartridges remain active, at
+relevant cartridge in the presence of distractors, di-
+                                                                              the cost of slower turnover and reduced exposure
+rectly optimizing for the multi-cartridge inference
+                                                                              to diverse cartridges during training. The rotation
+setting. To achieve this, we adapt the KL loss as
+                                                                              policy preferentially swaps in cartridges that have
+follows: let Z ∗ ∈ {Z1 , . . . , ZN } be the relevant
+                                                                              received the fewest optimizer steps, ensuring uni-
+cartridge for example x, Zpool the cartridge pool,
+                                                                              form document coverage.
+Zdist = Zpool \ Z ∗ the distractor candidates, and
+                                                                                 To ensure the consistency of the RoPE embed-
+k ∼ U(kmin , kmax ), then the loss becomes:
+                                                                              dings (Su et al., 2024), query token position IDs
+       {︄                                                                     must be offset by the total number of active car-
+         Z∗                        w.p. Piso                                  tridge KV tokens, which occupy the prefix of the
+  Z̃ =                                                              (1)
+         Z ∗ ∪ S, S ∼ U(Zdist , k) w.p. 1 − Piso                              sequence. This offset is recomputed at each step
+                                                                              based on the actual number of tokens contributed
+                                                                              by the active cartridges.
+               |x|
+            ∑︂ ∑︂
+                                                                    (2)
+                             (︁                                )︁
+  L(Z) =                  DKL F(· | c̃ ⊕ x<i ) ∥ FZ̃ (· | x<i )
+           (x,c̃)∈D i=1
+                                                                              2.2   Optimization Dynamics
+                                                                              Optimizer. We use Adam (Kingma and Ba,
+  Training with packing requires keeping all active
+                                                                              2015) with fp32 precision, while we keep the
+cartridges in the prompt, while each packed sample
+                                                                              weights in bfloat16, as this is crucial for numerical
+sees a different subset via an attention mask.
+                                                                              stability when scaling up the number of cartridges.
+Budget Manager During training, we introduce                                     Instead of a fixed learning rate (Eyuboglu et al.,
+a budget manager that maintains a fixed GPU pool                              2026), we adopt a slow linear decay schedule with
+of B ≤ N cartridges, keeping the remaining N −                                per-cartridge linear warmup to maintain a higher
+B cartridges offloaded to CPU memory or disk                                  effective LR throughout training (see Appendix B).
+(Figure 2b). At each step, the budget manager
+selects the active cartridges (i.e., those residing on                        Per-cartridge LR warmup. When a cartridge is
+GPU) and samples data from their training pool.                               first swapped into the GPU pool, it has received
+    1
+                                                                              zero optimizer steps and its gradients may be large
+      A 1K-token Qwen3-8B Cartridge takes ∼ 551 MiB dur-
+ing backprop (500K tokens ∼274 GiB). Gradients and Adam                       relative to its current parameter values. Applying
+moments increase the Cartridges’ memory footprint 4×.                         the global LR immediately can destabilize training.
+
+                                                                          3
+
+
+# PDF 第 4 页
+
+We therefore apply a per-cartridge linear warmup: a         get model whose KV cache we want to learn; it
+cartridge that has received s optimizer steps uses an       produces answers conditioned on the document—
+effective LR of ηeff = ηt ·min(1, Wsc ), where Wc is        along with their token-level log-probabilities—as
+the per-cartridge warmup length. To avoid creating          distillation targets for cartridge training (details in
+one optimizer param group per cartridge (which              Appendix C).
+would prevent fused Adam kernels), we bucket the
+warmup scale into Nb = 4 discrete levels, yielding
+                                                            2.4   Cartridge Initialization
+at most Nb param groups per step.
+                                                            KV cache initialization quality matters for final Car-
+2.3   Improved Self-Study Data Synthesis
+                                                            tridge performance. Eyuboglu et al. (2026) show
+The quality of synthetic training data is the pri-          that initializing the cartridge using the KV cache
+mary driver of cartridge performance. A detailed            from the first p tokens of an arbitrary text outper-
+analysis on FinQA documents (Appendix I) reveals            forms random initialization, as it already projects
+three key failures of the original procedure: (i) un-       the KVs within the model’s latent space.
+even fact coverage—since questions are generated
+without global awareness of the document, the syn-          Cart-specific initialization. We propose a sim-
+thesizer focuses on prose commentary rather than            ple yet effective change to this procedure: when
+details such as figures in tables; (ii) unbalanced          training over a collection of N documents, each
+document sampling—facts are sampled uniformly               cartridge Zi is initialized from its own truncated
+across chunks, causing facts in longer, denser sec-         document di rather than from an arbitrary text.
+tions to be under-represented; and (iii) low through-       This ensures that the initial KV cache already en-
+put—one question per API call makes synthesis               codes document-specific content, providing a warm
+slow and expensive. To mitigate these limitations,          start that significantly reduces the initial loss (over
+we propose proportional-to-length sampling and              ∼50% lower in our experiments), reduces the num-
+batched multi-question generation (Figure 2a).              ber of training steps required to reach convergence
+Proportional-to-length sampling. We re-                     and leads to ∼10% lower final loss.
+place uniform random chunk sampling with a                     We experimented with pooling-based compres-
+proportional-to-length strategy ensuring bal-               sion strategies (mean/max pooling, top-k norm se-
+anced document coverage. Each document di                   lection, and sliding-window averaging) as alter-
+in the collection is assigned a sampling weight             natives for capturing more information from the
+wi = min|dji|d
+            |
+               j|
+                  , so that longer documents—which          original document, but none outperformed the cart-
+are assumed to contain more facts—are sampled               specific truncation strategy.
+proportionally more often during synthesis.
+Multi-question generation. We prompt the                    2.5   Inference
+question-generation model to produce n questions            At inference time, the model has access to a collec-
+simultaneously (instead of doing n LLM calls); we           tion of N trained cartridges {Z1 , . . . , ZN }, each
+use n=20 and sample multiple times with tem-                encoding a distinct document di . When combining
+perature 0.6 (Figure 2a). The prompt instructs              multiple cartridges we prepend their sequentially
+the model to vary the question style (factual re-           concatenated KV caches to the formatted prompt
+call, comparison, reasoning, detail-oriented) and           and question (Figure 2c), without stripping any
+to cover different facts, details, or aspects of the        special tokens from the processed inputs.
+provided context. Responses are returned as an ar-
+ray, parsed into individual questions and answered             Because loading all N cartridges simultaneously
+independently by the student model.                         is both inefficient and infeasible for large collec-
+                                                            tions (prefix length grows as O(N · p)), we select
+Decoupled question generation. We decou-                    the k most relevant cartridges for a given query q
+ple the question-generation model MQ from the               before the forward pass. We evaluate two selec-
+answer-generation MA . MQ is a larger, more capa-           tion strategies: (i) Oracle, where the ground-truth
+ble model (OpenAI, 2025a, GPT-OSS 120B) that                cartridge is always loaded (an upper bound, not ap-
+generates high-quality, diverse questions given the         plicable in practice), and (ii) Retrieved, where the
+document context, whereas MA remains the tar-               top-k cartridges are selected by a dense retriever.
+
+                                                        4
+
+
+# PDF 第 5 页
+
+ Dataset         Docs Questions Qs/Doc Avg. Tok. Total Tok. Task Type                          Domain
+ LongHealth         20         400      20.0     11,700        236K Multiple-choice (5-way) Clinical patient records
+ QASPER            407       1,451       3.5      4,751        665K Extract./free-form/yes-no Full research papers
+ QuALITY           115       2,086      18.1      5,713        1.9M Multiple-choice (4-way) Fiction & non-fiction narratives
+ T2 -RB/FinQA      380       1,147       3.0      1,026        392K Math. Calculation         Corporate earnings reports w/ tables
+ TechQA            496         610       1.8      1,509        748K Extractive                IBM IT support technotes
+
+Table 1: Dataset statistics. Docs: unique documents (one cartridge per document). Qs/Doc: average questions per
+document. Avg. Tok.: mean document length in tokens (Qwen3-8B tokenizer).
+
+
+3       Experimental Setup                                               Retrieval. For our baseline RAG system, we use
+                                                                         a chunk-based indexing of the documents, then we
+Models. We use Qwen3-8B (Yang et al., 2025a)
+                                                                         retrieve the relevant chunks based on the question,
+as the main model in our experiments (see Ap-
+                                                                         without reformulation (details in Appendix E). In
+pendix A for training and inference details), and re-
+                                                                         the cartridge case, we use the RAG results as a
+peat the oracle-cartridge experiments with Qwen3-
+                                                                         proxy to retrieve relevant cartridges (see Figure 2c).
+1.7B and Qwen3-4B (Appendix J). Our RAG base-
+                                                                         In particular, we map each retrieved chunk to a
+line uses dense retrieval via Amazon Bedrock
+                                                                         document id, which in turn is associated with a car-
+Knowledge Bases (details in Appendix E).
+                                                                         tridge. The final list contains the unique cartridge
+Datasets.      We use these 5 datasets (Table 1): 2                      ids in the order of their retrieval. With 1,024-token
+• LongHealth (Adams et al., 2025): A clinical QA                         chunks, LongHealth and QuALITY average ∼2
+  benchmark consisting of detailed fictional patient                     chunks per unique cartridge, while for TechQA
+  records with multiple-choice questions that test                       and FinQA the ratio is closer to 1:1 (see Table 10).
+  information extraction, negation understanding,                        Evaluation Each dataset uses a task-specific sys-
+  and temporal sorting over long medical notes.                          tem prompt during generation to elicit answers in
+• QASPER (Dasigi et al., 2021): An info-seeking                          the expected format. For FinQA, the model is in-
+  QA dataset over full NLP research papers, where                        structed to produce structured mathematical for-
+  questions are written by readers who only saw                          mulas (e.g., divide(subtract(x, y), y)). For
+  the title and abstract. Answers include extractive                     LongHealth and QuALITY, the model selects from
+  spans, free-form text, and yes/no responses.                           multiple-choice options. For QASPER, the model
+                                                                         provides brief extractive or yes/no answers. For
+• QuALITY (Pang et al., 2022): A multiple-                               TechQA, the model needs to produce concise fac-
+  choice reading comprehension benchmark over                            tual answers. The full model prompts that we use
+  long-form fiction and non-fiction narratives,                          are provided in Appendix G.
+  where questions require careful reading and rea-                          We score LongHealth by matching the text pre-
+  soning rather than surface-level pattern matching.                     diction to the closest of the five options (follow-
+• T2 -RAGBench/FinQA (Strich et al., 2026; Chen                          ing Eyuboglu et al. (2026)), QuALITY by exact
+  et al., 2021): A decontextualized variant of                           match on the answer letter, QASPER by the max-
+  FinQA designed for RAG evaluation, where ques-                         imum token F1 over the reference answers, and
+  tions about corporate earnings reports have been                       FinQA by executing the predicted formula and
+  rewritten to be context-independent. The task re-                      comparing the result to the gold answer with a
+  quires numerical reasoning by constructing math-                       1% relative tolerance. For TechQA, a judge model
+  ematical formulas over tables and text extracted                       (Guo et al., 2025, DeepSeek-Distilled-Qwen-32B)
+  from financial filings.                                                decides whether the answer is factually equiva-
+                                                                         lent to the reference (prompt in Table 8 in the Ap-
+• TechQA (Castelli et al., 2020): A technical sup-                       pendix).
+  port QA dataset drawn from IBM’s Technote cor-
+  pus, where questions require extracting precise                        4   Experimental Results
+  solutions from IT documentation covering enter-
+                                                                         Training Regime. We compare cartridge per-
+  prise software and infrastructure issues.
+                                                                         formance for LongHealth in two regimes: (i) all
+    2
+   We filter out unanswerable questions and outlier docu-                cartridges are trained in isolation (Piso =1.0), and
+ments that are significantly longer than others in the collection.       (ii) they are mixed in 1 out of every 4 exam-
+
+                                                                     5
+
+
+# PDF 第 6 页
+
+ Method                       Comp.        LongHealth (Acc.)       QuALITY (Acc.)       QASPER (F1)      FinQA (EM)     TechQA (LLaaJ)
+ No Context                          –           37.5 ± 1.1              43.6 ± 0.4        19.2 ± 0.6      2.9 ± 0.0        21.1 ± 1.1
+ Oracle Context                     1×           87.4 ± 0.8              82.5 ± 0.3        56.7 ± 0.4      66.8 ± 2.7       74.7 ± 0.9
+                                2×               81.1 ± 1.1              78.6 ± 0.9       54.9∗ ± 0.3      62.7 ± 0.2       75.8 ± 0.7
+                                5×               79.9 ± 0.8              78.5 ± 0.9       54.9 ± 0.6       57.9 ± 0.4       75.6 ± 0.7
+  CAS Training (Ours)           10×              80.1 ± 0.8              77.6 ± 0.5       54.1 ± 0.3       50.7 ± 0.8       75.2 ± 2.0
+ Single-Cartridge / Doc.        20×              78.9 ± 1.0              77.6 ± 0.6       53.9 ± 0.6       45.0 ± 0.9       75.0 ± 0.4
+                                50×              76.9 ± 2.2              76.7 ± 0.5       53.1 ± 0.4       30.2 ± 1.8       74.6 ± 1.5
+                               100×              77.3 ± 1.4              76.4 ± 0.8       53.1 ± 0.3       23.0 ± 0.3       74.7 ± 0.9
+
+Table 2: No Context, Oracle Context, and Oracle Cartridge at selected compression ratios on Qwen3-8B. ± denotes
+std. dev. over 3 runs. Bold marks the best cartridge result per dataset. ∗ Trained with 3× due to memory constraints.
+
+
+ Setting                             Oracle (1 doc)     Full (20 docs)
+ Oracle Context                          87.4 ± 0.8       – † / 65.5
+ Train in Isolation                      73.6 ± 0.4       26.0 ± 3.1
+ Train Jointly (25% ex., 10 act.)        78.9 ± 1.0       56.4 ± 0.6
+ Train Jointly (25% ex., 20 act.)        79.0 ± 1.4       77.8 ± 0.6
+
+
+Table 3: Effects of the training regime on inference.
+Oracle – only the gold cartridge; Full – all notes simul-
+taneously. ± denotes std. dev. over 3 runs. † All notes                       Figure 3: Accuracy of Train Jointly (25% ex., 20 act.)
+exceeds the context; 65.5 uses 10 patients groups.                            on LongHealth varying the number of present cartridges.
+
+
+ples (Piso =0.75). In both regimes, we train with                             set of k cartridges is loaded, accuracy on ques-
+the same hyper-parameters—compression of 20×                                  tions whose cartridge is present remains high (78–
+(∼585 tokens/cart.), 80 epochs, and adding k ∼                                87), while accuracy on questions whose cartridge
+U(1, M ) additional cartridges as distractors.                                is absent drops to 27–31. This confirms that the
+   First, we focus on the oracle setting, where at                            model attends selectively to the correct cartridge
+inference time each question is given only the rele-                          rather than relying on a generic shared memory.
+vant cartridge in the KV prefix. In Table 3 (Oracle),                         Even though we back-propagate through all active
+the two joint training regimes achieve compara-                               cartridges simultaneously, there is a clear knowl-
+ble performance—78.9 (M = 10 active) and 79.0                                 edge separation: each cartridge encodes document-
+(M = 20)—while isolated training remains at 73.6.                             specific information that the model can retrieve
+This suggests that single-cartridge quality benefits                          independently of the other cartridges in the prefix.
+from exposure to distractors during training.
+                                                                              Scaling to Hundreds of Cartridges. Next, we
+   The gap widens drastically when we decode with                             scale up training to four additional datasets, each
+all patient cartridges (Full): joint training with 10                         containing several hundred unique documents (Ta-
+active cartridges degrades to 56.4, while isolated                            ble 1). In this setting, we simulate realistic docu-
+training collapses to 26.0. This shows that mixing                            ment collections with up to a million tokens.
+cartridges trained in isolation leads to catastrophic
+                                                                                 Table 2 compares the model performance when
+interference, since the model never learned to dis-
+                                                                              consuming raw contexts vs. their compressed vari-
+tinguish between the distributions encoded in indi-
+                                                                              ants in individual cartridges. The No Context row is
+vidual cartridges. Crucially, joint training with all
+                                                                              the model performance without context, only using
+20 cartridges active nearly eliminates this degrada-
+                                                                              the question and the system prompt. We can see
+tion: the Full (20 docs) score reaches 77.8, only
+                                                                              that all datasets perform poorly compared to the
+1.2 below its Oracle Cartridge result.
+                                                                              Oracle Context, showing that the model is not able
+                                                                              to solve the tasks parametrically. In the second part
+Positional Invariance. Figure 3 quantifies how
+                                                                              of the table, we show the best results at a given
+the performance changes under different permuta-
+                                                                              target compression (2× to 100×)3 for each dataset.
+tions of the cartridges. We see that shuffling the
+                                                                                 We see the following patterns across datasets:
+cartridge order has no effect (77.8 both for Ordered
+and Shuffled), demonstrating position-invariant at-                               3
+                                                                                   Each document is compressed to its length divided by the
+tention over the KV prefix. When a random sub-                                target compression.
+
+
+                                                                          6
+
+
+# PDF 第 7 页
+
+Figure 4: Accuracy vs. additional prompt tokens trade-off between text and Cartridge RAG. The red star denotes the
+text oracle score; t: compression ratio; k: number of retrieved chunks.
+
+
+ Token Budget   LongHealth    QuALITY        FinQA            sion (∼1.2K tok./doc, 23.6K total), 78.6 on QuAL-
+                Compr. Acc. Compr. Acc. Compr.    EM          ITY at 2× (∼2,9K tok./doc), and 62.7 on FinQA at
+ 4,096           57×   67.2   160×   62.1   96×    6.9        2× (∼524 tok./doc). This large gap confirms that
+ 20,000          12×   70.5   33×    64.2   20×   14.1
+ 28,672          8×    72.6   23×    65.2   14×   13.0
+                                                              per-document specialization is critical. The FinQA
+                                                              results are particularly striking: 380 financial doc-
+ Multi-cart.     10×   80.1   20×    77.6   20×   45.0
+                                                              uments with dense numerical content cannot be
+Table 4: Performance of a monolith cartridge trained on       meaningfully compressed into a single shared rep-
+all documents under varying budgets.                          resentation, as gradient updates from different doc-
+                                                              uments destructively interfere. Nonetheless, dedi-
+                                                              cating a separate cartridge to each doc resolves this
+(i) the achievable compression depends strongly               interference entirely in the oracle setting.
+on document complexity: factually dense datasets
+and longer documents (LongHealth) do not tolerate             Cartridge RAG. The Oracle results assume the
+high compression rates, while extraction tasks that           gold cartridge is always loaded, but in practice we
+do not require reasoning (TechQA) have no loss                often do not know which document or context is
+in performance even at 100× compression; (ii) the             relevant. Moreover, performing inference with hun-
+parametric knowledge of the model is stabilizing              dreds or thousands of cartridges in the prompt is
+the compression – QuALITY and QASPER contain                  inefficient and even infeasible. Here, we propose
+books/papers that are included in many pre-training           a hybrid approach combining standard dense re-
+corpora (Gao et al., 2020; Weber et al., 2024)                trieval with cartridge inference: given a query, we
+and have only a low drop at higher compressions,              retrieve the top-k document chunks, resolve the
+(iii) dense structures in the text, such as tables, are       corresponding cartridge identifiers, and load only
+hard to compress, i.e., FinQA drops 4-9 points at             those cartridges into the KV prefix instead of the
+2×-5× compression, similar to LongHealth.                     raw chunk text. While Text RAG appends k chunks
+                                                              of ∼1,024 tokens each (consuming k×1K prompt
+Cartridges Granularity. We ablate whether the                 tokens; see Appendix E), Cartridge RAG loads the
+gains come from compression capacity (the car-                corresponding document cartridges at t× compres-
+tridge has ≥ p KV slots) or from per-document                 sion, e.g., at t=20, a 12K-token document occupies
+specialization (each document has its own car-                only ∼600 KV tokens, representing the entire doc-
+tridge). We disentangle the two by training a sin-            ument rather than a single chunk fragment.
+gle monolithic cartridge on the concatenation of                 Figure 4 reports accuracy as a function of the ad-
+all documents, with cartridge sizes of 4K, 20K,               ditional prompt tokens consumed at inference.4 On
+28.7K tokens—the latter being roughly the full                LongHealth and QuALITY, where retrieval recall
+available KV budget given a 32K context window                is high (≥95% at k=10; Appendix F), Cartridge
+(no YaRN Peng et al. (2024)) minus prompt and                 RAG clearly dominates Text RAG. On LongHealth,
+generation overhead.                                          Cartridge RAG at t=20, k=10 matches the best
+   Despite allocating up to 28K tokens, the mono-             Text RAG (75.4) using only 2,673 tokens—3.7×
+lith baseline (Table 4) achieves only 72.6 on                 fewer than Text RAG’s 9,860—and at t=100,
+LongHealth, 65.2 on QuALITY, and 14.1 on                      k=10 still delivers 76.5 at just 566 tokens. On
+FinQA. In contrast, per-document cartridges (Multi-              4
+                                                                   We exclude QASPER from the RAG comparison; the data
+cart.) reach 80.1 on LongHealth at 10× compres-               is not decontextualized (“What datasets do they use?”).
+
+
+                                                          7
+
+
+# PDF 第 8 页
+
+                                      Qwen3                      attribute the strong low-compression results to the
+ Method           Comp.     1.7B        4B         8B            cartridge absorbing part of the stronger teacher’s
+ No Context         –       22.9       25.8        25.8          reading of each document. Moreover, our experi-
+ Oracle Context    1×       56.1       70.0        73.4          ments show that the self-study data can be reused
+                   2×     55.1 (98%) 67.0 (96%) 69.3 (95%)       across model sizes within the same family, without
+                   5×     52.2 (93%) 64.9 (93%) 67.8 (92%)       generating new synthetic data.
+ CAS              10×     48.9 (87%) 62.4 (89%) 65.6 (89%)
+                  20×     46.5 (83%) 61.1 (87%) 63.9 (87%)
+                  50×     42.1 (75%) 55.7 (80%) 59.2 (81%)       5       Discussion
+
+Table 5: Oracle-cartridge accuracy by model size, aver-          Cost Analysis. The main cost of using cartridges
+aged over datasets; in parentheses, the share of the same        lies in the offline training process which includes
+model’s Oracle Context score. Per datasets results are in        self-study data generation: sampling 100-200 ques-
+Table 2 (8B) and Table 19 (1.7B, 4B in the Appendix).            tions/doc. and doing one inference with the target
+                                                                 model to generate the response5 . Depending on
+                                                                 the size, complexity, and information density of
+QuALITY, Cartridge RAG with t=5, k=5 reaches
+                                                                 documents, the training epochs can vary but often
+75.3, surpassing Text RAG (73.9) by 1.4 at roughly
+                                                                 around 10 to 20 epochs are enough to reach 95%
+half the token budget (2,635 vs. 4,754). On FinQA,
+                                                                 of the best cartridge performance (Figure 1).
+we observe a clear trend where loading more car-
+                                                                    Inference costs are limited to loading the car-
+tridges hurts: at t=2, accuracy peaks at k=5 (52.8)
+                                                                 tridges; there are no additional inference costs since
+and drops to 50.7 at k=10, consistently across all
+                                                                 we do not need any prefills. At inference, since
+compression ratios. We hypothesize that the model
+                                                                 prefill cost scales as the attention cost (O(n2 )), a
+becomes overwhelmed by the dense numerical con-
+                                                                 10× token reduction yields ∼100× fewer prefill
+tent encoded in multiple financial-document car-
+                                                                 FLOPs: Cartridge at r=10 uses ∼1,200 tokens vs.
+tridges, and that increasing the number of active
+                                                                 ∼12,000 for the text Oracle and ∼9,860 for Text
+cartridges during training (currently capped at 10)
+                                                                 RAG (k=10) on LongHealth. Cartridges also re-
+may alleviate this. On TechQA, Text RAG slightly
+                                                                 duce the memory footprint of the KV cache. They
+outperforms Cartridge RAG (73.2 vs. 71.0), likely
+                                                                 do not reduce the number of generated tokens, but
+because answers require extracting precise spans
+                                                                 each decoding step attends to fewer KV entries,
+from the gold text—a setting where verbatim to-
+                                                                 which can make decoding faster.
+ken access in raw chunks is more effective than
+                                                                    Storage is another factor to consider. The KV
+compressed KV representations from multiple doc-
+                                                                 cache footprint in BF16 per 1K tokens scales
+uments that bring noise. Still, in the TechQA case
+                                                                 with model size: ∼110 MiB for Qwen3-0.6B,
+Cartridge RAG remains more effective until retriev-
+                                                                 ∼141 MiB for 4B/8B, and ∼250 MiB for 32B.
+ing more than 5 chunks.
+                                                                 Document grouping. Our proposed CAS frame-
+Model scale. We study the properties of CAS
+                                                                 work naturally extends to grouped cartridges en-
+when applied to different model sizes. We train the
+                                                                 coding multiple related documents (e.g., quarterly
+1.7B and 4B variants of Qwen3 reusing the self-
+                                                                 reports from the same company, chapters of the
+study data of Qwen3-8B, including its distillation
+                                                                 same book). Grouping exploits shared vocabulary
+targets. All models share the same tokenizer; there-
+                                                                 and background knowledge, allowing the token
+fore, the recipe is straightforward to apply. Table 5
+                                                                 budget to focus on unique information that can
+shows oracle-cartridge accuracy by model size, av-
+                                                                 help achieve even higher compression. It also ad-
+eraged over LongHealth, QuALITY, QASPER and
+                                                                 dresses the retrieval recall ceiling on homogeneous
+FinQA. We see that Qwen3-4B cartridges keep the
+                                                                 corpora: by clustering co-relevant documents, the
+same share of Oracle Context accuracy as Qwen3-
+                                                                 retriever operates over a smaller, more discrimi-
+8B at every compression ratio, from 96% vs. 95%
+                                                                 native set of groups, and a single retrieved group
+at 2× to 80% vs. 81% at 50×. Qwen3-1.7B starts
+                                                                 cartridge provides richer context than any single-
+higher, at 98% at 2×, and its cartridges match or
+                                                                 document cartridge. We leave the systematic study
+exceed its own Oracle Context on four of the five
+                                                                 of grouping strategies to future work.
+datasets (per-dataset results in Appendix J), but
+it falls fastest, to 75% at 50×. Since the smaller                   5
+                                                                      We are modeling the KL divergence which allows for
+models reuse the self-study data of Qwen3-8B, we                 training on partial sequences, unlike in cross-entropy loss.
+
+
+                                                             8
+
+
+# PDF 第 9 页
+
+6   Related Work                                            2025; Hu et al., 2025), train link or wrapper tokens
+                                                            around each document (Yang et al., 2025b; Chen
+Soft Prompting. These methods are variants of               et al., 2026), or learn a network that repairs the
+prefix-tuning methods (Lester et al., 2021) that            concatenated caches (Wang et al., 2026). Compos-
+compress a given text into continuous represen-             ing compressed caches remains largely unexplored:
+tations (Li et al., 2025a). Similar to KV cache             only recently, C2 KV (Du et al., 2026) proposed
+compression, soft compression encodes long con-             training an extractor that produces 4–16× smaller
+texts into compact soft representations that can            caches that stay valid when concatenated, and QV-
+be prepended to queries, allowing for storing and           PIC (Liu et al., 2026) combined chunk caches com-
+caching. AutoCompressors (Chevalier et al., 2023)           pressed into visual tokens.
+recursively generate summary vectors; Gisting (Bu-             We view many of these KV cache techniques as
+latov et al., 2022; Mu et al., 2023) condenses              complementary to cartridges: compacted caches
+prompts into virtual gist tokens; and other meth-           can serve as a more effective initialization point,
+ods encode contexts into compact memory slots               which is then fine-tuned to the collection distribu-
+via LoRA-adapted or KV-based encoders (Ge et al.,           tion; additionally, compaction can be applied to the
+2024b; Li et al., 2025b). xRAG (Cheng et al., 2024)         trained cartridges because their representation is
+and PISCO (Louis et al., 2025) take a modular ap-           query-independent and may admit further compres-
+proach, projecting retrieval embeddings or distilled        sion for specific queries.
+representations into the LLM’s input space while
+keeping the decoder frozen. These methods differ            7   Conclusions
+primarily in their training objectives (KL diver-
+gence vs. sequence-level distillation) and in which         We present an end-to-end framework for training
+components remain trainable.                                and serving multiple cartridges at a granularity as
+                                                            small as that of individual documents. Our frame-
+KV Cache Compression. A natural way to re-                  work addresses a fundamental flaw in the original
+duce the context is to apply operations to its KV           monolithic Cartridges design, which prevents mix-
+cache. This can happen either after or during               ing independently trained cartridges, leading to
+the prefill phase by evicting non-impactful key-            collapse in performance at near chance levels. Ex-
+value pairs (Zhang et al., 2023; Oren et al., 2024;         periments across five long-context datasets demon-
+Ge et al., 2024a; Tang et al., 2024; Chari and              strate that our approach scales to hundreds of car-
+Van Durme, 2025; Łańcucki et al., 2025) or merg-           tridges over hundreds of thousands to millions of to-
+ing them (Wang et al., 2024; Zhang et al., 2024;            kens, outperforming monolithic designs by 10–30
+Liu et al., 2025b; Wan et al., 2025). SnapKV (Li            points at comparable computational budgets. We
+et al., 2024) and PyramidKV (Cai et al., 2025)              further propose improved initialization strategies
+evict low-importance KV entries based on attention          and more efficient self-study generation, achiev-
+scores observed during prefill, with PyramidKV ad-          ing superior accuracy and efficiency. Compression
+ditionally allocating non-uniform per-layer budgets.        tolerance varies with document complexity (100×
+KVzip (Kim et al., 2025) selects tokens to retain           for TechQA, ≤2× for FinQA), reaching within
+via a learned context-reconstruction objective. At-         5% of uncompressed baselines. CAS also trans-
+tention Matching (Zweiger et al., 2026; Wagner              fers to smaller models: Qwen3-4B cartridges keep
+et al., 2026) optimizes a compacted cache to repro-         a similar share of their full-context accuracy as
+duce the original attention distribution instead of         Qwen3-8B up to 50× compression, while Qwen3-
+reconstructing individual KV vectors. RetrievalAt-          1.7B degrades faster at high compression. Finally,
+tention (Liu et al., 2025a) takes an orthogonal ap-         we show that cartridges can be combined with re-
+proach, offloading the full KV cache to the CPU             trieval, matching RAG performance while using
+and using approximate nearest-neighbor search to            3–4× fewer tokens, though for information-dense
+fetch the relevant entries.                                 tasks such as FinQA, text RAG maintains an edge.
+KV Cache Composition. Reusing independently                 Acknowledgments
+encoded document caches at arbitrary positions has
+been explored mostly in the context of combin-              We want to thank Rexhina Blloshmi, Felix Hieber,
+ing full-size caches. Previous work proposes tech-          Bill Byrne, Hagen Fürstenau and Karan Gill for the
+niques that recompute a subset of tokens (Yao et al.,       time they took to support, and improve this work.
+
+                                                        9
+
+
+# PDF 第 10 页
+
+Limitations                                                   Potential Risks
+Cartridge KV position. All of our experiments                 Cartridges enable efficient, persistent encoding of
+prepend the trained KV cache to the prompt and                arbitrary document collections into reusable KV
+query tokens, which is the natural setting for single-        caches. A malicious actor could exploit this to
+turn QA: the cartridge occupies the earliest po-              encode and serve disinformation, harmful instruc-
+sitions and all subsequent tokens attend to it via            tions, or private data at scale. Additionally, docu-
+standard causal masking. In multi-turn scenarios,             ments encoded into cartridges may retain sensitive
+however, a cartridge may need to be loaded mid-               information in their KV representations in ways
+conversation—for example, when a user references              that are difficult to audit or redact—unlike raw text
+a new document after several turns of dialogue.               retrieval, it is unclear to what extent personal or
+Prepending the cartridge at that point would invali-          confidential content can be extracted from a trained
+date the previously computed KV entries, requiring            cartridge, raising data governance concerns in en-
+a full recomputation of the conversation history.             terprise or medical deployments. We encourage
+                                                              practitioners to apply the same content-filtering,
+Cartridge-specific retrieval. Our Cartridge
+                                                              bias mitigation, and access-control measures to car-
+RAG pipeline reuses a standard text-based dense
+                                                              tridge collections as they would to the underlying
+retriever to select which cartridges to activate. This
+                                                              documents.
+is a pragmatic choice, but it means retrieval qual-
+ity is bounded by how well the query matches the
+raw document text rather than the compressed KV               References
+representation. A dedicated cartridge retriever—
+one that learns to match queries directly against             Lisa C. Adams, Felix Busch, Tianyu Han, Jean-Baptiste
+                                                                 Excoffier, Matthieu Ortala, Alexander Löser, Hugo
+cartridge embeddings—could improve recall, par-                  J. W. L. Aerts, Jakob Nikolas Kather, Daniel Truhn,
+ticularly on corpora where text-based retrieval is               and Keno K. Bressem. 2025. LongHealth: A ques-
+unreliable. Developing such a retriever is a natural             tion answering benchmark with long clinical docu-
+next step, but requires either a learned projection              ments. Journal of Healthcare Informatics Research,
+                                                                 9(3):280–296.
+from cartridge KV space to a query-compatible
+embedding space, or a contrastive training objec-             Amazon AGI. 2025. Amazon Nova 2: Multimodal
+tive that aligns query representations with cartridge          reasoning and generation models. Amazon Technical
+representations.                                               Reports.
+
+Language coverage. All five benchmarks used                   Anthropic. 2025. System card: Claude Opus 4 &
+                                                                Claude Sonnet 4. Technical report, Anthropic.
+in this work are in English, and the base model
+(Qwen3-8B) is predominantly trained on English                Aydar Bulatov, Yury Kuratov, and Mikhail Burtsev.
+text. It is unclear whether the self-study synthesis            2022. Recurrent memory transformer. In The 36th
+procedure, which relies on the model’s own gener-               Annual Conference on Advances in Neural Informa-
+                                                                tion Processing Systems, NeurIPS ’22, New Orleans,
+ative capabilities to produce training data, transfers          Louisiana, USA.
+equally well to lower-resource languages where
+the model’s generation quality is weaker. We do               Zefan Cai, Yichi Zhang, Bofei Gao, Yuliang Liu,
+not evaluate cartridge performance on non-English               Yucheng Li, Tianyu Liu, Keming Lu, Wayne Xiong,
+                                                                Yue Dong, Junjie Hu, and Wen Xiao. 2025. Pyra-
+corpora and cannot make claims about multilingual               midKV: Dynamic KV cache compression based on
+generalization.                                                 pyramidal information funneling. In Second Confer-
+                                                                ence on Language Modeling, COLM ’25, Montreal,
+Model scale and family. Our main experiments                    Quebec, Canada.
+use Qwen3-8B, and we extend the oracle-cartridge
+evaluation only to smaller models of the same                 Vittorio Castelli, Rishav Chakravarti, Saswati Dana, An-
+                                                                 thony Ferritto, Radu Florian, Martin Franz, Dinesh
+family (Qwen3-1.7B and Qwen3-4B, Appendix J).                    Garg, Dinesh Khandelwal, Scott McCarley, Michael
+These smaller models are distilled from Qwen3-8B                 McCawley, Mohamed Nasr, Lin Pan, Cezar Pendus,
+targets, and we do not evaluate Cartridge RAG for                John Pitrelli, Saurabh Pujar, Salim Roukos, Andrzej
+them. We do not test larger models or other model                Sakrajda, Avi Sil, Rosario Uceda-Sosa, and 2 oth-
+                                                                 ers. 2020. The TechQA dataset. In Proceedings of
+families; larger models may tolerate higher com-                 the 58th Annual Meeting of the Association for Com-
+pression, as tolerance drops for our smallest model              putational Linguistics, ACL ’20, pages 1269–1278,
+(Qwen3-1.7B).                                                    Online.
+
+
+                                                         10
+
+
+# PDF 第 11 页
+
+Vivek Chari and Benjamin Van Durme. 2025. Com-                    self-study. In The 14th International Conference on
+  pactor: Calibrated query-agnostic KV cache com-                 Learning Representations, ICLR ’26, Rio de Janeiro,
+  pression with approximate leverage scores. arXiv                Brazil.
+  preprint arXiv:2507.08143.
+                                                                Leo Gao, Stella Biderman, Sid Black, Laurence Gold-
+Chuangtao Chen, Grace Li Zhang, Xunzhao Yin, Cheng                ing, Travis Hoppe, Charles Foster, Jason Phang,
+  Zhuo, Bing Li, and Ulf Schlichtmann. 2026. KV                   Horace He, Anish Thite, Noa Nabeshima, Shawn
+  Packet: Recomputation-free context-independent KV               Presser, and Connor Leahy. 2020. The Pile: An
+  caching for LLMs. In The 40th Annual Confer-                    800GB dataset of diverse text for language modeling.
+  ence on Neural Information Processing Systems,                  arXiv preprint arXiv:2101.00027.
+  NeurIPS ’26, Sydney, Australia.
+                                                                Leo Gao, Jonathan Tow, Baber Abbasi, Stella Bider-
+Zhiyu Chen, Wenhu Chen, Charese Smiley, Sameena                   man, Sid Black, Anthony DiPofi, Charles Foster,
+  Shah, Iana Borova, Dylan Langdon, Reema Moussa,                 Laurence Golding, Jeffrey Hsu, Alain Le Noac’h,
+  Matt Beane, Ting-Hao Huang, Bryan Routledge, and                Haonan Li, Kyle McDonell, Niklas Muennighoff,
+  William Yang Wang. 2021. FinQA: A dataset of                    Chris Ociepa, Jason Phang, Laria Reynolds, Hailey
+  numerical reasoning over financial data. In Proceed-            Schoelkopf, Aviya Skowron, Lintang Sutawika, and
+  ings of the 2021 Conference on Empirical Methods                5 others. 2024. The language model evaluation har-
+  in Natural Language Processing, EMNLP ’21, pages                ness. Version v0.4.3.
+  3697–3711, Online and Punta Cana, Dominican Re-               Suyu Ge, Yunan Zhang, Liyuan Liu, Minjia Zhang, Ji-
+  public.                                                         awei Han, and Jianfeng Gao. 2024a. Model tells you
+                                                                  what to discard: Adaptive KV cache compression
+Xin Cheng, Xun Wang, Xingxing Zhang, Tao Ge, Si-                  for LLMs. In The 12th International Conference on
+  Qing Chen, Furu Wei, Huishuai Zhang, and Dongyan                Learning Representations, ICLR ’24, Vienna, Aus-
+  Zhao. 2024. xRAG: Extreme context compression                   tria.
+  for retrieval-augmented generation with one token.
+  In The 38th Annual Conference on Advances in Neu-             Tao Ge, Jing Hu, Lei Wang, Xun Wang, Si-Qing Chen,
+  ral Information Processing Systems, NeurIPS ’24,                and Furu Wei. 2024b. In-context autoencoder for
+  pages 109487–109516, Vancouver, British Columbia,               context compression in a large language model. In
+  Canada.                                                         The 12th International Conference on Learning Rep-
+                                                                  resentations, ICLR ’24, Vienna, Austria.
+Alexis Chevalier, Alexander Wettig, Anirudh Ajith, and
+  Danqi Chen. 2023. Adapting language models to                 Google. 2025. Gemini 2.5: Pushing the frontier with
+  compress contexts. In Proceedings of the 2023 Con-              advanced reasoning, multimodality, long context, and
+  ference on Empirical Methods in Natural Language                next generation agentic capabilities. arXiv preprint
+  Processing, EMNLP ’23, pages 3829–3846, Singa-                  arXiv:2507.06261.
+  pore.
+                                                                Daya Guo, Dejian Yang, Haowei Zhang, Junxiao Song,
+Pradeep Dasigi, Kyle Lo, Iz Beltagy, Arman Cohan,                 Peiyi Wang, Qihao Zhu, Runxin Xu, Ruoyu Zhang,
+  Noah A. Smith, and Matt Gardner. 2021. A dataset                Shirong Ma, Xiao Bi, Xiaokang Zhang, Xingkai
+  of information-seeking questions and answers an-                Yu, Yu Wu, Z. F. Wu, Zhibin Gou, Zhihong Shao,
+  chored in research papers. In Proceedings of the                Zhuoshu Li, Ziyi Gao, Aixin Liu, and 180 oth-
+  2021 Conference of the North American Chapter of                ers. 2025. DeepSeek-R1 incentivizes reasoning
+  the Association for Computational Linguistics: Hu-              in LLMs through reinforcement learning. Nature,
+  man Language Technologies, NAACL ’21, pages                     645(8081):633–638.
+  4599–4610, Online.                                            Kelvin Guu, Kenton Lee, Zora Tung, Panupong Pasupat,
+                                                                  and Ming-Wei Chang. 2020. Retrieval augmented
+Alessio Devoto, Maximilian Jeblick, and Simon Jégou.              language model pre-training. In Proceedings of the
+  2025. Expected attention: KV cache compression by               37th International Conference on Machine Learning,
+  estimating attention from future queries distribution.          ICML ’20, pages 3929–3938, Virtual.
+  arXiv preprint arXiv:2510.00636.
+                                                                Junhao Hu, Wenrui Huang, Weidong Wang, Haoyi
+Chuheng Du, Junyi Chen, Hanlin Tang, Kan Liu, Tao                 Wang, Tiancheng Hu, Qin Zhang, Hao Feng,
+  Lan, Lin Qu, Chaoyue Niu, Shengzhong Liu, Gui-                  Xusheng Chen, Yizhou Shan, and Tao Xie. 2025.
+  hai Chen, and Fan Wu. 2026. C2 KV: Compressed                   EPIC: Efficient position-independent caching for
+  and composable KV cache reuse for efficient LLM                 serving large language models. In Proceedings of the
+  inference. In Proceedings of the 32nd ACM SIGKDD                42nd International Conference on Machine Learning,
+  Conference on Knowledge Discovery and Data Min-                 ICML ’25, Vancouver, British Columbia, Canada.
+  ing, KDD ’26, Jeju Island, Republic of Korea.
+                                                                Huiqiang Jiang, Qianhui Wu, Chin-Yew Lin, Yuqing
+Sabri Eyuboglu, Ryan Saul Ehrlich, Simran Arora, Neel             Yang, and Lili Qiu. 2023. LLMLingua: Compressing
+  Guha, Dylan Zinsley, Emily Ruoyu Liu, William Ten-              prompts for accelerated inference of large language
+  nien, Atri Rudra, James Y. Zou, Azalia Mirhoseini,              models. In Proceedings of the 2023 Conference on
+  and Christopher Ré. 2026. Cartridges: Lightweight               Empirical Methods in Natural Language Processing,
+  and general-purpose long context representations via            EMNLP ’23, pages 13358–13376, Singapore.
+
+
+                                                           11
+
+
+# PDF 第 12 页
+
+Hao Kang, Qingru Zhang, Souvik Kundu, Geonhwa                    for large language models. In Proceedings of the
+  Jeong, Zaoxing Liu, Tushar Krishna, and Tuo Zhao.              63rd Annual Meeting of the Association for Compu-
+  2024. GEAR: An efficient KV cache compression                  tational Linguistics, ACL ’25, pages 25081–25091,
+  recipe for near-lossless generative inference of LLM.          Vienna, Austria.
+  arXiv preprint arXiv:2403.05527.
+                                                               Di Liu, Meng Chen, Baotong Lu, Huiqiang Jiang, Zhen-
+Jang-Hyun Kim, Jinuk Kim, Sangwoo Kwon, Jae W.                   hua Han, Qianxi Zhang, Qi Chen, Chengruidong
+  Lee, Sangdoo Yun, and Hyun Oh Song. 2025. KVzip:               Zhang, Bailu Ding, Kai Zhang, Chen Chen, Fan Yang,
+  Query-agnostic KV cache compression with context               Yuqing Yang, and Lili Qiu. 2025a. RetrievalAtten-
+  reconstruction. In The 39th Annual Conference on               tion: Accelerating long-context LLM inference via
+  Advances in Neural Information Processing Systems,             vector retrieval. In The 39th Annual Conference on
+  NeurIPS ’25, San Diego, California, USA.                       Advances in Neural Information Processing Systems,
+                                                                 NeurIPS ’25, pages 54358–54385, San Diego, Cali-
+Diederik P. Kingma and Jimmy Ba. 2015. Adam: A                   fornia, USA.
+  method for stochastic optimization. In The 3rd In-
+  ternational Conference on Learning Representations,          Xin Liu, Xudong Wang, Pei Liu, and Guoming Tang.
+  ICLR ’15, San Diego, California, USA.                          2025b. ZSMerge: Zero-shot KV cache compres-
+                                                                 sion for memory-efficient long-context LLMs. arXiv
+Weronika Łajewska, Momchil Hardalov, Laura Aina,                 preprint arXiv:2503.10714.
+ Neha Anna John, Hang Su, and Lluis Marquez. 2025.
+ Understanding and improving information preserva-             Yilin Liu, Rui Meng, Wangze Ni, Jianxin Yan, Heng
+ tion in prompt compression for LLMs. In Findings                Cao, Libin Zheng, Peng Cheng, and Jinfei Liu. 2026.
+ of the Association for Computational Linguistics:               QV-PIC: Query-aware visual position-independent
+ EMNLP 2025, pages 17520–17541, Suzhou, China.                   caching for efficient RAG serving. arXiv preprint
+                                                                 arXiv:2608.12121.
+Adrian Łańcucki, Konrad Staniszewski, Piotr Nawrot,
+  and Edoardo Ponti. 2025. Inference-time hyper-               Maxime Louis, Hervé Déjean, and Stéphane Clin-
+  scaling with KV cache compression. In The 39th                chant. 2025. PISCO: Pretty simple compression
+  Annual Conference on Advances in Neural Informa-              for retrieval-augmented generation. In Findings of
+  tion Processing Systems, NeurIPS ’25, San Diego,              the Association for Computational Linguistics: ACL
+  California, USA.                                              2025, pages 15506–15521, Vienna, Austria.
+Brian Lester, Rami Al-Rfou, and Noah Constant. 2021.           Jesse Mu, Xiang Lisa Li, and Noah Goodman. 2023.
+  The power of scale for parameter-efficient prompt               Learning to compress prompts with gist tokens. In
+  tuning. In Proceedings of the 2021 Conference on               The 37th Annual Conference on Advances in Neural
+  Empirical Methods in Natural Language Processing,               Information Processing Systems, NeurIPS ’23, New
+  EMNLP ’21, pages 3045–3059, Online and Punta                    Orleans, Louisiana, USA.
+  Cana, Dominican Republic.
+                                                               OpenAI. 2024. OpenAI o1 system card. arXiv preprint
+Patrick Lewis, Ethan Perez, Aleksandra Piktus, Fabio             arXiv:2412.16720.
+  Petroni, Vladimir Karpukhin, Naman Goyal, Hein-
+  rich Küttler, Mike Lewis, Wen-tau Yih, Tim Rock-             OpenAI. 2025a. gpt-oss-120b & gpt-oss-20b model
+  täschel, Sebastian Riedel, and Douwe Kiela. 2020.              card. arXiv preprint arXiv:2508.10925.
+  Retrieval-augmented generation for knowledge-
+  intensive NLP tasks. In The 34th Annual Confer-              OpenAI. 2025b. OpenAI o3 and o4-mini system card.
+  ence on Advances in Neural Information Processing
+  Systems, NeurIPS ’20, pages 9459–9474, Virtual.              Matanel Oren, Michael Hassid, Nir Yarden, Yossi Adi,
+                                                                and Roy Schwartz. 2024. Transformers are multi-
+Yuhong Li, Yingbing Huang, Bowen Yang, Bharat                   state RNNs. In Proceedings of the 2024 Confer-
+  Venkitesh, Acyr Locatelli, Hanchen Ye, Tianle Cai,            ence on Empirical Methods in Natural Language
+  Patrick Lewis, and Deming Chen. 2024. SnapKV:                 Processing, EMNLP ’24, pages 18724–18741, Mi-
+  LLM knows what you are looking for before genera-             ami, Florida, USA.
+  tion. In The 38th Annual Conference on Advances in
+  Neural Information Processing Systems, NeurIPS ’24,          Zhuoshi Pan, Qianhui Wu, Huiqiang Jiang, Menglin Xia,
+  Vancouver, British Columbia, Canada.                           Xufang Luo, Jue Zhang, Qingwei Lin, Victor Rühle,
+                                                                 Yuqing Yang, Chin-Yew Lin, H. Vicky Zhao, Lili Qiu,
+Zongqian Li, Yinhong Liu, Yixuan Su, and Nigel Col-              and Dongmei Zhang. 2024. LLMLingua-2: Data dis-
+  lier. 2025a. Prompt compression for large language             tillation for efficient and faithful task-agnostic prompt
+  models: A survey. In Proceedings of the 2025 Con-              compression. In Findings of the Association for Com-
+  ference of the Nations of the Americas Chapter of the          putational Linguistics: ACL 2024, pages 963–981,
+  Association for Computational Linguistics: Human               Bangkok, Thailand.
+  Language Technologies, NAACL ’25, pages 7182–
+  7195, Albuquerque, New Mexico, USA.                          Richard Yuanzhe Pang, Alicia Parrish, Nitish Joshi,
+                                                                 Nikita Nangia, Jason Phang, Angelica Chen, Vishakh
+Zongqian Li, Yixuan Su, and Nigel Collier. 2025b.                Padmakumar, Johnny Ma, Jana Thompson, He He,
+  500xCompressor: Generalized prompt compression                 and Samuel R. Bowman. 2022. QuALITY: Question
+
+
+                                                          12
+
+
+# PDF 第 13 页
+
+  answering with long input texts, yes! In Proceedings           CacheRepair: Learning to repair cross-chunk con-
+  of the 2022 Conference of the North American Chap-             text in RAG for KV cache fusion. arXiv preprint
+  ter of the Association for Computational Linguistics:          arXiv:2609.35139.
+  Human Language Technologies, NAACL ’22, pages
+  5336–5358, Seattle, Washington, USA.                         Zheng Wang, Boxiao Jin, Zhongzhi Yu, and Minjia
+                                                                 Zhang. 2024. Model tells you where to merge: Adap-
+Bowen Peng, Jeffrey Quesnelle, Honglu Fan, and En-               tive KV cache merging for LLMs on long-context
+  rico Shippole. 2024. YaRN: Efficient context window            tasks. arXiv preprint arXiv:2407.08454.
+  extension of large language models. In The 12th In-
+  ternational Conference on Learning Representations,          Maurice Weber, Daniel Y. Fu, Quentin Anthony,
+  ICLR ’24, Vienna, Austria.                                    Yonatan Oren, Shane Adams, Anton Alexandrov,
+                                                                Xiaozhong Lyu, Huu Nguyen, Xiaozhe Yao, Vir-
+Nathanael Carraz Rakotonirina and Marco Baroni. 2024.           ginia Adams, Ben Athiwaratkun, Rahul Chalamala,
+  MemoryPrompt: A light wrapper to improve context              Kezhen Chen, Max Ryabinin, Tri Dao, Percy Liang,
+  tracking in pre-trained language models. In Pro-              Christopher Ré, Irina Rish, and Ce Zhang. 2024.
+  ceedings of the 2024 Joint International Conference           RedPajama: an open dataset for training large lan-
+  on Computational Linguistics, Language Resources              guage models. In The 38th Annual Conference
+  and Evaluation, LREC-COLING ’24, pages 11187–                 on Advances in Neural Information Processing Sys-
+  11195, Torino, Italia.                                        tems, NeurIPS ’24, pages 116462–116492, Vancou-
+                                                                ver, British Columbia, Canada.
+Nathanaël Carraz Rakotonirina, Momchil Hardalov,
+  Gonzalo Iglesias, and Adrià de Gispert. 2026. Where          An Yang, Anfeng Li, Baosong Yang, Beichen Zhang,
+  should a document live: Context, representations, or           Binyuan Hui, Bo Zheng, Bowen Yu, Chang Gao,
+  parameters? arXiv preprint arXiv:2609.17346.                   Chengen Huang, Chenxu Lv, Chujie Zheng, Dayi-
+                                                                 heng Liu, Fan Zhou, Fei Huang, Feng Hu, Hao Ge,
+Charlie Victor Snell, Jaehoon Lee, Kelvin Xu, and Avi-           Haoran Wei, Huan Lin, Jialong Tang, and 41 oth-
+  ral Kumar. 2025. Scaling LLM test-time compute op-             ers. 2025a. Qwen3 technical report. arXiv preprint
+  timally can be more effective than scaling parameters          arXiv:2505.09388.
+  for reasoning. In The 13th International Conference
+                                                               Jingbo Yang, Bairu Hou, Wei Wei, Yujia Bao, and Shiyu
+  on Learning Representations, ICLR ’25, Singapore.
+                                                                  Chang. 2025b. KVLink: Accelerating large language
+Jan Strich, Enes Kutay Isgorur, Maximilian Trescher,              models via efficient KV cache reuse. In The 39th An-
+  Chris Biemann, and Martin Semmann. 2026. T2 -                   nual Conference on Advances in Neural Information
+  RAGBench: Text-and-table benchmark for evalu-                   Processing Systems, NeurIPS ’25, San Diego, Cali-
+  ating retrieval-augmented generation. In Proceed-               fornia, USA.
+  ings of the 19th Conference of the European Chap-            Jiayi Yao, Hanchen Li, Yuhan Liu, Siddhant Ray, Yi-
+  ter of the Association for Computational Linguistics,           hua Cheng, Qizheng Zhang, Kuntai Du, Shan Lu,
+  EACL ’26, pages 165–191, Rabat, Morocco.                        and Junchen Jiang. 2025. CacheBlend: Fast large
+Jianlin Su, Murtadha Ahmed, Yu Lu, Shengfeng Pan,                 language model serving for RAG with cached knowl-
+   Wen Bo, and Yunfeng Liu. 2024. RoFormer: En-                   edge fusion. In Proceedings of the Twentieth Euro-
+   hanced transformer with rotary position embedding.             pean Conference on Computer Systems, EuroSys ’25,
+   Neurocomputing, 568:127063.                                    pages 94–109, Rotterdam, Netherlands.
+                                                               Yuxin Zhang, Yuxuan Du, Gen Luo, Yunshan Zhong,
+Jiaming Tang, Yilong Zhao, Kan Zhu, Guangxuan Xiao,
+                                                                 Zhenyu Zhang, Shiwei Liu, and Rongrong Ji. 2024.
+   Baris Kasikci, and Song Han. 2024. QUEST: Query-
+                                                                 CaM: Cache merging for memory-efficient LLMs
+   aware sparsity for efficient long-context LLM infer-
+                                                                 inference. In Proceedings of the 41st International
+   ence. In Proceedings of the 41st International Con-
+                                                                 Conference on Machine Learning, ICML ’24, Vienna,
+   ference on Machine Learning, ICML ’24, Vienna,
+                                                                 Austria.
+   Austria.
+                                                               Zhenyu Zhang, Ying Sheng, Tianyi Zhou, Tianlong
+Moritz Wagner, Christophe Roux, Max Zimmer,                      Chen, Lianmin Zheng, Ruisi Cai, Zhao Song, Yuan-
+ and Sebastian Pokutta. 2026. The KV-Surgeon:                    dong Tian, Christopher Ré, Clark Barrett, Zhangyang
+ Compensation-aware offline KV-cache compaction.                 Wang, and Beidi Chen. 2023. H2 O: Heavy-hitter
+ arXiv preprint arXiv:2610.25933.                                oracle for efficient generative inference of large lan-
+Zhongwei Wan, Xinjian Wu, Yu Zhang, Yi Xin, Chao-                guage models. In The 37th Annual Conference on
+  fan Tao, Zhihong Zhu, Xin Wang, Siqi Luo, Jing                 Advances in Neural Information Processing Systems,
+  Xiong, Longyue Wang, and Mi Zhang. 2025. D2O:                  NeurIPS ’23, pages 34661–34710, New Orleans,
+  Dynamic discriminative operations for efficient long-          Louisiana, USA.
+  context inference of large language models. In The           Adam Zweiger, Xinghong Fu, Han Guo, and Yoon Kim.
+  13th International Conference on Learning Represen-            2026. Fast KV compaction via attention matching.
+  tations, ICLR ’25, Singapore.                                  In Proceedings of the 43rd International Conference
+                                                                 on Machine Learning, ICML ’26, Seoul, South Ko-
+Genglin Wang, Wangsong Yin, Yeerzhati Abudunuer,                 rea.
+  Haoxuan Xu, Guoliang Xing, and Zhenyu Yan. 2026.
+
+
+                                                          13
+
+
+# PDF 第 14 页
+
+A       Hyperparameters
+Table 6 summarizes the training hyper-parameters
+used across all datasets. All main experiments use
+Qwen3-8B6 as the base model (see Appendix J for
+Qwen3-1.7B and Qwen3-4B) with BF16 weights
+and FP32 Adam optimizer states. Cartridge param-
+eters are the only trainable parameters; all model
+weights remain frozen. We train using a cluster
+with NVidia H200 and B200 cloud GPUs.
+   We use Qwen3-8B as released on Hugging Face.
+The model card provided by the Qwen team doc-                Figure 5: LR schedule ablation on FinQA. The
+uments training data, intended use, and limita-              slow-decay schedule with max_steps=5000 and per-
+tions (Yang et al., 2025a).                                  cartridge warm-up is superior to max_steps=1600.
+Dataset-specific variations. The total number
+of optimizer steps varies by dataset due to differ-          54.8%; switching to slow decay improves this
+ent corpus sizes: LongHealth (20 docs) trains for            to 59.0% (+4.2 points). Adding per-cartridge
+∼12,480 steps, QuALITY (115 docs) for ∼12,400                warmup and prioritize-least-trained scheduling fur-
+steps, QASPER (407 docs) for ∼14,160 steps,                  ther pushes accuracy to 60.8%, as each cartridge
+and FinQA (380 docs) for ∼14,160 steps. The                  receives a proper warmup phase when first loaded
+LR schedule max_steps parameter is set accord-               into the GPU budget.
+ingly. For the isolation ablation in Table 3, we
+use Piso =0.75 for joint training and Piso =1.0 for          C   Impact of Self-Study Data
+isolated training, with all 20 cartridges active si-             Improvements
+multaneously (no rotation needed for 20 cartridges
+on a H100 GPU).                                              We ablate the cumulative effect of our self-study
+                                                             data improvements on FinQA using 10 single-doc
+Model Inference. For all experiments we evalu-               cartridges of 512 tokens each. We compare the
+ate the models with thinking mode enabled, temper-           three data generation strategies:
+ature 0.6, and 2048 maximum completion tokens.
+                                                                • Original:       The baseline procedure
+We use a separate prompt for each dataset (see Ap-
+                                                                  from Eyuboglu et al. (2026)—one question
+pendix G), which we pass in the user turn. In the
+                                                                  per LLM call, using the target model (Qwen3-
+RAG condition, the retrieved context replaces the
+                                                                  8B) for both question and answer generation,
+full document in the prompt; in the Oracle text
+                                                                  with uniform random chunk sampling.
+condition, the full document text is provided. All
+                                                                • Decoupled MQ , n=20: Multi-question gener-
+reported results are averaged across at least 3 runs.
+                                                                  ation (n=20 questions per call) with a decou-
+B       Effective LR per Cartridge                                pled, more capable question model (GPT-OSS
+                                                                  120B) while keeping the target model as MA .
+Because cartridge rotation means each cartridge                   Same uniform sampling.
+is active for only a fraction of total training                 • Decoupled MQ , n=20 + prop. to length:
+steps, the effective number of gradient updates                   Same as above, but replacing uniform sam-
+per cartridge is much smaller than the global step                pling with proportional-to-length document
+count. A standard short-decay schedule causes                     sampling, ensuring longer documents receive
+the learning rate to reach its minimum long be-                   proportionally more training examples.
+fore most cartridges have received sufficient up-               The results (Table 7) show that decoupling
+dates, stalling their convergence. We ablate this            the question model and batching 20 questions
+on FinQA by comparing a short-decay schedule                 per call provides the largest single improve-
+(max_steps=1600) against a slow-decay sched-                 ment (+6.8 points over the original), by gen-
+ule (max_steps=5000, αf =0.02) that maintains                erating more diverse and higher-quality ques-
+a higher effective learning rate throughout train-           tions that better cover the document’s factual
+ing (Figure 5). The short-decay schedule reaches             content. Adding proportional-to-length sampling
+    6
+        https://huggingface.co/Qwen/Qwen3-8B                 contributes a further +2.0 points by ensuring
+
+                                                        14
+
+
+# PDF 第 15 页
+
+ Hyperparameter                               Value                                               Notes
+ Optimization
+ Optimizer                                Adam (FP32)                   Moment tensors offloaded to NVMe for CPU-resident carts
+ Peak learning rate (η0 )                    0.05–0.1                    Dataset-dependent; 0.1 for LongHealth, 0.05 for others
+ LR schedule                        Linear decay with warmup
+ Warmup steps (W )                              200                                          Global warmup
+ Final LR multiplier (αf )                     0.02                                          ηmin = 0.02 · η0
+ Warmup minimum LR                             0.002
+ Per-cartridge warmup (Wc )                  20 steps                      Applied when a cartridge first enters the GPU pool
+ Training epochs                                80
+ Global batch size                              128
+ Packed sequence length                    8,192 tokens
+ Budget Manager & Rotation
+ Cartridge budget (B)                           20                              Max cartridges on GPU simultaneously
+ Rotation interval (R)                       10 steps                                 Steps between pool rotations
+ Swap fraction (ϕ)                              0.5                              Fraction of pool replaced per rotation
+ Prioritize least trained                       Yes                           Cartridges with fewest steps swapped in first
+ Empty cache interval                       5 rotations                        torch.cuda.empty_cache() frequency
+ Cartridge Masking
+ Isolation probability (Piso )                 0.75                             Prob. of seeing only the relevant cartridge
+ Max active cartridges (kmax )                  10                                 Max distractors visible per example
+ Min active cartridges (kmin )                  1
+ Initialization & Padding
+ Init strategy                            Cart-specific                     Each cartridge initialized from its own document
+ Cache padding                              Repeat                            Tiles existing KV vectors if doc < cart size
+ Num frozen tokens                              1                                  BOS token frozen during training
+ Infrastructure
+ Hardware                            NVIDIA H200 & B200
+ Precision                       BF16 (weights), FP32 (optimizer)
+ Gradient checkpointing                     Disabled
+ torch.compile                              Disabled
+
+Table 6: Training hyperparameters for the CAS framework. Values shown are the defaults used across all five
+datasets unless noted otherwise. The peak learning rate is the primary dataset-dependent hyperparameter.
+
+
+ Data Strategy                              Accuracy (%)        multiple of 16 tokens. This constraint arises from
+ Original                                        55.9           the paged KV-cache implementation in our infer-
+ Decoupled MQ , n=20                             62.7           ence server (tokasaurus7 ), which manages memory
+ Decoupled MQ , n=20 + prop. to length           64.7
+                                                                in fixed-size pages of 16 tokens. Aligning cartridge
+ Oracle (Text)                                   66.8           sizes to page boundaries avoids internal fragmen-
+                                                                tation and ensures that each cartridge occupies an
+Table 7: Impact of self-study data improvements on
+                                                                integer number of pages, enabling efficient mem-
+FinQA (10 cartridges, 512 tokens/cart).
+                                                                ory allocation and deallocation during both train-
+                                                                ing (pool rotation) and inference (cartridge load-
+that longer, information-dense documents receive                ing/unloading). We additionally enforce a mini-
+training signal commensurate with their expected                mum cartridge size of 16 tokens (one page), en-
+greater complexity.                                             suring that even the shortest documents receive at
+                                                                least one full page of KV representation.
+D    Cartridge Size Statistics                                     At high compression ratios (50×–100×), the
+                                                                shortest documents in FinQA and TechQA are
+Because each cartridge is sized proportionally to
+                                                                clamped to the 16-token minimum. For example,
+its source document, the actual number of KV to-
+                                                                a 500-token FinQA document at 100× compres-
+kens per cartridge varies across documents within
+                                                                sion would nominally require only 5 tokens, but is
+a dataset. Table 9 reports the minimum, mean,
+                                                                rounded up to 16. This means the effective com-
+and maximum cartridge sizes (in tokens) for each
+                                                                pression ratio for short documents is lower than the
+dataset at each target compression ratio used in our
+experiments.                                                        7
+                                                                    https://github.com/ScalingIntelligence/
+   All cartridge sizes are rounded up to the nearest            tokasaurus
+
+
+                                                           15
+
+
+# PDF 第 16 页
+
+Role            Prompt
+System          You are to act as an impartial judge, evaluating whether an answer to a question matches a
+                provided reference answer. Your task is to determine if the given answer is correct based
+                on its factual equivalence to the reference answer, ignoring differences in punctuation
+                and phrasing.
+
+                When evaluating the answer, consider the following criteria:
+                1. Factual equivalence: Does the answer convey the same information as the reference
+                answer?
+                2. Completeness: Does the answer address all parts of the question that the reference
+                answer addresses?
+                3. Accuracy: Is the information in the answer consistent with the reference answer?
+                4. Additional information: If the answer contains more information than the reference
+                answer, does it remain consistent and not contradict itself?
+
+                Your response should be structured as follows:
+                1. A justification for your decision, explaining your reasoning based on the evaluation
+                criteria.
+                2. A grade of either "correct" or "incorrect".
+
+                Important note on deflections and invalid questions:
+                - If the answer is a deflection or does not attempt to answer the question, grade it as
+                "incorrect" unless the reference answer is also a deflection.
+                - If both the answer and the reference answer indicate that the question is invalid or
+                cannot be answered, grade it as "correct".
+                - If the answer is a placeholder like {{YOUR_ANSWER}}, any generic phrase that does NOT
+                address the question, or an empty answer, then count it as "incorrect".
+
+                Your response should be in json format as follows:
+                {"justification": "...", "grade": "correct" or "incorrect"}
+User            Here is the question:
+                {query}
+
+                Here is the answer to be judged:
+                {answer}
+
+                Here is the reference answer:
+                {expected_answer}
+
+Table 8: LLM-as-a-Judge prompt used for scoring free-form answers on TechQA. The judge model (DeepSeek-
+Distilled-Qwen-32B) receives the system prompt defining evaluation criteria and a user message containing the
+question, generated answer, and reference answer.
+
+
+target—a 500-token document with a 16-token car-           a 10% token overlap between adjacent chunks.
+tridge achieves 31× rather than 100×. Conversely,          Chunks are embedded using Amazon Titan Embed
+the longest documents in each collection achieve           Text v2 (amazon.titan-embed-text-v2:0)
+compression ratios close to the target. The wide           via Amazon Bedrock8 with 1024-dimensional
+min–max range within a dataset (e.g., 64–2,048             embeddings and retrieved via cosine similarity.
+for TechQA at 2×) reflects the natural variation
+in document lengths: the proportional sizing en-           Retrieval. At evaluation time, each question is
+sures that each document receives a KV budget              issued as a retrieval query against the Knowl-
+commensurate with its information content.                 edge Base. We retrieve the top-K chunks for
+                                                           K ∈ {1, 3, 5, 10}. To avoid redundant API calls,
+E      RAG Baseline: Indexing and Retrieval                we retrieve K = 10 once per chunk size and slice
+       Details                                             for smaller K values. Retrieved chunks are concate-
+                                                           nated in score order and prepended to the question
+We describe the full RAG pipeline below.                   as the context for the reader model.
+Document        indexing. Each            dataset’s
+                                                           Hyperparameter selection. We report the best
+documents are indexed with chunk size
+                                                           result across all 16 chunk/top-K combinations
+C ∈ {128, 256, 512, 1024} tokens.            Docu-
+                                                              8
+ments are chunked using a fixed-size strategy with                https://aws.amazon.com/bedrock
+
+
+                                                      16
+
+
+# PDF 第 17 页
+
+                          Dataset                Comp.      Min      Mean      Max           Total
+                                                 2×        5,040     5,859     6,640    117,184
+                                                 5×        2,016     2,349     2,656     46,976
+                                                 10×       1,008     1,178     1,328     23,568
+                          LongHealth (20 docs)
+                                                 20×         512       593       672     11,856
+                                                 50×         208       242       272      4,848
+                                                 100×        112       126       144      2,512
+                                                 2×            464   2,349     4,912    955,968
+                                                 3×            304   1,569     3,280    638,400
+                                                 5×            192     944     1,968    384,336
+                          QASPER (407 docs)      10×            96     476       992    193,904
+                                                 20×            64     242       496     98,640
+                                                 50×            64     103       208     42,016
+                                                 100×           64      68       112     27,568
+                                                 2×        1,136     2,865     4,208    329,456
+                                                 5×          464     1,151     1,696    132,336
+                                                 10×         240       579       848     66,544
+                          QuALITY (115 docs)
+                                                 20×         128       293       432     33,744
+                                                 50×          64       123       176     14,176
+                                                 100×         64        74        96      8,464
+                                                 2×            112    524      1,280    199,184
+                                                 5×             64    214        512     81,456
+                                                 10×            64    112        256     42,528
+                          FinQA (380 docs)
+                                                 20×            64     69        128     26,096
+                                                 50×            16     29         64     11,088
+                                                 100×           16     17         32      6,448
+                                                 2×            64     460      2,048    216,832
+                                                 5×            64     193      1,008     90,784
+                                                 10×           64     109        512     51,248
+                          TechQA (471 docs)
+                                                 20×           64      75        256     35,328
+                                                 50×           64      65        112     30,496
+                                                 100×          16      19         64      8,752
+
+Table 9: Cartridge size statistics (in tokens) per dataset and target compression ratio. Min: smallest cartridge in the
+collection. Mean: average tokens per cartridge. Max: largest cartridge. Total: sum of all cartridge sizes. All sizes
+are multiples of 16 (the page size).
+
+
+(4 × 4) for each dataset as the “RAG best” entry                     Dataset           k=1     k=3    k=5   k=10
+in Table 2. The optimal configuration varies by                      LongHealth        1.0      1.8   2.5   4.4
+dataset: datasets with short, self-contained answers                 QuALITY           1.0      1.4   2.2   4.8
+                                                                     FinQA             1.0      3.0   5.0   8.7
+(TechQA, FinQA) benefit from larger chunks and                       TechQA            1.0      3.0   4.9   8.1
+higher K, while datasets requiring precise span ex-
+traction (QASPER) are less sensitive to retrieval              Table 10: Average number of unique source docu-
+configuration.                                                 ments covered by the top-k retrieved chunks (chunk
+                                                               size 1024). Datasets with shorter documents (FinQA,
+Effective token counts. Table 11 reports the aver-             TechQA) have higher chunk diversity, while longer-
+age number of context tokens consumed per query                document datasets (LongHealth, QuALITY) exhibit
+for Text RAG at chunk size 1024 across different k             within-document clustering.
+values. Due to the 10% overlap between adjacent
+chunks and shorter final chunks in some documents,
+the effective token count is slightly below the nom-
+inal k × 1024.
+                                                               the top-k chunks (at chunk size 1024). Datasets
+Unique cartridges per query. Because multi-                    with short documents (FinQA, TechQA) exhibit
+ple retrieved chunks may originate from the same               high chunk diversity—10 chunks span 8–9 dis-
+source document, the number of unique documents                tinct documents—while datasets with longer docu-
+loaded in Cartridge RAG is often lower than the                ments (LongHealth, QuALITY) show more within-
+number of retrieved chunks k. Table 10 reports the             document clustering, with 10 chunks covering only
+average number of unique documents covered by                  4–5 documents on average.
+
+                                                          17
+
+
+# PDF 第 18 页
+
+                                                                                 Chunk    R@1    R@3    R@5    R@10   MRR@1   MRR@3   MRR@5   MRR@10
+    Dataset              k=1           k=3       k=5            k=10
+                                                                                 128      85.3   91.1   93.1   95.2    85.3    88.0    88.5    88.9
+                                                                                 256      88.0   92.6   94.0   95.4    88.0    90.1    90.5    90.8
+    LongHealth           986          2,960     4,944            9,860           512      88.3   92.1   93.2   95.5    88.3    90.1    90.4    90.9
+    QuALITY              941          2,856     4,733            9,412           1024     87.1   91.4   93.1   94.8    87.1    89.1    89.6    90.0
+
+    FinQA               ∼960          ∼2,880    ∼4,800          ∼9,600
+    TechQA              ∼960          ∼2,880    ∼4,800          ∼9,600          Table 13: QuALITY document-level retrieval (115 docs,
+                                                                                2,086 queries).
+Table 11: Average context tokens per query for Text
+RAG (chunk size 1024).                                                           Chunk    R@1    R@3    R@5    R@10   MRR@1   MRR@3   MRR@5   MRR@10
+                                                                                 128      70.4   85.7   90.7   95.9    70.4    77.0    78.0    79.0
+                                                                                 256      70.5   87.3   91.8   96.1    70.5    78.0    79.0    79.0
+ Chunk    R@1    R@3    R@5    R@10    MRR@1   MRR@3   MRR@5      MRR@10         512      69.2   86.0   91.5   95.6    69.2    77.0    78.0    79.0
+                                                                                 1024     69.2   87.0   91.8   96.0    69.2    77.0    78.0    79.0
+ 128      79.2   88.5   91.2   95.8     79.2    83.6     84.5       85.5
+ 256      76.5   87.5   91.2   95.5     76.5    81.5     82.5       83.3
+ 512      76.0   89.0   93.0   97.0     76.0    81.8     82.8       83.6
+ 1024     76.5   86.5   91.2   96.8     76.5    81.0     82.4       83.4        Table 14: FinQA document-level retrieval (380 docs,
+                                                                                1,147 queries).
+Table 12: LongHealth document-level retrieval (20 docs,
+400 queries).
+                                                                                the user message. Table 16 lists the exact prompts
+                                                                                used.
+F       Retrieval Quality: Recall and MRR                                          For FinQA, we use the evaluation prompt recom-
+To contextualize the Cartridge RAG results in §4                                mended in the T2 -RAGBench paper (Strich et al.,
+Cartridge RAG, we report document-level retrieval                               2026).9 For QASPER10 and QuALITY, we adopt
+quality of the dense retriever used by both the                                 the prompts from previous work (Gao et al., 2024;
+Text RAG and Cartridge RAG pipelines. For each                                  Eyuboglu et al., 2026; Zweiger et al., 2026). For
+query we retrieve 10 chunks, deduplicate to unique                              LongHealth, we use the prompt format from the
+source documents, and compute Recall@K and                                      original benchmark11 . For TechQA, since no stan-
+MRR@K over the resulting ranked document list                                   dard evaluation prompt exists, we conducted a
+(so K counts unique documents, not chunks). Ta-                                 prompt search over several variants—including
+bles 12–15 report these metrics for the four chunk                              a minimal instruction (“Answer concisely”), a
+sizes used in our sweep.                                                        domain-specific expert framing, a chain-of-thought
+   LongHealth and QuALITY have nearly saturated                                 variant, and a structured extraction format—and
+retrieval (≥ 95% Recall@10), so any gap between                                 selected the prompt that yielded the highest Oracle
+Text RAG and Oracle (Text) on these datasets is                                 (Text) accuracy on the development set. The judge
+attributable to information loss in the chunked text                            prompt for TechQA is in Table 8.
+rather than retrieval failures.
+                                                                                H        Self-Study Data Synthesis Details
+   FinQA and TechQA both exhibit high retrieval
+quality (≥ 95% Recall@10), comparable to                                        Question generation model. We use GPT-OSS
+LongHealth and QuALITY. FinQA documents con-                                    120B (OpenAI, 2025a) as the question generator
+tain distinctive company names and financial ter-                               (MQ ). This model receives the full document con-
+minology that make retrieval effective despite the                              text in its system prompt and generates batches of
+large corpus (380 docs). TechQA’s IBM Technotes                                 20 diverse questions per call. The answer generator
+cover distinct products and error codes, yielding                               (MA ) is the target model itself (Qwen3-8B), ensur-
+strong R@1 (80–83%) that improves with larger                                   ing that the distillation signal reflects the student’s
+chunk sizes as more diagnostic context is captured                              own output distribution.
+per chunk.
+                                                                                Seed prompt types. Each synthesis call ran-
+G        Evaluation Prompts                                                     domly selects a seed prompt type from five cat-
+                                                                                egories: structuring (requests to organize informa-
+We use task-specific system prompts during eval-                                tion into JSON, YAML, or other formats), sum-
+uation. All prompts instruct the model to wrap its
+                                                                                   9
+final answer in <answer> tags. In the Cartridge                                      https://github.com/uhh-hcds/g4kmu-paper/tree/
+                                                                                main/src/g4k/prompts/sys_prompts
+setting, the document context is encoded in the                                   10
+                                                                                     https://github.com/EleutherAI/
+trained KV cache prefix and is not included in the                              lm-evaluation-harness/tree/main/lm_eval/tasks/
+text prompt—the model receives only the system                                  qasper
+                                                                                  11
+                                                                                     https://github.com/HazyResearch/cartridges/
+prompt and the user question. In the Oracle (Text)                              blob/main/examples/benchmarks/longhealth/
+baseline, the full document text is prepended to                                baseline_longhealth.py
+
+
+                                                                           18
+
+
+# PDF 第 19 页
+
+ Chunk    R@1    R@3    R@5    R@10   MRR@1   MRR@3   MRR@5   MRR@10
+ 128      79.8   89.0   91.8   93.1    79.8    83.8    84.4    84.6
+                                                                            size of 4 contexts and up to 128 parallel API calls.
+ 256
+ 512
+          80.3
+          82.3
+                 89.7
+                 90.2
+                        92.6
+                        93.1
+                               93.9
+                               95.2
+                                       80.3
+                                       82.3
+                                               84.5
+                                               85.8
+                                                       85.2
+                                                       86.5
+                                                               85.4
+                                                               86.9
+                                                                            Documents are sampled using the proportional-
+ 1024     83.1   92.1   93.8   95.2    83.1    87.3    87.7    87.9
+                                                                            to-length strategy described in §2.3, with a fixed
+Table 15: TechQA document-level retrieval (496 docs,                        random seed for reproducibility. For multi-note
+610 queries).                                                               documents (e.g., LongHealth patient records), we
+                                                                            sample one note per prompt to ensure fine-grained
+                                                                            coverage of individual clinical notes.
+marization (requests to summarize specific sec-
+tions), question (factual recall and reasoning ques-                        I   Self-Study Data Quality Analysis
+tions), use_case (practical downstream applica-
+tion tasks), and creative (open-ended discussion                            To understand the failure modes of the original Self-
+prompts). This diversity ensures the cartridge is                           Study procedure, we conduct a detailed analysis on
+trained on varied interaction patterns rather than                          9 FinQA cartridges (512 tokens each, trained for
+only factoid QA.                                                            80 epochs). We measure value coverage: for each
+                                                                            unique number in the original document, we count
+Multi-question prompt format. In batched                                    the fraction of training samples that reproduce it.
+mode, the question generator receives the following
+instruction (shown for the question type):                                  Synthesizer bias toward narrative over tables.
+                                                                            The synthesizer preferentially generates questions
+         Generate {n} diverse questions that test
+         knowledge of the information in the
+                                                                            about prose commentary rather than specific table
+         corpus above. Each question should cover                           cell values. Table 17 shows that across all 9 car-
+         a different fact, detail, or aspect                                tridges, only 41% of unique numbers in the train-
+         of the corpus. Vary the style: mix
+         factual recall, comparison, reasoning,                             ing data are grounded in the original document.
+         and detail-oriented questions. Include                             The remaining 59% are derived calculations (62%),
+         specific details (ids, names, titles,                              rounded/reformatted values (22%), or pure fabrica-
+         dates, numerical values, etc.) in each
+         question so it is clear what you are                               tions (15%).
+         asking about.                                                         For example, in a Lockheed Martin document,
+         Output ONLY a JSON array of strings,                               the text-derived delta “operating profit decreased
+         e.g. ["question 1", "question 2", ...].                            $264 million” achieves 87% coverage (80/92 sam-
+         No other text, no markdown fences, no
+         explanation.                                                       ples), while the underlying table values it was com-
+                                                                            puted from—$6,608M, $6,770M, $7,092M (net
+   The structured JSON output format enables re-                            sales 2014–2016)—appear at only 3–5% coverage.
+liable parsing; responses that fail to parse are dis-                       All 4 test questions requiring these table values
+carded (typically <5% of calls).                                            score 0%.
+
+Sampling rounds and temperatures. For each                                  Does coverage predicts correctness? Table 18
+dataset, we run 4 independent sampling rounds,                              shows the relationship between minimum value
+one per seed prompt type (question, structuring,                            coverage and answer correctness. A coverage
+summarization, use_case), each generating 10,000                            threshold of ∼25% is necessary (87% of correct an-
+samples for a total of 40,000 training examples                             swers meet it) but not sufficient (46% of incorrect
+per dataset.12 MQ (GPT-OSS 120B, the question                               answers also meet it), indicating that additional fail-
+generator) uses temperature 0.6 with top-p=0.95,                            ure modes—such as entity confusion—contribute
+top-k=20, and a maximum of 4,096 completion to-                             to errors even when values are present.
+kens per call. MA (Qwen3-8B, the teacher/answer
+generator) uses temperature 0.0 (greedy decoding)                           Entity confusion. The cartridge stores numeric
+with a maximum of 2,048 completion tokens, ensur-                           values but loses entity-value associations. In a UPS
+ing deterministic distillation targets. Both models                         shareowner return document, the model correctly
+operate with thinking mode enabled.                                         retrieves UPS’s return ($121.46, 100% coverage)
+                                                                            but substitutes the S&P 500 value ($108.59, 69%
+Sampling configuration. Within each round, we                               coverage) for the Dow Jones Transportation value
+generate 10,000 synthesis samples with a batch                              ($127.07, 69% coverage) when computing their
+   12
+    We exclude the creative seed type from training data as it              difference—both distractor values have identical
+produces open-ended prompts less suited for distillation.                   coverage, and the model picks the wrong entity.
+
+                                                                       19
+
+
+# PDF 第 20 页
+
+Benchmark             System Prompt + User Message Format
+ 2
+T -RAGBench       /   System: You are an expert in answering financial questions by constructing
+FinQA                 mathematical formulas based on a simple syntax.
+                      - Task: Provide a FORMULA ANSWER to the question based on the given context.
+                      Guidelines:
+                      1. Answer Type: A formula is either a number or one of: add(f1, f2), subtract(f1,
+                      f2), multiply(f1, f2), divide(f1, f2), exp(f1, f2), greater(f1, f2)
+                      2. Reasoning: Carefully analyze the context. Pay special attention to the table.
+                      3. Final Answer: "<answer> FORMULA </answer>"
+
+                      User: {context}
+                      Question: {question}
+LongHealth            System: Please reference the patient medical records to answer the user’s questions.
+                      Choose the single best option and provide your answer exactly as it appears in the
+                      options.
+                      Wrap your answer in: <answer> The correct option text here </answer>
+
+                      User: {question}
+                      A. {option_a} B. {option_b}   C. {option_c}       D. {option_d}    E. {option_e}
+QASPER                System: You are a research assistant answering questions about a scientific paper.
+                      Answer as briefly as possible. Give only the answer, no explanation. If the question
+                      cannot be answered from the paper, say "Unanswerable". For yes/no questions, answer
+                      "Yes" or "No". Wrap your answer in: <answer> ... </answer>
+
+                      User: {question}
+QuALITY               System: You are a careful reader answering multiple-choice questions about a long
+                      article. Read the article and choose the single best answer option. Provide your
+                      answer as the letter (A, B, C, or D) wrapped in answer tags. Example: <answer> B
+                      </answer>
+
+                      User: {question}
+                      A. {option_a} B. {option_b} C. {option_c} D. {option_d}
+                      Answer with the letter of the correct option (A, B, C, or D).
+TechQA                System:   You are an expert technical support assistant specializing in IT
+                      infrastructure, software products, and enterprise systems. Answer the technical
+                      question to the best of your ability. Be concise and factual. Wrap your answer in:
+                      <answer> YOUR_ANSWER </answer>
+
+                      User: {question}
+
+Table 16: Evaluation prompts used for each benchmark. Variables in braces are replaced with benchmark data at
+evaluation time.
+
+
+         Category                 Count      %                 Min coverage   Correct (n=15)   Incorrect (n=13)
+         Grounded (in document)     281   41%                  ≥ 0%               100%              100%
+         Derived calculations       255   37%                  ≥ 10%              100%               69%
+         Rounded/reformatted         90   13%                  ≥ 25%               87%               46%
+         Pure fabrications           62    9%                  ≥ 30%               67%               23%
+                                                               ≥ 50%               27%               23%
+         Total not in document      407   59%
+
+                                                             Table 18: Fraction of questions meeting a minimum
+Table 17: Classification of unique numbers appearing
+                                                             coverage threshold, split by correctness. Coverage ≥
+in Self-Study training data across 9 FinQA cartridges
+                                                             25% is necessary but not sufficient.
+(688 unique numbers total, excluding years).
+
+
+Hallucination despite self-verification. The
+model fabricates plausible values, attempts chain-
+of-thought verification, detects inconsistencies, and        cinated values across 3 runs (4,200, 6,000, 3,000).
+proceeds anyway. In a Hologic acquisition docu-              In each run, it sums the allocation components, no-
+ment, the model needs the goodwill value ($6,900,            tices the total does not match $31,300, yet outputs
+28% coverage) but produces three different hallu-            the wrong formula regardless.
+
+                                                        20
+
+
+# PDF 第 21 页
+
+                                                Qwen3-4B                                      Qwen3-1.7B
+ Method                    Comp. LongH. QuAL. QASP. FinQA TechQA              LongH. QuAL. QASP. FinQA TechQA
+ No Context                  –    38.8   41.3     17.9      5.0        21.4    32.0    37.9      17.7      3.8    15.0
+ Oracle Context             1×    85.2   77.6     54.3     62.7        75.4    74.0    63.7      41.7      45.0   67.1
+                            2×    79.8   76.0     51.7∗    60.5        73.2    74.3    65.5     44.4∗      36.0   75.0
+                            5×    77.8   74.6     52.3     55.0        72.4    72.7    62.7     44.1       29.2   73.0
+  CAS Training (Ours)
+                           10×    76.6   73.2     50.4     49.3        70.7    71.6    62.8     42.0       19.1   72.5
+ Single-Cartridge / Doc.
+                           20×    76.9   73.4     51.0     42.9         –      69.8    62.4     41.4       12.3    –
+                           50×    75.1   71.7     49.4     26.7         –      64.7    59.2     37.3        7.3    –
+
+Table 19: CAS on smaller models: No Context, Oracle Context, and Oracle Cartridge accuracy for Qwen3-1.7B and
+Qwen3-4B. Bold marks the best cartridge result per dataset and model. ∗ Trained with 3×.
+
+
+J        Smaller Models                                            • LongHealth (Adams et al., 2025): Released
+                                                                     under the Apache-2.0 License.15 The dataset
+We train CAS cartridges for Qwen3-4B13 and
+                                                                     consists of entirely fictional patient records
+Qwen3-1.7B14 on all five datasets with the recipe of
+                                                                     created by the authors; no real patient data is
+Table 6: 80 epochs, Piso =0.75, kmax =10, R=10,
+                                                                     included.
+ϕ=0.5, and per-cartridge warmup. Two settings dif-
+fer from Qwen3-8B: the peak learning rate is 0.05
+                                                                   • QASPER (Dasigi et al., 2021): Released un-
+on every dataset, and the GPU budget is B=20 car-
+                                                                     der the CC BY 4.0 License.16 The dataset
+tridges for LongHealth, 30 for QASPER, FinQA
+                                                                     consists of questions and answers over NLP
+and TechQA, and 40 for QuALITY.
+                                                                     research papers; the dataset itself is distributed
+Shared self-study data. We do not synthesize                         under CC BY 4.0.
+new data for the smaller models. Both reuse the
+Qwen3-8B training sets described in Appendix H:                    • QuALITY (Pang et al., 2022): Released un-
+the questions come from GPT-OSS 120B, and the                        der the CC BY 4.0 License.17 Source texts
+distillation targets (top-20 log-probabilities) come                 are drawn from Project Gutenberg (public do-
+from Qwen3-8B with the sub-corpus in context.                        main) and other permissively licensed collec-
+The Qwen3 models share a tokenizer, so the 8B                        tions, including nonfiction and fiction sources
+targets supervise the smaller models directly. The                   such as Slate articles from the Open American
+smaller cartridges are therefore distilled from a                    National Corpus, The Long+Short, Freesouls,
+stronger teacher than the model that reads them,                     and Open Access books. These texts are pub-
+while the Oracle Context baseline is the smaller                     lished works and do not contain personal data,
+model reading the full document itself.                              though some may include mature themes typi-
+                                                                     cal of literary and journalistic content.
+Results. Table 19 reports oracle-cartridge accu-
+racy up to 50×; cartridge sizes follow Table 9.                    • FinQA (Chen et al., 2021): Released under
+Both models keep the trends of Qwen3-8B: ac-                         the MIT License.18 The underlying finan-
+curacy decreases with compression, and FinQA is                      cial reports are sourced from corporate fil-
+the least compressible dataset. Relative to Oracle                   ings made available via the SEC EDGAR
+Context, Qwen3-4B degrades like Qwen3-8B and                         system, including earnings reports and an-
+Qwen3-1.7B degrades fastest (Table 5). The 1.7B                      nual/quarterly reports (e.g., 10-K and 10-Q
+cartridges match or exceed the 1.7B Oracle Context                   documents). These are publicly accessible fi-
+on LongHealth, QuALITY, QASPER and TechQA,                           nancial disclosures prepared by reporting com-
+which we attribute to the 8B distillation targets.                   panies. T2 -RAGBench (Strich et al., 2026) is
+                                                                     also released under the MIT License.
+K         Artifact Licenses and Terms of Use
+                                                                  15
+                                                                     https://github.com/kbressem/LongHealth/blob/
+Licenses and terms for use/distribution of arti-                main/LICENSE
+facts. The five benchmarks used in this work are                  16
+                                                                     https://huggingface.co/datasets/allenai/
+publicly available under the following licenses:                qasper
+                                                                  17
+                                                                     https://nyu-mll.github.io/quality/
+    13                                                            18
+         https://huggingface.co/Qwen/Qwen3-4B                        https://github.com/czyssrs/FinQA/blob/main/
+    14
+         https://huggingface.co/Qwen/Qwen3-1.7B                 LICENSE
+
+
+                                                           21
+
+
+# PDF 第 22 页
+
+   • TechQA (Castelli et al., 2020): The NVIDIA              L   AI use disclosure
+     TechQA-RAG-Eval variant used in this work
+                                                             We used AI to assist with code writing and
+     is released under the Apache-2.0 License and
+                                                             manuscript typesetting.
+     is explicitly cleared for commercial and non-
+     commercial use.19 It is derived from the origi-
+     nal IBM TechQA dataset, whose code reposi-
+     tory is also Apache-2.0.20
+
+   The base models used in our experiments,
+Qwen3-{1.7B, 4B, 8B} (Yang et al., 2025a), are
+released under the Apache 2.0 License, which per-
+mits research and commercial use.
+   We do not release new datasets in this work. The
+trained cartridge artifacts (KV cache parameters)
+are derivatives of the above datasets and the Qwen3-
+{1.7B, 4B, 8B} model weights; any release of such
+artifacts would be subject to the intersection of the
+applicable licenses above.
+
+ Offensive content and personal data.
+
+   • LongHealth: The dataset consists of entirely
+     fictional patient records with no real individ-
+     uals. No anonymization was required. We
+     verified that no real names, addresses, or iden-
+     tifying information appear in the data.
+
+   • QASPER: Source texts are NLP research pa-
+     pers. No personal data or offensive content is
+     expected; the domain is scientific writing.
+
+   • QuALITY: Source texts are fiction and non-
+     fiction narratives, these are published literary
+     works; no personal data is present.
+
+   • FinQA / T2 -RAGBench: Source texts are
+     corporate earnings reports from SEC EDGAR.
+     These are formal financial documents; no per-
+     sonal data or offensive content is present.
+
+   • TechQA: Source texts are IBM Technote IT
+     support documents. These are technical docu-
+     mentation; no personal data or offensive con-
+     tent is expected.
+
+   No additional anonymization steps were taken
+beyond those applied by the original dataset cre-
+ators, as none of the datasets contain personal data
+about private individuals.
+  19
+     https://huggingface.co/datasets/nvidia/
+TechQA-RAG-Eval
+  20
+     https://github.com/IBM/techqa/blob/master/
+LICENSE.md
+
+
+                                                        22
