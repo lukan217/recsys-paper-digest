@@ -1,0 +1,1443 @@
+# PDF 第 1 页
+
+                                                 HabitSim: Habit-Aware LLMs for
+                                         User Simulation in Short-Video Recommendation
+                                                     Zhipeng Yi1,∗ Ruizi Wang1,∗ Chen Xu2 Chuyuan Wang3
+                                                  Xiaoshuang Chen3 Kaiqiao Zhan3 Yongqi Liu3 Wenjie Wang1,†
+                                                               1 University of Science and Technology of China, Hefei, China
+                                                  2 Renmin University of China, Beijing, China          3 Kuaishou Technology, Beijing, China
+
+                                               {zhipengyi, wangrz_ustc}@mail.ustc.edu.cn, xc_chen@ruc.edu.cn, wenjiewang96@gmail.com
+arXiv:2612.21573v1 [cs.IR] 14 Dec 2026
+
+
+
+
+                                                         {wangchuyuan, chenxiaoshuang, zhankaiqiao, liuyongqi}@kuaishou.com
+                                                                          ∗ Equal contribution.   † Corresponding author.
+
+
+
+
+                                                                                           Abstract
+                                              The emergence of Large Language Models (LLMs) has made user simulation a promising para-
+                                              digm for evaluating recommendation strategies without costly online experiments. Short-video
+                                              recommendation poses unique challenges for user simulation because users watch continuous
+                                              sequences of videos within each visit while exhibiting persistent consumption patterns across
+                                              sessions. Existing LLM-based simulators typically rely on prompting or token-level fine-tuning
+                                              to model item-level or single-session responses, leaving cross-session behavioral consistency
+                                              unmodeled in the training objective. Through an empirical analysis of longitudinal short-video
+                                              logs, we observe substantial cross-session persistence in user consumption intensity.
+                                                 Grounded in economic habit-formation theory, where past consumption accumulates into a
+                                              habit stock that shapes current utility, we propose HabitSim, a habit-aware LLM user simulator
+                                              for short-video recommendation. HabitSim scores each session by averaging gratification across
+                                              videos and penalizing the squared gap between the session’s mean consumption intensity and a
+                                              reference level derived from earlier sessions. A multi-task denoising module estimates a smoothed
+                                              engagement target from click and completion feedback. We fit population-level and personal-
+                                              ized rewards to this target and combine their scores according to each user’s held-out fit and
+                                              history length. Initialized via supervised fine-tuning, HabitSim optimizes session-level watch-time
+                                              trajectories using Group Relative Policy Optimization (GRPO). Extensive experiments on two
+                                              real-world datasets demonstrate that HabitSim consistently outperforms traditional watch-time
+                                              predictors and representative LLM-based simulators across video-level, session-level, and distribu-
+                                              tional metrics, while providing informative signals for downstream policy analysis and cold-start
+                                              recommendation.
+                                              Keywords: User simulation, Habit theory, Short-video recommendation
+
+
+
+
+                                         1   Introduction
+                                         With the rise of large language models (LLMs), LLM-based simulators can use their language
+                                         understanding and reasoning abilities to generate user actions that resemble real behavior [8, 49, 56].
+                                         Such techniques have attracted growing attention in recommender systems (RS) because they
+                                         enable testing and iteration of recommendation strategies without reliance on expensive real-user
+                                         experiments [21, 23]. Short-video platforms make this especially important and challenging, since
+                                         users watch many videos per visit, and their interests can change quickly during continuous
+                                         scrolling.
+
+
+# PDF 第 2 页
+
+HabitSim: Habit-Aware LLMs for User Simulation in Short-Video Recommendation                                                                                                        2
+
+
+                           A. High-Regularity User                                                                     B. Low-Regularity User
+
+
+                              Day 1       Day 2      Day 3                                                               Day 1     Day 2     Day 3
+
+                 0.8                                                                                         0.8
+ Utility proxy
+
+
+
+
+                                                                                             Utility proxy
+                                                                     Regularity: High                                                                           Regularity: Low
+
+                 0.4                                                  Daily Duration                         0.4                                                 Daily Duration
+
+                                                                    D1            23m                                                                          D1             28m
+
+                                                                    D2            24m                                                                          D2             10m
+                 0.0                                                                                         0.0
+                       0             10          20          30     D3            22m                              0            10          20           30    D3             18m
+                                Session watch time (min)                                                                   Session watch time (min)
+
+
+                                                                  C. Shopping Metaphor for Habit Formation
+
+                           1. Browse Diverse Items                            2. Develop Preference                                           3. Form Stable Routine
+
+
+
+
+                           First Session (Random Trial)                    Repeated Visits (Accumulating)                                  Habit Formed (Consistent Basket)
+
+
+
+Fig. 1. Temporal consumption patterns and conceptual motivation for HabitSim. (A)–(B) Three-day en-
+gagement utility patterns across watch time for a high-regularity user versus a low-regularity user. (C) A
+market-basket metaphor illustrating how repeated consumption gradually evolves from initial exploration
+into a stable routine.
+
+
+
+   To adapt LLMs for recommendation scenarios, existing research commonly follows two paradigms
+for user simulation in RS. The first is the prompt-based method, which utilizes zero-shot or few-shot
+learning to guide the LLM without parameter updates. These methods synthesize user profiles,
+historical interactions, and behavioral patterns into structured prompts to elicit representative
+responses [23, 56, 65]. The second is the post-training method, which involves fine-tuning the LLM
+on domain-specific interaction data. For instance, UserMirrorer [50] distills raw recommendation
+feedback into preference-labeled pairs, employing Supervised Fine-Tuning (SFT) to align the
+simulator’s outputs with actual user behaviors in recommendation tasks.
+   However, existing paradigms largely optimize isolated item decisions or token-level step predic-
+tions [23]. Even when historical interactions are supplied in the input context, standard prompting
+and teacher-forced fine-tuning lack a sequence-level objective that enforces consistency between a
+generated session and the user’s long-term consumption baseline, making multi-step rollouts prone
+to cumulative drift. In short-video recommendation, capturing such inter-session continuity is
+essential for modeling the longitudinal evolution of user engagement. In the following, we present
+empirical motivation for modeling these cross-session dynamics.
+   As illustrated in Figures 1(A) and (B), longitudinal interaction logs from real-world short-video
+feeds [37] characterize the temporal consumption patterns of distinct users over a three-day window,
+where the horizontal axis tracks watch time across daily sessions and the vertical axis reflects
+an engagement utility proxy derived from click and completion signals. For regular users such
+as Figure 1(A), daily consumption curves exhibit consistent concave shapes and peak intensities
+across days, indicating that consecutive sessions are temporally coupled rather than independent
+events (detailed population-level evidence is provided in Section 5.2).
+
+
+# PDF 第 3 页
+
+HabitSim: Habit-Aware LLMs for User Simulation in Short-Video Recommendation                          3
+
+
+   Drawing on economic habit-formation theory [6, 11, 34], we formalize this cross-session de-
+pendence through a habit stock 𝐻𝑠 summarizing past consumption. As illustrated in Figure 1(C),
+much as a consumer visiting a market repeatedly progresses from exploratory browsing to a stable
+purchasing basket anchored in prior visits, a viewer accustomed to watching short videos for an
+extended period after dinner tends to maintain a comparable consumption intensity in subsequent
+sessions. We model diminishing marginal returns within each video and average the resulting
+gratification scores over the session. A quadratic penalty then measures how far the session’s mean
+consumption intensity departs from the historical reference level.
+   Instantiating habit-aware utility modeling on real-world short-video logs entails two primary
+challenges reflected in Figures 1(A) and (B): (1) noisy implicit feedback, where raw click and comple-
+tion signals are perturbed by incidental factors such as accidental taps or external interruptions [46],
+which can distort utility estimation if not smoothed; and (2) behavioral heterogeneity under data
+sparsity, where cross-session regularity varies substantially across individuals—the user in Fig-
+ure 1(A) follows a stable daily routine whereas the user in Figure 1(B) is far more erratic—making
+a single global reward overly rigid for habitual users and purely personalized fitting unstable for
+sparse or irregular histories.
+   To address these challenges, we propose HabitSim, a habit-aware LLM user simulation framework
+for short-video recommendation. The session return combines mean per-video gratification with a
+single habit term, so a longer video sequence does not automatically give gratification more weight.
+First, we introduce a multi-task denoising module to estimate smoothed click and completion
+expectations, providing a low-variance target for fitting the structured utility parameters. Second,
+we fit both a population reward model and a regularized model for each user. We blend their scores
+using the fit on held-out sessions and the amount of available history. Finally, starting from a
+Supervised Fine-Tuning (SFT) warm-up policy, HabitSim optimizes session trajectory generation
+through Group Relative Policy Optimization (GRPO) guided by the hybrid habit-aware reward.
+   Overall, our contributions are threefold:
+(1) We introduce an economic habit-formation perspective to short-video user simulation, modeling
+    intra-session diminishing returns and cross-session behavioral persistence within a unified
+    session-level reward formulation.
+(2) We propose HabitSim, an LLM-based watch-time simulator that integrates multi-task feedback
+    denoising and reliability-weighted hybrid reward estimation into an SFT-initialized GRPO
+    post-training pipeline.
+(3) Extensive experiments on two real-world datasets demonstrate that HabitSim consistently
+    outperforms traditional watch-time models and LLM-based simulators across video-level,
+    session-level, and distributional metrics, while supporting downstream diversity analysis and
+    cold-start policy learning.
+To facilitate reproducibility of our work, we share our code at https://anonymous.4open.science/r/
+HabitSim-78F7/.
+
+2     Related Work
+2.1    User Simulation for Recommender Systems
+User simulation has long been used to approximate user–system interaction in a controllable and
+reproducible manner. An early and influential family models examination and click behavior under
+ranked lists: position-bias and cascade models assume that users inspect items sequentially and
+make stopping decisions conditioned on what they have already examined [13, 15]. Later work
+argued that user satisfaction is better explained by multi-step interaction trajectories than by
+isolated clicks, and simulated search trails, whole sessions, and conversational turns to obtain more
+
+
+# PDF 第 4 页
+
+HabitSim: Habit-Aware LLMs for User Simulation in Short-Video Recommendation                                             4
+
+Table 1. Positioning of HabitSim with respect to representative user simulators and watch-time models.
+“Cross-session” distinguishes methods that receive cross-session information as input from those whose
+objective rewards cross-session consistency.
+ Method                           Target     How obtained     Feedback    Cross-session               Personalization
+ Click models [13, 15]            Item       Hand-specified   N/A         N/A                         N/A
+ RecSim [23]                      Session    Hand-specified   N/A         N/A                         Configured
+ CRS simulators [1, 57]           Session    Hand-specified   N/A         N/A                         Persona
+ TPM / D2Q / CREAD [28, 41, 55]   Item       Supervised       Debiased    N/A                         Features
+ Agent4Rec [56]                   Session    Prompting        Raw         N/A                         Profile
+ RecAgent [45]                    Session    Prompting        Raw         Memory (input)              Profile
+ CSHI [65]                        Session    Prompting        Raw         N/A                         Profile
+ DyTa4Rec [49]                    Session    Post-training    Raw         Temporal features (input)   Global
+ UserMirrorer [50]                Response   SFT + DPO        Raw pairs   N/A                         Global
+ HabitSim (ours)                  Session    SFT + GRPO       Denoised    Habit reward (objective)    Reliability-weighted
+
+
+
+faithful estimates of user utility and system effectiveness [1, 5, 42, 51, 57, 66]. A complementary
+line packages such response models into configurable simulation platforms so that policies can
+be compared without live traffic [21, 23, 24]. Writing every behavioral assumption down as a
+parametric response function makes the resulting estimates interpretable, but it also bounds what
+the simulator can express. In many such implementations, no state accumulates between sessions.
+   Large language models made open-ended, human-like responses attainable without an explicit
+response function. One group of methods keeps the LLM frozen and invests in the prompt and the
+surrounding scaffolding: prompted LLMs can approximate human preference judgments on con-
+versational recommendation under certain conditions [43, 47], generative-agent designs synthesize
+profiles and histories into structured prompts and let the agent act autonomously in a recommenda-
+tion environment [8, 56], memory-augmented architectures let a simulated user refer back to what
+it previously did [45], controllability-oriented designs add human-in-the-loop mechanisms [65],
+and further work equips agents with planning or tool use [40, 63]. Since no training is required,
+these simulators adapt quickly to new domains, but behavior depends on prompt phrasing and all
+behavioral evidence must fit into a finite context window, where models use information unevenly
+depending on where it appears [29, 62]; recent evaluations question how faithfully prompted agents
+reproduce multi-turn human behavior [30].
+   A second group adapts the model’s parameters using logged interactions. UserMirrorer distills
+raw feedback into preference-labeled pairs and applies supervised fine-tuning followed by direct
+preference optimization [36, 50]; other work fine-tunes LLMs to act as user simulators [60], con-
+ditions simulated behavior on personality constructs [31], injects temporal information so that
+trajectories respect sequential order [49], or maintains an explicit user profile [4]. Fidelity improves
+over prompting because the adaptation signal comes from real logs, yet two properties of this
+literature bear on our work. The learning target is usually the next response or the current session
+in isolation, so a session is treated as an independent prediction problem even when consecutive
+sessions belong to the same user. And where a reward or preference signal is used, it often comes
+directly from observed feedback rather than from a model of why the user behaves that way over
+time, so temporal information can be available to the model without any part of the objective
+rewarding temporal consistency. Our optimization stage uses the same machinery as this line of
+work, adopting group relative policy optimization [38], which replaces the learned value network
+with a baseline estimated from a group of sampled trajectories, together with parameter-efficient
+adaptation [22] and an established training framework [39]. Our distinction is the explicit origin of
+the reward: rather than using only an observed preference or correctness signal, we derive it from
+a theory-informed habit-stock model of consumption and fit it at both population and user levels.
+
+
+# PDF 第 5 页
+
+HabitSim: Habit-Aware LLMs for User Simulation in Short-Video Recommendation                         5
+
+
+  Table 1 places representative simulators on these dimensions. Cross-session structure is either
+absent or, where present, supplied as input in the form of longer histories or temporal features
+rather than encoded in the training objective. In the cited methods, approaches that post-train
+on feedback consume it in raw form, while methods that explicitly address feedback noise are
+primarily rankers rather than simulators.
+
+2.2   Engagement Signals in Short-Video Recommendation
+Short-video consumption produces dense continuous feedback rather than sparse binary labels,
+which has made watch time the dominant optimization target. Tree-based progressive regression
+decomposes the prediction into coarse-to-fine decisions [28]; classification–restoration frameworks
+discretize watch time and reconstruct a continuous value while controlling the resulting error [41];
+quantile-based formulations model its uncertainty rather than only its conditional mean [27].
+Related work optimizes watch-time gain instead of raw watch time [64], studies how watch-time
+feedback should be used as a learning signal [59], and analyzes completion ratio as an engagement
+measure [25], while classical regression and ordinal-regression treatments [12, 14, 52] remain
+competitive reference points and serve as baselines in our experiments.
+   Raw engagement signals are also systematically distorted. Watch time is confounded by video
+duration, which motivates explicit deconfounding [55], and observed watch time mixes genuine
+interest with incidental behavior, motivating methods that recover interest from biased and noisy
+signals [61]; more generally, implicit feedback contains false-positive interactions that harm training
+unless they are down-weighted [46]. Architecturally, multi-task formulations model the click-
+through and conversion stages jointly over the entire exposure space [32], and factorization-
+based encoders remain standard backbones for sparse predictive tasks [9, 18, 19]. We draw on
+both sub-literatures for a different purpose. These methods aim at an accurate point estimate of
+engagement for one video, which is the right objective inside a ranker; in our setting the estimate
+is an intermediate quantity used to fit a session-level history-dependent parameter. The parameter
+is obtained by regressing an engagement proxy over a user’s history, so noise in the dependent
+variable propagates directly into the fitted parameter, a concern that does not arise when the
+prediction itself is the deliverable.
+
+2.3   Cross-Session Dynamics and Habit Formation
+Studies of session-based and sequential recommendation have repeatedly found that a session
+is not an independent unit: group-level behavioral patterns across sessions improve robustness
+and generalization [48], sessions are often driven by several coexisting intents [10], finer-grained
+sequential modeling yields better preference estimates [58], and segment-level modeling captures
+interests that shift within a single short video [20], with large-scale behavior–content datasets
+making such analyses possible at realistic scale [16, 37]. The dependence is encoded in learned
+representations, which supports prediction but does not by itself provide an interpretable quantity
+describing cross-session regularity.
+   Economics and psychology offer complementary perspectives on longitudinal behavioral regu-
+larity. Economic habit-formation models represent history dependence through an accumulated
+habit stock that enters current utility or demand functions [6, 11, 34], capturing persistent con-
+sumption intensity and intertemporal complementarity across periods. Psychological accounts
+examine context-cued automaticity in recurring environments [53], while empirical studies of
+short-video platforms document habitual engagement [26, 35] and binge-scrolling patterns [33]
+from a descriptive standpoint. Following the economic utility tradition, HabitSim parameterizes
+cross-session dependence at the level of session consumption intensity via a structured habit-stock
+reward, and employs it to post-train an LLM user simulator. Multi-task engagement denoising is
+
+
+# PDF 第 6 页
+
+HabitSim: Habit-Aware LLMs for User Simulation in Short-Video Recommendation                       6
+
+
+performed prior to parameter regression to prevent feedback variance from distorting the fitted
+coefficients, while reliability-weighted personalization balances user-specific regularities against
+population-level stability.
+
+3     Preliminaries
+We first formalize the user simulation task in short-video recommendation and then summarize
+the habit theory underlying HabitSim.
+
+3.1    Simulation in short-video recommendation
+We define the short-video recommendation task as follows. Let U denote the set of users and I
+denote the set of videos. When a user 𝑢 ∈ U arrives at the system, they start a continuous session
+𝑠 ∈ S𝑢 for watching videos (e.g., one hour).
+   During each session 𝑠, the user interacts with a sequence of individual videos 𝑖 ∈ I. Formally, a
+session 𝑠 consists of a sequence of videos watched consecutively:
+                                    𝐼𝑠 = [𝑖 1, 𝑖 2, · · · , 𝑖𝑛𝑠 ], 𝑖𝑘 ∈ I,
+where 𝑛𝑠 is the number of videos consumed in session 𝑠.
+  For each item, the short-video platform records engagement metrics 𝑚𝑖 , including continuous
+watch time 𝑡𝑖 ∈ 𝑚𝑖 and discrete implicit feedback signals, such as a binary click indicator 𝑐𝑖 ∈ 𝑚𝑖 .
+Let 𝑀𝑠 = [𝑚𝑖 | 𝑖 ∈ 𝐼𝑠 ] denote the behavior trajectory in session 𝑠.
+  Then, the LLM-based user simulator 𝑓 aims to generate a session trajectory 𝑀ˆ 𝑠 conditioned on
+the user’s historical trajectories 𝐻 <𝑠 = [𝑀1, 𝑀2, . . . , 𝑀𝑠 −1 ] and the sequence of videos 𝐼𝑠 :
+                                           𝑀ˆ 𝑠 = 𝑓 (𝐻 <𝑠 , 𝐼𝑠 ).
+   In continuous-scrolling short-video feeds, watch time serves as the primary continuous indicator
+of user engagement; accordingly, we focus on generating session-level watch-time trajectories,
+while leveraging logged click and completion signals offline during reward estimation.
+
+3.2    Habit theory in economics
+Economic habit-formation theory models intertemporal behavioral persistence by allowing a
+consumer’s current utility to depend not only on present consumption, but also on an accumulated
+habit stock summarizing historical consumption levels [6, 11, 34]. Under this framework, repeated
+past consumption establishes an internal reference level that shapes engagement decisions in
+subsequent periods.
+  Formally, for session 𝑠, let 𝐶𝑠,𝑡 denote the transformed consumption intensity at video step 𝑡,
+and let
+                                                    𝑛𝑠
+                                                 1 ∑︁
+                                          𝐶¯𝑠 =         𝐶𝑠,𝑡
+                                                𝑛𝑠 𝑡 =1
+denote the average consumption intensity within session 𝑠. We summarize the full history 𝐻 <𝑠 by
+a scalar habit stock 𝐻𝑠 that evolves via exponential smoothing,
+                                    𝐻𝑠 = 𝜆𝐻𝑠 −1 + (1 − 𝜆)𝐶¯𝑠 −1,                                  (1)
+where 𝜆 ∈ [0, 1] is the memory retention coefficient governing the relative weight of long-term
+history versus recent consumption.
+  Given the inherited stock 𝐻𝑠 , the cross-session reference-gap signal is defined as
+                                            𝑔𝑠 = 𝐶¯𝑠 − 𝜃𝐻𝑠 ,
+
+
+# PDF 第 7 页
+
+HabitSim: Habit-Aware LLMs for User Simulation in Short-Video Recommendation                        7
+
+
+where 𝜃 ∈ R governs how past consumption shifts the current reference level. Following quadratic
+habit-formation specifications in consumption economics [2, 6], we wrap the reference gap in a
+concave quadratic shaping function 𝜙 (𝑔𝑠 ) = −𝑔𝑠2 , yielding the finite-session utility objective:
+                                            𝑛
+                                        1 ∑︁  𝑠
+
+                                𝑈𝑠 =            𝑢 (𝐶𝑠,𝑡 , 𝑆𝑠,𝑡 ) − 𝜂 (𝐶¯𝑠 − 𝜃𝐻𝑠 ) 2,               (2)
+                                        𝑛𝑠 𝑡 =1
+
+where 𝑆𝑠,𝑡 tracks consumption within the session and 𝜂 ≥ 0 controls the strength of the habit
+term. Both 𝐶¯𝑠 and the historical intensities used to construct 𝐻𝑠 are session means. Averaging the
+per-video utilities in Eq. (2) places the two components on the same per-session basis. In particular,
+the coefficient of the reference-gap penalty stays fixed as the number of videos changes.
+
+3.3    Habit in short-video recommendation
+As illustrated in Figure 1, user engagement across distinct sessions 𝑠𝑖 , 𝑠 𝑗 ∈ S𝑢 exhibits systematic
+temporal coupling, which we refer to as cross-session influence. Economic habit-stock modeling
+provides a natural structural decomposition for this behavior in short-video feeds:
+• Intra-session gratification. The utility 𝑢 (𝐶𝑠,𝑡 , 𝑆𝑠,𝑡 ) captures the immediate satisfaction from a
+  video and its dependence on earlier viewing within the same session.
+• Cross-session habit influence. The penalty −𝜂𝑔𝑠2 links the current session mean 𝐶¯𝑠 to the
+  reference level 𝜃𝐻𝑠 inherited from earlier sessions.
+  This decomposition casts session trajectory generation as a sequential decision problem governed
+by both immediate item gratification and cross-session behavioral regularity. Accordingly, we
+instantiate these two components as a structured reward model for reinforcement learning (RL)
+post-training of the LLM simulator.
+
+4     Our Method: HabitSim
+HabitSim generates a sequence of watch times for a user given prior sessions and the current list of
+videos. Figure 2 shows how we fit a habit-aware reward from logged feedback and use it to train
+the simulator.
+
+4.1    Habit modeling
+In this section, we instantiate the habit-formation framework from Section 3.3 as a structured sur-
+rogate reward for user simulation. By parameterizing intra-session gratification and cross-session
+habit influence with a compact set of economic coefficients, the reward captures diminishing mar-
+ginal returns within each video while remaining data-efficient to fit on sparse per-user interaction
+histories.
+
+4.1.1 Habit-aware utility signal. To represent user engagement across a session, we decompose
+the reward into an item-level gratification component and a session-level habit component.
+   For the intra-session utility, we adopt a quadratic specification with within-session accumula-
+tion to model the satisfaction derived from watching an individual video:
+                                                 2
+                   𝑢ˆ (𝐶𝑠,𝑡 , 𝑆𝑠,𝑡 ) = 𝑎𝐶𝑠,𝑡 − 𝑏𝐶𝑠,𝑡 + 𝛾𝐶𝑠,𝑡 𝑆𝑠,𝑡 ,   𝐶𝑠,𝑡 = log10 (1 + 𝑑𝑠,𝑡 ),    (3)
+
+where 𝑑𝑠,𝑡 denotes the observed watch time at step 𝑡 of session 𝑠, and 𝐶𝑠,𝑡 is the log-transformed
+consumption intensity. The state 𝑆𝑠,𝑡 tracks accumulated consumption within the current session:
+
+                                          𝑆𝑠,𝑡 +1 = (1 − 𝛿)𝑆𝑠,𝑡 + 𝐶𝑠,𝑡 ,
+
+
+# PDF 第 8 页
+
+HabitSim: Habit-Aware LLMs for User Simulation in Short-Video Recommendation                                                                                                                                                                   8
+
+
+    1. Session Logs                                   2. Denoising                                                 3. Habit Modeling                                                                       4. Stage 1: SFT
+
+         User u                                       Context xs, t                                         Intra-Video û                       Habit Bonus Bs                                       Structured Input Prompt
+                                                User, Item, Progress                                          aC                                       Hs ↑                                       User u         Hist. H < s        Seq. Is
+         History H < s                                                                                                                      0
+                                                                                                                         St ↑
+
+
+
+
+                                                                                                                                     Bs
+                                                                                               û
+         Videos Is                                      NFM Encoder
+                                                                                                    0                                                                                                        Base LLM Simulator
+                                                       hs, t = NFM(xs, t )                              0                       1                        θHs
+                                                                                                         Watch Cs, t                                 Mean C̄ s                                               Autoregressive Cs,̂ 1 : ns
+         Watch ds, t                                                                             St + 1 = (1−δ)St + Ct                   Hs = λHs − 1 + (1−λ)C̄ s − 1
+
+                                             MLPctr                    MLPcr                         aC − bC 2 + γCS                            −η(Cs̄ − θHs )2
+    Cs, t = log10 (1+ds, t )
+                                            BCE Loss                  MSE Loss                                                                                                                             Watch-Time Supervision
+
+        Noisy Feedback
+                                            CTR cs,̃ t                  CR ls,̃ t                                                                                                                 Pred Ct̂ : 1.6            True Ct : 1.9
+                                                                                                     rs, t (ψ) = û + Bs (ψ), ψ = {a, b, γ, η, θ} ∈ Ω
+     Click cs, t ∈ {0, 1}
+                                                                                                Constrained LS: min (1/ns )Σnt =s 1 (ys,̃ t − rs, t (ψ))2                                            SFT = −Σt log πϕ (Ct ∣ C < t )
+    Compl. ls, t ∈ [0, 1]                        = α1 ctr + α2 cr
+                                                                                                                ψ∈Ω
+
+
+
+        Session Stream                                                                                                              L2
+                                                                                                              Global                                   Personal                                            Policy                      Ref
+  s−2        s−1            s                           ys,̃ t = cs,̃ t ⋅ ls,̃ t                                   (g)                                     (p)                                              πϕ                         πref
+                                                                                                        ψ(g) →rs, t                               ψ(p)
+                                                                                                                                                   u →rs, t, u
+
+
+
+
+           5. Stage 2: Hybrid-Reward GRPO
+
+                                         Sampled Group {τi }Ki= 1                                               Hybrid Reward                                 Group Advantage                                      Clip − β ⅅKL (πϕ ‖πref )
+                                                (1)            (1)                                                 Frozen Rs, t, u
+                                   τ1        [C1̂ , … , Cn̂ s ]                                                                                               Gs,(i)u = n1s Σnt =s 1 Rs,(i)t, u
+
+                                               (2)       (2)                                            (1−ωu )r (g) + ωu ru(p)
+                                   τ2        [C1̂ , … , Cn̂ s ]
+                                                                                                                                                                   Â i = GσG +− εμ0G
+                                                                                                                                                                            (i)
+                                                       ⋯
+   πϕ Rollout ×K                               (K)             (K)
+                                                                                                    ωu = clip(Ru,2 val , 0, 1) mum+u κ                                                                               HabitSim πϕ *
+                                   τK        [C1̂ , … , Cn̂ s ]
+
+
+    User u                      History / Stock Hs                                 Videos Is                  Watch Cs, t                            Frozen Reward R                                        Trainable               Frozen
+
+
+Fig. 2. Training HabitSim. (1)–(2) The denoising model estimates a smoothed target 𝑦˜𝑠,𝑡 = 𝑐˜𝑠,𝑡 𝑙˜𝑠,𝑡 from
+logged interactions. (3) Global and personalized models fit a score 𝑟𝑠,𝑡 = 𝑢ˆ (𝐶𝑠,𝑡 , 𝑆𝑠,𝑡 ) + 𝐵𝑠 for each video.
+(4) Supervised fine-tuning initializes the policy and the frozen reference model. (5) For each of 𝐾 rollouts,
+averaging the hybrid scores over videos counts the habit term once. GRPO standardizes the resulting returns
+across rollouts.
+
+
+where 𝛿 ∈ [0, 1] is the within-session decay rate. Holding 𝑆𝑠,𝑡 fixed, the marginal utility of consump-
+tion is 𝑎 + 𝛾𝑆𝑠,𝑡 − 2𝑏𝐶𝑠,𝑡 . It decreases with 𝐶𝑠,𝑡 when 𝑏 > 0. The interaction coefficient 𝛾 determines
+how earlier viewing within the session changes this marginal utility.
+   For the cross-session influence, let
+                                          𝑛𝑠
+                                      1 ∑︁
+                                𝐶¯𝑠 =         𝐶𝑠,𝑡 ,                                 𝐻𝑠 = 𝜆𝐻𝑠 −1 + (1 − 𝜆)𝐶¯𝑠 −1,                                                    𝑔𝑠 = 𝐶¯𝑠 − 𝜃𝐻𝑠 ,                                                         (4)
+                                      𝑛𝑠 𝑡 =1
+
+where 𝐶¯𝑠 is the user’s mean consumption intensity in session 𝑠, 𝐻𝑠 is the habit stock accumulated
+over prior sessions, and 𝑔𝑠 measures current session consumption relative to the history-anchored
+reference level 𝜃𝐻𝑠 .
+   Length-normalized session return. Following quadratic habit-formation models [2, 6], we
+define the habit bonus as a nonpositive adjustment to gratification,
+                                                                         𝐵𝑠 (𝜓 ) = −𝜂𝑔𝑠2 = −𝜂 (𝐶¯𝑠 − 𝜃𝐻𝑠 ) 2 .                                                                                                                                (5)
+Here 𝜓 = (𝑎, 𝑏, 𝛾, 𝜂, 𝜃 ) collects the utility parameters. Once a trajectory is complete, we compute
+𝐵𝑠 (𝜓 ) from its mean intensity and assign each video the score
+                                                                            𝑟𝑠,𝑡 (𝜓 ) = 𝑢ˆ (𝐶𝑠,𝑡 , 𝑆𝑠,𝑡 ) + 𝐵𝑠 (𝜓 ).                                                                                                                          (6)
+
+
+# PDF 第 9 页
+
+HabitSim: Habit-Aware LLMs for User Simulation in Short-Video Recommendation                               9
+
+
+The score depends on the entire session through 𝐵𝑠 . We average the scores over the 𝑛𝑠 videos to
+obtain the return
+                                𝑛𝑠                  𝑛𝑠
+                            1 ∑︁                1 ∑︁
+                  𝐺𝑠 (𝜓 ) =         𝑟𝑠,𝑡 (𝜓 ) =         𝑢ˆ (𝐶𝑠,𝑡 , 𝑆𝑠,𝑡 ) − 𝜂 (𝐶¯𝑠 − 𝜃𝐻𝑠 ) 2 . (7)
+                            𝑛𝑠 𝑡 =1             𝑛𝑠 𝑡 =1
+
+Since the same 𝐵𝑠 applies to every video, its average is exactly 𝐵𝑠 . This recovers Eq. (2) with 𝑢 = 𝑢.  ˆ
+The relative weight of the habit term does not change mechanically with session length, although
+the observed intensities and the states 𝑆𝑠,𝑡 can still vary with length.
+   The quadratic form matters when comparing rollouts. All candidates for the same history share
+𝐻𝑠 , while each trajectory determines its own 𝐶¯𝑠 . With a linear adjustment 𝜂 (𝐶¯𝑠 − 𝜃𝐻𝑠 ), subtracting
+the group mean in GRPO would cancel the entire history-dependent term. The quadratic adjustment
+retains the interaction 2𝜂𝜃𝐻𝑠 𝐶¯𝑠 , so the relative scores of trajectories with different means can depend
+on past consumption.
+4.1.2 Parameter learning. To estimate 𝜓 from logged interactions, we construct an engagement
+target from observed implicit feedback. For a video consumed at step 𝑡 of session 𝑠, the raw
+engagement signal is defined as
+                                        𝑦𝑠,𝑡 = 𝑐𝑠,𝑡 · 𝑙𝑠,𝑡 ,
+where 𝑐𝑠,𝑡 ∈ {0, 1} is the binary click indicator and 𝑙𝑠,𝑡 ∈ [0, 1] is the video completion ratio
+(the watched fraction of the video’s duration), reflecting the joint requirement of initiating and
+sustaining engagement.
+    Directly regressing on raw 𝑦𝑠,𝑡 is sensitive to incidental interaction noise. We therefore first pass
+the raw signals through a multi-task denoising module (Section 4.2) to obtain a smoothed target
+𝑦˜𝑠,𝑡 = 𝑐˜𝑠,𝑡 · 𝑙˜𝑠,𝑡 , and estimate 𝜓 via constrained nonlinear least squares:
+                                                [︄     𝑛𝑠
+                                                                                   ]︄
+                                                   1 ∑︁                       )︁ 2
+                                                                                      𝜓 ∈ Ω,
+                                                           (︁
+                               Lreg (𝜓 ) = E𝜏∼D              𝑦˜𝑠,𝑡 − 𝑟𝑠,𝑡 (𝜓 ) ,                      (8)
+                                                   𝑛𝑠 𝑡 =1
+
+where Ω requires 𝑏 ≥ 0 and 𝜂 ≥ 0 and leaves 𝑎, 𝛾, and 𝜃 unrestricted. These constraints imply
+concavity of 𝑢ˆ in 𝐶𝑠,𝑡 for a fixed state and of 𝐵𝑠 in 𝐶¯𝑠 for a fixed history. The state recursion
+couples successive videos, so these conditions alone do not imply joint concavity in the trajectory.
+The mixed partial of the habit term is 𝜕 2 𝐵𝑠 /(𝜕𝐶¯𝑠 𝜕𝐻𝑠 ) = 2𝜂𝜃 . For 𝜂 > 0, positive and negative 𝜃
+correspond to intertemporal complementarity and satiation, respectively [6].
+  The per-video loss in Eq. (8) also measures fit at the session level. Let 𝑒𝑠,𝑡 = 𝑦˜𝑠,𝑡 − 𝑢ˆ (𝐶𝑠,𝑡 , 𝑆𝑠,𝑡 ),
+and let 𝑒¯𝑠 and 𝑦¯˜𝑠 be the session means of 𝑒𝑠,𝑡 and 𝑦˜𝑠,𝑡 . Decomposing the squared error gives
+                          𝑛𝑠                              𝑛𝑠
+                      1 ∑︁                            1 ∑︁
+                              (𝑦˜𝑠,𝑡 − 𝑟𝑠,𝑡 (𝜓 )) 2 =         (𝑒𝑠,𝑡 − 𝑒¯𝑠 ) 2 + (𝑦¯˜𝑠 − 𝐺𝑠 (𝜓 )) 2 .
+                      𝑛𝑠 𝑡 =1                         𝑛𝑠 𝑡 =1
+
+The shared habit term affects only the second component. This component also determines how
+we assess the reliability of personalized scores on held-out sessions.
+
+4.2   Denoising Module
+In this section, we present the multi-task denoising module that maps the raw feedback product
+𝑦𝑠,𝑡 to a smoothed engagement target 𝑦˜𝑠,𝑡 . Although watch time and completion are central engage-
+ment signals in short-video recommendation [59, 61, 64], individual observations are frequently
+perturbed by accidental taps, duration effects, and external interruptions [46, 61]. Because our
+reward parameters are estimated on per-user histories that can contain relatively few sessions,
+
+
+# PDF 第 10 页
+
+HabitSim: Habit-Aware LLMs for User Simulation in Short-Video Recommendation                               10
+
+
+high-variance outliers in raw feedback can disproportionately distort least-squares fitting. Esti-
+mating context-conditional expectations before regression provides a stabilized target for reward
+learning.
+   Specifically, we adopt a multi-task architecture that jointly predicts the context-conditional click
+probability 𝑐˜𝑠,𝑡 ∈ [0, 1] and expected completion ratio 𝑙˜𝑠,𝑡 ∈ [0, 1], forming the smoothed target as
+                                               𝑦˜𝑠,𝑡 = 𝑐˜𝑠,𝑡 · 𝑙˜𝑠,𝑡 .
+The network is trained end-to-end with a weighted multi-task objective:
+                                            L = 𝛼 1 Lctr + 𝛼 2 Lcr,                                       (9)
+combining Binary Cross-Entropy (BCE) for click prediction with Mean Squared Error (MSE) for
+completion regression.
+4.2.1 CTR denoising. Raw binary clicks 𝑐𝑠,𝑡 in continuous-scrolling feeds are susceptible to acci-
+dental touches during swiping. Conditioning on user profile statistics (such as historical CTR and
+category affinity) alongside item attributes, we train the CTR head using BCE loss:
+                            L𝑐𝑡𝑟 = −[𝑐𝑠,𝑡 log(𝑐˜𝑠,𝑡 ) + (1 − 𝑐𝑠,𝑡 ) log(1 − 𝑐˜𝑠,𝑡 )],
+yielding a calibrated click probability 𝑐˜𝑠,𝑡 that attenuates sporadic mis-taps.
+4.2.2 CR denoising. Brief interruptions can also affect observed completion ratios 𝑙𝑠,𝑡 . We train
+the CR head with MSE loss while incorporating session-context features (such as session progress
+and recent scrolling depth):
+                                           L𝑐𝑟 = (𝑙𝑠,𝑡 − 𝑙˜𝑠,𝑡 ) 2,
+so that 𝑙˜𝑠,𝑡 reflects the expected completion rate under the user’s current viewing context.
+4.2.3 Joint learning. Following entire-space multi-task modeling [32], both prediction heads share
+a common representation encoder. Specifically, we feed the user, item, and session feature vector x𝑠,𝑡
+into a Neural Factorization Machine (NFM) [19] backbone to capture second-order and nonlinear
+feature interactions:
+                                         h𝑠,𝑡 = NFM(x𝑠,𝑡 ).
+  Two task-specific Multi-Layer Perceptron (MLP) towers then map h𝑠,𝑡 to the bounded predictions:
+                                                   𝑙˜𝑠,𝑡 = 𝜎 MLPcr (h𝑠,𝑡 ) ,
+                                 (︁             )︁          (︁            )︁
+                        𝑐˜𝑠,𝑡 = 𝜎 MLPctr (h𝑠,𝑡 ) ,                                           (10)
+where 𝜎 (·) is the logistic sigmoid. The resulting product 𝑦˜𝑠,𝑡 = 𝑐˜𝑠,𝑡 𝑙˜𝑠,𝑡 serves as a low-variance target
+for fitting the structured reward 𝑟𝑠,𝑡 (𝜓 ) in Eq. (8), which subsequently guides GRPO post-training.
+
+4.3   Hybrid Reward-based GRPO
+With the structured reward model estimated offline, we optimize the LLM simulator via reinforce-
+ment learning using the session return in Eq. (7) as the trajectory-level objective.
+  A central practical challenge is user heterogeneity under varying data availability: a single
+population-level reward overlooks distinct individual consumption routines, whereas purely user-
+specific fitting can be noisy for users with short interaction histories. To balance personalization
+and estimation stability, we introduce a Hybrid Reward-based GRPO scheme that interpolates
+between global and personalized rewards based on out-of-sample fitting reliability.
+4.3.1 Global Reward. We first fit 𝝍 (𝑔) on the pooled training sessions using Eq. (8). The global
+score for video 𝑡 is
+                                          (𝑔)
+                                         𝑟𝑠,𝑡 = 𝑟𝑠,𝑡 (𝝍 (𝑔) ).
+
+
+# PDF 第 11 页
+
+HabitSim: Habit-Aware LLMs for User Simulation in Short-Video Recommendation                      11
+
+
+4.3.2 Personalized Reward. We fit a separate model on each user’s training sessions D𝑢,train . With
+𝐿2 shrinkage toward the population parameters, the estimate is
+                           (𝑝 )
+                         𝝍𝑢       = arg min Lreg (𝜓 ; D𝑢,train ) + 𝜌 𝑝 ∥𝜓 − 𝝍 (𝑔) ∥ 22,
+                                        𝜓 ∈Ω
+
+where 𝜌 𝑝 > 0 controls the strength of shrinkage. The personalized score for each video is
+                                                 (𝑝 )              (𝑝 )
+                                                𝑟𝑠,𝑡,𝑢 = 𝑟𝑠,𝑡 (𝝍𝑢 ).
+4.3.3   Hybrid Reward. For a user-specific weight 𝜔𝑢 ∈ [0, 1], the hybrid score is
+                                                                 (𝑔)        (𝑝 )
+                                      𝑅𝑠,𝑡,𝑢 = (1 − 𝜔𝑢 ) 𝑟𝑠,𝑡 + 𝜔𝑢 𝑟𝑠,𝑡,𝑢 .
+To estimate 𝜔𝑢 , we evaluate the personalized model on the logged trajectories in the user’s held-out
+                                                                                    (𝑝 )
+validation sessions V𝑢 . For each session we compare the mean score 𝐺𝑠 (𝝍𝑢 ) in Eq. (7) with the
+mean engagement target 𝑦¯˜𝑠 . We measure fit relative to the user’s training-session mean using
+                                                         (𝑝 ) 2
+                                           (︂                    )︂
+                                 ∑︁           ¯
+                                   𝑠 ∈ V𝑢 𝑦˜𝑠 − 𝐺𝑠 (𝝍𝑢 )
+                                                                              𝑛𝑠
+                      2                                              ¯    1 ∑︁
+                     𝑅𝑢,val = 1 − ∑︁                         )︁ 2 , 𝑦˜𝑠 =         𝑦˜𝑠,𝑡 .
+                                                 ¯  ¯
+                                              (︁
+                                      𝑠 ∈ V𝑢 𝑦˜𝑠 − 𝑦˜𝑢,train
+                                                                          𝑛𝑠 𝑡 =1
+
+Here 𝑦¯˜𝑢,train is the mean of the 𝑚𝑢 training-session averages. We discount the validation score for
+users with few training sessions,
+                                                  2             𝑚𝑢
+                                      𝜔𝑢 = clip(𝑅𝑢,val , 0, 1)        ,
+                                                               𝑚𝑢 + 𝜅
+where 𝜅 > 0. We set 𝜔𝑢 = 0 if there is insufficient history, no validation session, or a zero
+denominator. A personalized model that fails to improve on the training mean likewise receives
+zero weight.
+4.3.4 GRPO Post-training. We use Group Relative Policy Optimization (GRPO) [38] to compare 𝐾
+trajectories {𝜏𝑖 }𝑖=1
+                  𝐾 sampled from the policy for the same history 𝐻
+                                                                   <𝑠 and video sequence 𝐼𝑠 . Each
+rollout uses its own generated watch times to compute the within-session states and mean intensity.
+The global and personalized models score the same trajectory using their respective parameters.
+We average the hybrid scores over videos to obtain the return for rollout 𝑖,
+                                                             𝑛
+                                                (𝑖 )     1 ∑︁  𝑠
+
+                                               𝐺𝑠,𝑢  =           𝑅 (𝑖 ) .                        (11)
+                                                         𝑛𝑠 𝑡 =1 𝑠,𝑡,𝑢
+Because 𝜔𝑢 is fixed across videos, this equals the same weighted combination of the two session
+returns in Eq. (7). We then compare these 𝐾 returns within the group.
+   The policy parameters 𝜙 are updated by maximizing the clipped surrogate objective with KL
+regularization toward the SFT reference policy 𝜋 ref :
+                          [︄    𝐾
+                                                                                          ]︄
+                             1 ∑︁
+                                   min 𝜌𝑖 𝐴ˆ𝑖 , clip(𝜌𝑖 , 1−𝜖, 1+𝜖)𝐴ˆ𝑖 − 𝛽DKL [𝜋𝜙 ∥𝜋 ref ] ,
+                                      (︁                              )︁
+                J (𝜙) = E                                                                    (12)
+                             𝐾 𝑖=1
+              𝜋 (𝜏 )
+where 𝜌𝑖 = 𝜋𝜙𝜙 (𝜏𝑖 𝑖 ) is the importance ratio and 𝛽 controls the KL penalty strength.
+             old
+  The group-relative advantage 𝐴ˆ𝑖 is obtained by standardizing returns across the 𝐾 rollouts:
+                                                (𝑖 )          (𝑗) 𝐾
+                                               𝐺𝑠,𝑢  − Mean({𝐺𝑠,𝑢 } 𝑗=1 )
+                                       𝐴ˆ𝑖 =           (𝑗) 𝐾
+                                                                                   ,
+                                                 Std({𝐺𝑠,𝑢 } 𝑗=1 ) + 𝜖0
+
+
+# PDF 第 12 页
+
+HabitSim: Habit-Aware LLMs for User Simulation in Short-Video Recommendation                          12
+
+
+ Algorithm 1: HabitSim Training Strategy
+  Input: Training logs D, validation sessions {V𝑢 }, base policy 𝜋𝜙 , denoising weights 𝛼 1, 𝛼 2 ,
+       decay rates 𝜆, 𝛿, shrinkage parameters 𝜌 𝑝 , 𝜅, GRPO settings 𝐾, 𝜖, 𝛽, 𝜖0
+  Output: Trained simulator 𝜋𝜙 ∗
+    1: Phase 1. Fit the reward models
+    2: Train the denoising model with Eq. (9) and set 𝑦˜𝑠,𝑡 = 𝑐˜𝑠,𝑡 𝑙˜𝑠,𝑡 .
+    3: Fit 𝝍 (𝑔) by minimizing Eq. (8) on the training logs.
+    4: for 𝑢 ∈ U do
+                (𝑝 )
+    5:    Fit 𝝍𝑢 with shrinkage toward 𝝍 (𝑔) .
+                               (𝑝 )
+    6:    Compare 𝐺𝑠 (𝝍𝑢 ) with 𝑦¯˜𝑠 on V𝑢 and compute 𝜔𝑢 as in Section 4.3.
+    7: end for
+    8: Phase 2. Train the simulator
+    9: Minimize Eq. (13) and freeze a copy of the resulting policy as 𝜋 ref .
+   10: repeat
+   11:    Compute 𝐻𝑠 from 𝐻 <𝑠 and sample 𝐾 trajectories from 𝜋𝜙 given (𝐻 <𝑠 , 𝐼𝑠 ).
+   12:    for 𝑖 = 1, . . . , 𝐾 do
+   13:       Compute the states and mean intensity of 𝜏𝑖 from its generated watch times.
+   14:       Score 𝜏𝑖 under both reward models using Eqs. (5)–(6).
+                                    (𝑖 )              (𝑔,𝑖 )    (𝑝,𝑖 )
+   15:       Combine scores 𝑅𝑠,𝑡,𝑢        = (1 − 𝜔𝑢 )𝑟𝑠,𝑡 + 𝜔𝑢 𝑟𝑠,𝑡,𝑢 for each video.
+                             (𝑖 )             (𝑖 )
+             Compute 𝐺𝑠,𝑢 = 𝑛1𝑠 𝑛𝑡 =1
+                                       ∑︁
+   16:                                    𝑠
+                                            𝑅𝑠,𝑡,𝑢 .
+   17:    end for
+   18:    Standardize the 𝐾 returns and update 𝜋𝜙 using Eq. (12).
+   19: until convergence
+
+
+
+
+with numerical stability constant 𝜖0 > 0. The normalized session advantage 𝐴ˆ𝑖 is assigned across
+all 𝑛𝑠 steps of trajectory 𝜏𝑖 (𝐴ˆ𝑖,𝑡 = 𝐴ˆ𝑖 ), treating the complete session trajectory as the coherent
+behavioral unit of optimization.
+   Through reliability-weighted hybrid rewards and group-relative sequence optimization, HabitSim
+aligns generated trajectories with both population regularities and user-specific cross-session
+dynamics.
+
+4.4   Overall Training Process
+We use a two-stage training pipeline consisting of a Supervised Fine-Tuning (SFT) warm-up followed
+by habit-aware RL post-training. The overall training process is summarized in Algorithm 1.
+
+4.4.1 Stage 1: Behavioral Alignment via SFT. We initialize the simulator policy 𝜋𝜙 by supervised
+fine-tuning on logged user behavior trajectories. Specifically, given the user’s historical behavior
+𝐻 <𝑠 and the current session’s video sequence 𝐼𝑠 , the model is trained to autoregressively predict
+the transformed watch-time sequence [𝐶 1, . . . , 𝐶𝑛𝑠 ]:
+
+                                         ∑︁         𝑛𝑠
+                                                    ∑︁
+                          L𝑆𝐹𝑇 = −                          log 𝜋𝜙 (𝐶𝑡 | 𝐻 <𝑠 , 𝐼𝑠 , 𝐶 <𝑡 ),         (13)
+                                     (𝐻 <𝑠 ,𝐼𝑠 ) ∈ D 𝑡 =1
+
+where D denotes the training dataset. This stage serves as behavioral cloning with two key roles: (1)
+it constrains the LLM’s output to follow the expected structured format for consumption prediction;
+
+
+# PDF 第 13 页
+
+HabitSim: Habit-Aware LLMs for User Simulation in Short-Video Recommendation                        13
+
+
+and (2) it aligns the video-level predictions with the observed watch-time distribution before habit-
+aware RL training begins. Together, these provide a stable initialization for the subsequent GRPO
+stage and reduce cold-start exploration issues.
+4.4.2 Stage 2: GRPO training. Building upon the SFT-aligned policy, we proceed to the core
+optimization phase using the Hybrid Reward-based GRPO framework (Section 4.3).
+   Unlike approaches that focus solely on instantaneous responses, this two-stage framework
+gives the simulator an explicit signal for the cross-session regularities observed in the logs. By
+reconciling data noise and user heterogeneity through hybrid reward-based GRPO, HabitSim
+connects item-level engagement modeling with persistent, habit-consistent session behavior.
+
+5     Experiments
+In this section, we conduct extensive experiments on real-world datasets to evaluate the effectiveness
+of HabitSim. Specifically, we aim to answer the following three research questions:
+• RQ1 (Overall Performance): Does HabitSim outperform the compared baselines in modeling
+   held-out watch-time trajectories?
+• RQ2 (Impact of the Session-Level Habit Bonus): How does the explicit session-level habit-
+   bonus design contribute to the simulator’s fidelity?
+• RQ3 (Downstream Application): Can HabitSim support model-based policy analysis and
+   downstream recommendation learning?
+
+5.1    Experimental Settings
+5.1.1 Datasets. THU [37]: This dataset comprises large-scale behavioral records collected from
+a real-world mobile short-video platform. It involves 153561 items and a total of 1,019,568
+interactions generated by 10,000 volunteers, covering a diverse spectrum of user profiles and
+video categories. KuaiRec [16]: Derived from the Kuaishou online environment, KuaiRec stands
+out as a nearly fully-observed dataset. It involves 1,411 users and 3,327 items, where almost every
+user has been exposed to every video. The dataset spans from July 5 to September 5, 2020, and
+includes rich side information consisting of 45 statistical fields for each item.
+5.1.2 Evaluation. We evaluate HabitSim using three metrics.
+    Video-level Accuracy. We calculate the MAE and RMSE between the predicted consumption
+𝐶ˆ𝑠,𝑡 and the observed consumption target 𝐶𝑠,𝑡 across all sessions 𝑠 and steps 𝑡:
+                                                           √︃ ∑︁
+                    MAE = 𝑁1 𝑠,𝑡 |𝐶ˆ𝑠,𝑡 − 𝐶𝑠,𝑡 |, RMSE = 𝑁1 𝑠,𝑡 (𝐶ˆ𝑠,𝑡 − 𝐶𝑠,𝑡 ) 2 .
+                             ∑︁
+
+  Session-level Consistency. We measure the error in total log-transformed consumption over
+each session. The training return in Eq. (11) averages reward scores, whereas this evaluation metric
+sums predicted and observed consumption intensities separately. Let Δ𝑠 = 𝑛𝑡 =1
+                                                                                ∑︁ 𝑠 ˆ
+                                                                                    (𝐶𝑠,𝑡 − 𝐶𝑠,𝑡 ). The
+two errors are                                             √︃ ∑︁
+                        MAE = | S1 | 𝑠 ∈ S |Δ𝑠 |, RMSE = | S1 | 𝑠 ∈ S (Δ𝑠 ) 2 .
+                                    ∑︁
+
+  Wasserstein Distance (WD). We use the Wasserstein Distance [44] to measure the discrepancy
+between the real and simulated consumption distributions:
+                             WD =       inf      E (𝑐,𝑐ˆ )∼𝛾 [|𝑐 − 𝑐ˆ|].
+                                       𝛾 ∈Γ (P(𝐶 ),P(𝐶ˆ ) )
+
+5.1.3 Detailed settings. We split each dataset chronologically with a ratio of 8:2: for each user, the
+earliest 80% of sessions form the training set and the most recent 20% form the test set, so no future
+session of a user is visible during training. A random split over sessions would place a user’s later
+sessions in the training set and make the cross-session dependence we study partly recoverable
+
+
+# PDF 第 14 页
+
+HabitSim: Habit-Aware LLMs for User Simulation in Short-Video Recommendation                          14
+
+
+from the training data itself. HabitSim is implemented with the VeRL framework [39] on a Linux
+platform using 4 NVIDIA A100 GPUs. We use Qwen-2.5-7B-Instruct [54] as the backbone and adopt
+Low-Rank Adaptation (LoRA) [22] for parameter-efficient tuning. The training pipeline contains
+one SFT epoch followed by one epoch of hybrid reward-based GRPO. The denoising model and
+reward fitting are performed offline before GRPO, and the learned reward is only used during
+post-training; therefore, HabitSim introduces no additional reward-model inference at deployment.
+The personalized reward stores only several scalar coefficients for each user, so its user-specific
+state is compact. During training, we tune the learning rate in [1 × 10−6, 1 × 10−5 ] and the batch
+size in [4, 64]. The habit retention coefficient 𝜆 and the intra-session decay parameter 𝛿 are set to
+0.5 and 0.3, respectively.
+
+5.1.4 Baselines. We compare HabitSim with a broad set of baselines spanning conventional watch-
+time prediction models and recent LLM-based user simulators.
+   For traditional methods, we include regression and classification paradigms, including Value
+Regression (VR) [14], Weighted Logistic Regression (WLR) [12], Ordinal Regression (OR) [52], as
+well as advanced watch-time prediction frameworks such as TPM [28], D2Q [55], and CREAD [41].
+These methods primarily focus on fitting watch-time distributions through statistical modeling or
+multi-stage prediction architectures.
+   For LLM-based simulators, RecAgent [45] constructs memory-augmented agents to emulate
+user behaviors via prompting and reflective memory mechanisms. DyTa4Rec [49] further models
+dynamic user trajectories by incorporating temporal sequential behaviors into LLM-driven rec-
+ommendation simulation. Agent4Rec [56] employs LLMs as generative recommendation agents
+via prompt-based interaction simulation, enabling autonomous behavioral generation in recom-
+mendation environments. UserMirrorer [50] aligns simulated users with real user preferences
+through SFT and Direct Preference Optimization (DPO) [36], improving behavioral fidelity from
+the perspective of preference alignment. In addition, Base model directly performs inference using
+the backbone LLM without task-specific adaptation, while SFT further fine-tunes the backbone
+model on user interaction trajectories.
+   For comparability, all methods are evaluated on the same chronological split and against the
+same transformed watch-time targets. The LLM-based baselines are treated as trajectory generators
+under this watch-time evaluation protocol.
+
+5.2   Preliminary Analysis
+In this section, we examine the cross-session persistence and user-level heterogeneity that motivate
+the habit-stock formulation in Figure 1. All subsequent analyses are conducted using the THU
+dataset to maintain a consistent experimental setting.
+
+5.2.1 Cross-session persistence. First, we use the denoised proxy 𝑦˜𝑠,𝑡 from Section 4.2 to con-
+duct a descriptive analysis of inter-session engagement persistence. Session-level engagement is
+summarized by the mean proxy aggregated over the time steps 𝑡 within each session 𝑠.
+   Figure 3(a) illustrates the intra-user session similarity, where each data point represents a pair of
+randomly sampled sessions from the same individual. The x and y axes denote the corresponding
+session-level proxy values for sessions 𝑠 and 𝑠 ′ , respectively. In contrast, Figure 3(b) depicts inter-
+user variability by comparing sessions across different individuals, where the axes represent the
+proxy values for session 𝑠𝑢 of user 𝑢 and session 𝑠𝑢 ′ of user 𝑢 ′ . Each point in both sub-figures
+corresponds to a single sampling instance.
+   As illustrated in Figure 3(a), we observe a substantial positive correlation (Pearson’s 𝜌 = 0.484)
+between distinct sessions belonging to the same user. Conversely, Figure 3(b) shows negligible
+
+
+# PDF 第 15 页
+
+HabitSim: Habit-Aware LLMs for User Simulation in Short-Video Recommendation                                                                           15
+
+
+
+
+                     (a)                                                                        (b)
+                                           Same-user session pairs                                                Different-user session pairs
+                       0.6         corr = 0.484                                                             corr = −0.005
+ Utility of s ′ Su
+
+
+
+
+                                                                           Utility of s ′ Su′
+                       0.4
+
+
+
+                       0.2
+
+
+
+                       0.0
+                             0.0             0.2             0.4     0.6                              0.0             0.2             0.4        0.6
+
+                                                   Utility of s Su                                                          Utility of s Su
+
+
+
+Fig. 3. Figure (a) illustrates the association between the engagement proxies of two sessions of the same user,
+whereas Figure (b) depicts the corresponding association across users.
+
+
+
+correlation across different users (Pearson’s 𝜌 = −0.005). This sharp contrast confirms that session-
+level consumption intensity exhibits strong user-specific persistence across time, motivating an
+explicit cross-session habit state in simulator training.
+5.2.2 Heterogeneity in cross-session persistence. We next investigate heterogeneity in cross-session
+persistence. Figure 4 illustrates the 𝐿2 divergence between engagement-proxy distributions of video
+consumption across distinct sessions. Here, the 𝐿2 divergence quantifies behavioral variability:
+a lower value indicates stronger within-user regularity across sessions, whereas a higher value
+reflects greater fluctuation.
+   The mean 𝐿2 divergence for within-user session pairs (𝜇 = 0.608) is significantly lower than that
+for between-user pairs (𝜇 = 0.693, 𝑝 < 0.001), while simultaneously spanning a wide dispersion
+across individuals. Together, these observations highlight pronounced user-level heterogeneity
+in cross-session regularity and motivate interpolating between global and personalized reward
+estimates.
+
+5.3                   Main Experimental Results (RQ1)
+Table 2 reports the overall performance of HabitSim and all baseline methods on the THU and
+KuaiRec datasets across video-level accuracy, session-level consistency, and distributional Wasser-
+stein Distance (WD).
+   First, HabitSim substantially outperforms traditional watch-time prediction models (VR, WLR,
+OR, TPM, D2Q, and CREAD) on every metric across both datasets. Traditional predictors estimate
+point-wise watch-time distributions from tabular interaction features in isolation, which limits
+their ability to maintain sequential coherence when rolled out across an entire session, resulting in
+large cumulative session errors and distributional divergence.
+   Second, HabitSim consistently surpasses all LLM-based baselines. Prompt-based agents (RecAgent
+and Agent4Rec) rely on zero-shot reasoning without domain parameter adaptation, yielding con-
+siderably higher video-level and session-level errors than fine-tuned models. Among post-trained
+
+
+# PDF 第 16 页
+
+HabitSim: Habit-Aware LLMs for User Simulation in Short-Video Recommendation                                                      16
+
+
+
+
+                                                                  p-value: 0.0004998
+
+                       1.6
+
+
+
+
+                       1.2
+         L2 distance
+
+
+
+
+                       0.8
+                                                                                                               Mean
+                                                          Mean                                                 0.693
+                                                          0.608
+                       0.4
+
+
+
+
+                       0.0
+                                            Within-user                                         Between-user
+
+
+
+
+Fig. 4. Visualization of heterogeneous cross-session regularity. The blue group quantifies the 𝐿2 divergence
+between engagement-proxy distributions of video consumption across different sessions of the same user,
+while the vermillion group measures the divergence between sessions of different users.
+
+
+Table 2. The overall performance comparison between our simulator HabitSim and other baselines on both
+THU and KuaiRec datasets. The best results are highlighted in bold numbers, and the second-best results are
+underlined.
+                                            THU Dataset                                         KuaiRec Dataset
+Method                       Video-level      Session-level    Distribution     Video-level        Session-level       Distribution
+                             MAE   RMSE      MAE      RMSE         WD         MAE      RMSE        MAE     RMSE            WD
+Traditional methods
+TPM              0.9942            1.0527   3.0574    8.0371      0.5528      0.7221   1.8412     4.1342 6.1032          0.3543
+CREAD            0.9078            1.0735   3.4532    7.1764      0.5136      0.6012   1.2576     5.1021 9.2582          0.3564
+VR               1.0753            1.2946   3.4661    7.0439      0.5427      0.8137   1.7323     4.8273 7.1823          0.4121
+WLR              1.0734            1.2958   3.7085    7.3913      0.5114      0.9823   3.2312     4.7123 8.9561          0.3892
+OR               1.1654            1.4082   3.4729    7.5785      0.5281      0.9012   3.6231     6.1735 11.5836         0.3872
+D2Q              1.1856            1.4301   3.4937    7.6862      0.5435      0.7268   1.9772     3.1789 5.9321          0.4976
+LLM-based simulators
+RecAgent        0.7444             0.9301   2.6803    4.3039      0.2944      0.4462   0.6157     3.4733   6.4827        0.2613
+DyTa4Rec        0.7836             0.9583   4.3759    6.4467      0.6031      0.5664   0.7298     6.7514   7.0167        0.5156
+Agent4Rec       0.7231             1.0128   3.8993    6.6537      0.4692      0.4312   0.6073     2.5831   5.9213        0.2643
+UserMirrorer    0.6793             0.9184   3.6998    6.3331      0.4864      0.3065   0.4607     3.7951   5.9842        0.1925
+Base model      0.7469             0.9148   3.5046    5.3619      0.4681      0.3618   0.5073     3.9835   6.0994        0.1706
+SFT             0.6437             0.7912   2.6475    4.1163      0.3847      0.2129   0.3186     1.8662   3.5078        0.1083
+HabitSim (Ours) 0.6085 0.7599 1.7571 2.7135                       0.1714      0.1972 0.2953 1.6548 3.0629                0.0951
+
+
+
+approaches (DyTa4Rec, UserMirrorer, and SFT), SFT provides a strong video-level behavioral ini-
+tialization, yet still exhibits noticeable session-level drift (e.g., session MAE of 2.6475 vs. 1.7571 and
+WD of 0.3847 vs. 0.1714 on THU). Incorporating habit-aware GRPO post-training enables HabitSim
+
+
+# PDF 第 17 页
+
+HabitSim: Habit-Aware LLMs for User Simulation in Short-Video Recommendation                         17
+
+              Table 3. Ablation study of key components of HabitSim on the THU dataset.
+                                             Session-level          Video-level
+                    Method
+                                            MAE        RMSE       MAE       RMSE
+                    w/o Habit              2.2847     3.3162     0.6925     0.8753
+                    w/o GRPO               2.6475     4.1163     0.6437     0.7912
+                    w/o SFT                1.8690     4.1154     0.6770     0.7971
+                    w/o Denoising          1.9770     4.0353     0.6832     0.8294
+                    w/o Hybrid Reward      2.3811     4.6018     0.7135     0.9773
+                    HabitSim (full)        1.7571     2.7135     0.6085     0.7599
+
+
+
+to align complete session rollouts with each user’s longitudinal consumption baseline, achieving
+the best results on both step-wise and trajectory-level metrics.
+
+5.4   Experimental Analysis (RQ2)
+In this section, we conduct ablation and sensitivity analyses on the THU dataset to evaluate the
+contribution of each core component in HabitSim.
+
+5.4.1 Ablation study. We compare the full HabitSim framework against five ablated variants in
+Table 3: removing the cross-session habit bonus (w/o Habit), removing the RL optimization stage
+(w/o GRPO), removing the supervised warm-up stage (w/o SFT), fitting the reward directly on
+raw feedback 𝑦𝑠,𝑡 (w/o Denoising), and replacing the reliability-weighted combination with an
+unblended reward (w/o Hybrid Reward).
+   First, comparing the training stages highlights the complementary roles of SFT and GRPO.
+Removing GRPO (w/o GRPO) retains competitive video-level MAE (0.6437) through token-level
+behavioral cloning, but incurs the worst session-level MAE (2.6475), confirming that teacher-forced
+supervision alone suffers from cumulative drift across multi-video sessions. Conversely, removing
+SFT (w/o SFT) degrades both video-level accuracy and session-level RMSE, showing that SFT
+provides an essential initialization prior to RL exploration.
+   Second, every reward-modeling component contributes substantially to trajectory fidelity. Re-
+moving the cross-session habit bonus (w/o Habit) increases session-level MAE from 1.7571 to
+2.2847, validating the benefit of explicitly rewarding cross-session consistency. Fitting utility pa-
+rameters without feedback smoothing (w/o Denoising) sharply increases session RMSE (4.0353 vs.
+2.7135), indicating that incidental noise in raw clicks and completion ratios destabilizes least-squares
+reward estimation. Finally, removing reliability-weighted personalization (w/o Hybrid Reward)
+causes the largest degradation in session RMSE (4.6018) and video MAE (0.7135), demonstrating
+the importance of adaptive shrinkage across heterogeneous users.
+
+5.4.2 Ablation study of the history-retention coefficient 𝜆. To examine the sensitivity of HabitSim
+to the memory timescale of the habit stock in Eq. (4), we vary the retention coefficient 𝜆 from 0.1
+to 0.9 in increments of 0.2 and report video-level and session-level MAE in Figure 5.
+   Both metrics follow a consistent U-shaped curve that reaches its minimum at 𝜆 = 0.5.
+   This pattern reflects the balance between recent adaptation and long-term accumulation: a small
+𝜆 over-weights the single most recent session and makes 𝐻𝑠 susceptible to transient fluctuations,
+whereas an overly large 𝜆 renders the habit stock sluggish to genuine shifts in viewing intensity. An
+intermediate retention rate (𝜆 = 0.5) effectively integrates multi-session history while remaining
+responsive to recent engagement trends.
+
+
+# PDF 第 18 页
+
+HabitSim: Habit-Aware LLMs for User Simulation in Short-Video Recommendation                                               18
+
+Table 4. Session-level performance comparison with different LLMs. The best results are highlighted in bold.
+                                            Qwen2.5-7B             Falcon3-7B                   Llama-3.1 8B
+                Method
+                                           MAE            RMSE   MAE            RMSE           MAE            RMSE
+                Base model                3.5046      5.3619     4.1427         8.2975         7.2613     10.6013
+                SFT                       2.6475      4.1163     2.9844         4.3881         3.3711      4.7629
+                HabitSim (Ours)           1.7571      2.7135     2.0899         3.3724         2.4795     3.6930
+
+
+
+        (a)                                                          (b)
+                            Video-level MAE                                               Session-level MAE
+             0.66
+                                                                         2.2
+
+             0.64
+       MAE
+
+
+
+
+                                                                   MAE
+                                                                         2.0
+
+             0.62                         minimum 0.608                                        minimum 1.76
+                                                                         1.8
+             0.60
+                    0.1   0.3       0.5         0.7        0.9                 0.1       0.3       0.5         0.7   0.9
+                            History retention λ                                            History retention λ
+
+
+                          Fig. 5. Ablation study of the history-retention coefficient 𝜆.
+
+
+5.4.3 Ablation study for base model. To assess generalizability across different foundation models,
+we instantiate our training pipeline on Falcon3-7B [3] and Llama-3.1-8B [17] alongside Qwen2.5-7B,
+comparing zero-shot base inference, SFT, and HabitSim in Table 4.
+   Across all three model families, SFT substantially reduces the large initial errors of the unadapted
+base models, and HabitSim consistently delivers a further substantial reduction in both session-level
+MAE and RMSE (e.g., reducing session MAE by 33.6% on Qwen2.5-7B, 30.0% on Falcon3-7B, and
+26.4% on Llama-3.1-8B relative to SFT). This consistent improvement confirms that habit-aware
+GRPO post-training is model-agnostic and transfers effectively across diverse LLM architectures.
+
+5.5   Simulated Experiments (RQ3)
+In this section, we demonstrate HabitSim’s utility for downstream recommendation research
+through two simulation studies: (1) an offline strategy analysis examining how diversity-aware
+reranking alters category-level consumption regularity, and (2) a cold-start policy optimization
+study leveraging HabitSim-generated trajectories for data augmentation. All users and interactions
+evaluated here are strictly disjoint from the logs used to train HabitSim.
+5.5.1 Diversity-aware strategy analysis. A primary use case of user simulators is evaluating how
+candidate recommendation strategies reshape longitudinal engagement patterns prior to online
+deployment. Using HabitSim to roll out continuous watch-time trajectories, we compare the
+baseline recommendation feed against diversity-aware reranking via Maximal Marginal Relevance
+(MMR) [7], which promotes broader category coverage within each viewing session.
+   Figure 6 compares the fitted habit-reference coefficient 𝜃 under the original feed (Origin) and
+after MMR reranking for 13 video categories. In 11 categories, 𝜃 moves closer to zero under MMR.
+For example, the positive coefficient for Car falls from 0.006 to 0.003, while the negative coefficients
+for Gourmet and Talent become less negative. In the other two categories, Game and Animals, the
+positive coefficients increase. These changes describe how the fitted reference level 𝜃𝐻𝑠 varies with
+the feed for a given history. The interaction between past and current consumption also depends on
+
+
+# PDF 第 19 页
+
+HabitSim: Habit-Aware LLMs for User Simulation in Short-Video Recommendation                                  19
+
+
+                                                        Origin      MMR
+
+        Gourmet
+           Talent
+      Real estate
+       Quadratic
+           Travel
+         Reading
+         Animals
+         Emotion
+      Movement
+     Parent–child
+          History
+              Car
+           Game
+
+                    -0.010         -0.005           0.000            0.005          0.010            0.015
+                                              Fitted habit-related coefficient θ
+Fig. 6. Fitted habit-reference coefficients 𝜃 under the original feed and MMR reranking. For Car, the coefficient
+decreases from 0.006 to 0.003.
+
+
+
+𝜂 through 2𝜂𝜃 (Section 4.1), so 𝜃 alone cannot establish how strongly past consumption influences
+the simulated reward.
+5.5.2 Policy optimization. On the other hand, simulators can also be used to improve downstream
+recommendation policies, especially for cold-start users with limited interaction histories. To simu-
+late this data-scarce setting, we retain only a small portion of each user’s real training interactions,
+termed the retained ratio, and investigate whether HabitSim-generated synthetic interactions can
+serve as useful data augmentation for policy learning. For example, a 5% retained ratio means that
+only 5% of each user’s real training interactions are used for training, indicating a more severe
+cold-start setting.
+   We formulate the downstream recommendation task as a completion-oriented ranking problem,
+since completion rate is a key optimization objective in short-video recommendation systems. For
+each user, videos with completion rates in the top 30% are treated as positive samples, while videos
+in the bottom 30% are treated as negative samples. We then construct pairwise ranking instances
+by pairing positive and negative videos from the same user. For HabitSim-generated interactions,
+we use the predicted watch time from HabitSim to estimate the completion rate, and apply the
+same selection rule to construct synthetic positive and negative samples.
+   We compare three training strategies. (1) Real: trains the recommendation model using only the
+retained real interactions. (2) Rule-Aug: uses the same synthetic candidates as HabitSim-Aug, but
+labels them with a metadata-profile rule built only from the retained real history. It estimates each
+user’s smoothed completion preference over category, tag, author, item hierarchy, and duration,
+then treats the top- and bottom-scored candidates as pseudo-positive and pseudo-negative samples.
+(3) HabitSim-Aug: uses HabitSim-predicted completion rates to label synthetic interactions, and
+combines these synthetic pairs with real pairs for training. For augmented methods, the synthetic-
+to-real training pair ratio is fixed to 0.50, i.e., one synthetic pair is added for every two real training
+pairs.
+   We instantiate the recommendation policy with three ranking models, NFM [19], DeepFM [18],
+and WideDeep [9]. The input features include user profiles, item attributes, user-item categorical
+
+
+# PDF 第 20 页
+
+HabitSim: Habit-Aware LLMs for User Simulation in Short-Video Recommendation                      20
+
+                Table 5. Policy optimization results under simulated cold-start settings.
+                                              5%              10%              20%
+                Model      Data
+                                        AUC    NDCG      AUC     NDCG     AUC     NDCG
+                           Real     0.5380 0.6341 0.6474 0.7283 0.5881 0.6839
+                NFM        Rule-Aug 0.6196 0.6995 0.6097 0.7203 0.5833 0.6700
+                           HabitSim 0.7869 0.7689 0.7756 0.7686 0.7731 0.7672
+                           Real     0.5545 0.6435 0.6760 0.7265 0.6752 0.7134
+                DeepFM     Rule-Aug 0.6025 0.6817 0.6631 0.7265 0.6600 0.7148
+                           HabitSim 0.7534 0.7561 0.7683 0.7582 0.7669 0.7545
+                         Real     0.5512 0.6395 0.6770 0.7251 0.6885 0.7179
+                WideDeep Rule-Aug 0.6457 0.7273 0.5865 0.7086 0.6238 0.7103
+                         HabitSim 0.7519 0.7559 0.7506 0.7589 0.7733 0.7520
+
+
+
+
+identifiers, and numerical item-side features. All models are optimized with the Bayesian Personal-
+ized Ranking (BPR) loss, which encourages the predicted score of a positive item to be higher than
+that of a negative item for the same user. During evaluation, we use reserved real interactions that
+are not used for training, and report AUC and NDCG@10 under the same completion-oriented
+criterion.
+   The results are shown in Table 5. HabitSim-Aug consistently achieves the best AUC and
+NDCG@10 across the ranking models and retained ratios in this offline evaluation. Compared with
+Real, the augmentation introduces additional completion-oriented supervision, and its advantage
+over Rule-Aug indicates that the generated responses contain useful signals beyond the metadata-
+profile rule under the specified protocol. Rule-Aug mainly helps under severe data scarcity (5%
+retained ratio), while its benefit diminishes at 10% and 20% retained ratios.
+
+6   Conclusion
+In this work, we presented HabitSim, a habit-aware LLM user simulator for short-video recom-
+mendation. Drawing on economic habit-formation theory, HabitSim combines mean per-video
+gratification with a quadratic penalty for deviations from a user’s historical reference level. To
+make reward estimation robust on real-world logs, we introduced a multi-task denoising module to
+extract low-variance engagement targets from raw implicit feedback, and designed a hybrid reward
+that weights population and personalized scores according to held-out fit and user history length.
+Optimizing session trajectories via GRPO from an SFT warm-up policy, HabitSim consistently out-
+performs traditional watch-time predictors and representative LLM simulators on two real-world
+benchmarks, while providing an effective testbed for offline diversity analysis and cold-start policy
+augmentation.
+   Several directions remain promising for future investigation. First, extending the simulation out-
+put space beyond continuous watch time to jointly generate discrete multi-behavior actions—such
+as likes, shares, comments, and session exits—would broaden applicability across interactive rec-
+ommendation tasks. Second, decomposing the aggregate habit stock into fine-grained category-
+and time-of-day-aware states could capture multi-routine viewing patterns more expressively.
+Finally, coupling offline simulator-guided policy iteration with live online A/B experiments offers
+an important avenue for closing the sim-to-real evaluation loop.
+
+
+# PDF 第 21 页
+
+HabitSim: Habit-Aware LLMs for User Simulation in Short-Video Recommendation                                            21
+
+
+References
+ [1] Jafar Afzali, Aleksander Mark Drzewiecki, Krisztian Balog, and Shuo Zhang. 2023. UserSimCRS: A User Simulation
+     Toolkit for Evaluating Conversational Recommender Systems. In Proceedings of the Sixteenth ACM International
+     Conference on Web Search and Data Mining. ACM, 1160–1163. doi:10.1145/3539597.3573029
+ [2] Rob Alessie and Annamaria Lusardi. 1997. Consumption, Saving and Habit Formation. Economics Letters 55, 1 (1997),
+     103–108. doi:10.1016/S0165-1765(97)00061-X
+ [3] Ebtesam Almazrouei, Hamza Alobeidli, Abdulaziz Alshamsi, Alessandro Cappelli, Ruxandra Cojocaru, Mérouane Deb-
+     bah, Étienne Goffinet, Daniel Hesslow, Julien Launay, Quentin Malartic, Daniele Mazzotta, Badreddine Noune, Baptiste
+     Pannier, and Guilherme Penedo. 2023. The Falcon Series of Open Language Models. arXiv preprint arXiv:2311.16867
+     (2023). doi:10.48550/arXiv.2311.16867
+ [4] Seunghwan Bang and Hwanjun Song. 2025. LLM-based User Profile Management for Recommender System. arXiv
+     preprint arXiv:2502.14541 (2025). doi:10.48550/arXiv.2502.14541
+ [5] Feza Baskaya, Heikki Keskustalo, and Kalervo Järvelin. 2012. Time Drives Interaction: Simulating Sessions in Diverse
+     Searching Environments. In Proceedings of the 35th International ACM SIGIR Conference on Research and Development
+     in Information Retrieval. ACM, 105–114. doi:10.1145/2348283.2348301
+ [6] Gary S. Becker and Kevin M. Murphy. 1988. A Theory of Rational Addiction. Journal of Political Economy 96, 4 (1988),
+     675–700. doi:10.1086/261558
+ [7] Jaime G. Carbonell and Jade Goldstein. 1998. The Use of MMR, Diversity-Based Reranking for Reordering Documents
+     and Producing Summaries. In Proceedings of the 21st Annual International ACM SIGIR Conference on Research and
+     Development in Information Retrieval. ACM, 335–336. doi:10.1145/3130348.3130369
+ [8] Luyu Chen, Quanyu Dai, Zeyu Zhang, Xueyang Feng, Mingyu Zhang, Pengcheng Tang, Xu Chen, Yue Zhu, and
+     Zhenhua Dong. 2025. RecUserSim: A Realistic and Diverse User Simulator for Evaluating Conversational Recommender
+     Systems. In Companion Proceedings of the ACM on Web Conference 2025. ACM, 133–142. doi:10.1145/3701716.3715258
+ [9] Heng-Tze Cheng, Levent Koc, Jeremiah Harmsen, Tal Shaked, Tushar Chandra, Hrishi Aradhye, Glen Anderson, Greg
+     Corrado, Wei Chai, Mustafa Ispir, Rohan Anil, Zakaria Haque, Lichan Hong, Vihan Jain, Xiaobing Liu, and Hemal
+     Shah. 2016. Wide & Deep Learning for Recommender Systems. In Proceedings of the 1st Workshop on Deep Learning for
+     Recommender Systems. ACM, 7–10. doi:10.1145/2988450.2988454
+[10] Minjin Choi, Hye-young Kim, Hyunsouk Cho, and Jongwuk Lee. 2024. Multi-intent-aware Session-based Recommen-
+     dation. In Proceedings of the 47th International ACM SIGIR Conference on Research and Development in Information
+     Retrieval. ACM, 2532–2536. doi:10.1145/3626772.3657928
+[11] George M. Constantinides. 1990. Habit Formation: A Resolution of the Equity Premium Puzzle. Journal of Political
+     Economy 98, 3 (1990), 519–543.
+[12] Maria Léa Corrêa Leite and Alfredo Nicolosi. 1998. Statistical Analysis of Correlated Binary Data in Ophthalmology:
+     A Weighted Logistic Regression Approach. Ophthalmic Epidemiology 5, 3 (1998), 117–131.
+[13] Nick Craswell, Onno Zoeter, Michael Taylor, and Bill Ramsey. 2008. An Experimental Comparison of Click Position-bias
+     Models. In Proceedings of the 2008 International Conference on Web Search and Data Mining. ACM, 87–94. doi:10.1145/
+     1341531.1341545
+[14] Terry E. Dielman. 2005. Least Absolute Value Regression: Recent Contributions. Journal of Statistical Computation
+     and Simulation 75, 4 (2005), 263–286.
+[15] Georges E. Dupret and Benjamin Piwowarski. 2008. A User Browsing Model to Predict Search Engine Click Data from
+     Past Observations. In Proceedings of the 31st Annual International ACM SIGIR Conference on Research and Development
+     in Information Retrieval. ACM, 331–338. doi:10.1145/1390334.1390392
+[16] Chongming Gao, Shijun Li, Wenqiang Lei, Jiawei Chen, Biao Li, Peng Jiang, Xiangnan He, Jiaxin Mao, and Tat-Seng
+     Chua. 2022. KuaiRec: A Fully-Observed Dataset and Insights for Evaluating Recommender Systems. In Proceedings
+     of the 31st ACM International Conference on Information and Knowledge Management. ACM, 540–550. doi:10.1145/
+     3511808.3557220
+[17] Aaron Grattafiori, Abhimanyu Dubey, Abhinav Jauhri, et al. 2024. The Llama 3 Herd of Models. arXiv preprint
+     arXiv:2407.21783 (2024). doi:10.48550/arXiv.2407.21783
+[18] Huifeng Guo, Ruiming Tang, Yunming Ye, Zhenguo Li, and Xiuqiang He. 2017. DeepFM: A Factorization-Machine based
+     Neural Network for CTR Prediction. In Proceedings of the 26th International Joint Conference on Artificial Intelligence
+     (IJCAI). 1725–1731. doi:10.24963/ijcai.2017/239
+[19] Xiangnan He and Tat-Seng Chua. 2017. Neural Factorization Machines for Sparse Predictive Analytics. In Proceedings
+     of the 40th International ACM SIGIR Conference on Research and Development in Information Retrieval. ACM, 355–364.
+     doi:10.1145/3077136.3080777
+[20] Zhiyu He, Zhixin Ling, Jiayu Li, Zhiqiang Guo, Weizhi Ma, Xinchen Luo, Min Zhang, and Guorui Zhou. 2025.
+     Short Video Segment-level User Dynamic Interests Modeling in Personalized Recommendation. In Proceedings of
+     the 48th International ACM SIGIR Conference on Research and Development in Information Retrieval. ACM, 1880–1890.
+
+
+# PDF 第 22 页
+
+HabitSim: Habit-Aware LLMs for User Simulation in Short-Video Recommendation                                           22
+
+
+     doi:10.1145/3726302.3730083
+[21] Chih-Wei Hsu, Martin Mladenov, Ofer Meshi, James Pine, Hubert Pham, Shane Li, Xujian Liang, Anton Polishko, Li
+     Yang, Ben Scheetz, and Craig Boutilier. 2024. Minimizing Live Experiments in Recommender Systems: User Simulation
+     to Evaluate Preference Elicitation Policies. In Proceedings of the 47th International ACM SIGIR Conference on Research
+     and Development in Information Retrieval. ACM, 2925–2929. doi:10.1145/3626772.3661358
+[22] Edward J. Hu, Yelong Shen, Phillip Wallis, Zeyuan Allen-Zhu, Yuanzhi Li, Shean Wang, Lu Wang, and Weizhu Chen.
+     2022. LoRA: Low-rank Adaptation of Large Language Models. In International Conference on Learning Representations.
+[23] Eugene Ie, Chih-Wei Hsu, Martin Mladenov, Vihan Jain, Sanmit Narvekar, Jing Wang, Rui Wu, and Craig Boutilier.
+     2019. RecSim: A Configurable Simulation Platform for Recommender Systems. CoRR abs/1909.04847 (2019).
+[24] Rolf Jagerman, Ilya Markov, and Maarten de Rijke. 2019. When People Change Their Mind: Off-policy Evaluation in
+     Non-stationary Recommendation Environments. In Proceedings of the Twelfth ACM International Conference on Web
+     Search and Data Mining. ACM, 447–455. doi:10.1145/3289600.3290958
+[25] Pierre Lebreton and Kazuhisa Yamagishi. 2020. Study on Viewing Completion Ratio of Video Streaming. In 2020 IEEE
+     22nd International Workshop on Multimedia Signal Processing. IEEE, 1–6. doi:10.1109/MMSP48831.2020.9287091
+[26] Tongshu Li, Huafang Liu, Run Hu, and Xiaolong Liu. 2025. Research Insights on Problematic Use of Short Video: A
+     Comprehensive Review Exploration in Psychological Context. Addiction Biology 30, 11 (2025), e70082.
+[27] Chengzhi Lin, Shuchang Liu, Chuyuan Wang, and Yongqi Liu. 2024. Conditional Quantile Estimation for Uncertain
+     Watch Time in Short-video Recommendation. arXiv preprint arXiv:2407.12223 (2024). doi:10.48550/arXiv.2407.12223
+[28] Xiao Lin, Xiaokai Chen, Linfeng Song, Jingwei Liu, Biao Li, and Peng Jiang. 2023. Tree Based Progressive Regression
+     Model for Watch-time Prediction in Short-video Recommendation. In Proceedings of the 29th ACM SIGKDD Conference
+     on Knowledge Discovery and Data Mining. ACM, 4497–4506. doi:10.1145/3580305.3599919
+[29] Nelson F. Liu, Kevin Lin, John Hewitt, Ashwin Paranjape, Michele Bevilacqua, Fabio Petroni, and Percy Liang. 2024.
+     Lost in the Middle: How Language Models Use Long Contexts. Transactions of the Association for Computational
+     Linguistics 12 (2024), 157–173. doi:10.1162/tacl_a_00638
+[30] Yuxuan Lu, Jing Huang, Yan Han, Bingsheng Yao, Sisong Bei, Jiri Gesi, Yaochen Xie, Yisi Sang, Zheshen Wang, Qi
+     He, and Dakuo Wang. 2025. Can LLM Agents Simulate Multi-Turn Human Behavior? Evidence from Real Online
+     Customer Behavior Data. CoRR abs/2503.20749 (2025). doi:10.18653/v1/2026.acl-long.2034
+[31] Chenglong Ma, Ziqi Xu, Yongli Ren, Danula Hettiachchi, and Jeffrey Chan. 2025. PUB: An LLM-enhanced Personality-
+     driven User Behaviour Simulator for Recommender System Evaluation. In Proceedings of the 48th International ACM
+     SIGIR Conference on Research and Development in Information Retrieval. 2690–2694. doi:10.1145/3726302.3730238
+[32] Xiao Ma, Liqin Zhao, Guan Huang, Zhi Wang, Zelin Hu, Xiaoqiang Zhu, and Kun Gai. 2018. Entire Space Multi-task
+     Model: An Effective Approach for Estimating Post-click Conversion Rate. In Proceedings of the 41st International ACM
+     SIGIR Conference on Research and Development in Information Retrieval. ACM, 1137–1140. doi:10.1145/3209978.3210104
+[33] Joohye Park and Yoonhyuk Jung. 2024. Unveiling the Dynamics of Binge-scrolling: A Comprehensive Analysis of
+     Short-form Video Consumption Using a Stimulus-Organism-Response Model. Telematics and Informatics 95 (2024),
+     102200. doi:10.1016/j.tele.2024.102200
+[34] Robert A. Pollak. 1970. Habit Formation and Dynamic Demand Functions. Journal of Political Economy 78, 4 (1970),
+     745–763. doi:10.1086/259667
+[35] Yao Qin, Bahiyah Omar, and Alessandro Musetti. 2022. The Addiction Behavior of Short-form Video App TikTok: The
+     Information Quality and System Quality Perspective. Frontiers in Psychology (2022).
+[36] Rafael Rafailov, Archit Sharma, Eric Mitchell, Christopher D. Manning, Stefano Ermon, and Chelsea Finn. 2023. Direct
+     Preference Optimization: Your Language Model Is Secretly a Reward Model. Advances in Neural Information Processing
+     Systems 36 (2023), 53728–53741.
+[37] Yu Shang, Chen Gao, Nian Li, and Yong Li. 2025. A Large-scale Dataset with Behavior, Attributes, and Content
+     of Mobile Short-video Platform. In Companion Proceedings of the ACM on Web Conference 2025. ACM, 793–796.
+     doi:10.1145/3701716.3715296
+[38] Zhihong Shao, Peiyi Wang, Qihao Zhu, Runxin Xu, Junxiao Song, Mingchuan Zhang, Y. K. Li, Y. Wu, and Daya Guo.
+     2024. DeepSeekMath: Pushing the Limits of Mathematical Reasoning in Open Language Models. arXiv preprint
+     arXiv:2402.03300 (2024). doi:10.48550/arXiv.2402.03300
+[39] Guangming Sheng, Chi Zhang, Zilingfeng Ye, Xibin Wu, Wang Zhang, Ru Zhang, Yanghua Peng, Haibin Lin, and
+     Chuan Wu. 2025. HybridFlow: A Flexible and Efficient RLHF Framework. In Proceedings of the Twentieth European
+     Conference on Computer Systems. ACM, 1279–1297. doi:10.1145/3689031.3696075
+[40] Wentao Shi, Xiangnan He, Yang Zhang, Chongming Gao, Xinyue Li, Jizhi Zhang, Qifan Wang, and Fuli Feng. 2024. Large
+     Language Models Are Learnable Planners for Long-term Recommendation. In Proceedings of the 47th International ACM
+     SIGIR Conference on Research and Development in Information Retrieval. ACM, 1893–1903. doi:10.1145/3626772.3657683
+[41] Jie Sun, Zhaoying Ding, Xiaoshuang Chen, Qi Chen, Yincheng Wang, Kaiqiao Zhan, and Ben Wang. 2024. CREAD:
+     A Classification-restoration Framework with Error Adaptive Discretization for Watch Time Prediction in Video
+
+
+# PDF 第 23 页
+
+HabitSim: Habit-Aware LLMs for User Simulation in Short-Video Recommendation                                            23
+
+
+     Recommender Systems. In Proceedings of the AAAI Conference on Artificial Intelligence, Vol. 38. 9027–9034. doi:10.1609/
+     aaai.v38i8.28752
+[42] Yueming Sun and Yi Zhang. 2018. Conversational Recommender System. In Proceedings of the 41st International ACM
+     SIGIR Conference on Research and Development in Information Retrieval. ACM, 235–244.
+[43] Paul Thomas, Seth Spielman, Nick Craswell, and Bhaskar Mitra. 2024. Large Language Models Can Accurately Predict
+     Searcher Preferences. In Proceedings of the 47th International ACM SIGIR Conference on Research and Development in
+     Information Retrieval. ACM, 1930–1940. doi:10.1145/3626772.3657707
+[44] Cédric Villani. 2009. The Wasserstein Distances. In Optimal Transport: Old and New. Springer, 93–111.
+[45] Lei Wang, Jingsen Zhang, Xu Chen, Yankai Lin, Ruihua Song, Wayne Xin Zhao, and Ji-Rong Wen. 2025. User Behavior
+     Simulation with Large Language Model-based Agents. ACM Transactions on Information Systems 43, 2 (2025), 55:1–55:37.
+     doi:10.1145/3708985
+[46] Wenjie Wang, Fuli Feng, Xiangnan He, Liqiang Nie, and Tat-Seng Chua. 2021. Denoising Implicit Feedback for
+     Recommendation. In Proceedings of the Fourteenth ACM International Conference on Web Search and Data Mining. ACM,
+     373–381. doi:10.1145/3437963.3441800
+[47] Xiaolei Wang, Xinyu Tang, Wayne Xin Zhao, Jingyuan Wang, and Ji-Rong Wen. 2023. Rethinking the Evaluation
+     for Conversational Recommendation in the Era of Large Language Models. In Proceedings of the 2023 Conference on
+     Empirical Methods in Natural Language Processing. Association for Computational Linguistics, 9993–10007. doi:10.
+     18653/v1/2023.emnlp-main.621
+[48] Ziyang Wang, Wei Wei, Shanshan Feng, Xian-Ling Mao, Minghui Qiu, Dangyang Chen, and Rui Fang. 2024. Exploiting
+     Group-level Behavior Pattern for Session-based Recommendation. IEEE Transactions on Knowledge and Data Engineering
+     36, 1 (2024), 152–166. doi:10.1109/TKDE.2023.3280310
+[49] Xinye Wanyan, Chenglong Ma, Danula Hettiachchi, Ziqi Xu, and Jeffrey Chan. 2025. Temporal-Aware User Behaviour
+     Simulation with Large Language Models for Recommender Systems. In Proceedings of the 34th ACM International
+     Conference on Information and Knowledge Management. ACM, 5335–5339. doi:10.1145/3746252.3760878
+[50] Tianjun Wei, Huizhong Guo, Yingpeng Du, Zhu Sun, Huang Chen, Dongxia Wang, and Jie Zhang. 2026. Mirroring
+     Users: Towards Building Preference-aligned User Simulator with User Feedback in Recommendation. In Proceedings
+     of the 64th Annual Meeting of the Association for Computational Linguistics (Volume 1: Long Papers). Association for
+     Computational Linguistics, San Diego, California, United States, 6046–6071. doi:10.18653/v1/2026.acl-long.273
+[51] Ryen W. White and Jeff Huang. 2010. Assessing the Scenic Route: Measuring the Value of Search Trails in Web Logs.
+     In Proceedings of the 33rd International ACM SIGIR Conference on Research and Development in Information Retrieval.
+     ACM, 587–594. doi:10.1145/1835449.1835548
+[52] Christopher Winship and Robert D. Mare. 1984. Regression Models with Ordinal Variables. American Sociological
+     Review (1984), 512–525.
+[53] Wendy Wood and David T. Neal. 2007. A New Look at Habits and the Habit-Goal Interface. Psychological Review 114,
+     4 (2007), 843–863. doi:10.1037/0033-295X.114.4.843
+[54] An Yang, Baosong Yang, Beichen Zhang, Binyuan Hui, Bo Zheng, Bowen Yu, Chengyuan Li, Dayiheng Liu, Fei
+     Huang, Haoran Wei, Huan Lin, Jian Yang, Jianhong Tu, Jianwei Zhang, Jianxin Yang, Jiaxi Yang, Jingren Zhou,
+     Junyang Lin, Kai Dang, Keming Lu, Keqin Bao, Kexin Yang, Le Yu, Mei Li, Mingfeng Xue, Pei Zhang, Qin Zhu, Rui
+     Men, Runji Lin, Tianhao Li, Tingyu Xia, Xingzhang Ren, Xuancheng Ren, Yang Fan, Yang Su, Yichang Zhang, Yu
+     Wan, Yuqiong Liu, Zeyu Cui, Zhenru Zhang, and Zihan Qiu. 2024. Qwen2.5 Technical Report. arXiv:2412.15115
+     doi:10.48550/arXiv.2412.15115
+[55] Ruohan Zhan, Changhua Pei, Qiang Su, Jianfeng Wen, Xueliang Wang, Guanyu Mu, Dong Zheng, Peng Jiang, and Kun
+     Gai. 2022. Deconfounding Duration Bias in Watch-time Prediction for Video Recommendation. In Proceedings of the
+     28th ACM SIGKDD Conference on Knowledge Discovery and Data Mining. ACM, 4472–4481. doi:10.1145/3534678.3539092
+[56] An Zhang, Yuxin Chen, Leheng Sheng, Xiang Wang, and Tat-Seng Chua. 2024. On Generative Agents in Recommen-
+     dation. In Proceedings of the 47th International ACM SIGIR Conference on Research and Development in Information
+     Retrieval. ACM, 1807–1817. doi:10.1145/3626772.3657844
+[57] Shuo Zhang and Krisztian Balog. 2020. Evaluating Conversational Recommender Systems via User Simulation.
+     In Proceedings of the 26th ACM SIGKDD International Conference on Knowledge Discovery and Data Mining. ACM,
+     1512–1520. doi:10.1145/3394486.3403202
+[58] Xiaokun Zhang, Bo Xu, Youlin Wu, Yuan Zhong, Hongfei Lin, and Fenglong Ma. 2024. FineRec: Exploring Fine-
+     grained Sequential Recommendation. In Proceedings of the 47th International ACM SIGIR Conference on Research and
+     Development in Information Retrieval. ACM, 1599–1608. doi:10.1145/3626772.3657761
+[59] Yang Zhang, Yimeng Bai, Jianxin Chang, Xiaoxue Zang, Song Lu, Jing Lu, Fuli Feng, Yanan Niu, and Yang Song. 2023.
+     Leveraging Watch-time Feedback for Short-Video Recommendations: A Causal Labeling Framework. In Proceedings of
+     the 32nd ACM International Conference on Information and Knowledge Management. ACM, 4952–4959. doi:10.1145/
+     3583780.3615483
+
+
+# PDF 第 24 页
+
+HabitSim: Habit-Aware LLMs for User Simulation in Short-Video Recommendation                                       24
+
+
+[60] Zijian Zhang, Shuchang Liu, Ziru Liu, Rui Zhong, Qingpeng Cai, Xiangyu Zhao, Chunxu Zhang, Qidong Liu, and
+     Peng Jiang. 2025. LLM-powered User Simulator for Recommender System. In Proceedings of the AAAI Conference on
+     Artificial Intelligence, Vol. 39. 13339–13347. doi:10.1609/aaai.v39i12.33456
+[61] Haiyuan Zhao, Lei Zhang, Jun Xu, Guohao Cai, Zhenhua Dong, and Ji-Rong Wen. 2023. Uncovering User Interest from
+     Biased and Noised Watch Time in Video Recommendation. In Proceedings of the 17th ACM Conference on Recommender
+     Systems. ACM, 528–539. doi:10.1145/3604915.3608797
+[62] Wayne Xin Zhao, Kun Zhou, Junyi Li, et al. 2026. A Survey of Large Language Models. Frontiers of Computer Science
+     20 (2026), 2012627.
+[63] Yuyue Zhao, Jiancan Wu, Xiang Wang, Wei Tang, Dingxian Wang, and Maarten de Rijke. 2024. Let Me Do It for You:
+     Towards LLM Empowered Recommendation via Tool Learning. In Proceedings of the 47th International ACM SIGIR
+     Conference on Research and Development in Information Retrieval. ACM, 1796–1806. doi:10.1145/3626772.3657828
+[64] Yu Zheng, Chen Gao, Jingtao Ding, Lingling Yi, Depeng Jin, Yong Li, and Meng Wang. 2022. DVR: Micro-Video
+     Recommendation Optimizing Watch-Time-Gain under Duration Bias. In Proceedings of the 30th ACM International
+     Conference on Multimedia. ACM, 334–345. doi:10.1145/3503161.3548428
+[65] Lixi Zhu, Xiaowen Huang, and Jitao Sang. 2025. A LLM-based Controllable, Scalable, Human-Involved User Simulator
+     Framework for Conversational Recommender Systems. In Proceedings of the ACM on Web Conference 2025. ACM,
+     4653–4661. doi:10.1145/3696410.3714858
+[66] Jie Zou, Yifan Chen, and Evangelos Kanoulas. 2020. Towards Question-based Recommender Systems. In Proceedings of
+     the 43rd International ACM SIGIR Conference on Research and Development in Information Retrieval. ACM, 881–890.
+     doi:10.1145/3397271.3401180

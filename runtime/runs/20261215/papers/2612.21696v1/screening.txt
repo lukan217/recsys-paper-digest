@@ -1,0 +1,668 @@
+# PDF 第 1 页
+
+                                                                         Return of the Graph:∗
+                                                Cost-Effective Large-k ANNS for Production Search and Recommendation
+
+                                                                              Qiao Liang1,2 , Zhiguang Chen1 , Yue Yu2 , Nong Xiao1
+                                                                               1 Sun Yat-sen University   2 Pengcheng Laboratory
+
+                                                                                                     liangqao@mail2.sysu.edu.cn
+
+
+                                                                       Abstract                                            the SSD holds only adjacency lists, packed by vector prox-
+                                                                                                                           imity. The reversal is affordable because at 64 to 128 int8
+arXiv:2612.21696v1 [cs.DB] 14 Dec 2026
+
+
+
+
+                                         Production search and recommendation return hundreds to
+                                                                                                                           dimensions adjacency lists take 71 to 80% of the index and
+                                         thousands of results for downstream reranking. Existing disk-
+                                                                                                                           vectors 13 to 23% (§2.4). A 10B corpus needs 640 GB, one
+                                         based ANNS systems then spend most I/Os fetching on-disk
+                                                                                                                           server. Every candidate is scored exactly when it appears
+                                         full-precision vectors of candidates already discovered, which
+                                                                                                                           in a fetched list, so I/Os follow the expansion of the walk,
+                                         lowers throughput and raises latency. Under typical search
+                                                                                                                           tens of candidates instead of one result per I/O, and PQ error
+                                         and recommendation settings, adjacency lists take most of a
+                                                                                                                           disappears. Without vectors a page can hold more lists, and
+                                         graph index’s space. RevANN keeps vectors in DRAM and
+                                                                                                                           packing near vectors’ lists cuts I/Os a further 1.7 to 3.8×
+                                         packs the adjacency lists of nearby vectors into shared SSD
+                                                                                                                           (§5.2). The reversal may look obvious. Yet to our knowledge,
+                                         pages. At 90% recall it serves 4.8 to 10× the QPS per dollar of
+                                                                                                                           no SSD-resident graph index has been designed around a
+                                         Helmsman and PipeANN, and matches in-memory HNSW’s
+                                                                                                                           DRAM-resident full-precision vector set with the SSD read
+                                         (0.7 to 1.1×) with 4 to 10× less DRAM.
+                                                                                                                           only for topology (§7).
+                                                                                                                              On RedNote’s production datasets released with Helms-
+                                         1    Introduction                                                                 man, SimRec (100M) and SimSrch (0.5B), and on SIFT100M
+                                                                                                                           at recall 0.9, RevANN reaches 5.0 to 41× PipeANN’s peak
+                                         Search and recommendation services retrieve candidates with                       throughput and 3.3 to 17× Helmsman’s for k from 100 to
+                                         approximate nearest neighbor search (ANNS) before filter-                         10,000, with 4 to 44× fewer I/Os per query and 1.7 to 15×
+                                         ing and reranking them, so the first stage returns hundreds to                    lower latency at the knee. Per dollar of a deployed server it
+                                         thousands of candidates per query at about 90% recall under                       serves 4.8 to 10× the queries of Helmsman and 6.7 to 8.2×
+                                         millisecond SLAs [16, 21, 35]. The corpora hold 0.1 to 10                         PipeANN’s, matches in-memory HNSW’s (0.7 to 1.1×) with
+                                         billion embeddings of 64 to 128 int8 dimensions, and an in-                       4 to 10× less DRAM, and builds 20 to 41% faster than other
+                                         memory HNSW index over them spans terabytes and many                              on-disk indexes.
+                                         servers [16]. Disk-based indexes, whether graph (DiskANN,
+                                         Starling, PipeANN) or clustering (SPANN, Helmsman), cut                           2     Background and Motivation
+                                         this DRAM by keeping the full-precision vectors on the
+                                         SSD [4, 13, 16, 18, 31]. Their published results stop at re-
+                                                                                                                           2.1    ANNS in the Wild
+                                         call@10, and their cost at production k is unmeasured.
+                                            At production k the I/Os of a disk-based index stop ex-                        Production k. In production search and recommendation,
+                                         ploring and start fetching. We trace PipeANN at k=1,000 on                        approximate nearest neighbor search (ANNS) serves as the
+                                         SIFT100M (§2.3). After 200 I/Os the candidate pool already                        retrieval stage of a multi-stage pipeline [6, 8, 15, 21]. It re-
+                                         holds 859 of the 1,000 true results, but each still costs one                     turns hundreds to thousands of candidates per query for down-
+                                         I/O to fetch its vector for exact ranking, so draining the pool                   stream stages to filter and rerank, with reported counts of 100–
+                                         takes about 1,000 more, and PQ error adds several hundred                         3,000 at RedNote [16], 1,000 at JD.com [35], and 9,600 at
+                                         I/Os that return non-results. A query therefore needs at least                    Taobao [21]. The recall target is around 90% [16]. Disk-based
+                                         0.9k I/Os, Helmsman’s cluster reads grow with k as well, and                      systems, however, report their headline results at recall@1 to
+                                         at k=1,000 both saturate the SSD below 5,000 queries per                          recall@10 [4, 13, 18, 31], so their cost at large k is unvalidated.
+                                         second (§5.2).
+                                            We present RevANN, a disk-based graph index that re-                           Embeddings. In real-world search and recommendation
+                                         verses the layout. Full-precision vectors stay in DRAM and                        systems, embeddings are typically 64- to 128-dimensional [8,
+                                             ∗ Our title continues the Star Wars allusion begun by The Clustering          9, 16, 17, 21, 35], and corpora range from millions to billions
+                                         Strikes Back [16]. In the film saga, The Empire Strikes Back (1980) is fol-       of vectors [4, 6, 8, 9, 16, 35]. Serving indexes store one byte
+                                         lowed by Return of the Jedi (1983).                                               per dimension via scalar quantization, as in Bing’s SPACEV
+
+
+                                                                                                                       1
+
+
+# PDF 第 2 页
+
+                             one result per read      in candidate pool                       fetched from SSD              0.9k target. The black dashed line marks one result per I/O. It
+                                    (a) k = 10                                               (b) k = 1000                   bounds the blue curve because each I/O targets one candidate.
+                10                                                           1000
+
+
+
+
+                                                           True top-1000 found
+True top-10 found
+
+
+
+
+                                                                                 859                                           A candidate is discovered as soon as an I/O returns an
+                    8
+                                                                                                                            adjacency list that contains it, so the red curve can rise by tens
+                    6
+                                                                                 500                                        per I/O. A candidate’s I/O is issued only when no unread PQ-
+                    4                                                                                                       closer candidate is in front of it, so the blue curve rises much
+                    2                                                                                                       more slowly. The shaded area is this queue of discovered NNs
+                                                                                                      1,273                 waiting for their I/O. The search stops only when every entry
+                    0                                                             0
+                        0      10      20        30   40                               0 200 500    1000         1500       in the pool has been read, where the two curves meet.
+                               I/Os consumed                                               I/Os consumed
+                                                                                                                               At k=10 the walk starts outside the neighborhood of the
+  Figure 1: Discovery and retrieval of the true top-k along the                                                             top-10 set, so the early I/Os approach the query and both
+  walk.                                                                                                                     curves rise slowly. Most nodes read on the way are not NNs,
+                                                                                                                            so the blue curve stays well below the one-per-I/O bound.
+                                                                                                                               At k=1000 the top-k set is a hundred times larger and the
+   corpus, Taobao’s INT8 indexes, and the datasets released with
+                                                                                                                            seeds already fall inside its neighborhood. The threshold is
+   Helmsman [4, 16, 21, 27] in RedNote. Quantizing to 8 bits
+                                                                                                                            loose, so almost every node the walk reaches is a NN. The
+   is essentially lossless, with proven error bounds [10, 11] and
+                                                                                                                            red curve rises steeply within the first tens of I/Os, and the
+   measured recall loss under 1% [1, 10, 24]. It is the default
+                                                                                                                            blue curve follows the one-per-I/O bound from the start.
+   for vectors below 384 dimensions in Elasticsearch [7] and
+   recommended by Azure AI Search [2].
+      Embedding models are retrained as often as daily, and each                                                            Observation 1: at large k, most I/Os fetch vectors of NNs al-
+   retraining regenerates every vector. Deployments therefore                                                               ready discovered. NNs enter the pool early and are fetched
+   rebuild indexes rather than update them in place, up to ten                                                              late. In Figure 1(b), after 200 I/Os the candidate pool already
+   thousand times per day at RedNote [3, 12, 14, 16, 21].                                                                   holds 859 of the 1, 000 NNs and gains few more afterwards.
+                                                                                                                            At that point only about 200 vectors of these NNs have been
+                                                                                                                            fetched, so more than 600 discovered NNs are waiting for
+   2.2                      Disk-based ANNS                                                                                 their I/O. Draining this backlog takes about 1, 000 further
+  A billion-scale HNSW index spans terabytes and many                                                                       I/Os, and the fetched count reaches 859 at I/O 1, 273. There-
+  servers [16]. Disk-based systems move the index to the SSD to                                                             fore, I/Os that each fetch one NN make up the majority of the
+  cut this cost. The graph route (DiskANN [18], Starling [31],                                                              walk. These I/Os discover little, since PQ has already placed
+  PipeANN [13]) guides the walk with in-memory product                                                                      each of these NNs in the pool. They are issued only because
+  quantization (PQ) codes [19] and stores each node’s vector                                                                the final ranking needs the full-precision distance and the
+  and adjacency list as one on-disk record, so every expan-                                                                 vector lives on the SSD.
+  sion costs one I/O and every result one I/O. Starling reorders
+  the layout for locality and PipeANN overlaps computation                                                                  Observation 2: PQ error adds non-NN I/Os, and large k
+  with in-flight I/Os. The clustering route (SPANN [4], Helms-                                                              multiplies them. After the candidate pool stops growing,
+  man [16]) keeps centroids in memory, replicates boundary                                                                  the blue curve bends away from the bound, which means a
+  vectors across on-disk posting lists, and reads the nprobe                                                                growing share of I/Os returns a non-NN. These non-NNs sit in
+  nearest lists in one batch, each in its entirety.                                                                         the pool because PQ ranks them ahead of NNs at the boundary.
+                                                                                                                            Without their full-precision distance the search cannot tell
+                                                                                                                            them apart from NNs. At k=10 the whole walk takes tens
+   2.3 Large k Turns I/Os into Vector Fetches for
+                                                                                                                            of I/Os, which caps this cost. At k=1000 the horizontal gap
+       Known Results                                                                                                        between the blue curve and the bound counts the I/Os that
+  At large k, most I/Os of a graph index fetch the on-disk full-                                                            returned a non-NN, and by the end of the walk it grows to
+  precision vectors of results already identified. We show this                                                             several hundred, so PQ error becomes a large absolute cost at
+  by tracing PipeANN at k=10 and k=1000 (Figure 1) on                                                                       large k.
+  SIFT100M (128d, uint8). For each k we take the smallest
+  L whose recall reaches 0.90. Traces are averaged over the first                                                           2.4    Adjacency Lists Dominate the Index
+  1,000 queries.
+     Figure 1 plots, for each k, how many true nearest neighbors                                                            A graph index stores three components per node. For the 64–
+  (NNs) have been found after a given number of I/Os. The red                                                               128 dimensional int8 embeddings of §2.1, the vector takes
+  curve counts the NNs currently in the candidate pool. The                                                                 64–128 bytes, the adjacency list 388 bytes (R=96 4-byte
+  blue curve counts the NNs whose full-precision vector has                                                                 neighbor IDs plus a count), and the PQ code 32 bytes. In
+  been fetched from the SSD. The gray dotted line marks the                                                                 the PipeANN indexes of §2.3 and §5 (Table 1), adjacency
+
+
+                                                                                                                        2
+
+
+# PDF 第 3 页
+
+lists thus take 71–80% of the index, vectors 13–23%, and PQ               Algorithm 1 Search path of one query
+codes 6–7%.                                                               Require: query q, result size k, pool size L, beam width W
+                                                                           1: P ← 32 nearest nodes of q in the navigation graph
+3      Design                                                              2: S ← P                                          ▷ seen set
+                                                                           3: while P has an unvisited node or an I/O is in flight do
+
+3.1       Overview                                                         4:     while in flight < W and P has unvisited nodes do
+                                                                           5:         u ← nearest unvisited node in P, mark u visited
+RevANN’s central decision follows from §2. Since most I/Os                 6:         issue a read for the page of u
+at large k fetch the on-disk vectors of results already identified,        7:     wait until one page lands
+RevANN reverses the layout. With the vectors in DRAM, an                   8:     for each node v in the page do
+I/O fetches only adjacency lists, every candidate is exactly               9:         score v from DRAM and add it to S if not seen
+scored on discovery, and I/Os scale with the expansion of                 10:         score the neighbors of v from DRAM, add them
+the walk (R new candidates per I/O) rather than with k. The                   to S and to P
+adjacency lists take 71–80% of the index, so leaving them on              11:     keep the L nearest nodes in P
+the SSD preserves most of the DRAM saving.                                12: return the k nearest nodes in S
+
+
+3.2       Storage Layout
+                                                                          set S records every node scored with its exact distance. A
+Feasibility. The vectors of the 0.5B production corpus Sim-               query starts from the 32 nearest nodes of the 1% sampled
+Srch need 32 GB of DRAM. RedNote’s largest corpus, at                     in-memory navigation graph, keeps up to W page reads in
+10B vectors, needs 640 GB and fits in one server, while its in-           flight for the nearest unvisited candidates of P, scores every
+DRAM HNSW deployment spans ten shards and 2.5 TB [16].                    ID on each page from the DRAM vectors, and returns the k
+                                                                          nearest nodes of S once P has no unvisited candidate. Since
+Layout. DRAM holds the vectors, an ID-page mapping,                       the answer comes from S rather than P, L is set by the recall
+and a navigation graph. The ID-page mapping locates the                   target alone and can be far below k. At k=3000 on SIFT100M,
+adjacency lists on the SSD. On SimRec (100M, 64d) the                     L=154 reaches 90% recall.
+three take 6.4, 0.8, and 0.27 GB. Adjacency lists are placed
+in the order of a two-level k-means over the vectors. A page
+thus holds nodes that are close in the vector space, and a query          4   Implementation
+that needs one of them likely needs the others.
+                                                                          RevANN consists of an offline index builder and a search en-
+                                                                          gine, about 4,000 lines of C++ in total. From PipeANN [13]
+What an I/O returns. One I/O returns a page of adjacency
+                                                                          we take only the SPDK [28] user-space NVMe I/O path and
+lists, 10 at R=96. Every ID is scored exactly from DRAM on
+                                                                          the int8 distance routines. The builder reads the raw int8 vec-
+arrival, which removes the on-disk vector fetches. A candidate
+                                                                          tors and produces the index components of §3.2. It constructs
+whose page has already been read is never read again. No PQ
+                                                                          the Vamana graph [18] with the PipeANN builder’s algorithm
+code is involved, so the search never reads the non-members
+                                                                          and parameters, with the greedy-search inner loop and the out-
+that PQ error admits (Observation 2, §2.3). I/Os thus follow
+                                                                          put stage rewritten, and then packs the lists into pages in the
+the walk rather than k. On SimRec at k=1000 and 90% recall,
+                                                                          order of the two-level k-means of §3.2. The resulting graph
+PipeANN needs 1,077 I/Os per query. The same graph with
+                                                                          reaches recall at k=1000 within 0.03% of the PipeANN-built
+the vectors in DRAM and the id-order layout needs 291, and
+                                                                          graph (§5.5) and cost 28–41% less construction time than Pi-
+packing ten near lists brings this to 88 (§5.2).
+                                                                          peANN and 20–36% less than Helmsman. During the search
+                                                                          each thread owns one NVMe queue pair and preallocates its
+3.3       Search Path                                                     W DMA page buffers, pool, seen set, and visited bitmap, so
+                                                                          the query path allocates no memory.
+Algorithm 1 gives the search path of one query. The pool
+P holds the L nearest candidates found so far, and the seen
+                                                                          5   Evaluation
+              Table 1: Size of the three components.
+                                                                          Our evaluation answers four questions. At 90% recall, how do
+    Dataset        n   d Vectors (GB) Adjacency (GB)     PQ (GB)          each system’s throughput, latency, and I/Os scale as k grows
+    SimRec   100M 64         6.4 (13%)      38.8 (80%) 3.2 (7%)           from 10 to 10,000 (§5.2)? How does the gap develop as load
+    SimSrch   0.5B 64       32.0 (13%)     194.0 (80%) 16.0 (7%)          rises from a single client to saturation (§5.3)? What does
+    SIFT100M 100M 128       12.8 (23%)      38.8 (71%) 3.2 (6%)
+                                                                          each system cost in DRAM and dollars, and how much of
+
+
+                                                                      3
+
+
+# PDF 第 4 页
+
+Helmsman’s memory footprint is inherent to its design (§5.4)?                                           RevANN        Helmsman                    RevANN, id-order layout
+                                                                                                        PipeANN       In-mem. HNSW                Helmsman+oracle prune
+What does each index cost to build (§5.5)?
+                                                                                                      Peak KQPS                  Avg. latency (ms)                        I/Os / query
+                                                                                                                                                           104
+
+
+
+
+                                                                       SimRec 100M
+                                                                                           2                              102
+                                                                                      10
+5.1    Setup                                                                          101                                 101
+                                                                                                                                                           103
+
+                                                                                                                                                           102
+                                                                                      100                                 100
+Hardware. Every experiment runs on one server with two
+                                                                                                                                                           101
+AMD EPYC 9754 CPUs (256 cores, AVX-512, two NUMA                                               10
+                                                                                                    100
+                                                                                                       500
+                                                                                                           1K
+                                                                                                              3K
+                                                                                                                 5K
+                                                                                                                    10K         10
+                                                                                                                                     100
+                                                                                                                                        500
+                                                                                                                                            1K
+                                                                                                                                               3K
+                                                                                                                                                  5K
+                                                                                                                                                     10K            10
+                                                                                                                                                                         100
+                                                                                                                                                                            500
+                                                                                                                                                                                1K
+                                                                                                                                                                                   3K
+                                                                                                                                                                                      5K
+                                                                                                                                                                                         10K
+
+nodes), 1.5 TB of DDR5-4800, one Huawei eKitStor Xtreme                                                                                                    10   4
+
+
+
+
+                                                                       SimSrch 500M
+                                                                                      102                                 102
+116P SSD (30.72 TB, PCIe 5.0 ×4), and Ubuntu 24.04 with                                                                   101
+                                                                                                                                                           103
+                                                                                      101
+Linux 6.8.                                                                                                                                                 102
+                                                                                      100                                 100
+                                                                                                                                                           101
+                                                                                               10      500    3K    10K         10      500    3K    10K            10      500    3K    10K
+Datasets. SimRec (100M vectors, 64d int8, recommen-                                                 100    1K    5K                  100    1K    5K                     100    1K    5K
+                                                                                                                                                           104
+dation) and SimSrch (0.5B, 64d int8, search) are the two                              102                                 102
+
+
+
+
+                                                                       SIFT100M
+                                                                                                                                                           103
+production-distribution datasets in RedNote released with                             101                                 101
+
+Helmsman [16]. Their production workloads request k from                              100                                 100                              102
+
+100 to 1,000 and from 100 to 3,000, respectively (Table 2                                      10      500    3K    10K         10      500    3K    10K            10      500    3K    10K
+                                                                                                    100    1K    5K                  100    1K    5K                     100    1K    5K
+of [16]). SIFT100M (128d, uint8) adds a higher-dimensional                                               Top-k                            Top-k                               Top-k
+corpus. SimSrch contains 35,325 identical vectors that drive
+some Helmsman and HNSW queries to zero recall, so we                                   Figure 2: Throughput, latency, and I/Os at recall 0.9.
+deduplicate them for those two systems, which raises Helms-
+man’s SimSrch throughput by up to 12× at small k. RevANN
+and PipeANN are unaffected.                                            Results. Figure 2 reports the results. For k ≥ 100, Re-
+                                                                       vANN’s peak throughput is 5.9–10.1× PipeANN’s on Sim-
+                                                                       Rec, 6.3–11.5× on SimSrch, and 5.0–41× on SIFT100M, and
+Baselines and Parameters. RevANN runs Algorithm 1
+                                                                       3.3–5.6×, 5.1–7.6×, and 13–17× Helmsman’s.
+with W =8. PipeANN [13] runs with beam 32, 32-byte PQ,
+and the same R=96 graphs. We reuse its 1% sampled in-                      The I/O column explains the throughput. At saturation
+memory navigation graph. Helmsman is the released imple-               every SSD-resident system drives the device at 1.4–2.3M
+mentation. We raise its serving worker count from 32 to 128            I/Os per second. RevANN issues 6–44× fewer I/Os than
+so that threads beyond 32 add concurrency rather than queue-           PipeANN and 4–13× fewer than Helmsman. PipeANN’s I/Os
+ing, and lift its nprobe cap, SPDK queue depth, and read               grow linearly with k (134 to 10,535 on SimRec from k=100
+buffers where k ≥ 3,000 needs more reads per query than the            to 10,000) because each result costs one I/O (Observation 1,
+released configuration allows. The in-memory reference is              §2.3). Helmsman’s I/Os follow the calibrated nprobe (144
+hnswlib [23] with M=24 and efConstruction 120. We do not               to 5,304 clusters on SimRec, 104 to 13,256 on SimSrch).
+run Starling [31], whose graph-aware page layout and page              RevANN’s I/Os follow the walk (21 to 1,252 on SimRec, 32
+search trail both PipeANN and Helmsman in their evalua-                to 294 on SIFT100M). Oracle pruning cuts Helmsman’s I/Os
+tions [13, 16].                                                        by 1.5–2.3× at k=100 and by at most 1.5× at k ≥ 500, but
+                                                                       still leaves them 3.4–11× above RevANN’s at k ≥ 500.
+                                                                           The id-order layout separates the two sources of this saving.
+5.2    Scaling with Top-k                                              It keeps the vectors in DRAM but leaves unrelated lists on a
+Method. We sweep k from 10 to 10,000, past both produc-                page, so its gap to PipeANN measures the vectors in DRAM
+tion ranges, on every dataset. For each (system, dataset, k)           and its gap to RevANN measures the placement. Against
+we calibrate the single accuracy parameter (L for RevANN               PipeANN it issues 2.2–12× fewer I/Os and serves 2.2–13×
+and PipeANN, nprobe for Helmsman, e f for HNSW) to the                 the peak throughput because no result costs an I/O and L
+smallest value that reaches recall 0.90, then ramp threads un-         stays below k. Packing near lists on a page then cuts the I/Os
+til throughput saturates. We report the peak throughput, the           a further 1.7–3.8× and lifts the peak throughput 1.5–4.1×.
+I/Os per query at the peak, and the mean latency at the knee,              Latency follows the same order. At the knee, RevANN is
+the smallest thread count that reaches 90% of the peak. We             2.4–15× below PipeANN and 1.7–5.0× below Helmsman.
+use 20,000 queries per run and 200,000 for runs under two              Against in-memory HNSW, RevANN is 1.3–2.2× slower
+seconds. The released Helmsman has no adaptive pruning                 at k=100 but is faster on SIFT100M from k=3,000 on (7.5
+(LLSP), so we add an oracle prune. For every query we pick             against 9.1 ms at k=3,000, 15.6 against 29.8 ms at k=10,000),
+the nprobe that minimizes the clusters read at recall 0.90 (dot-       where its peak throughput is also 17–80% higher. In hnswlib
+ted line). We also run RevANN on the default id-order layout           the search must keep and expand e f ≥ k candidates to return
+(open red markers) to isolate the contribution of adjacency            the answers directly from the candidate list, and on SIFT100M
+list placement.                                                        e f =k already gives recall 0.98.
+
+
+                                                                   4
+
+
+# PDF 第 5 页
+
+                RevANN                                    Helmsman                                     PipeANN                        Table 2: Memory and cost at the saturation point, k=1,000.
+                RevANN, id-order layout                   Helmsman+oracle prune                        P99.9 at knee, peak
+
+                                     SimRec 100M                          SimRec 100M                           SimRec 100M
+                                                                                                                                                                  T DRAM SSD Cost    Peak QPS/$
+Latency (ms)
+
+
+
+
+               101                      (top-100)                            (top-500)                              (top-1K)                                         (GB) (GB) ($) (KQPS)
+                                                     101
+                                                                                             101                                            SimRec 100M
+                    0
+                                                                                                                                            HNSW                 256     78.7      –   630    91.0    144
+               10
+                                                                                                                                              no visited lists   256     27.5      –   220    91.0    413
+                                                     100
+                        0      25      50     75              0      10        20   30             0            10          20              PipeANN               64      4.6     46    46     2.0     44
+               10   1
+                                    SimSrch 500M                          SimSrch 500M                          SimSrch 500M                Helmsman             128      9.6     33    83     4.7     57
+Latency (ms)
+
+
+
+
+                                        (top-100)                              (top-1K)                              (top-3K)
+                                                                                             102                                              tables removed     128      3.4     35    34     4.5    129
+                                                          1
+                                                                                                                                            RevANN                80      8.1     41    73    20.4    280
+                                                     10
+               100                                                                                                                          SimSrch 500M
+                                                                                             101
+                                                                                                                                            HNSW               256      399.2       – 3194    60.6     19
+                        0       50      100    150            0           10          20           0        2          4                      no visited lists 256      143.2       – 1146    60.6    53
+                                        SIFT100M     102                        SIFT100M                             SIFT100M               PipeANN             48       21.9     228 221      2.0    9.1
+Latency (ms)
+
+
+
+
+                                        (top-100)                                 (top-1K)                             (top-3K)
+                                                                                             102                                            Helmsman            64       44.8     164 392      3.7    9.4
+               101
+                                                                                                                                              tables removed 64          14.1     175 148      3.5    24
+                                                     101
+                                                                                                                                            RevANN              80       38.2     205 347     21.7     62
+                                                                                             101
+               100                                                                                                                          SIFT100M
+                        0       20       40                   0           10        20             0        5          10
+                            Throughput (KQPS)                     Throughput (KQPS)                    Throughput (KQPS)                    HNSW               128       59.7      –   478    33.6     70
+                                                                                                                                              no visited lists 128       34.1      –   273    33.6    123
+Figure 3: Throughput against latency under a thread ramp at                                                                                 PipeANN             48        4.6     59    48     1.5     31
+recall 0.9.                                                                                                                                 Helmsman            64        9.3     66    88     1.4     16
+                                                                                                                                              tables removed 64           3.2     68    39     1.3     33
+                                                                                                                                            RevANN             112       14.8     41   127    23.5    186
+
+5.3                          Throughput and Latency under Load                                                                          Table 3: DRAM breakdown on SimSrch 500M, in GB.
+
+Each panel fixes the dataset and k, keeps the parameter cali-                                                                                                      HNSW         PipeANN   Helmsman   RevANN
+brated in §5.2, and adds threads until past the saturation point.                                                                      Vectors or PQ codes              32.0       16.0          –      32.0
+The curves give the mean latency. Dotted curves give the two                                                                           Graph or centroid index         104.2        1.4        9.0       1.4
+                                                                                                                                       ID mapping                        4.0        4.0       20.5       4.0
+variants of §5.2, RevANN on the id-order layout and Helms-                                                                             Norm table                          –          –       10.2         –
+man with the oracle prune. Open markers give the P99.9                                                                                 Per-thread state                256.0        0.5        5.1       0.8
+latency at the knee and at the peak, each measured in one                                                                              Other                             3.0          –          –         –
+session of 200,000 queries run three times, with the first pass                                                                        Total                           399.2       21.9       44.8      38.2
+discarded. Figure 3 reports the results. RevANN’s curves stay
+flat until saturation. Helmsman and PipeANN turn upward
+within the first few thread counts and saturate at 3–16× and                                                                          5.4      Memory and Cost
+3–6× their single-thread latency (17–46 ms and 24–32 ms at
+k=1,000, 58–113 ms and 61–71 ms at k=3,000). The gap in                                                                               Footprint. Table 2 reports each system at its peak-
+both throughput and latency at saturation widens with k.                                                                              throughput thread count T . We record each run’s resident
+                                                                                                                                      set size and subtract the benchmark’s own working set for ev-
+   The late saturation follows from the I/Os per query.
+                                                                                                                                      ery system (0.1–1.3 GB) and hnswlib’s insert-time structures
+Latency rises slowly until the device queue fills. Each
+                                                                                                                                      (8.3–41.5 GB for HNSW and 0.7–3.3 GB for Helmsman’s cen-
+RevANN thread keeps W =8 I/Os in flight, so the de-
+                                                                                                                                      troid index). We price DRAM at 8 $/GB and SSD at 0.2 $/GB
+vice reaches its IOPS limit at 80–128 threads. At that
+                                                                                                                                      following [16, 25, 26]. Prices have since risen, by about 3.6×
+point query rate = IOPS/I/Os per query and mean latency =
+                                                                                                                                      for server DRAM and 2.6× for enterprise SSDs from 4Q25
+in-flight queries/query rate. A system that reads 12× fewer
+                                                                                                                                      to 3Q26 [29, 30]. Since DRAM dominates the cost of every
+pages per query therefore saturates at 12× the throughput, and
+                                                                                                                                      system but PipeANN, the rise moves the per-dollar ratios be-
+at the same thread count its latency is 12× lower. A Helms-
+                                                                                                                                      low by less than 5%, and those of the deployed estimate by at
+man thread instead submits all nprobe I/Os of a query at once,
+                                                                                                                                      most 15%.
+so 32 threads already keep over 10,000 I/Os outstanding and
+saturate the device, and the climb to its peak at 64–128 threads
+adds queueing rather than device parallelism. The tail follows                                                                        Storage cost efficiency. RevANN balances throughput
+the same pattern. At k=1,000 RevANN’s P99.9 latency is                                                                                against footprint. Per dollar of DRAM and SSD it serves
+5.4–6.0 ms at the knee and 6.6–7.4 ms at the peak, against                                                                            1.9–3.3× the queries of hnswlib, 4.9–12× Helmsman, and
+16–21 and 31–65 ms for Helmsman and 20–47 and 47–61 ms                                                                                6.1–6.8× PipeANN. hnswlib delivers 1.4–4.5× the through-
+for PipeANN, whose threads keep all nprobe I/Os of a query                                                                            put but holds 4–10× the DRAM, and all of it grows with
+and a beam of 32 in flight, respectively.                                                                                             the corpus. With its visited lists removed, HNSW still holds
+
+
+                                                                                                                                  5
+
+
+# PDF 第 6 页
+
+2.3–3.7× RevANN’s DRAM, and RevANN serves 0.7–1.5×                                                       Graph build         Clustering      Pack / convert / deploy
+
+its queries per dollar. PipeANN costs 1.6–2.6× less than Re-                                      SimRec 100M                     SimSrch 500M                       SIFT100M
+                                                                                                                                                        40
+                                                                                          25          24.3                 150        145   148                      36.1
+vANN but serves 10–16× fewer queries.                                                                                                                                       33.3
+
+
+
+
+                                                                       Build time (min)
+                                                                                                             20.2
+                                                                                          20                                                            30
+                                                                                                                    16.2                          105
+                                                                                                                           100                                                     21.4
+                                                                                          15
+                                                                                                                                                        20
+Deployed cost. We also price each row as a deployed in-                                   10    8.0                         50 44.6                           10.9
+                                                                                                                                                        10
+stance on the testbed server, which matches Helmsman’s                                     5
+
+                                                                                           0                                 0                           0
+production servers with 12 NVMe SSDs and 0.7–1.1 TB                                            SW ANN man ANN                    SW ANN man ANN              SW ANN man ANN
+                                                                                           HN      e   s
+                                                                                                         Re
+                                                                                                            v                HN      e   s
+                                                                                                                                           Re
+                                                                                                                                              v          HN      e    s
+                                                                                                                                                                        Re
+                                                                                                                                                                           v
+DRAM [16]. The instance takes T cores at 93 $ each (EPYC                                        Pip elm                           Pip elm                     Pip elm
+                                                                                                     H                                 H                           H
+
+9754 list price [20]), DRAM at 8 $/GB, one whole 3.84 TB                                                            Figure 4: Index build time.
+SSD at 768 $ for the SSD-resident systems, whose peaks
+saturate the device (§5.2), and a core share of the chassis,
+NIC, and three years of power and cooling, about 9,000 $ per           6                       Limitations and Discussion
+server [5, 32]. Cores and shared parts take 87–99% of this
+cost, so queries per dollar follow queries per core. RevANN            RevANN assumes the vector is smaller than its adjacency list,
+serves 210–271 per core, PipeANN and Helmsman 22–58,                   which holds up to about 384 dimensions at int8, 192 at fp16,
+and hnswlib 237–356, which like RevANN scores every seen               and 96 at fp32. Beyond that the vector array outgrows DRAM,
+candidate exactly. RevANN’s queries per dollar are therefore           and the opposite allocation of DGAI and GPS applies (§7).
+6.7–8.2× PipeANN’s, 4.8–10× Helmsman’s, and 0.7–1.1×
+hnswlib’s, so its saving over in-memory HNSW is the 4–10×
+                                                                       Beyond one SSD. More SSDs raise the I/O rate but not
+DRAM at matched throughput per core.
+                                                                       the CPU work per query. To measure that limit we put the
+                                                                       indexes in DRAM with a 35 µs completion delay in place
+HNSW’s visited lists. hnswlib allocates a flat visited list of         of each SSD read, which removes the IOPS cap but keeps
+2 bytes per vector for each concurrent search, 25.6–256 GB at          the device latency. At k=1,000 RevANN’s peak rises to 0.6–
+the peak T (per-thread state row of Table 3), which belongs            0.83× the throughput of HNSW. PipeANN peaks at 0.41–
+to the library rather than the index. The row no visited lists         0.50× RevANN’s limit. Our lead shrinks here because once
+deducts it at unchanged throughput.                                    the I/O latency is covered by computation, PipeANN does
+                                                                       80–90% less CPU work per read than RevANN, one node
+                                                                       and its PQ distances against ten adjacency lists scored exactly,
+Helmsman’s tables. The Helmsman paper reports only an                  but still issues 12–19× more reads. Helmsman scores all
+8 GB memory footprint on RedSrch0.5B, the production coun-             vectors and ranks them in one pass, which costs about twice
+terpart of SimSrch [16]. We measure 44.8 GB (Table 3). Its             RevANN’s CPU time per query, so it peaks at 0.30–0.58×
+centroid index and cluster-page mapping take 9.0 GB. The               RevANN’s limit.
+other 30.7 GB is the ID-cluster mapping (8 bytes, vector to
+result ID) and the norm table (4 bytes, ∥x∥2 for distances from
+inner products). Since Helmsman replicates each vector into            7                       Related Work
+about five clusters, the two tables hold 2.5 billion entries, as
+large as RevANN’s entire vector array.                                 A recent line of work within disk-based graph indexes treats
+   We removed both tables by storing the IDs in the on-disk            adjacency lists and vectors as separate objects. DGAI [22]
+record and computing each norm from the cluster payload.               stores topology and vectors as two on-disk files, so index up-
+This saves 64–69% of Helmsman’s DRAM at the cost of more               dates rewrite topology without touching vectors. GPS [33]
+cluster reads per query and one extra norm computation per             keeps the coupled on-disk page but devotes its memory cache
+distance, which lowers throughput by 6%. It cuts Helmsman’s            to adjacency lists rather than vectors, and packs the adja-
+price by 2.3–2.6×, but its throughput stays 4.6–18× below              cency lists of a node’s neighbors into its page. In both, the
+RevANN’s and its QPS per dollar 2.2–5.6× below.                        full-precision vectors stay on the SSD. RevANN inverts this
+                                                                       allocation, because for low-dimensional int8 embeddings the
+                                                                       vector is the smaller component (§2.4). BBC [34] targets large
+5.5    Index Build Time                                                k on in-memory quantization-based indexes, where the cost
+                                                                       is the result collector and the re-ranking step rather than I/O.
+Figure 4 reports index build time, with the graph builders and
+hnswlib on 96 threads, Helmsman’s k-means on one AMD
+MI210 GPU, and Helmsman’s remaining steps on its released              8                       Conclusion
+tools, whose thread counts are fixed in the code and reach
+512. RevANN builds in 16–105 minutes, 28–41% less than                 At the large k of production search and recommendation, most
+PipeANN and 20–36% less than Helmsman.                                 I/Os of existing disk-based indexes fetch vectors of results
+
+
+                                                                   6
+
+
+# PDF 第 7 页
+
+already found, while adjacency lists dominate the index. Re-            search. In Proceedings of the 25th ACM SIGKDD Inter-
+vANN therefore keeps the vectors in DRAM and reads the                  national Conference on Knowledge Discovery & Data
+SSD only for adjacency lists, packed by vector proximity. At            Mining, KDD ’19, page 2509–2517, New York, NY,
+90% recall it serves 4.8 to 10× the QPS per dollar of Helms-            USA, 2019. Association for Computing Machinery.
+man and PipeANN, and in-memory HNSW’s with 4 to 10×
+less DRAM.                                                          [9] Cong Fu, Chao Xiang, Changxu Wang, and Deng Cai.
+                                                                        Fast approximate nearest neighbor search with the nav-
+                                                                        igating spreading-out graph. Proc. VLDB Endow.,
+References                                                              12(5):461–474, January 2019.
+
+ [1] Cecilia Aguerrebere, Ishwar Singh Bhati, Mark Hilde-          [10] Jianyang Gao, Yutong Gou, Yuexuan Xu, Yongyi Yang,
+     brand, Mariano Tepper, and Theodore Willke. Similarity             Cheng Long, and Raymond Chi-Wing Wong. Prac-
+     search in the blink of an eye with compressed indices.             tical and asymptotically optimal quantization of high-
+     Proc. VLDB Endow., 16(11):3433–3446, July 2023.                    dimensional vectors in Euclidean space for approximate
+                                                                        nearest neighbor search. Proc. ACM Manag. Data, 3(3),
+ [2] Azure AI search: Compress vectors using scalar or                  June 2025.
+     binary quantization. https://learn.microsoft.
+     com/en-us/azure/search/vector-search-how-                     [11] Jianyang Gao and Cheng Long. RaBitQ: Quantizing
+     to-quantization. Accessed 2026-09.                                 high-dimensional vectors with a theoretical error bound
+                                                                        for approximate nearest neighbor search. Proc. ACM
+ [3] Paul Baltescu, Haoyu Chen, Nikil Pancha, Andrew Zhai,              Manag. Data, 2(3), May 2024.
+     Jure Leskovec, and Charles Rosenberg. ItemSage:
+     Learning product embeddings for shopping recommen-            [12] Mihajlo Grbovic and Haibin Cheng. Real-time personal-
+     dations at Pinterest. In Proceedings of the 28th ACM               ization using embeddings for search ranking at Airbnb.
+     SIGKDD Conference on Knowledge Discovery and                       In Proceedings of the 24th ACM SIGKDD International
+     Data Mining, KDD ’22, page 2703–2711, New York,                    Conference on Knowledge Discovery & Data Mining,
+     NY, USA, 2022. Association for Computing Machinery.                KDD ’18, page 311–320, New York, NY, USA, 2018.
+                                                                        Association for Computing Machinery.
+ [4] Qi Chen, Bing Zhao, Haidong Wang, Mingqin Li,
+     Chuanjie Liu, Zengzhong Li, Mao Yang, and Jingdong            [13] Hao Guo and Youyou Lu. Achieving Low-Latency
+     Wang. SPANN: highly-efficient billion-scale approx-                Graph-Based vector search via aligning Best-First
+     imate nearest neighbor search. In Proceedings of the               search algorithm with SSD. In 19th USENIX Sympo-
+     35th International Conference on Neural Information                sium on Operating Systems Design and Implementa-
+     Processing Systems, NIPS ’21, Red Hook, NY, USA,                   tion (OSDI 25), pages 171–186, Boston, MA, July 2025.
+     2021. Curran Associates Inc.                                       USENIX Association.
+
+ [5] Cloud Ninjas. NVIDIA ConnectX-7 EN adapter                    [14] Rentong Guo, Xiaofan Luan, Long Xiang, Xiao Yan,
+     card, 100GbE, dual-port QSFP, PCIe 5.0 x16. https:                 Xiaomeng Yi, Jigao Luo, Qianya Cheng, Weizhi Xu,
+     //cloudninjas.com/products/nvidia-connectx-                        Jiarui Luo, Frank Liu, Zhenshan Cao, Yanliang Qiao,
+     7-en-adapter-card-100-gbe-dual-port-qsfp-                          Ting Wang, Bo Tang, and Charles Xie. Manu: a cloud
+     pcie-5-0-x16-secure-boot-no-crypto. Accessed                       native vector database management system. Proc. VLDB
+     Sep. 2026.                                                         Endow., 15(12):3548–3561, August 2022.
+
+ [6] Paul Covington, Jay Adams, and Emre Sargin. Deep              [15] Jui-Ting Huang, Ashish Sharma, Shuying Sun, Li Xia,
+     neural networks for YouTube recommendations. In Pro-               David Zhang, Philip Pronin, Janani Padmanabhan,
+     ceedings of the 10th ACM Conference on Recommender                 Giuseppe Ottaviano, and Linjun Yang. Embedding-
+     Systems, RecSys ’16, page 191–198, New York, NY,                   based retrieval in Facebook search. In Proceedings
+     USA, 2016. Association for Computing Machinery.                    of the 26th ACM SIGKDD International Conference on
+                                                                        Knowledge Discovery & Data Mining, KDD ’20, page
+ [7] Elasticsearch reference: Dense vector field type.                  2553–2561, New York, NY, USA, 2020. Association for
+     https://www.elastic.co/docs/reference/                             Computing Machinery.
+     elasticsearch/mapping-reference/dense-
+     vector. Accessed 2026-09.                                     [16] Yuchen Huang, Baiteng Ma, Yiping Sun, Yang Shi, Xiao
+                                                                        Chen, Xiaocheng Zhong, Zhiyong Wang, Yao Hu, Erci
+ [8] Miao Fan, Jiacheng Guo, Shuai Zhu, Shuo Miao, Ming-                Xu, and Chuliang Weng. The clustering strikes back:
+     ming Sun, and Ping Li. MOBIUS: Towards the next                    Building Cost-Effective and High-Performance ANNS
+     generation of query-ad matching in Baidu’s sponsored               at scale with Helmsman (operational systems). In 20th
+
+
+                                                               7
+
+
+# PDF 第 8 页
+
+     USENIX Symposium on Operating Systems Design and               [27] Harsha Vardhan Simhadri, George Williams, Martin
+     Implementation (OSDI 26), pages 1623–1639, Seattle,                 Aumüller, Matthijs Douze, Artem Babenko, Dmitry
+     WA, July 2026. USENIX Association.                                  Baranchuk, Qi Chen, Lucas Hosseini, Ravishankar Kr-
+                                                                         ishnaswamy, Gopal Srinivasa, Suhas Jayaram Subra-
+[17] Shikhar Jaiswal, Ravishankar Krishnaswamy, Ankit                    manya, and Jingdong Wang. Results of the NeurIPS’21
+     Garg, Harsha Vardhan Simhadri, and Sheshansh                        challenge on billion-scale approximate nearest neighbor
+     Agrawal.     OOD-DiskANN: Efficient and scal-                       search. arXiv:2205.03763, 2022.
+     able graph ANNS for out-of-distribution queries.
+     arXiv:2211.12850, 2022.                                        [28] SPDK: Storage performance development kit. https:
+                                                                         //spdk.io/. Accessed 2026-09.
+[18] Suhas Jayaram Subramanya, Fnu Devvrit, Harsha Vard-
+     han Simhadri, Ravishankar Krishnawamy, and Rohan               [29] TrendForce. AI server demand continues to sup-
+     Kadekodi. DiskANN: Fast accurate billion-point nearest              port memory prices in 3Q26, but gains moder-
+     neighbor search on a single node. In Advances in Neu-               ate. https://www.trendforce.com/presscenter/
+     ral Information Processing Systems, volume 32. Curran               news/20260703-13134.html, July 2026.
+     Associates, Inc., 2019.
+                                                                    [30] TrendForce.      Rapid contract price surge
+[19] Herve Jégou, Matthijs Douze, and Cordelia Schmid.                   drives 1Q26 DRAM industry up 81% QoQ.
+     Product quantization for nearest neighbor search. IEEE              https://www.trendforce.com/presscenter/
+     Transactions on Pattern Analysis and Machine Intelli-               news/20260601-13070.html, June 2026.
+     gence, 33(1):117–128, 2011.
+                                                                    [31] Mengzhao Wang, Weizhi Xu, Xiaomeng Yi, Songlin Wu,
+[20] Michael Larabel. AMD EPYC 9754 benchmarks                           Zhangyang Peng, Xiangyu Ke, Yunjun Gao, Xiaoliang
+     for the 128-core Bergamo review.   Phoronix,                        Xu, Rentong Guo, and Charles Xie. Starling: An I/O-
+     https://www.phoronix.com/review/amd-epyc-                           Efficient disk-resident graph index framework for high-
+     9754-bergamo, June 2023.                                            dimensional vector similarity search on data segment.
+                                                                         Proc. ACM Manag. Data, 2(1), March 2024.
+[21] Sen Li, Fuyu Lv, Taiwei Jin, Guli Lin, Keping Yang, Xi-
+     aoyi Zeng, Xiao-Ming Wu, and Qianli Ma. Embedding-             [32] Wiredzone.      Supermicro AS-2025HS-TNR Hy-
+     based product retrieval in Taobao search. In Proceedings            per 2U barebone, dual AMD EPYC 9004/9005.
+     of the 27th ACM SIGKDD Conference on Knowledge                      https://www.wiredzone.com/shop/product/
+     Discovery & Data Mining, KDD ’21, page 3181–3189,                   10025446-supermicro-as-2025hs-tnr-hyper-
+     New York, NY, USA, 2021. Association for Computing                  2u-barebone-dual-amd-epyc-9004-9005-
+     Machinery.                                                          series-processors-4th-5th-generation-10720.
+                                                                         Accessed Sep. 2026.
+[22] Jiahao Lou, Shufeng Gong, Quan Yu, Hao Guo, Youyou
+     Lu, Song Yu, Yanfeng Zhang, Tiezheng Nie, and Ge Yu.           [33] Peiqi Yin, Xiao Yan, Qihui Zhou, Hui Li, Xiaolu Li,
+     DGAI: Decoupled on-disk graph-based ANN index for                   Meiling Wang, Lin Zhang, Xin Yao, and James Cheng.
+     efficient updates and queries. arXiv:2510.25401, 2026.              GPS: Revisiting the data layout for disk-based high-
+                                                                         dimensional vector search. Proc. ACM Manag. Data,
+[23] Yu A. Malkov and D. A. Yashunin. Efficient and robust
+                                                                         4(3), May 2026.
+     approximate nearest neighbor search using hierarchical
+     navigable small world graphs. IEEE Transactions on             [34] Ziqi Yin, Gao Cong, Kai Zeng, Jinwei Zhu, and Bin
+     Pattern Analysis and Machine Intelligence, 42(4):824–               Cui. BBC: Improving large-k approximate nearest
+     836, 2020.                                                          neighbor search with a bucket-based result collector.
+                                                                         arXiv:2604.01960, 2026.
+[24] Qdrant documentation: Quantization.             https:
+     //qdrant.tech/documentation/guides/                            [35] Han Zhang, Songlin Wang, Kang Zhang, Zhiling Tang,
+     quantization/. Accessed 2026-09.                                    Yunjiang Jiang, Yun Xiao, Weipeng Yan, and Wen-Yun
+[25] Samsung Semiconductor. DDR5 data-centric DRAM                       Yang. Towards personalized and semantic retrieval: An
+     memory. https://semiconductor.samsung.com/                          end-to-end solution for e-commerce search via embed-
+     dram/ddr/ddr5/. Accessed Dec. 2025.                                 ding learning. In Proceedings of the 43rd International
+                                                                         ACM SIGIR Conference on Research and Development
+[26] Samsung Semiconductor. PCIe Gen5.0 PM9D3A                           in Information Retrieval, SIGIR ’20, page 2407–2416,
+     data-centric NVMe SSD. https://semiconductor.                       New York, NY, USA, 2020. Association for Computing
+     samsung.com/ssd/datacenter-ssd/pm9d3a/. Ac-                         Machinery.
+     cessed Dec. 2025.
+
+
+                                                                8
