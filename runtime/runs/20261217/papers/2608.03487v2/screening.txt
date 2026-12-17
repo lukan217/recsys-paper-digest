@@ -1,0 +1,1156 @@
+# PDF 第 1 页
+
+                                         RAG-Stack: Co-Optimizing RAG Serving Performance and Quality
+                                                                                Haiqiang Zhang                                           Yuanqing Lei
+                                                                                   ETH Zurich                                       Columbia University
+                                                                                Zurich, Switzerland                               New York, United States
+                                                                                zhaiqiang@ethz.ch                                  yl5457@columbia.edu
+
+                                                           Wanting Li                                        Tao Zhang                                                              Wenqi Jiang
+                                               National University of Singapore                             ETH Zurich                                           National University of Singapore
+                                                    Singapore, Singapore                                 Zurich, Switzerland                                          Singapore, Singapore
+                                                    wantingli@u.nus.edu                                   zhangta@ethz.ch                                            wenqi.jiang@nus.edu.sg
+arXiv:2608.03487v2 [cs.DB] 16 Dec 2026
+
+
+
+
+                                         Abstract                                                                        (a) Sequential RAG
+
+                                                                                                                                       ×N parallel retrieval
+                                         Retrieval-augmented generation (RAG), which augments LLM gen-                                       (Optional)
+                                                                                                                                                                   Retrieval Serving                           Regular LLM serving
+
+                                         eration with information retrieved from databases, has become a                          Rewrite          Rewrite      Embed
+                                                                                                                                                                              Retrieval        Rerank          Prefix     Decode
+                                                                                                                                  (prefix)        (decode)      Model
+                                         widely used approach for knowledge-intensive applications. Mod-
+                                         ern RAG systems, however, expose many configuration choices,
+                                                                                                                                                                   Finish[answer]
+                                         such as retrieval indexes, model selections, and how models invoke               Query
+                                                                                                                                         Regular LLM serving                Retrieval Tools                                    Answer
+                                         retrievals. Each configuration yields a different trade-off between
+                                         answer quality and serving performance, making it challenging to                                                                  Embed
+                                                                                                                                         Prefix           Decode                          Retrieval     Rerank
+                                                                                                                                                                           Model
+                                         choose the optimal setting for a specific application deployment. In
+                                                                                                                                                               Retrieval[query]
+                                         this paper, we present RAG-Stack, a framework for efficiently dis-
+                                                                                                                                                                                                next thought
+                                         covering quality–performance Pareto frontiers across diverse RAG
+                                                                                                                         (b) Agentic RAG
+                                         applications and serving systems. Specifically, it consists of RAG-PE,
+                                         an iterative design-space exploration algorithm that selects the next           Figure 1: Modern RAG system comprises diverse model
+                                         RAG configuration to evaluate; RAG-IR, a workload abstraction for               components and execution workflows.
+                                         diverse RAG algorithms; and RAG-CM, a performance model that pre-
+                                         dicts the optimal deployment and serving performance on the given               and (2) execution workflows (Figure 1), inducing a broad spectrum
+                                         hardware. Together, these components allow RAG-Stack to search                  of trade-offs between answer quality and serving performance. At
+                                         the joint algorithm–system configuration space without deploying                the component level, a RAG pipeline contains a retrieval system and
+                                         every candidate and to transfer an existing Pareto frontier to a new            a generative LLM and may additionally include stages such as query
+                                         serving system. Given the same number of optimization iterations                rewriting and result reranking. Each RAG component can introduce
+                                         across diverse datasets, the Pareto frontiers found by RAG-Stack                a unique choice of model, prompt, and stage-specific parameters. At
+                                         cover 52.5–153.2% more of the normalized quality–performance                    the workflow level, these components can be orchestrated either as a
+                                         space than those found by state-of-the-art configuration-search                 (a) sequential pipeline, in which every query follows a fixed execution
+                                         methods evaluated over the same RAG design space.                               order, or as an (b) agentic pipeline, in which an LLM-based controller
+                                                                                                                         dynamically decides when to retrieve and whether additional re-
+                                                                                                                         trieval rounds are needed [46]. Naively enabling every pipeline com-
+                                         Artifact Availability:                                                          ponent, selecting the most capable models, or maximizing the num-
+                                         The source code, data, and/or other artifacts have been made available at       ber of retrieval rounds may improve answer quality, but doing so also
+                                         https://github.com/haiqiang-zhang/rag-stack.                                    increases serving cost and reduces system performance (worse la-
+                                                                                                                         tency and throughput). In this paper, we ask: How can we efficiently ex-
+                                         1    Introduction                                                               plore this quality–performance trade-off space and identify the Pareto
+                                         Retrieval-augmented generation (RAG) augments large language                    frontier across diverse RAG applications and serving systems?
+                                         models (LLMs) with information retrieved from external data sources [24,            However, identifying the Pareto frontier for a given RAG appli-
+                                         43, 64]. By combining models and databases, RAG addresses several               cation and serving system requires solving three key problems. (P1)
+                                         limitations of model-only systems. First, RAG can incorporate up-               Existing RAG configuration exploration algorithms either
+                                         to-date information that may not be encoded in a model’s param-                 neglect cross-stage interactions or overlook per-stage signals.
+                                         eters [64]. Second, by grounding generation in retrieved evidence,              One approach to explore RAG configurations is to proceed stage by
+                                         RAG can improve factual accuracy and reduce hallucinations [60].                stage: it identifies the best configuration for one stage, holds that
+                                         Third, RAG enables models to use private or domain-specific cor-                configuration fixed, and then optimizes the next stage [3]. However,
+                                         pora that were unavailable during pretraining [62, 72]. Together,               the best end-to-end configuration depends on interactions among
+                                         these capabilities have made RAG a widely adopted approach for                  stages and therefore cannot generally be obtained by optimizing each
+                                         knowledge-intensive applications [16, 72, 74].                                  stage independently. For example, increasing the retrieval top-𝑘 can
+                                            Although the core idea of RAG is simple, modern RAG systems                  improve quality when a strong reranker filters irrelevant passages or
+                                         expose a large design space spanning both (1) pipeline components               a long-context LLM effectively uses the additional evidence, but can
+                                                                                                                     1
+
+
+# PDF 第 2 页
+
+   RAG-Stack Mode 1 Input
+   Optimizing RAG from Scratch                                                                        resources without requiring deployment on the target system. Fi-
+                                                                                                      nally, RAG-PE uses the measured quality and predicted performance
+                                                                                                      to select the next configuration. This loop continues until a user-
+                          Input1:           Input2:            Input3:              Input 4:          specified stopping criterion or search budget is reached. We now
+   Users          Algorithm Config. Space RAG Dataset     Optimization Target   System Resource
+                                                                                                      introduce the main components in RAG-Stack.
+                                                                                                         First, RAG-PE (Plan Exploration) is the core multi-objective Bayesian
+                                          RAG-Stack                                                   optimizer in RAG-Stack. It takes as input the algorithm design space
+                                 RAG-PE
+                                                                                                      and feedback from previous trials, including quality measurements
+  Quality                                                       Algorithm Config. Space
+  Evaluation              Explore algorithm configs                                                   on the dataset and performance estimates produced by RAG-CM. Its
+                                       Algorithm                                                      output is the next algorithm configuration to evaluate, which is sent
+                                       Config.                  Intermediate Representation
+                                                                                                      through the RAG execution path and subsequently represented by
+                                 RAG-IR
+                            Abstract the workload                                                     RAG-IR. RAG-PE addresses P1 by jointly optimizing end-to-end qual-
+                                                                    Workflow         Trace
+  Performance                                                       Schema
+                                                                                                      ity and serving performance while using intermediate stage-level
+  Evaluation                     RAG-CM                                                               quality signals to guide exploration.
+                                                                System Config. Space
+                      Search + Predict the Performance
+                                                                                                         Second, RAG-IR (Intermediate Representation) bridges RAG-PE
+                                                                                                      and RAG-CM by translating each RAG algorithm configuration into
+                                                         RAG-Stack Mode 2 Input
+                                                         Migrating to New System                      a workload representation comprising a workflow schema and an
+                         Output
+                                                                                                      execution trace of stage invocations and input/output sizes. The
+                         Pareto-Optimal                   Input 1                                     output of RAG-IR is a system-agnostic workload representation that
+                         RAG Configurations
+                                                                          Input 2:                    decouples each stage’s logical work from its physical deployment,
+                                                                    New System Resource
+                                                                                                      enabling RAG-CM to explore deployment choices and re-estimate
+Figure 2: Overview of RAG-Stack and its two operating modes.                                          the performance of the same workload on new hardware. Together
+                                                                                                      with RAG-CM, this representation addresses P2 and P3.
+degrade quality when noisy passages reach a weaker generator with-                                       Third, RAG-CM (Cost Model) is an ML–analytical fusion perfor-
+out reranking. By contrast, global RAG optimization captures these                                    mance model. It takes as input the workload representation pro-
+interactions by jointly tuning parameters across all stages using                                     duced by RAG-IR, the system design space, and the user’s available
+end-to-end accuracy as the optimization signal [12]. However, this                                    hardware resources. It then searches the system design space in-
+end-to-end signal does not reveal which stage is responsible for a gain                               ternally and returns the best predicted deployment and serving
+or loss, potentially leading to poorly directed exploration and wasted                                performance for the current RAG configuration to RAG-PE, thus
+evaluations. (P2) Existing multi-objective RAG optimizers over-                                       effectively addressing P2. Moreover, RAG-CM can re-evaluate the
+look the system design space. Existing quality–performance op-                                        archived algorithm configurations under a new hardware configura-
+timizers search over algorithmic configurations while holding the                                     tion without repeating their quality evaluations, enabling efficient
+serving deployment fixed [12, 57], even though different algorithms                                   frontier transfer and further addressing P3.
+may require different batching policies, parallelization strategies,                                     We evaluate RAG-Stack on RAGEval [74] and MS MARCO [9] us-
+and stage placements to achieve their best serving performance [30].                                  ing two system configurations: one equipped with four NVIDIA H100
+(P3) Deployment-based serving-performance measurements                                                GPUs and the other with eight NVIDIA A100 GPUs. With the same
+are costly and do not transfer across systems. Measuring serving                                      number of exploration iterations, the Pareto frontiers found by RAG-
+performance requires deploying and benchmarking each candidate                                        Stack, averaged across seeds, cover 52.5% and 153.2% more of the nor-
+configuration, and the resulting measurements are specific to the                                     malized quality–performance space on RAGEval and MS MARCO,
+target system [45]. When the application is moved to a system with                                    respectively, than those found by state-of-the-art configuration-
+different hardware, configurations on the original Pareto frontier                                    search methods evaluated over the same RAG design space. When
+may no longer be Pareto-optimal, requiring the search to be repeated                                  transferring a Pareto frontier to a new serving system, RAG-Stack
+to reconstruct the frontier [28, 50].                                                                 reuses quality measurements from previous evaluations and per-
+   To address these problems, we present RAG-Stack, an efficient                                      forms only a small number of additional optimization iterations
+framework for discovering the quality–performance Pareto frontier                                     to discover the new frontier. The resulting adapted frontier covers
+across arbitrary RAG applications and serving systems (Figure 2).                                     182.2% more of the normalized quality–performance space than the
+RAG-Stack takes four inputs from the user: (1) an algorithm design                                    frontier obtained by re-optimizing from scratch on the new system.
+space, (2) a new RAG application (i.e., an evaluation dataset), (3) an                                   In summary, the paper makes the following contributions:
+optimization target comprising quality and performance require-                                       • We present RAG-Stack, an end-to-end framework that efficiently
+ments, and (4) the available system resources. RAG-Stack can either                                     discovers the Pareto frontier between RAG answer quality and
+discover a Pareto frontier from scratch or transfer an existing frontier                                serving performance for arbitrary applications and systems.
+to a new system by reusing archived quality measurements.
+                                                                                                      • We design RAG-PE, a multi-objective, sub-metric-aware Bayesian
+   For a new RAG application, RAG-Stack discovers the Pareto fron-
+                                                                                                        optimizer that uses both end-to-end and intermediate signals to
+tier with an iterative optimization loop. First, RAG-PE proposes an
+                                                                                                        efficiently navigate the RAG configuration space.
+algorithm configuration for quality evaluation on the application
+dataset. Next, RAG-IR abstracts the executed workflow, and RAG-CM
+predicts its best achievable serving performance under the available
+                                                                                                  2
+
+
+# PDF 第 3 页
+
+                                                                                                0.6                                          0.2
+• We introduce RAG-CM, a hybrid ML-analytical performance                                                              (a) 80                                              (b) 8×
+  model that predicts serving performance and searches optimal
+
+
+
+
+                                                                                                                                                                                       Median QPS ratio
+                                                                                                                            Median Quality
+                                                                                                                                                                                  4×
+
+
+
+
+                                                                               Median quality
+                                                                                                0.4                        60                0.1
+
+
+
+
+                                                                                                                             Median QPS
+  deployment configurations on the given hardware.
+                                                                                                                                                                                  2×
+2 Background and Motivation                                                                                                40
+                                                                                                0.2                                          0.0                                  1×
+2.1 Vector Search for Retrieval                                                                                            20
+                                                                                                                                                                                  0.5×
+RAG retrievers use vector search to match queries with passages                                 0.0                        0                 0.1
+                                                                                                       128 256 512 1K 2K                               ct n n n
+                                                                                                                                                 RieoAn okffe/or ofsf/so. off/o
+based on semantic similarity rather than exact lexical overlap. Be-
+                                                                                                          Chunk size                       . v s
+                                                                                                                                      SeEqxpanReraCnompre
+                                                                                                                                                 s
+fore serving, corpus passages are embedded and indexed. At query
+time, the retriever embeds the query and returns the nearest indexed
+passages. Exact search scans the entire corpus and guarantees the                 Figure 3: Median quality–throughput tension across algo-
+true nearest neighbors under the chosen metric, but scales poorly.                rithm choices. (a) By chunk size. (b) Single-choice contrasts
+Production systems therefore rely on approximate nearest-neighbor                 (quality: first−second; QPS: first/second); error bars: in-
+(ANN) indexes, which prune most candidates to reduce latency and                  terquartile range.
+increase throughput, but may lower recall and consequently degrade
+answer quality when relevant evidence is missed.
+   Two index families. ANN indexes are either clustering-based                    parallelism they use, how requests are batched, and how the index
+or graph-based. The IVF (inverted-file) family is clustering-based: it            and runtime knobs are configured.
+groups the vectors into many lists, and for each query scans only                    A large body of systems work optimizes this serving layer for a
+the few lists closest to it. Within this family, IVF-Flat keeps the full          fixed RAG algorithm—tensor [59], pipeline [26, 27], and data [44]
+vectors and favors recall; IVF-PQ compresses each vector into a short             parallelism, continuous batching [70], and paged KV-cache manage-
+code to save memory and bandwidth; and IVF-PQ FastScan speeds                     ment [40]—together with RAG-specific techniques such as adaptive
+up the distance computation with SIMD-friendly kernels [19, 29].                  pipeline parallelism [32] and disaggregated accelerators [31].
+HNSW is graph-based: it links the vectors into a navigable graph and
+answers a query by walking the graph greedily toward the nearest
+ones. HNSW often reaches high recall at low latency, but it needs                 2.3                 Motivation: Performance
+extra memory to store the graph [51].                                                                 and Quality Co-optimization for RAG
+   Knobs trade recall for speed. Larger nprobe in IVF or efSearch                 The discussion above of RAG pipelines and serving shows that co-
+in HNSW examines more candidates, improving recall at the cost                    optimizing answer quality and serving performance better reflects
+of latency and throughput; IVF-PQ reduces memory use but may                      the practical needs of RAG serving. This view also accounts for
+lower recall. Because the best choice depends on the workload and                 RAG serving-system design, because placement, batching, and par-
+deployment, FAISS is well suited to studying these trade-offs: it di-             allelism determine how efficiently each pipeline runs. Manual co-
+rectly exposes both index families and their CPU/GPU knobs [19],                  optimization is difficult because measurements reveal trade-offs
+unlike vector databases such as Milvus, whose serving layer hides                 that intuition misses (Figure 3): agentic ReAct [69] can be faster
+many low-level choices [65].                                                      than a sequential pipeline at a modest quality cost, query expansion
+                                                                                  sacrifices throughput for a quality gain that appears only in some
+2.2    RAG Pipelines and Serving                                                  configurations, and even a larger generator does not always improve
+A RAG pipeline is built from a few stages. The two core stages are                quality [73]. A configuration that avoids such unrewarded cost can
+retrieval (§2.1) and generation: the retriever runs a vector search over          deliver the same quality at higher throughput and thus dominate
+the corpus, and the retrieved passages—optionally after query rewrit-             alternatives; only non-dominated configurations are worth serving.
+ing or reranking—are placed in a prompt for an LLM that prefills                      Finding the frontier is a search problem. Let X denote a can-
+and decodes. The same stages can be wired into different workflows.               didate space and y(x) ∈ R𝑚 the objective vector of x ∈ X, with
+The simplest pipeline retrieves once and generates once. Iterative                all objectives oriented so that larger values are better. An objective
+and active-retrieval workflows interleave several rounds of retrieval             point y dominates y′ if y ≥ y′ componentwise with at least one
+and generation to improve the answer [6]. An agentic pipeline goes                strict inequality [18]. A candidate is non-dominated if no other can-
+further: an LLM controller decides at run time which stages to run,               didate’s objective point dominates its own; the objective points of
+when to retrieve, and whether to iterate [13, 46, 61]. Choosing the               all non-dominated candidates form the Pareto frontier F . The hyper-
+components and the workflow is already a quality-tuning problem,                  volume HV(F ;r) is the volume of the objective-space region that is
+and frameworks such as FlashRAG let users assemble, swap, and                     dominated by F and dominates a fixed reference point r ∈ R𝑚 that
+evaluate these pipelines to raise answer quality [33].                            lower-bounds F ; a larger hypervolume indicates broader coverage
+   The choices that raise quality also raise the work per request. A              of desirable trade-offs [17]. Throughout, objectives are min–max
+larger top-𝑘, an added reranker, iterative retrieval, or a bigger gener-          normalized per experiment and dataset, with r =0. The frontier thus
+ator each helps the answer, but each also adds retrieval work, model              provides a set of operating points from which users can choose. A
+calls, prompt tokens, or decoding time. Serving then adds a second                general configuration-search method finds it iteratively: it proposes
+layer of choices that leave the answer unchanged but set how fast it              a candidate, evaluates its objective vector, and uses the observations
+is produced: how the stages are placed on the hardware, how much                  collected so far to select the next candidate. Because this search
+                                                                           3
+
+
+# PDF 第 4 页
+
+Quality (ans. corr.)
+
+
+
+                              +32%               chunk 512    +16%         no compression           parameters within that deployment [57]; neither finds an algorithm
+                                                 chunk 256                 compression 0.3
+                       0.25                                                                         configuration’s best achievable serving performance. Simply fold-
+                              k=8                             k = 16
+                                                    k=1
+                                                                                                    ing the full system design space into the multi-objective search is
+                       0.20                                                             k=1         wasteful because system parameters do not affect answer quality,
+                                                        k=1                               k=1
+                                                                                -14%
+                                                                                                    yet every variant would still incur a full quality evaluation.
+                       0.15   -20%
+                                                                       k = 16                          (P3) Deployment-based serving-performance measurements
+                                     k=8
+                                                                                                    are costly and non-transferable across systems. RAG serving
+                               150         250        350        25       30       35    40         performance is typically obtained by deploying and timing each
+                                                                                                    configuration end to end, making dense deployment search prohib-
+                                            Performance (QPS)
+                                                                                                    itively expensive [45, 47]. Such measurements are system-specific:
+  Figure 4: Cross-stage interactions in the algorithm design                                        a configuration on the original Pareto frontier may become domi-
+  space. Each arrow traces one configuration as retrieval top-𝑘                                     nated on a new system, so migration requires remeasurement and
+  rises; annotated percentages are the resulting quality change.                                    frontier reconstruction; candidate hardware also cannot be evalu-
+                                                                                                    ated before acquisition. Although prediction could avoid these costs,
+  requires only X and the evaluated objective values, it can in princi-
+                                                                                                    existing RAG performance models cover only narrow portions of
+  ple use any multi-objective optimization method. The next section
+                                                                                                    the stack [30, 37], leaving no portable full-stack estimator.
+  shows why such methods, applied directly to RAG, fall short.
+
+  2.4                     Limitations of Existing Approaches
+  Existing RAG-specific optimizers cover only parts of the quality–                                 3   RAG-Stack: System Overview
+  performance problem. A RAG configuration spans two design spaces:                                 We present RAG-Stack (Fig. 2), an efficient framework that finds a
+  the algorithm design space, whose choices affect answer quality—                                  RAG system’s quality (𝑄)–performance (𝑃) Pareto frontier across
+  chunking, top-𝑘, reranking, and the generator—and the system de-                                  the full algorithm and system design space, without deploying each
+  sign space, whose choices affect how fast that answer is served—                                  candidate to measure its performance. This addresses the limitations
+  placement, batching, parallelism, and hardware. Quality-side tools                                in §2.4, which leave RAG without a practical way to co-optimize
+  search the algorithm design space against answer quality alone [3, 22,                            answer quality and serving performance across its full design space.
+  33]. System-side tools such as RAGO search the system design space                                    Inputs. In from-scratch mode, a user drives RAG-Stack with a
+  for serving performance, but only for a fixed RAG algorithm [30].                                 single declarative specification of four things: (i) the algorithm de-
+  Online methods such as METIS adapt a small set of serving choices                                 sign space to search, a hierarchical, conditional space of components
+  per query, but they also operate within a fixed deployment [57].                                  and parameters detailed in §4.1 (Fig. 5); (ii) an evaluation dataset
+     A natural alternative is to treat RAG tuning as a generic multi-                               of queries with reference answers; (iii) an optimization target—the
+  objective black-box optimization problem. Recent work takes this                                  quality and performance metrics to trade off, plus serving SLOs; and
+  route by applying standard multi-objective Bayesian optimization,                                 (iv) the available system resources—GPUs, CPU, and interconnect—
+  including LogNEHVI, to search RAG hyperparameters for quality–                                    bounding the system design space RAG-CM searches (Table 1). In
+  cost trade-offs [12]. More broadly, possible black-box optimizers                                 system-transfer mode, the input is instead the previous Pareto result
+  include plain sampling, Bayesian optimization [10, 42, 48, 53, 66],                               and a new system-resource specification, as described under Two
+  evolutionary search [14, 25], and multi-fidelity optimization with                                operating modes below.
+  cheaper proxy runs [35]. These optimizers can also be steered by                                      Output. RAG-Stack returns the Pareto-optimal configurations
+  LLMs [1, 41, 52] or extended to the multi-objective setting through                               it found—each a complete algorithm-and-system deployment—so
+  scalarization [38, 55], dominance [18, 71], or hypervolume crite-                                 the user picks the operating point that fits their workload, hardware,
+  ria [4, 17]. These general tools are our starting point. Applied directly                         and SLO.
+  to RAG, however, they and the RAG-specific optimizers above run                                       Overview. RAG-Stack (Fig. 2) rests on one split: a RAG config-
+  into three problems.                                                                              uration’s parameters divide into an algorithm design space, whose
+     (P1) Existing RAG optimizers either break cross-stage inter-                                   choices change the produced answer and so move both quality and
+  actions or lose stage-level signals. Figure 4 shows that increasing                               performance, and a system design space, whose choices change only
+  retrieval top-𝑘 always reduces throughput, but its quality effect flips                           how that fixed computation is served. RAG-Stack searches the two in
+  with chunk size and compression, demonstrating that stage choices                                 an iterative loop over three components. Each round, RAG-PE (Plan
+  cannot be optimized independently. Stage-wise optimizers such as                                  Exploration, §4) proposes one algorithm configuration x; the quality
+  AutoRAG retain stage-level feedback but miss configurations that                                  evaluator runs that pipeline on the dataset and returns its quality
+  work only through cross-stage combinations [3]; global optimization                               𝑄 (x); RAG-IR (Intermediate Representation, §5) abstracts the exe-
+  accounts for these interactions by tuning complete pipelines, but                                 cuted run into a workload representation; RAG-CM (Cost Model, §6)
+  end-to-end feedback alone cannot reveal which stage drives a gain or                              searches the system design space for that representation and predicts
+  loss, leading to poorly directed exploration and wasted evaluations.                              x’s best serving performance 𝑃 (x); and RAG-PE uses the measured
+     (P2) Existing multi-objective RAG optimizers overlook the                                      𝑄 (x) and predicted 𝑃 (x) to choose the next configuration. The loop
+  system design space. Existing quality–performance RAG optimiz-                                    stops when the optimization target is met or the budget is spent. Qual-
+  ers search algorithm choices but measure performance on one fixed                                 ity comes from this one evaluation run, but performance is always
+  deployment [12], while online methods adapt only a few serving                                    predicted by RAG-CM—no candidate is ever deployed to measure it.
+                                                                                                4
+
+
+# PDF 第 5 页
+
+   Two operating modes. The loop above optimizes a RAG sys-                    computation. An algorithm parameter changes the logical compu-
+tem from scratch, discovering its frontier on the current hardware.            tation (Fig. 5); conversely, a parameter belongs to the system design
+RAG-Stack also supports a system-transfer mode: to retarget an                 space whenever it leaves the logical computation unchanged. System
+already-optimized system to new hardware, the user provides only               parameters change only how that fixed computation is executed and
+the previous Pareto result and a new system-resource specification.            served (Table 1)—placement, batching, parallelism, thread counts,
+RAG-Stack then reuses the quality results from the first run, first            and hardware. Batching, for example, merely groups identical per-
+invoking RAG-CM to re-score the previous deployments under the                 request computations and so leaves the answer unchanged; varying
+new resources and subsequently running a small number of RAG-PE                parallelism or thread count may perturb the output slightly through
+polishing iterations to refine the transferred frontier.                       floating-point reduction order, but the logical computation remains
+   Benefits. RAG-Stack’s design yields three benefits, each remov-             unchanged.
+ing one limitation of prior optimizers. B1 (solving P1): stage-aware               Formally, let 𝐼𝑌 denote the parameters relevant to objective 𝑌 ∈
+multi-objective optimization without breaking cross-stage                      {𝑃,𝑄 }. Any parameter relevant to answer quality 𝑄 changes the logi-
+interactions. RAG-PE still optimizes the end-to-end (𝑄,𝑃) Pareto               cal computation and must also be considered for serving performance
+frontier, so each trial is a complete pipeline configuration and cross-        𝑃; therefore, 𝐼𝑄 ⊆ 𝐼𝑃 . This yields Xfull = Xalgo × Xcm , where Xalgo :=
+                                                                                         Θ contains parameters that affect both 𝑄 and 𝑃, while Xcm :=
+                                                                               ∏︁
+stage interactions are preserved. At the same time, it reads stage-level
+                                                                               ∏︁ 𝑗 ∈𝐼𝑄 𝑗
+sub-metrics to guide exploration: for example, low context recall                 𝑗 ∈𝐼𝑃 \𝐼𝑄 Θ 𝑗 contains parameters that affect only 𝑃. RAG-Stack opti-
+with high faithfulness points to retrieval as the bottleneck rather            mizes Xalgo against (𝑄,𝑃) and delegates Xcm to RAG-CM for 𝑃 alone.
+than generation. These sub-metrics guide where RAG-PE searches                        Table 1: System design space searched by RAG-CM.
+next without becoming separate objectives, giving one optimizer
+both global frontier optimization and stage-level diagnosis (§4.2).            Category       Design choice              Example range
+B2 (solving P2): near wallclock-free exhaustive system search.                                Search threads             {16,32,64}
+Given the algorithm/system split above, RAG-PE spends expensive                Vector DB
+                                                                                              Parallel mode              {intra-query, inter-query}
+quality evaluations only on algorithm configurations, while RAG-CM
+exhaustively searches the system design space for each one inside                          Parallelism strategy          {TP, PP, DP, hybrid}
+the cost model. Because this search uses predicted performance                 LLM serving GPUs per stage                {1,2,3,4}
+rather than real deployments, it is nearly wall-clock-free, letting                        Prefill–decode                {collocated, disaggregated}
+RAG-Stack report the best deployment-side operating point instead                          deployment
+of inheriting the performance of one fixed deployment (§4.1, §6).              Placement      Stage-to-device            Prefill → GPUs {0–7}
+B3 (solving P3): cheap system transfer and planning. Because                                  mapping
+RAG-CM predicts performance from a hardware description instead
+                                                                                              Request batch size         {1,2,...,256}
+of a real run, an optimized system is retargeted to new hardware by
+                                                                               Batching       Decode batch size          {16,32,64,128,256}
+re-scoring the quality archive, and candidate machines are compared
+                                                                                              Dynamic                    {0,1,2,5,10}ms
+before purchase—neither step builds a real deployment.
+                                                                                              batching wait time
+   We now detail the three components in turn: RAG-PE (§4), RAG-IR
+(§5), and RAG-CM (§6).                                                         Hardware       CPU model                  {AMD EPYC, Intel Xeon}
+                                                                               (Optional)     GPU inventory              {4×H100, 8×A100}
+4     RAG-PE: Plan Exploration                                                 4.1.2 Search-space organization. RAG-PE parses the user’s declar-
+RAG-PE partitions the design space (§4.1), runs the RAG-specific op-           ative specification into the two design spaces above. System-only
+timizer (§4.2), and coordinates quality evaluation with performance            choices in Xcm are sent to RAG-CM (§6), which exhaustively searches
+modeling (§5, §6).                                                             them inside the cost model to return the best predicted performance
+                                                                               𝑃˜ (x) for a given algorithm configuration. RAG-PE therefore runs the
+4.1    Search Space                                                            expensive ground-truth optimization only over Xalgo , while RAG-CM
+The space of RAG configurations is large and hierarchical. RAG-PE              handles the internal system search. It organizes Xalgo as a hierarchi-
+splits it into an algorithm part and a system part, searches the algo-         cal design space (Fig. 5) governed by two rules: conditional activation
+rithm part directly, and delegates the system part to RAG-CM. We               and heuristic constraints that remove invalid or low-value trials. Un-
+define this split and then organize the part RAG-PE searches as a              der conditional activation, a child parameter is active only when its
+hierarchy.                                                                     parent choice is active; for example, query-rewriter parameters are
+                                                                               searched only if query rewriting is enabled. The heuristic constraints
+4.1.1 Two Design Spaces: Algorithm and System Design Spaces. Let               (starred nodes in Fig.√5) use smooth proxies for derived knobs: IVF
+Xfull = 𝑛𝑗=1 Θ 𝑗 be the full configuration space of the RAG stack,             sets nlist =factor· 𝑁 for corpus size 𝑁 , while PQ selects a valid
+         ∏︁
+with each Θ 𝑗 denoting the domain of one parameter (e.g., nprobe,              divisor 𝑀 of the embedding dimension 𝐷.
+thread_count, top_k), and let 𝑄 (x) and 𝑃 (x) be the answer-quality
+and serving-performance objectives under the user’s chosen met-                4.2    The Optimizer
+rics (e.g., latency, throughput, or SLO satisfaction). We partition the        As discussed in §2.4, RAG’s algorithm design space is entangled by
+parameters by what each one changes: the logical computation that              cross-stage interactions: the best setting for one stage depends on the
+produces the answer, or only the physical execution of that fixed              choices made in the others (Fig. 4). Optimizing stages independently
+                                                                           5
+
+
+# PDF 第 6 页
+
+                                                                                                                                               RAG                    agentic
+                                                                                              Algo. Design Space
+                                                                                                                                              workflow
+                                                                                                                                                                     sequential
+
+
+
+              corpus                               query                                                                                          passage                    passage
+              chunker                             rewriter                                          retrieval                                                                                                      main LLM
+                                                                                                                                                  reranker                  compressor
+
+
+                                                                                                                        embedding
+     chunk size        chunk type           enabled           disabled         top-K                index                                disabled          enabled     disabled    enabled           temperature       LLM model
+                                                                                                                          model
+
+
+                                                   multi                                                                                                               top-K           LLMLingua-2
+     128     …        2048          HyDE                                           IVF              HNSW                384D   …     1024D               types                                               1.5B      …      14B
+                                                   query
+
+
+                           LLM                                                     …
+                                           temperature          nlist factor                   quantization                            tart              ColBERT       1          64             rate
+                          model                                                                                                                   …                         …
+
+
+                       1.5B       …     14B               1                4                  pq                 flat              heuristic aware: M should be
+                                                                                                                                                                                           0.3       …     0.7
+                                                                                                                                   relative to the embedding
+                                                                                                                                   dimension D — chosen so that
+                                                                                                                                   dsub = D/M falls in the sweet-
+                                                                          dsub (D/M)                      nbit                     spot range (≈4–16), subject to D
+                  heuristic aware: nlist = factor · √N;                                                                            mod M = 0.
+                                                                                                                                                                                          Selected Retrieval-side Parameters
+                  N depends on corpus size & chunk
+                  size, only factor is tuned
+                                                                     6         …         32           4                 8                                                                 Selected Model-side RAG Parameters
+
+
+Figure 5: Algorithm design space [23, 29, 36, 51, 54] searched by RAG-PE. The highlighted selected nodes are one example, showing
+how a single evaluation’s algorithm configuration is assembled: each trial fixes one value at every active branch of the hierarchy
+(retrieval-side in purple, model-side in yellow), and the starred callouts mark heuristic-aware parameters coupled across branches.
+
+can therefore miss configurations that work well only as a complete       Let D𝑡 denote the data after 𝑡 rounds. The hypervolume improve-
+pipeline. RAG-PE consequently uses multi-objective Bayesian opti-         ment (HVI) of a candidate outcome y over F is HVI(y | F , r) =
+mization (MOBO) as its global foundation, evaluating and ranking          HV(F ∪ {y};r) − HV(F ;r). HVI alone cannot score a candidate,
+complete configurations against the end-to-end (𝑄,𝑃) Pareto frontier.     because the outcome y is unknown before the evaluation. Expected
+MOBO also suits the small evaluation budget: its probabilistic surro-     hypervolume improvement (EHVI) resolves this by averaging HVI
+gate and acquisition function use prior observations and uncertainty      over the GP posterior prediction at x, measured against the fron-
+to select the configuration expected to improve the frontier most.        tier of the outcomes observed so far [17]. EHVI, however, trusts
+   A global optimizer alone, however, sees only the end-to-end ob-        those observations to be exact, while our quality scores are noisy:
+jectives and lacks directional information about which stage should       the observed outcomes need not form the true frontier. Noisy EHVI
+change. RAG-PE therefore augments the global MOBO with stage-             (NEHVI) also treats the frontier as uncertain, averaging HVI over
+level feedback: stage diagnostics guide exploration toward promising      posterior draws of the evaluated configurations and the candidate:
+changes, while the global acquisition function still arbitrates com-      𝛼 NEHVI (x) =Ef ∼𝑝 ( f | D𝑡 ) [HVI(f (x) | Ff ,r)]. We estimate this expec-
+plete configurations according to how much they are expected to           tation using 𝑁 Sobol draws from the joint GP posterior; each draw
+improve the (𝑄,𝑃) frontier. Stage information thus directs the search     f 𝑗 induces a frontier F𝑗 over the evaluated configurations [17].
+without becoming a separate objective or breaking cross-stage inter-           In practice, we maximize LogNEHVI, a numerically stabilized vari-
+actions. We first introduce the MOBO foundation and then present          ant of NEHVI, using the BoTorch implementation [4, 10]. Each round,
+our stage–global co-aware extensions.                                     RAG-PE fits the GPs, picks the next configuration by maximizing the
+                                                                          acquisition over the whole space, x𝑡 +1 =argmaxx ∈ Xalgo 𝛼 LogNEHVI (x),
+                                                                          evaluates it, and appends the result.
+4.2.1 Preliminary: multi-objective Bayesian optimization. Multi-objective      These considerations lead us to choose GP+LogNEHVI over SMAC’s
+Bayesian optimization (MOBO) follows the general Pareto-search
+                                                         (︁          )︁
+                                                                          combination     of a random-forest (RF) surrogate and ParEGO [38, 48].
+formulation in §2.3. In our setting, X =Xalgo and y(x) = 𝑃 (x),𝑄 (x) ,    LogNEHVI directly rewards expected improvement in the noisy
+using the serving-performance and answer-quality objectives de-           Pareto hypervolume, whereas ParEGO targets the frontier indirectly
+fined above. Because evaluating quality is expensive, MOBO seeks          through scalarized objectives [17]. The RF instead learns similarity
+to identify the frontier using as few evaluations as possible.            through tree partitions; its piecewise-constant predictions can create
+   MOBO consists of two components. The first is a cheap proba-           plateaus in the acquisition landscape, leaving little signal for local
+bilistic surrogate for each objective—a Gaussian process (GP) fitted      refinement.
+to all configurations evaluated so far. Because Xalgo contains many            Despite this principled acquisition rule, the standard loop is poorly
+categorical variables and has a hierarchical structure, each GP uses a    directed   when applied to RAG’s large hierarchical design space. The
+mixed kernel: a Matérn kernel for the numeric knobs and a Hamming         surrogate is fitted only on the two end-to-end objectives, so its pos-
+kernel for the categorical ones. Together, they provide an appropriate    terior uncertainty indicates where the search has not looked, but
+notion of similarity for this design space [42].                          not why a configuration succeeds or which pipeline stage is worth
+   The second ingredient is an acquisition function 𝛼 that scores any     changing. Under a tight quality-evaluation budget, it can therefore
+unevaluated configuration by its expected gain in this hypervolume.       spend trials on configurations that are novel yet unlikely to be useful.
+                                                                                                                        6
+
+
+# PDF 第 7 页
+
+                                                                                                                    3
+                  2                                                                           Pareto-tension                     The stage-guided candidates and quasi-random restarts R𝑡rand
+                                                                                                crossover
+
+                                                                                                                    4
+                                                                                                                            seed discrete local search (DLS, 2 ). Let z (𝑘 ) denote the discrete
+ Discrete Local                                                                                                             configuration after 𝑘 DLS steps, and let N (z) denote its hierarchy-
+ Search (DLS)
+                                                                                                                            valid one-parameter neighbors. Each c𝑚 initializes a DLS trajectory
+                  1
+                                                                                                                            at z (0) = c𝑚 . Writing N + (z) = N (z) ∪ {z}, DLS greedily applies
+                                                                                                                            z (𝑘+1) = argmaxz ∈ N + ( z (𝑘 ) ) 𝛼 LogNEHVI (z) until convergence. Thus,
+Agentic Analyzer
+                                      Gaus                                                                                  the agent chooses a promising region and DLS refines the configu-
+                                           sian                                                         Candidate
+                                                  Proc
+                                                         esse                                             Pool              ration within it.
+                                                                s (GP            GPs know
+                                                                     s)          e2e-score only
+               Agentic Analyzer know per-stage and e2e score                                                        5            Pareto-tension crossover ( 3 ) starts from the best observed config-
+                                                                                               Arbitrate
+ Input                                                                                                                      uration for each objective and applies the single-knob crossover that
+                      per-stage score of Q & P                            e2e-score of            Forced channels
+                                                                             Q&P                  LogNEHVI                  most strongly moves it toward the other objective. For 𝑜 ∈ {𝑃,𝑄 },
+                                                                                                  Quality reuse
+    Rewrite        Embed
+                              Retrieval      Rerank
+                                                                 Main                                                       denote that anchor by x𝑜★ =argmaxx ∈ D𝑡 𝑜 (x) and the other objective
+    (prefix)       Model                                         LLM
+                                                                                     Output                                 by 𝑜. ¯ Let x𝑜,𝑗 =x𝑜★ ⊕ 𝑗 𝑥𝑜,𝑗
+                                                                                                                                                        ★ denote the hierarchy-valid crossover that re-
+                                                                                                                                                        ¯
+                                                                                         Next Algo. Config
+                                                     Eval. Result (Q & P)                 for Evaluation
+                                                                                                                            places only knob 𝑗 with its value from x𝑜★¯ . It selects 𝑗𝑜★ =argmax 𝑗 𝜏𝑜,𝑗 ,
+                                                                                                                            where hats denote min–max normalization and 𝜏𝑜,𝑗 = 𝑜¯ˆ (x𝑜,𝑗 ) −
+               Figure 6: The optimizer of RAG-PE.
+                                                                                                                            𝑜¯ˆ (x𝑜★) − [𝑜ˆ (x𝑜★) − 𝑜ˆ (x𝑜,𝑗 )] + , yielding R𝑡× . The candidate pool is
+4.2.2 Our optimizer: stage–global co-aware MOBO. RAG-PE extends
+                                                                                                                             C𝑡 = B𝑡 ∪ R𝑡LLM ∪ DLS R𝑡LLM ∪R𝑡rand ∪ R𝑡× , with DLS applied inde-
+                                                                                                                                                         (︁               )︁
+conventional MOBO for RAG with stage-aware diagnostics, het-
+                                                                                                                            pendently to each seed and source labels retained for arbitration ( 4 ).
+erogeneous candidate generation, and global arbitration, making
+exploration more directed while preserving end-to-end Pareto op-
+timization. This design is necessary because stage effects are non-                                                            (3) Arbitration. On ordinary rounds, LogNEHVI scores every can-
+separable—the benefit of changing one stage depends on the choices                                                          didate in C𝑡 , and RAG-PE evaluates the candidate with the largest
+made in the others (Fig. 4). Greedy stage-wise optimization can                                                             expected hypervolume improvement, independent of its genera-
+therefore miss configurations that work well only as a complete                                                             tor. When the number of consecutive ordinary evaluations with no
+pipeline [3]. Composite-function BO also exploits intermediate out-                                                         realized normalized-hypervolume gain reaches a stagnation thresh-
+puts, but assumes that the final objective is a known function of those                                                     old 𝜏𝑠 , RAG-PE activates its forced channels. These channels target
+outputs [7, 39]. RAG provides useful per-stage diagnostics, but no                                                          the largest gap between adjacent points on the normalized realized
+known function maps them to end-to-end quality and performance.                                                             Pareto frontier and draw candidates from the agent and Pareto-
+RAG-PE therefore uses these diagnostics to direct candidate genera-                                                         tension crossover. The candidates bypass LogNEHVI and are ranked
+tion while leaving complete-configuration comparison to the global                                                          by the product of their range-normalized posterior standard devi-
+MOBO objective. RAG-PE combines three mechanisms, shown in                                                                  ations, with hierarchy-aware novelty breaking ties. Finally, quality
+Fig. 6 and detailed below.                                                                                                  reuse skips generation and judging when the retrieved passages and
+                                                                                                                            quality-relevant downstream configuration match an earlier eval-
+   (1) Sub-metric Awareness. RAG-PE optimizes only end-to-end                                                               uation: RAG-PE reuses its quality score, recomputes performance
+quality 𝑄 and performance 𝑃, while its agentic analyzer ( 1 ) uses                                                          with RAG-CM, records the point, and repeats arbitration.
+stage-level sub-metrics to diagnose where a configuration falls short.
+The quality diagnostics are context recall and precision for retrieval
+and answer faithfulness for the Main LLM; the performance diagnos-                                                          5    RAG-IR: Intermediate Representation
+tics are RAG-CM’s per-resource capacities 𝜅𝑟 (§6.5), which expose
+                                                                                                                            RAG-IR bridges quality evaluation and RAG-CM through a common
+the bottleneck stage and remaining headroom. We record them as s𝑖
+                                                                                                                            workload representation with two properties. It is system-agnostic,
+alongside each observation, yielding D𝑡 ={(x𝑖 ,𝑃𝑖 ,𝑄𝑖 )}𝑖=1
+                                                          𝑡 for the GPs
+                                                                                                                            separating logical work from deployment so RAG-CM can search
+and H𝑡 ={(x𝑖 ,𝑃𝑖 ,𝑄𝑖 ,s𝑖 )}𝑖=1 for the analyzer. Reading H𝑡 , the analyzer
+                           𝑡
+                                                                                                                            deployment choices and re-cost the same workload on new hard-
+forms 𝑀𝑡 stage-guided candidate configurations R𝑡LLM ={c1,...,c𝑀𝑡 }.                                                        ware without rerunning it. It is RAG-workflow-agnostic, encoding
+Each c𝑚 =b𝑚 ⊕𝜹𝑚 ,𝑚 =1,...,𝑀𝑡 , is constructed by applying a targeted                                                        sequential and agentic pipelines with a common schema so RAG-
+edit 𝜹𝑚 to a previously evaluated base b𝑚 and snapping the result                                                           PE can explore workflows while RAG-CM evaluates them without
+to the valid grid; ⊕ overwrites only the edited parameters [41, 49].                                                        workflow-specific modeling logic (Fig. 2).
+Thus, sub-metrics guide candidate generation without becoming                                                                  RAG-IR records an order-free workflow schema for throughput
+surrogate inputs or optimization objectives.                                                                                and per-request execution traces for latency (§6.5).
+   (2) Heterogeneous Candidate Pool. Standard acquisition optimiza-                                                            Workflow schema. An order-free summary of each stage’s
+tion uses multiple random restarts, but all candidates are refined                                                          performance-relevant attributes and aggregate logical work, used
+against the same surrogate and therefore inherit the same model bias.                                                       by RAG-CM to predict throughput.
+RAG-PE instead constructs C𝑡 from four complementary channels:                                                                 Per-request trace. For each request 𝑞, RAG-IR records an execu-
+                                                                                                                                        (𝑞)
+Sobol coverage, stage-guided candidates, DLS-based acquisition-                                                             tion DAG G𝑖 . Each node is one stage invocation and stores its stage
+guided local refinement, and Pareto-tension crossover (Fig. 6).                                                             type and input/output token counts; edges record dependencies be-
+   Two channels determine where to search: Sobol breadth draws                                                              tween calls. Repeated calls in iterative or agentic pipelines appear
+a hierarchy-aware, space-filling candidate set B𝑡 , while the agentic                                                       as separate nodes, preserving their order and multiplicity. RAG-IR
+analyzer supplies stage-guided candidates R𝑡LLM ( 1 ).                                                                      forwards the schema and traces, together with x𝑖 , to RAG-CM (§6).
+                                                                                                                        7
+
+
+# PDF 第 8 页
+
+                                                                                                                                                                                                        5
+6     RAG-CM: Cost Model                                                                                                                                   GPU ↔ CPU / GPU ↔ GPU
+
+                                                                                                                Communication Modelling                    Communication Type (PCIe, NVLink …)
+RAG-CM is the performance-estimation component of RAG-Stack.
+For a fixed RAG algorithm configuration x𝑖 , it estimates the best at-           Input RAG-IR
+
+tainable serving performance on a target system by searching the sys-               Embed
+                                                                                                               Retrieval                 Rerank                    Prefix                 Decode
+tem design space Xcm , whose parameters affect serving performance                  Model
+
+but not answer quality. Its inputs are the workload representation
+                                                                                                                                                                        1                                      2
+produced by RAG-IR (a workflow schema and per-request execution                        IVF Family
+traces G𝑖 ), the algorithm configuration x𝑖 , and a resource specifica-                 Operator        A                                                                       ops       bytes
+                                                                                                                  Prefill Operator           Decode Operator
+tion of the target system’s devices, communication topology, and                    HNSW Operator                                    A                         A
+                                                                                                                                                                                bytes location
+                                                                                                       ML
+serving resources.                                                                                              Algorithm Modelling
+                                                                                                                                                                                access block
+
+    We denote by s ∈ Xcm one concrete assignment of all system-                                                                                                                 parallel fraction
+design parameters (Table 1). For each pair (x𝑖 ,s), RAG-CM predicts                                                                      3                  ops       bytes     compute mode
+throughput and end-to-end latency, p̃(x𝑖 ,s).                                                                                                              4                  Operator Work Profile
+
+    Why a cost model for performance. Predicting performance in-                         NUMA    big.LITTLE                                                                                                        6
+                                                                                         CPU Topology             Eﬀective Cache                                                       RAG-CM Assembly
+stead of measuring it serves four roles in RAG-Stack. (R1) A smaller                                                                         4
+                                                                                                                                                                                     Get E2E RAG Performance
+optimizer space. By moving the system design space into RAG-                                                                                         Roofline Model
+                                                                                                                                                                                     Search System Design Space
+
+CM, the optimizer only searches the algorithm design space Xalgo ,                       Scattered
+                                                                                                                                             flops
+                                                                                     sequential Memory             Parallel Model                                           Output
+so the scarce ground-truth budget is spent only on parameters that                                                                           bandwidth
+
+affect quality (§4). (R2) RAG serving planning and transfer. RAG-                                             Performance Modelling                                             Latency            Throughput
+
+CM lets users plan RAG serving before acquiring the target system
+and efficiently retarget it to new hardware by re-scoring the serv-              Figure 7: Overview of RAG-CM. A: analytical; ML: fused
+ing performance of previously identified Pareto configurations on                machine learning and analytical.
+the new system. (R3) Faster optimization iterations. Because
+RAG-CM predicts performance without deploying each candidate or                  Table 2: IVF-family search stages (Flat: IVF-Flat; PQ: IVF-PQ;
+benchmarking its performance, every optimization iteration avoids                FS: IVF-PQ Fastscan; FSR: Fastscan with residual).
+this overhead, substantially reducing wall-clock time relative to                Stage                           Compute Mode                                                         Peak Used by
+deployment-based optimizers. (R4) Exhaustive system search.                      1. Coarse quantizer BLAS GEMM if per-thread batch ≥ 20, else FP32 all
+RAG-CM exhaustively searches the system design space for each                                        hand-vectorized SIMD distance kernel
+algorithm configuration, yielding higher performance and more                    2. LUT build                    non-residual, built once/query                                       FP32 PQ, FS, FSR
+effective optimization.                                                                                          (FS); residual-dependent (PQ, FSR)
+    The four-layer structure. RAG-CM computes p̃, and hence 𝑃,       ˜           3a. PQ scan                     ADC table lookup (PQ) / vpshufb (FS, FSR)                             int        PQ, FS, FSR
+in four layers (Fig. 7): an algorithm layer that produces one hardware-          3b. Flat scan                   full-vector SIMD L2                                                   int        Flat
+agnostic Operator Work Profile per RAG stage (§6.1), a performance               4. Top-𝑘 heap                   branch-heavy integer                                                  int        all
+layer that maps each Operator Work Profile to time on the host (§6.3),
+                                                                                 5. Refinement                   exact SIMD L2 on candidates                                          FP32 optional
+a communication layer that prices the data moved between operators
+(§6.4), and an assembly layer that sweeps the system design space                from the FAISS source: the ops, bytes, and access pattern of each ker-
+Xcm and composes the other three layers into the throughput and                  nel are fixed by the configuration, so a closed-form formula gives the
+latency of each algorithm–system configuration pair (§6.5).                      profile for each such stage listed in Table 2, with variant-specific for-
+                                                                                 mulas where the kernels differ; for example, standard PQ builds its dis-
+6.1    Algorithm Modeling                                                        tance table per probed list, whereas Fastscan builds it once per query.
+Given RAG-IR’s workflow and execution trace, the algorithm layer                 Only the scan stage requires special treatment because its work
+models every RAG stage and outputs one hardware-agnostic Op-                     cannot be read directly from the configuration, so we model it below.
+erator Work Profile per stage—a record of that stage’s per-phase
+                                                                                     PQ/flat scan: data-aware imbalance. The scan’s cost is driven by
+operation counts, data movement, and execution characteristics ( 1
+                                                                                 𝑁 scan , the number of database vectors a query touches—a vector
+in Fig. 7; §6.2). RAG-CM uses GenZ [11] for model-inference opera-
+                                                                                 count, not an op or byte total. Under a fixed PQ configuration, scor-
+tors; the following subsections present its retrieval models, grouped
+                                                                                 ing each scanned vector requires reading its 𝑏 code -byte PQ code
+into Clustering Indices (§6.1.1) and Graph Indices (§6.1.2).
+                                                                                 and summing one precomputed distance-table entry per subquan-
+6.1.1 Clustering Indices. All three clustering indices share one search          tizer, so the scan’s ops are 𝑁 scan times the per-vector work and its
+skeleton: a query is run through a coarse quantizer that selects the             bytes are 𝑁 scan𝑏 code ; this is how 𝑁 scan sets the scan operator’s pro-
+𝑛 probe inverted lists nearest to it, the candidate vectors in those lists       file. IVF makes 𝑁 scan far smaller than the corpus size 𝑁 : a query
+are scanned to compute distances, a top-𝑘 heap keeps the best candi-             scans only the 𝑛 probe of 𝑛 list inverted lists nearest to it, a fraction
+dates, and an optional re-rank recomputes exact distances on the sur-            𝜌 = 𝑛 probe /𝑛 list of all vectors. The naive estimate 𝑁 scan = 𝜌𝑁 as-
+vivors. They are analytical: given the configuration, the work in every          sumes equal-sized lists, but real embeddings cluster, so a query’s
+stage is fixed in closed form. Table 2 lists every stage, its compute            nearest lists are larger than average and it scans more; we correct
+kernel, the peak it is bounded by, and which variants use it. For most           with a cell-imbalance factor 𝑓 measured from the built index, so
+stages, the corresponding Operator Work Profile follows directly                 that 𝑁 scan = 𝑓 (𝑛 probe )𝜌 𝑁 , where 𝑓 is the ratio of the vectors a real
+                                                                             8
+
+
+# PDF 第 9 页
+
+query actually scans—obtained from the index’s per-list sizes and                 level; (3) the access-block size, which distinguishes sequential from
+the nearest-list assignments of a query sample—to the balanced                    scattered bandwidth; and (4) the parallel fraction for Amdahl scaling.
+𝜌𝑁 . This 𝑓 is the only index-dependent input the model needs, and                The performance layer maps these fields to effective compute and
+it is a pure property of the corpus and embedding—never of the                    memory rates (𝜋eff,𝛽 eff ). Data-dependent corrections modify 𝑊 and
+hardware—while the remaining index knobs enter the cost model                     𝑉 rather than the profile schema, allowing one performance model
+as analytical parameters. RAG-CM therefore caches 𝑓 once per (cor-                to serve all operators.
+pus, embedding)—only a handful of combinations across a whole
+design space—and from then on predicts the scan count for any                     6.3    Performance Modeling
+configuration without ever building an index again.                               The performance layer maps an Operator Work Profile to wall-clock
+6.1.2 Graph Indices. HNSW is ML-analytical. A query first descends                time in two composable steps ( 3 , 4 in Fig. 7): a roofline bounds each
+greedily through the 𝐿 ≈ log𝑀 𝑁 upper layers—a few hops each over                 phase by the slower of its compute and memory time, and Amdahl’s
+𝑀-neighbor lists—to reach a good entry point, then runs a bounded                 law composes the per-phase times across threads under the chosen
+best-first (beam) search of width ef 𝑠 at the base layer, which performs          parallel mode. The intermediate points below exist only to feed these
+almost all of the work. Where IVF’s scan count follows in closed form             two: the hardware model supplies the roofline’s two rates (𝜋eff , 𝛽 eff ),
+from the configuration, the size of the base-layer neighborhood an                and the parallel model sets how the per-phase results combine into
+HNSW query explores is data-dependent—it grows with the data’s                    end-to-end latency and throughput.
+intrinsic geometry and shrinks on clustered corpora where the beam                   Roofline kernel. For a phase with𝑊
+converges fast—and has no closed form. The model therefore pre-                                                      (︂ operations
+                                                                                                                               )︂  and data volume𝑉 ,
+                                                                                  the model predicts 𝑇 =𝑇ovh +max 𝜋𝑊 , 𝛽𝑉 , where 𝜋eff and 𝛽 eff are
+dicts the two quantities that drive the Operator Work Profile: the                                                     eff eff
+
+per-query distance computations 𝑛 dis and graph hops 𝑛 hops . These               the effective compute throughput and bandwidth, and 𝑇ovh captures
+fold into the profile’s𝑊 and 𝑉 exactly as IVF’s 𝑁 scan does (§6.2)—𝑛 dis          fixed per-call costs.
+setting the dominant base-layer FLOPs and random-vector reads,
+                                                                                     Hardware and execution factors. To derive these effective rates
+and 𝑛 hops the visited-set and heap overhead. Concretely, the HNSW
+                                                                                  and compose phase times, RAG-CM accounts for (1) CPU topology,
+operator model estimates 𝑛ˆ dis =𝑐 𝑀 𝑔ˆdis (z) and 𝑛ˆ hops =𝑔ˆhops (z) with
+                                                                                  including heterogeneous cores and NUMA effects; (2) effective cache
+feature vector z = (𝑑,𝑀,ef 𝑠 ,LID): a learned predictor 𝑔ˆ emits the
+                                                                                  capacity under sharing among concurrent threads; (3) scattered–
+workload counts n̂ = (𝑛ˆ dis,𝑛ˆ hops ), and a factor 𝑐 𝑀 obtained through
+                                                                                  sequential memory access, which is sequential within a block but
+one-time per-corpus calibration fixes the scale of 𝑛ˆ dis . These counts
+                                                                                  random across blocks; and (4) parallel execution, using separate com-
+determine the HNSW Operator Work Profile; the following para-
+                                                                                  pute and memory thread counts with Amdahl scaling.
+graph defines 𝑔ˆ and its lightweight calibration.
+
+   Workload predictor. The predictor 𝑔ˆ is two independent gradient-              6.4    Communication Modeling
+boosted regressors, 𝑔ˆdis and 𝑔ˆhops ; both are predicted because their           Given a deployment, RAG-CM’s communication model estimates
+ratio is not constant—it drifts with ef 𝑠 —and each contributes a dif-            the time to move every inter-stage and intra-LLM payload across its
+ferent part of the Operator Work Profile. The lone data-dependent                 selected devices ( 5 in Fig. 7). It derives these costs from the concrete
+feature is the corpus local intrinsic dimensionality LID, estimated               topology: every GPU pair carries its own bandwidth and startup
+by an Amsaleg MLE on a query sample; it carries the geometry that                 latency (𝛽𝑖 𝑗 , ℓ𝑖 𝑗 ), and GPU–CPU hops use a host-transfer class—
+lets a single model generalize across corpora—from high-LID syn-                  covering tensor-parallel (TP) and pipeline-parallel (PP) collectives,
+thetic training data to the low-LID, tightly clustered distributions              data-parallel (DP) replicas, GPU–GPU stage handoffs such as the
+of real image and text embeddings, on which a configuration-only                  prefill→decode KV-cache transfer under 1P/1D disaggregation, and
+estimate over-counts because the beam terminates sooner than the                  CPU-side boundaries. A cross-device edge𝑒 sums its fastest endpoint-
+ambient 𝑑 suggests. Crucially, every feature in z is either a search-             disjoint pair bandwidths into 𝛽𝑒 and takes its slowest startup as
+space knob or a property of the corpus itself: the predictor uses no              ℓ𝑒 ; LLM-internal TP/PP traffic folds into the prefill/decode service
+statistic of a constructed graph (degree, layer counts), so it scores             time rather than adding assembly edges; and each explicit cross-
+candidate configurations whose indexes have not been built—exactly                device edge is priced as ℓ𝑒 + 𝑀𝑒 /𝛽𝑒 over its payload 𝑀𝑒 , with text
+the regime the optimizer explores. The predictor requires only a one-             and dataframe boundaries (e.g., retrieval→reranker) priced as host
+time calibration for each corpus, which is reused across all unbuilt              transfers.
+configurations and therefore adds little overhead.
+                                                                                  6.5    RAG-CM Assembly
+6.2    Operator Work Profile                                                      The assembly layer ( 6 in Fig. 7) has two functions: it enumerates
+Each operator emits a hardware-agnostic Operator Work Profile, the                and materializes each s ∈ Xcm as one deployment and execution plan,
+interface between the algorithm and performance layers. Computed                  then composes stage-level operator and communication predictions
+once per operator phase, it contains work (𝑊 ,𝑉 )—the operation                   into steady-state, end-to-end serving performance. For each candi-
+count and bytes moved after cache reuse—and four execution char-                  date it prices, assembly predicts the saturation throughput 𝑇˜ (s) and
+acteristics: (1) the compute mode (e.g. blas/simd), which selects                 the corresponding mean latency 𝐿(s)  ˜   once serving reaches steady
+compute efficiency; (2) the bytes location, determined by the working-            state; startup behavior is outside the model. RAG-CM uses the perfor-
+set size and unique byte volume 𝑉uniq ≤𝑉 , which selects the memory               mance objective and SLOs in the user’s optimization target to select
+                                                                              9
+
+
+# PDF 第 10 页
+
+among these configurations and exposes the selected performance               uses additional datasets, which we describe in §7.4. The quality ob-
+to RAG-PE as 𝑃˜ (x𝑖 ).                                                        jective 𝑄 is RAGAS answer correctness [20], which scores factual
+                                                                              agreement with the gold answer rather than lexical overlap—so valid
+6.5.1 Steady-state performance under saturated closed-loop serving.           paraphrases are not penalized—in [0,1], averaged over queries. As
+We model a saturated closed-loop deployment with a fixed number of            per-stage diagnostics, RAG-PE reads three RAGAS sub-metrics (§4.2):
+concurrent clients, each issuing its next query after the previous re-        context recall, context precision, and faithfulness. All LLM-as-judge
+sponse. The resulting 𝑇˜ is the maximum sustainable throughput, and           scoring uses DeepSeek-V4-Flash.
+𝐿˜ is the steady-state response latency at that operating point. This             Algorithm Design Spaces. Our algorithm design space fol-
+target characterizes the deployment’s attainable capacity without             lows Fig. 5; here, we specify only the choices not detailed in the
+introducing an external arrival rate. An open-system latency instead          figure, while all other components and parameter ranges remain
+depends on the offered load and can make the same deployment                  as shown. For RAGEval, the chunk size is chosen from {128,256,
+appear lightly loaded, near saturation, or unstable.                          512,1024,2048}; the embedding model is BGE-small [2] (384-d), all-
+                                                                              mpnet-base-v2 [63] (768-d), or BGE-M3 [15] (1024-d); the reranker is
+6.5.2 Trace-driven assembly. For each algorithm–system pair (x𝑖 ,s),          TART [5], ColBERT [36], SentenceTransformer [58], or FlagEmbed-
+RAG-CM instantiates a closed discrete-event model from RAG-IR’s               ding [2, 15]; and the query rewriter and main LLM independently use
+workload representation and the operator and communication mod-               a Qwen2.5 [8] model from {1.5,3,7,14}B. For MS MARCO, we fix the
+els (§6.4). The simulation captures four mechanisms: (1) Continuous           chunk size at 2048 and the embedding model to all-mpnet-base-v2
+and dynamic batching: LLM stages use continuous batching, while               to keep indexing its 8.84M passages tractable.
+other stages dispatch batches by size or timeout; (2) Automatic pre-              System Design Spaces. We instantiate the system axes of Table 1.
+fix caching: repeated calls prefill only the uncached prompt suffix           The end-to-end and optimizer-ablation experiments (§7.2, §7.3) share
+within KV-cache capacity; (3) Decoupled batch limits: genera-                 the four-H100 SysA space: RAG-CM maximizes throughput over col-
+tor decode and other stages use independent batch-size limits [30];           located and disaggregated GPU-stage placements, all feasible stage-
+and (4) Shared-resource contention: collocated stages time-share              to-GPU mappings and LLM parallelism plans (at most four GPUs per
+GPUs and CPUs. At concurrency 𝑁 , 𝑇ˆ︁(s, 𝑁 ) and ˆ︁    𝐿(s, 𝑁 ) denote        stage), request and decode batch sizes in {1,2,4,...,256} with 𝐵 decode ≥
+steady-state throughput (QPS) and mean end-to-end latency, respec-            𝐵 request , and dynamic-batching waits in {2,10,50}ms; FAISS threads
+tively. To scale to thousands of candidates, RAG-CM uses a cheap              follow min(retrieval batch, physical cores) under inter-query par-
+analytical model to shortlist the best batch settings per deployment          allelism. For transfer to the eight-A100 SysB (§7.5), only the GPU
+topology, then simulates only those candidates to throughput sat-             budget and per-stage cap grow from four to eight.
+uration and reports only simulation results.                                      Baseline system space. The baselines in §7.2 have no performance
+                                                                              model, so a fair comparison lets them search the algorithm design
+7     Evaluation                                                              space jointly with the system axes as one entangled space. But ev-
+                                                                              ery candidate they propose must be deployed and measured, and
+Our evaluation is organized around four questions.
+                                                                              the full system design space would spend most of this budget on
+   RQ1 (End-to-end value). Across random seeds and under the
+                                                                              poor system variants. We therefore compress all system axes that
+same evaluation budget, does RAG-Stack consistently find better
+                                                                              RAG-CM searches into two categorical choices, expert-curated to be
+quality–performance Pareto frontiers than existing optimization
+                                                                              strong on SysA: eight deployment presets (collocated TP/PP plans and
+methods?
+                                                                              1P/1D–2P/2D prefill/decode disaggregation, with non-main-LLM
+   RQ2 (Optimizer ablation). With the rest of RAG-Stack held fixed,
+                                                                              stages either sharing GPUs with the main LLM or using GPUs left
+does the optimizer inside RAG-PE outperform existing alternatives?
+                                                                              unused by it) crossed with six 𝐵 request ×𝐵 decode batch presets.
+   RQ3 (Cost-model accuracy). How accurate is RAG-CM, in abso-
+lute error and, more importantly, in ranking candidate deployments?
+   RQ4 (System transfer). After migrating to new hardware, how                7.2    End-to-End Optimization
+much does RAG-Stack improve normalized hypervolume over re-
+                                                                              Figure 8 compares the measured quality–throughput Pareto fron-
+optimizing from scratch under the same evaluation budget?
+                                                                              tiers under the protocol in §7.1. Following §2.3, we compute hyper-
+                                                                              volume from linearly normalized quality and raw throughput per
+7.1    Experimental Setup                                                     dataset; throughput is log-scaled only in the plots for readability.
+Hardware. We use two NUMA servers as measured deployment                      We then compute normalized hypervolume independently for each
+targets with different CPU and GPU resources: SysA has two AMD                seed and report the three-seed mean. Against GP+LogNEHVI [17],
+EPYC 9124 sockets, 32 CPU cores in total (16 cores per socket, 3.0 GHz        the strongest baseline on both datasets, RAG-Stack averages 0.514
+base and up to 3.7 GHz boost), two NUMA nodes, and four NVIDIA                versus 0.364 on RAGEval and 0.635 versus 0.259 on MS MARCO; the
+H100 GPUs; SysB has two AMD EPYC 7742 sockets, 128 CPU cores                  corresponding per-seed relative improvements average 52.5% and
+in total (64 cores per socket, 2.25 GHz base and up to 3.4 GHz boost),        153.2%, respectively. RAG-Stack’s per-seed hypervolume exceeds
+two NUMA nodes, and eight NVIDIA A100 80GB GPUs.                              the strongest baseline’s in all six seed–dataset pairs.
+   Datasets and Quality Metrics. For the end-to-end evaluation,                  As a secondary benefit, RAG-Stack completes the end-to-end
+we use 100 queries each from RAGEval [74] to avoid contamination              search in 4.59 hours on RAGEval and 3.60 hours on MS MARCO,
+from LLM training data [56, 67], and MS MARCO [9] to evaluate on              faster than all baselines except Greedy-Forward (Table 3). This ef-
+a larger, more diverse dataset. The RAG-CM accuracy evaluation                ficiency holds even though RAG-CM evaluates 570–5,400 system
+                                                                         10
+
+
+# PDF 第 11 页
+
+                                                                                                         RAG-PE (ours)     GP+LogNEHVI        Greedy-Lookback
+            .       +   -              +                 1 + 0
+                                                                                                         SMAC              Greedy-Forward     Greedy-RAG-PE
+                             2                  5
+                1
+
+
+
+
+                                                                              Normalized HV
+                                                                 6
+                                                                                                                                 0.6
+                                                                                              0.30
++
+
+
+
+
+                                           4                                                                                     0.4
+-
+
+
+
+
+                                   3                                                          0.15
+                                                                                                                                 0.2
+( .1
+
+
+
+
+                                                                                                                   RAGEval                     MSMARCO
+                                                                 7                            0.00                               0.0
+                                                                                                     0   10   20   30     40   50    0   10   20   30   40   50
+                                         
+                                                                                                                         Evaluation budget
+                             +)                                                Figure 9: Optimizer ablation: dominated hypervolume versus
+                                                                               evaluation budget, holding the rest of RAG-Stack fixed and
+Figure 8: End-to-end quality–performance Pareto fron-                          varying only the optimizer inside RAG-PE. Lines are means
+tiers (log-scaled performance). Translucent markers show                       over 3 seeds; bands show seed min/max.
+per-seed frontiers; each line pools seeds 43–45. Selected
+RAG-Stack configurations are re-measured on SysA.
+
+       Table 3: Mean end-to-end cold-start runtime on SysA.                    each fixed 2048-character passage forms one chunk—then paral-
+Optimizer                   RAGEval (hours)         MS MARCO (hours)           lelizes generation with TP2×PP2 and encoding with TP4. 7 instead
+                                                                               combines IVF-PQ-FS with ReAct, whose retrieval errors the small
+Greedy-Forward [3]                2.25±0.23                 3.16±0.06
+                                                                               generator cannot correct.
+GP+LogNEHVI [17]                  5.60±0.40                 5.68±0.51
+SMAC [48]                         8.03±0.42                 7.03±0.37
+                                                                                   Across the overlapping quality range in Figure 8, serving at equal
+                                                                               quality is 1.5–7.5× cheaper on MS MARCO than on RAGEval, likely
+RAG-Stack (ours)                  4.59±0.51                 3.60±1.79          due to public-benchmark leakage into LLM training data [56, 67].
+                                                                               Public benchmarks may therefore understate the serving cost of
+configurations per candidate, because it prices them with the model            quality, motivating RAGEval as a fresh-data control.
+rather than deploying each one.
+    To explain these trade-offs, we inspect representative RAG con-
+figurations in Figure 8 and attribute their gains to algorithm and             7.3               Optimizer Ablation
+system choices.                                                                To isolate the contribution of RAG-PE’s optimizer, we keep every
+    On RAGEval (left), RAG-Stack point 2 dominates the baseline-               other part of RAG-Stack unchanged and replace only this optimizer
+best point 1 with higher quality at 81× the throughput. Both use               with each baseline in turn. We compare RAG-PE with SMAC [48],
+a 14B generator, but 1 adds 3B multi-query expansion to HNSW                   GP+LogNEHVI [10], Greedy-Forward, and Greedy-Lookback [3]; the
+(ef 𝑠 =128, top-𝑘=16) without reranking and uses a fixed 1P/2D plan            last alternates backward and forward passes after its initial forward
+(one prefill and two decode replicas, batch 16×32, with 14B prefill on         pass. Greedy-RAG-PE is a hybrid that switches from Greedy-Forward
+one H100). 2 disables expansion and uses 2048-character chunks                 to RAG-PE after 30 of 50 evaluations. Each method runs with seeds 43–
+with ColBERT after top-𝑘=8 IVF-PQ to rank the retrieved documents              45, and Figure 9 reports mean normalized hypervolume by budget.
+by relevance, raising answer correctness from 0.594 to 0.638, while               RAG-PE is the most consistent optimizer across both datasets:
+RAG-CM selects a faster serving plan.                                          against the four standalone baselines, it attains the highest mean
+    GP+LogNEHVI is seed-dependent: only a few of its points rise               hypervolume at 77 of 80 post-warm-start budgets. At budget 50, it
+above RAG-Stack’s frontier, all of them from seed 43 and confined to           reaches 0.375 versus Greedy-Forward’s 0.327 on RAGEval and 0.681
+narrow throughput ranges, the widest at 3 (245.6 vs. 204.1 QPS; 0.335          versus Greedy-Lookback’s 0.599 on MS MARCO, relative gains of
+vs. 0.326 quality). RAG-Stack still has higher seed-43 hypervolume,            14.8% and 13.8%. No single baseline is consistently strongest: the
+and SMAC and Greedy-Forward never win on both axes. 3 replaces                 strongest method differs between the two datasets in this ablation,
+RAG-Stack’s top-𝑘=1 plus ColBERT with reranker-free top-𝑘=4 re-                while the end-to-end comparison identifies a different strongest base-
+trieval over shorter chunks, then adds 1P/2D disaggregation and a              line (§7.2). In contrast, RAG-PE remains strong across settings and
+larger batch. Once seed 43 finds this region, LogNEHVI concentrates            contributes independently to RAG-Stack’s end-to-end advantage..
+later evaluations nearby; the other seeds never enter it—stochastic               Because dominated hypervolume also credits configurations in
+discovery followed by exploitation, not a stable baseline advantage.           regions no deployment would use (extremely low quality or through-
+    On MS MARCO (right), RAG-Stack point 5 dominates the quality-              put), Figure 10 re-reads the same archives from a deployment per-
+best baseline point 4 with globally best quality at 8.6× the through-          spective: the best quality each optimizer can serve once a minimum
+put: 4 relies on top-𝑘=64, whereas 5 uses top-𝑘=16 and a RAG-                  throughput is required.
+CM-selected disaggregated layout. At the throughput extreme, 6                    Figure 11 shows that initialization is critical: the Sobol-plus-agent
+dominates the baselines’ fastest point 7 with 1.65× the throughput             warm start accounts for the largest share of the final hypervolume.
+and 2.2× the quality. Both use a 1.5B generator; 6 retains accurate,           The remaining channels also make non-trivial contributions to the
+uncompressed HNSW and cuts only to top-𝑘=1—sufficient because                  final hypervolume.
+                                                                         11
+
+
+# PDF 第 12 页
+
+                         RAG-PE (ours)          GP+LogNEHVI                  Greedy-Lookback
+                         SMAC                   Greedy-Forward               Greedy-RAG-PE                                                   Transfer (calib., 20 evals)     From scratch (50 evals)
+
+
+
+
+                                                                                                              Quality (ans. corr.)
+                                                                                                                                             Transfer (uncalib., 20 evals)   From scratch (20 evals)
+               0.6
+                                                        0.40                                                                         0.6
+Best quality
+
+
+
+
+               0.4                                      0.35                                                                         0.4
+
+                                                        0.30                                                                               MSMARCO
+               0.2                                                                                                                           5         10         20         50      100       200
+                      RAGEval                           0.25         MSMARCO
+                                                                                                                                                            Performance (QPS)
+                      100         101      102                             101          102
+                                                                                                             Figure 12: System transfer from SysA to SysB. The transferred
+                                  Throughput requirement (QPS)                                               Pareto configurations are re-measured end-to-end on SysB;
+ Figure 10: Best attainable quality versus throughput re-                                                    all points shown are measured.
+ quirement: per optimizer, the highest-quality configuration
+ meeting the requirement within the budget (lines: mean over                                                 varying models, indexes, batching, parallelism, colocation, disaggre-
+ 3 seeds; bands: seed min/max).                                                                              gation, and dynamic batching; each deployment is compared against
+                                               Pool win        Forced       Init                             measured saturated closed-loop QPS and mean end-to-end latency.
+                                                                                                                For guiding system space search, preserving the relative order of
+ Init (Sobol + agent)                              17.9                                         47.8
+                                                                                                             configurations matters more than minimizing absolute prediction
+                Pareto-tension                      19.2                     18.8                            error. Across both systems, calibrated RAG-CM attains Spearman cor-
+                     crossover
+                    Unguided                                                                                 relations of 0.968–0.978 for latency and QPS, while keeping overall
+                                                          23.8               18.1
+                (Sobol + DLS)                                                                                MAPE at 11.2–15.3%. Even for random-access-heavy IVF-PQ-FS and
+               Agent proposal                    16.6                 7.8                                    HNSW, where MAPE rises to 20.1%, Spearman correlation remains at
+                                                                                                             least 0.977. Thus, the residual prediction error largely preserves con-
+                     DLS(agent)                     19.9              7.6
+                                                                                                             figuration ordering, providing the ranking signal that RAG-PE needs.
+                                  0      10        20            0    10    20     30     40
+                                      % of evaluations                % of final HV
+                                                                                                             7.5                       System Transfer
+ Figure 11: Per-channel contributions to RAG-PE’s results                                                    We evaluate system transfer by migrating optimized RAG configu-
+ in §7.3: shares of all quality evaluations (left) and final                                                 rations from SysA to SysB. RAG-Stack re-scores the existing quality
+ hypervolume (right).                                                                                        archive with RAG-CM instantiated for SysB, spends 20 additional
+ Table 4: RAG-CM prediction accuracy. Error is MAPE; 𝜌𝑠 and                                                  evaluations refining the frontier, and re-measures the selected config-
+ 𝑟 denote Spearman and Pearson correlation; 𝑛 is the number                                                  urations on SysB. The uncalibrated variant uses only SysB’s hardware
+ of configurations.                                                                                          description, whereas the calibrated variant additionally calibrates
+                                                                                                             RAG-CM on the target machine. Figure 12 compares both variants
+                                                          SysA                      SysB
+                                                                                                             with from-scratch optimization on SysB under 20- and 50-evaluation
+ Component                                    𝑛 Err. ↓     𝜌𝑠 ↑       𝑟 ↑ Err. ↓         𝜌𝑠 ↑     𝑟↑         budgets.
+ IVF-Flat (Latency)                       137 6.7% 0.998 1.000              11.4%       0.993   0.997           With the same 20-evaluation budget, uncalibrated and calibrated
+ IVF-PQ (Latency)                         137 11.3% 0.996 0.997             13.2%       0.996   0.998        transfer improve normalized HV over from-scratch optimization by
+ IVF-PQ-FS (Latency)                      137 17.0% 0.989 0.997             12.8%       0.994   0.998        108.4% (0.331 vs. 0.159) and 182.2% (0.448 vs. 0.159), respectively.
+ HNSW (Latency)                          1080 17.0% 0.986 0.971             20.1%       0.977   0.957
+ Sequential RAG (Latency) 201 11.9% 0.973 0.955 13.4% 0.965 0.950                                            8                       Limitations and Discussion
+ Sequential RAG (QPS)     201 11.0% 0.975 0.969 14.6% 0.965 0.950
+                                                                                                             Our current support for agentic RAG is trace-driven: RAG-IR must ex-
+ Agentic RAG (Latency)     30 8.1% 0.966 0.987 13.8% 0.984 0.979
+                                                                                                             ecute the pipeline to observe its runtime control flow before RAG-CM
+ Agentic RAG (QPS)         30 12.2% 0.969 0.974 20.3% 0.967 0.980
+                                                                                                             can predict its performance. Consequently, RAG-PE cannot densely
+ RAG Overall (Latency) 231 11.4% 0.978 0.958 13.5% 0.970 0.952
+ RAG Overall (QPS)        231 11.2% 0.978 0.952 15.3% 0.968 0.952                                            sample the performance objective before quality evaluation—which
+                                                                                                             would let a multi-task Gaussian process (MTGP) exploit abundant
+                                                                                                             performance-only observations to improve sample efficiency—or
+ 7.4                 RAG-CM Accuracy                                                                         filter SLO-violating configurations before they enter the candidate
+                                                                                                             pool. We have implemented trace-free static RAG-IR and RAG-CM
+ Table 4 evaluates calibrated RAG-CM predictions on SysA and SysB
+                                                                                                             paths for sequential RAG, whose control flow is known from the
+ at the operator and RAG pipeline levels. The operator study spans
+                                                                                                             configuration alone; extending such pre-execution performance
+ four vector-search corpora (SIFT1M [29], GloVe, GIST1M [29], and
+                                                                                                             prediction to agentic RAG remains future work.
+ Deep1M [68]) and two embedded RAG corpora (ELI5 [21] and Triv-
+ iaQA [34]), varying batch size and CPU parallelism across HNSW
+ and IVF variants (full grids in the artifact). The RAG pipeline study                                       9                       Conclusion
+ crosses 77 serving configurations with RAGEval [74], ELI5, and Triv-                                        We present RAG-Stack, a system for efficiently discovering quality–
+ iaQA, covering sequential and ReAct-style agentic workflows and                                             performance Pareto frontiers across RAG algorithms and serving
+                                                                                                        12
+
+
+# PDF 第 13 页
+
+systems. RAG-Stack combines RAG-PE for sub-metric-aware multi-                                       Text Embeddings Through Self-Knowledge Distillation. In Findings of the
+objective exploration, RAG-IR for representing executed sequential                                   Association for Computational Linguistics: ACL 2024, Lun-Wei Ku, Andre Martins,
+                                                                                                     and Vivek Srikumar (Eds.). Association for Computational Linguistics, Bangkok,
+and agentic workflows, and RAG-CM for predicting serving perfor-                                     Thailand, 2318–2335. https://doi.org/10.18653/v1/2024.findings-acl.137
+mance and searching system configurations without deploying every                               [16] Jian Chen, Peilin Zhou, Yining Hua, Loh Xin, Kehui Chen, Ziyuan Li, Bing Zhu,
+                                                                                                     and Junwei Liang. 2024. FinTextQA: A Dataset for Long-form Financial Question
+candidate. Experiments show that RAG-Stack improves normalized                                       Answering. In Proceedings of the 62nd Annual Meeting of the Association for
+hypervolume over the strongest end-to-end baseline, with three-seed                                  Computational Linguistics (Volume 1: Long Papers), Lun-Wei Ku, Andre Martins,
+mean gains of 52.5% on RAGEval and 153.2% on MS MARCO.                                               and Vivek Srikumar (Eds.). Association for Computational Linguistics, Bangkok,
+                                                                                                     Thailand, 6025–6047. https://doi.org/10.18653/v1/2024.acl-long.328
+                                                                                                [17] Samuel Daulton, Maximilian Balandat, and Eytan Bakshy. 2021. Parallel Bayesian
+Acknowledgments                                                                                      Optimization of Multiple Noisy Objectives with Expected Hypervolume Improve-
+                                                                                                     ment. https://doi.org/10.48550/arXiv.2105.08195 arXiv:2105.08195 [cs.LG]
+We sincerely thank Yongjun He and Gustavo Alonso for their in-                                  [18] K. Deb, A. Pratap, S. Agarwal, and T. Meyarivan. 2002. A Fast and Elitist
+sightful discussions and invaluable suggestions throughout the de-                                   Multiobjective Genetic Algorithm: NSGA-II. IEEE Transactions on Evolutionary
+                                                                                                     Computation 6, 2 (April 2002), 182–197. https://doi.org/10.1109/4235.996017
+velopment of this work.                                                                         [19] Matthijs Douze, Alexandr Guzhva, Chengqi Deng, Jeff Johnson, Gergely Szilvasy,
+                                                                                                     Pierre-Emmanuel Mazaré, Maria Lomeli, Lucas Hosseini, and Hervé Jégou. 2025.
+                                                                                                     The Faiss Library. https://doi.org/10.48550/arXiv.2401.08281 arXiv:2401.08281 [cs]
+References                                                                                      [20] Shahul Es, Jithin James, Luis Espinosa Anke, and Steven Schockaert. 2024. RAGAs:
+ [1] 2026. Algorithmicsuperintelligence/Openevolve. Algorithmic SuperIntelligence                    Automated Evaluation of Retrieval Augmented Generation. In Proceedings of
+     Labs.                                                                                           the 18th Conference of the European Chapter of the Association for Computational
+ [2] 2026. FlagOpen/FlagEmbedding. FlagOpen.                                                         Linguistics: System Demonstrations, Nikolaos Aletras and Orphee De Clercq
+ [3] 2026. Marker-Inc-Korea/AutoRAG. Markr.AI.                                                       (Eds.). Association for Computational Linguistics, St. Julians, Malta, 150–158.
+ [4] Sebastian Ament, Samuel Daulton, David Eriksson, Maximilian Balandat,                           https://doi.org/10.18653/v1/2024.eacl-demo.16
+     and Eytan Bakshy. 2025. Unexpected Improvements to Expected Improve-                       [21] Angela Fan, Yacine Jernite, Ethan Perez, David Grangier, Jason We-
+     ment for Bayesian Optimization. https://doi.org/10.48550/arXiv.2310.20708                       ston, and Michael Auli. 2019.           ELI5: Long Form Question Answering.
+     arXiv:2310.20708 [cs]                                                                           https://doi.org/10.48550/arXiv.1907.09190 arXiv:1907.09190 [cs.CL]
+ [5] Akari Asai, Timo Schick, Patrick Lewis, Xilun Chen, Gautier Izacard, Sebastian             [22] Jia Fu, Xiaoting Qin, Fangkai Yang, Lu Wang, Jue Zhang, Qingwei Lin, Yubo
+     Riedel, Hannaneh Hajishirzi, and Wen-tau Yih. 2023. Task-Aware Retrieval                        Chen, Dongmei Zhang, Saravan Rajmohan, and Qi Zhang. 2024. AutoRAG-HP:
+     with Instructions. In Findings of the Association for Computational Linguistics:                Automatic Online Hyper-Parameter Tuning for Retrieval-Augmented Generation.
+     ACL 2023, Anna Rogers, Jordan Boyd-Graber, and Naoaki Okazaki (Eds.).                           https://doi.org/10.48550/arXiv.2406.19251 arXiv:2406.19251 [cs.CL]
+     Association for Computational Linguistics, Toronto, Canada, 3650–3675.                     [23] Luyu Gao, Xueguang Ma, Jimmy Lin, and Jamie Callan. 2022.                     Pre-
+     https://doi.org/10.18653/v1/2023.findings-acl.225                                               cise Zero-Shot Dense Retrieval without Relevance Labels.                    https:
+ [6] Akari Asai, Zeqiu Wu, Yizhong Wang, Avirup Sil, and Hannaneh Hajishirzi. 2023.                  //doi.org/10.48550/arXiv.2212.10496 arXiv:2212.10496 [cs.IR]
+     Self-RAG: Learning to Retrieve, Generate, and Critique through Self-Reflection.            [24] Yunfan Gao, Yun Xiong, Xinyu Gao, Kangxiang Jia, Jinliu Pan, Yuxi Bi, Yi Dai, Ji-
+     https://doi.org/10.48550/arXiv.2310.11511 arXiv:2310.11511 [cs]                                 awei Sun, Meng Wang, and Haofen Wang. 2024. Retrieval-Augmented Generation
+ [7] Raul Astudillo and Peter Frazier. 2019. Bayesian Optimization of Composite                      for Large Language Models: A Survey. https://doi.org/10.48550/arXiv.2312.10997
+     Functions. In Proceedings of the 36th International Conference on Machine Learning.             arXiv:2312.10997 [cs.CL]
+     PMLR, 354–363.                                                                             [25] Nikolaus Hansen. 2023.             The CMA Evolution Strategy: A Tutorial.
+ [8] Jinze Bai, Shuai Bai, Yunfei Chu, Zeyu Cui, Kai Dang, Xiaodong Deng, Yang Fan,                  https://doi.org/10.48550/arXiv.1604.00772 arXiv:1604.00772 [cs.LG]
+     Wenbin Ge, Yu Han, Fei Huang, Binyuan Hui, Luo Ji, Mei Li, Junyang Lin, Runji              [26] Aaron Harlap, Deepak Narayanan, Amar Phanishayee, Vivek Seshadri, Nikhil
+     Lin, Dayiheng Liu, Gao Liu, Chengqiang Lu, Keming Lu, Jianxin Ma, Rui Men,                      Devanur, Greg Ganger, and Phil Gibbons. 2018. PipeDream: Fast and Efficient
+     Xingzhang Ren, Xuancheng Ren, Chuanqi Tan, Sinan Tan, Jianhong Tu, Peng                         Pipeline Parallel DNN Training.         https://doi.org/10.48550/arXiv.1806.03377
+     Wang, Shijie Wang, Wei Wang, Shengguang Wu, Benfeng Xu, Jin Xu, An Yang,                        arXiv:1806.03377 [cs.DC]
+     Hao Yang, Jian Yang, Shusheng Yang, Yang Yao, Bowen Yu, Hongyi Yuan, Zheng                 [27] Yanping Huang, Youlong Cheng, Ankur Bapna, Orhan Firat, Mia Xu Chen, Dehao
+     Yuan, Jianwei Zhang, Xingxuan Zhang, Yichang Zhang, Zhenru Zhang, Chang                         Chen, HyoukJoong Lee, Jiquan Ngiam, Quoc V. Le, Yonghui Wu, and Zhifeng
+     Zhou, Jingren Zhou, Xiaohuan Zhou, and Tianhang Zhu. 2023. Qwen Technical                       Chen. 2019. GPipe: Efficient Training of Giant Neural Networks Using Pipeline
+     Report. https://doi.org/10.48550/arXiv.2309.16609 arXiv:2309.16609 [cs.CL]                      Parallelism. https://doi.org/10.48550/arXiv.1811.06965 arXiv:1811.06965 [cs.CV]
+ [9] Payal Bajaj, Daniel Campos, Nick Craswell, Li Deng, Jianfeng Gao, Xiaodong                 [28] Pooyan Jamshidi, Miguel Velez, Christian Kästner, and Norbert Siegmund. 2018.
+     Liu, Rangan Majumder, Andrew McNamara, Bhaskar Mitra, Tri Nguyen, Mir                           Learning to Sample: Exploiting Similarities across Environments to Learn Per-
+     Rosenberg, Xia Song, Alina Stoica, Saurabh Tiwary, and Tong Wang. 2018. MS                      formance Models for Configurable Systems. In Proceedings of the 2018 26th ACM
+     MARCO: A Human Generated MAchine Reading COmprehension Dataset.                                 Joint Meeting on European Software Engineering Conference and Symposium on the
+     https://doi.org/10.48550/arXiv.1611.09268 arXiv:1611.09268 [cs.CL]                              Foundations of Software Engineering (ESEC/FSE 2018). Association for Computing
+[10] Maximilian Balandat, Brian Karrer, Daniel Jiang, Samuel Daulton, Ben Letham,                    Machinery, New York, NY, USA, 71–82. https://doi.org/10.1145/3236024.3236074
+     Andrew G Wilson, and Eytan Bakshy. 2020. BoTorch: A Framework for Efficient                [29] Herve Jégou, Matthijs Douze, and Cordelia Schmid. 2011. Product Quantization
+     Monte-Carlo Bayesian Optimization. In Advances in Neural Information Processing                 for Nearest Neighbor Search. IEEE Transactions on Pattern Analysis and Machine
+     Systems, Vol. 33. Curran Associates, Inc., 21524–21538.                                         Intelligence 33, 1 (Jan. 2011), 117–128. https://doi.org/10.1109/TPAMI.2010.57
+[11] Abhimanyu Bambhaniya, Ritik Raj, Geonhwa Jeong, Souvik Kundu, Sudarshan                    [30] Wenqi Jiang, Suvinay Subramanian, Cat Graves, Gustavo Alonso, Amir
+     Srinivasan, Suvinay Subramanian, Midhilesh Elavazhagan, Madhu Kumar, and                        Yazdanbakhsh, and Vidushi Dadu. 2025.                 RAGO: Systematic Perfor-
+     Tushar Krishna. 2025. Demystifying AI Platform Design for Distributed Inference                 mance Optimization for Retrieval-Augmented Generation Serving.
+     of Next-Generation LLM Models. https://doi.org/10.48550/arXiv.2406.01698                        https://doi.org/10.48550/arXiv.2503.14649 arXiv:2503.14649 [cs]
+     arXiv:2406.01698 [cs]                                                                      [31] Wenqi Jiang, Marco Zeller, Roger Waleffe, Torsten Hoefler, and Gus-
+[12] Matthew Barker, Andrew Bell, Evan Thomas, James Carr, Thomas Andrews, and                       tavo Alonso. 2025.              Chameleon: A Heterogeneous and Disaggre-
+     Umang Bhatt. 2025. Faster, Cheaper, Better: Multi-Objective Hyperparameter Op-                  gated Accelerator System for Retrieval-Augmented Language Models.
+     timization for LLM and RAG Systems. https://doi.org/10.48550/arXiv.2502.18635                   https://doi.org/10.48550/arXiv.2310.09949 arXiv:2310.09949 [cs]
+     arXiv:2502.18635 [cs]                                                                      [32] Wenqi Jiang, Shuai Zhang, Boran Han, Jie Wang, Bernie Wang, and Tim Kraska.
+[13] Maciej Besta, Lorenzo Paleari, Jia Hao Andrea Jiang, Robert Gerstenberger, You                  2025. PipeRAG: Fast Retrieval-Augmented Generation via Adaptive Pipeline
+     Wu, Jón Gunnar Hannesson, Patrick Iff, Ales Kubicek, Piotr Nyczyk, Diana Khimey,                Parallelism. In Proceedings of the 31st ACM SIGKDD Conference on Knowledge
+     Nils Blach, Haiqiang Zhang, Tao Zhang, Peiran Ma, Grzegorz Kwaśniewski, Marcin                  Discovery and Data Mining V.1 (KDD ’25). Association for Computing Machinery,
+     Copik, Hubert Niewiadomski, and Torsten Hoefler. 2025. Affordable AI Assistants                 New York, NY, USA, 589–600. https://doi.org/10.1145/3690624.3709194
+     with Knowledge Graph of Thoughts. https://doi.org/10.48550/arXiv.2504.02670                [33] Jiajie Jin, Yutao Zhu, Guanting Dong, Yuyao Zhang, Xinyu Yang, Chenghao
+     arXiv:2504.02670 [cs]                                                                           Zhang, Tong Zhao, Zhao Yang, Zhicheng Dou, and Ji-Rong Wen. 2025. FlashRAG:
+[14] Hans-Georg Beyer and Hans-Paul Schwefel. 2002. Evolution Strategies – A                         A Modular Toolkit for Efficient Retrieval-Augmented Generation Research.
+     Comprehensive Introduction. Natural Computing 1, 1 (March 2002), 3–52.                          In Companion Proceedings of the ACM on Web Conference 2025. 737–740.
+     https://doi.org/10.1023/A:1015059928466                                                         https://doi.org/10.1145/3701716.3715313. arXiv:2405.13576 [cs.CL]
+[15] Jianlyu Chen, Shitao Xiao, Peitian Zhang, Kun Luo, Defu Lian, and Zheng Liu.               [34] Mandar Joshi, Eunsol Choi, Daniel S. Weld, and Luke Zettlemoyer. 2017. TriviaQA:
+     2024. M3-Embedding: Multi-Linguality, Multi-Functionality, Multi-Granularity                    A Large Scale Distantly Supervised Challenge Dataset for Reading Comprehension.
+                                                                                           13
+
+
+# PDF 第 14 页
+
+     https://doi.org/10.48550/arXiv.1705.03551 arXiv:1705.03551 [cs.CL]                            David Eriksson, Maximilian Balandat, and Eytan Bakshy. 2025. Ax: A Platform for
+[35] Kirthevasan Kandasamy, Gautam Dasarathy, Jeff Schneider, and Barnabas Poczos.                 Adaptive Experimentation. In Proceedings of the Fourth International Conference
+     2017. Multi-Fidelity Bayesian Optimisation with Continuous Approximations.                    on Automated Machine Learning. PMLR, 21/1–25.
+     https://doi.org/10.48550/arXiv.1703.06240 arXiv:1703.06240 [stat]                        [54] Zhuoshi Pan, Qianhui Wu, Huiqiang Jiang, Menglin Xia, Xufang Luo, Jue Zhang,
+[36] Omar Khattab and Matei Zaharia. 2020.              ColBERT: Efficient and Ef-                 Qingwei Lin, Victor Rühle, Yuqing Yang, Chin-Yew Lin, H. Vicky Zhao, Lili Qiu,
+     fective Passage Search via Contextualized Late Interaction over BERT.                         and Dongmei Zhang. 2024. LLMLingua-2: Data Distillation for Efficient and
+     https://doi.org/10.48550/arXiv.2004.12832 arXiv:2004.12832 [cs.IR]                            Faithful Task-Agnostic Prompt Compression. In Findings of the Association for
+[37] Junkyum Kim and Divya Mahajan. 2026.                  VectorLiteRAG: Latency-                 Computational Linguistics: ACL 2024, Lun-Wei Ku, Andre Martins, and Vivek
+     Aware and Fine-Grained Resource Partitioning for Efficient RAG.                               Srikumar (Eds.). Association for Computational Linguistics, Bangkok, Thailand,
+     https://doi.org/10.48550/arXiv.2504.08930 arXiv:2504.08930 [cs]                               963–981. https://doi.org/10.18653/v1/2024.findings-acl.57
+[38] J. Knowles. 2006. ParEGO: A Hybrid Algorithm with on-Line Landscape                      [55] Biswajit Paria, Kirthevasan Kandasamy, and Barnabás Póczos. 2019. A Flex-
+     Approximation for Expensive Multiobjective Optimization Problems.                             ible Framework for Multi-Objective Bayesian Optimization Using Random
+     IEEE Transactions on Evolutionary Computation 10, 1 (Feb. 2006), 50–66.                       Scalarizations. https://doi.org/10.48550/arXiv.1805.12168 arXiv:1805.12168 [cs]
+     https://doi.org/10.1109/TEVC.2005.851274                                                 [56] Zehan Qi, Rongwu Xu, Zhijiang Guo, Cunxiang Wang, Hao Zhang,
+[39] Akshay Kudva, Wei-Ting Tang, and Joel A. Paulson. 2026. Multi-Objective                       and Wei Xu. 2025.               Long$^2$RAG: Evaluating Long-Context &
+     Bayesian Optimization for Networked Black-Box Systems: A Path to Greener                      Long-Form Retrieval-Augmented Generation with Key Point Recall.
+     Profits and Smarter Designs.         https://doi.org/10.48550/arXiv.2502.14121                https://doi.org/10.48550/arXiv.2410.23000 arXiv:2410.23000 [cs]
+     arXiv:2502.14121 [stat]                                                                  [57] Siddhant Ray, Rui Pan, Zhuohan Gu, Kuntai Du, Shaoting Feng, Ganesh
+[40] Woosuk Kwon, Zhuohan Li, Siyuan Zhuang, Ying Sheng, Lianmin Zheng,                            Ananthanarayanan, Ravi Netravali, and Junchen Jiang. 2025.                 METIS:
+     Cody Hao Yu, Joseph E. Gonzalez, Hao Zhang, and Ion Stoica. 2023. Efficient                   Fast Quality-Aware RAG Systems with Configuration Adaptation.
+     Memory Management for Large Language Model Serving with PagedAttention.                       https://doi.org/10.48550/arXiv.2412.10543 arXiv:2412.10543 [cs.LG]
+     https://doi.org/10.48550/arXiv.2309.06180 arXiv:2309.06180 [cs.LG]                       [58] Nils Reimers and Iryna Gurevych. 2019. Sentence-BERT: Sentence Embeddings
+[41] Jiale Lao, Yibo Wang, Yufei Li, Jianping Wang, Yunjia Zhang, Zhiyuan Cheng,                   Using Siamese BERT-Networks.           https://doi.org/10.48550/arXiv.1908.10084
+     Wanghu Chen, Mingjie Tang, and Jianguo Wang. 2025. GPTuner: An LLM-                           arXiv:1908.10084 [cs.CL]
+     Based Database Tuning System. SIGMOD Rec. 54, 1 (April 2025), 101–110.                   [59] Mohammad Shoeybi, Mostofa Patwary, Raul Puri, Patrick LeGresley, Jared Casper,
+     https://doi.org/10.1145/3733620.3733641                                                       and Bryan Catanzaro. 2020. Megatron-LM: Training Multi-Billion Parameter Lan-
+[42] Julien-Charles Lévesque, Audrey Durand, Christian Gagné, and Robert Sabourin.                 guage Models Using Model Parallelism. https://doi.org/10.48550/arXiv.1909.08053
+     2017. Bayesian Optimization for Conditional Hyperparameter Spaces. In                         arXiv:1909.08053 [cs.CL]
+     2017 International Joint Conference on Neural Networks (IJCNN). 286–293.                 [60] Kurt Shuster, Spencer Poff, Moya Chen, Douwe Kiela, and Jason Weston. 2021.
+     https://doi.org/10.1109/IJCNN.2017.7965867                                                    Retrieval Augmentation Reduces Hallucination in Conversation. In Findings
+[43] Patrick Lewis, Ethan Perez, Aleksandra Piktus, Fabio Petroni, Vladimir Karpukhin,             of the Association for Computational Linguistics: EMNLP 2021, Marie-Francine
+     Naman Goyal, Heinrich Küttler, Mike Lewis, Wen-tau Yih, Tim Rocktäschel,                      Moens, Xuanjing Huang, Lucia Specia, and Scott Wen-tau Yih (Eds.). Association
+     Sebastian Riedel, and Douwe Kiela. 2020. Retrieval-Augmented Generation                       for Computational Linguistics, Punta Cana, Dominican Republic, 3784–3803.
+     for Knowledge-Intensive NLP Tasks. In Proceedings of the 34th International                   https://doi.org/10.18653/v1/2021.findings-emnlp.320
+     Conference on Neural Information Processing Systems (NIPS ’20). Curran Associates        [61] Aditi Singh, Abul Ehtesham, Saket Kumar, Tala Talaei Khoei, and Athanasios V.
+     Inc., Red Hook, NY, USA, 9459–9474.                                                           Vasilakos. 2026. Agentic Retrieval-Augmented Generation: A Survey on Agentic
+[44] Shen Li, Yanli Zhao, Rohan Varma, Omkar Salpekar, Pieter Noordhuis, Teng Li,                  RAG. https://doi.org/10.48550/arXiv.2501.09136 arXiv:2501.09136 [cs]
+     Adam Paszke, Jeff Smith, Brian Vaughan, Pritam Damania, and Soumith Chintala.            [62] Shamane Siriwardhana, Rivindu Weerasekera, Elliott Wen, Tharindu Kalu-
+     2020. PyTorch Distributed: Experiences on Accelerating Data Parallel Training.                arachchi, Rajib Rana, and Suranga Nanayakkara. 2023. Improving the Domain
+     https://doi.org/10.48550/arXiv.2006.15704 arXiv:2006.15704 [cs.DC]                            Adaptation of Retrieval Augmented Generation (RAG) Models for Open Domain
+[45] Shaobo Li, Yirui Zhou, Yuan Xu, Kevin Chen, Daniel Waddington, Swaminathan                    Question Answering. Transactions of the Association for Computational Linguistics
+     Sundararaman, Hubertus Franke, and Jian Huang. 2026. RAGPerf: An End-to-End                   11 (2023), 1–17. https://doi.org/10.1162/tacl_a_00530
+     Benchmarking Framework for Retrieval-Augmented Generation Systems.                       [63] Kaitao Song, Xu Tan, Tao Qin, Jianfeng Lu, and Tie-Yan Liu. 2020. MP-
+     https://doi.org/10.48550/arXiv.2603.10765 arXiv:2603.10765 [cs.PF]                            Net: Masked and Permuted Pre-training for Language Understanding.
+[46] Yangning Li, Weizhi Zhang, Yuyao Yang, Wei-Chieh Huang, Yaozu Wu, Junyu                       https://doi.org/10.48550/arXiv.2004.09297 arXiv:2004.09297 [cs.CL]
+     Luo, Yuanchen Bei, Henry Peng Zou, Xiao Luo, Yusheng Zhao, Chunkit Chan,                 [64] Tu Vu, Mohit Iyyer, Xuezhi Wang, Noah Constant, Jerry Wei, Jason Wei,
+     Yankai Chen, Zhongfen Deng, Yinghui Li, Hai-Tao Zheng, Dongyuan Li, Renhe                     Chris Tar, Yun-Hsuan Sung, Denny Zhou, Quoc Le, and Thang Luong.
+     Jiang, Ming Zhang, Yangqiu Song, and Philip S. Yu. 2025. Towards Agentic                      2024. FreshLLMs: Refreshing Large Language Models with Search Engine
+     RAG with Deep Reasoning: A Survey of RAG-Reasoning Systems in LLMs.                           Augmentation. In Findings of the Association for Computational Linguistics:
+     https://doi.org/10.48550/arXiv.2507.09477 arXiv:2507.09477 [cs]                               ACL 2024, Lun-Wei Ku, Andre Martins, and Vivek Srikumar (Eds.). Asso-
+[47] Ning Liang, Fabian Wenz, Jana Giceva, and Lisa Wu Wills. 2025. Athena: A                      ciation for Computational Linguistics, Bangkok, Thailand, 13697–13720.
+     Plug-and-Play Advisor for Retrieval-Augmented Generation Using VectorDB. In                   https://doi.org/10.18653/v1/2024.findings-acl.813
+     2025 IEEE International Symposium on Workload Characterization (IISWC). 28–41.           [65] Jianguo Wang, Xiaomeng Yi, Rentong Guo, Hai Jin, Peng Xu, Shengjun Li,
+     https://doi.org/10.1109/IISWC66894.2025.00013                                                 Xiangyu Wang, Xiangzhou Guo, Chengming Li, Xiaohai Xu, Kun Yu, Yuxing Yuan,
+[48] Marius Lindauer, Katharina Eggensperger, Matthias Feurer, André Biedenkapp,                   Yinghao Zou, Jiquan Long, Yudong Cai, Zhenxiang Li, Zhifeng Zhang, Yihua Mo,
+     Difan Deng, Carolin Benjamins, Tim Ruhopf, René Sass, and Frank Hutter.                       Jun Gu, Ruiyi Jiang, Yi Wei, and Charles Xie. 2021. Milvus: A Purpose-Built Vector
+     2022. SMAC3: A Versatile Bayesian Optimization Package for Hyperparameter                     Data Management System. In Proceedings of the 2021 International Conference
+     Optimization. https://doi.org/10.48550/arXiv.2109.09831 arXiv:2109.09831 [cs]                 on Management of Data (SIGMOD ’21). Association for Computing Machinery,
+[49] Tennison Liu, Nicolás Astorga, Nabeel Seedat, and Mihaela van der                             New York, NY, USA, 2614–2627. https://doi.org/10.1145/3448016.3457550
+     Schaar. 2024. Large Language Models to Enhance Bayesian Optimization.                    [66] Shuhei Watanabe. 2026. Tree-Structured Parzen Estimator: Understanding
+     https://doi.org/10.48550/arXiv.2402.03921 arXiv:2402.03921 [cs]                               Its Algorithm Components and Their Roles for Better Empirical Performance.
+[50] Zhichao Lu, Gautam Sreekumar, Erik Goodman, Wolfgang Banzhaf, Kalyanmoy                       https://doi.org/10.48550/arXiv.2304.11127 arXiv:2304.11127 [cs.LG]
+     Deb, and Vishnu Naresh Boddeti. 2021. Neural Architecture Transfer. IEEE                 [67] Can Xu, Qingfeng Sun, Kai Zheng, Xiubo Geng, Pu Zhao, Jiazhan Feng,
+     Transactions on Pattern Analysis and Machine Intelligence 43, 9 (Sept. 2021),                 Chongyang Tao, Qingwei Lin, and Daxin Jiang. 2025. WizardLM: Empow-
+     2971–2989. https://doi.org/10.1109/TPAMI.2021.3052758                                         ering Large Pre-Trained Language Models to Follow Complex Instructions.
+[51] Yu A. Malkov and D. A. Yashunin. 2018. Efficient and Robust Approximate                       https://doi.org/10.48550/arXiv.2304.12244 arXiv:2304.12244 [cs]
+     Nearest Neighbor Search Using Hierarchical Navigable Small World Graphs.                 [68] Artem Babenko Yandex and Victor Lempitsky. 2016. Efficient Indexing of Billion-
+     https://doi.org/10.48550/arXiv.1603.09320 arXiv:1603.09320 [cs]                               Scale Datasets of Deep Descriptors. In 2016 IEEE Conference on Computer Vision and
+[52] Alexander Novikov, Ngân Vũ, Marvin Eisenberger, Emilien Dupont, Po-Sen                       Pattern Recognition (CVPR). 2055–2063. https://doi.org/10.1109/CVPR.2016.226
+     Huang, Adam Zsolt Wagner, Sergey Shirobokov, Borislav Kozlovskii, Francisco              [69] Shunyu Yao, Jeffrey Zhao, Dian Yu, Nan Du, Izhak Shafran, Karthik Narasimhan,
+     J. R. Ruiz, Abbas Mehrabian, M. Pawan Kumar, Abigail See, Swarat Chaudhuri,                   and Yuan Cao. 2023. ReAct: Synergizing Reasoning and Acting in Language
+     George Holland, Alex Davies, Sebastian Nowozin, Pushmeet Kohli, and Matej                     Models. https://doi.org/10.48550/arXiv.2210.03629 arXiv:2210.03629 [cs.CL]
+     Balog. 2025. AlphaEvolve: A Coding Agent for Scientific and Algorithmic                  [70] Gyeong-In Yu, Joo Seong Jeong, Geon-Woo Kim, Soojeong Kim, and Byung-Gon
+     Discovery. https://doi.org/10.48550/arXiv.2506.13131 arXiv:2506.13131 [cs.AI]                 Chun. 2022. Orca: A Distributed Serving System for Transformer-Based
+[53] Miles Olson, Elizabeth Santorella, Louis C. Tiao, Sait Cakmak, Mia Garrard,                   Generative Models. In 16th USENIX Symposium on Operating Systems Design and
+     Samuel Daulton, Zhiyuan Jerry Lin, Sebastian Ament, Bernard Beckerman,                        Implementation (OSDI 22). 521–538.
+     Eric Onofrey, Paschal Igusti, Cristian Lara, Benjamin Letham, Cesar Cardoso,             [71] Qingfu Zhang and Hui Li. 2007. MOEA/D: A Multiobjective Evolutionary Algo-
+     Shiyun Sunny Shen, Andy Chenyuan Lin, Matthew Grange, Elena Kashtelyan,                       rithm Based on Decomposition. IEEE Transactions on Evolutionary Computation
+                                                                                         14
+
+
+# PDF 第 15 页
+
+     11, 6 (Dec. 2007), 712–731. https://doi.org/10.1109/TEVC.2007.892759                 [73] Tao Zhang, Kaixian Qu, Zhibin Li, Jiajun Wu, Marco Hutter, Manling Li, and Fan Shi.
+[72] Tianyang Zhang, Zhuoxuan Jiang, Shengguang Bai, Tianrui Zhang, Lin Lin,                   2026. Using Large Language Models for Embodied Planning Introduces Systematic
+     Yang Liu, and Jiawei Ren. 2024. RAG4ITOps: A Supervised Fine-Tunable                      Safety Risks. https://doi.org/10.48550/arXiv.2604.18463 arXiv:2604.18463 [cs.AI]
+     and Comprehensive RAG Framework for IT Operations and Maintenance. In                [74] Kunlun Zhu, Yifan Luo, Dingling Xu, Yukun Yan, Zhenghao Liu, Shi Yu, Ruobing
+     Proceedings of the 2024 Conference on Empirical Methods in Natural Language               Wang, Shuo Wang, Yishan Li, Nan Zhang, Xu Han, Zhiyuan Liu, and Maosong
+     Processing: Industry Track, Franck Dernoncourt, Daniel Preoţiuc-Pietro, and               Sun. 2025. RAGEval: Scenario Specific RAG Evaluation Dataset Generation
+     Anastasia Shimorina (Eds.). Association for Computational Linguistics, Miami,             Framework. https://doi.org/10.48550/arXiv.2408.01262 arXiv:2408.01262 [cs]
+     Florida, US, 738–754. https://doi.org/10.18653/v1/2024.emnlp-industry.56
+
+
+
+
+                                                                                     15
