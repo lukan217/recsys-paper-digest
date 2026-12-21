@@ -8,6 +8,7 @@
 
 每日检查，有符合标准的新内容才出刊。
 
+- [2026-12-21｜Meta LLM2VM：把 LLM 排序判断蒸馏成价值模型 · Google Regional Sandbox：用区域图做推荐实验（2 篇）](digests/2026-12-21/README.md)
 - [2026-12-18｜腾讯元宝：用统一效用对齐召回、排序与选文 · Pinterest：VLM 教师蒸馏跨编码相关性 等（3 篇）](digests/2026-12-18/README.md)
 - [2026-12-17｜Meta GCR：按整页上下文逐项生成推荐列表 · 腾讯 RecFormer：特征交叉与长序列统一扩模 等（7 篇）](digests/2026-12-17/README.md)
 - [2026-12-16｜快手 GameHook：个性化开场衔接真实玩法（1 篇）](digests/2026-12-16/README.md)
