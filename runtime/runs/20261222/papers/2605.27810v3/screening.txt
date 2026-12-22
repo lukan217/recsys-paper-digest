@@ -1,0 +1,1902 @@
+# PDF 第 1 页
+
+                                         Published in Transactions on Machine Learning Research (10/2026)
+
+
+
+
+                                         LRanker: Scaling LLM Ranking to Millions of Candidates
+                                         with Test-Time Scaling
+
+                                         Tao Feng∗                                                                                   taofeng2@illinois.edu
+                                         University of Illinois Urbana-Champaign
+
+                                         Zijie Lei∗                                                                                 zijielei303@meta.com
+                                         Meta Monetization AI
+
+                                         Zhigang Hua                                                                                      zhua@meta.com
+arXiv:2605.27810v3 [cs.IR] 21 Dec 2026
+
+
+
+
+                                         Meta Monetization AI
+
+                                         Yan Xie                                                                                        yanxie@meta.com
+                                         Meta Monetization AI
+
+                                         Shuang Yang                                                                               shuangyang@meta.com
+                                         Meta Monetization AI
+
+                                         Ge Liu                                                                                         geliu@illinois.edu
+                                         University of Illinois Urbana-Champaign
+
+                                         Jiaxuan You                                                                                  jiaxuan@illinois.edu
+                                         University of Illinois Urbana-Champaign
+
+                                         Reviewed on OpenReview: https: // openreview. net/ forum? id= 9VBpOwbXrZ
+
+
+
+                                                                                           Abstract
+
+                                                  Large language models (LLMs) offer strong semantic representations for ranking, but process-
+                                                  ing candidate texts within limited contexts and repeatedly invoking an LLM for candidate-
+                                                  level comparisons can be costly when candidate pools contain millions of items. We propose
+                                                  LRanker, a framework for scaling LLM ranking to millions of candidates with test-time
+                                                  scaling. The framework combines two complementary components. A candidate aggregation
+                                                  encoder summarizes offline candidate embeddings using K-means clustering and conditions
+                                                  the LLM on compact global candidate information; ranking then uses inner-product scores
+                                                  with cached candidate embeddings. A graph-based test-time scaling mechanism allocates
+                                                  additional inference computation to partition-conditioned query embeddings and ensembles
+                                                  their ranking scores. This separates the ability to score large candidate pools from the use of
+                                                  additional test-time computation to improve ranking quality. We evaluate LRanker on seven
+                                                  tasks across three scenarios in RBench, including a recommendation task with more than
+                                                  6.8M candidates. Against the strongest baseline reported for each task, the relative MRR
+                                                  improvements in RBench-Large are 27.5%, 3.9%, 0.9%, and 8.9% on Rec-Movie, Rec-Toy, MS
+                                                  MARCO, and ESCI, respectively. On RBench-Small, the reported task scores improve by
+                                                  26.7% on Rec-Music and 6.1% on Routing-Balance; on the 6.8M-candidate Rec-Clothing task,
+                                                  the improvement over Tiger is 27.0%. Ablations support the complementary contributions
+                                                  of candidate aggregation and test-time ensembling. These results demonstrate a practical
+                                                  approach to million-scale LLM ranking, with test-time computation providing an additional
+                                                  means of improving ranking effectiveness.
+
+
+                                           ∗ Equal contribution.
+
+
+
+
+                                                                                                1
+
+
+# PDF 第 2 页
+
+Published in Transactions on Machine Learning Research (10/2026)
+
+
+
+
+1   Introduction
+
+
+
+Using large language models (LLMs) for ranking has already demonstrated remarkable potential (Li et al.,
+2023b; Lin et al., 2024; Jiang et al., 2023), showing strong capabilities in capturing semantic relevance,
+adapting to diverse domains, and achieving competitive performance compared to traditional retrieval and
+ranking methods. However, constraints such as limited context length (Rashid et al., 2024; Liu et al., 2024b)
+and prohibitive computational costs (Chen et al., 2025b) constrain the candidate scale of many token-space
+LLM ranking methods, limiting their applicability to real-world scenarios like search and recommendation,
+where candidate pools often scale to millions. Therefore, our paper aims to raise attention to this pressing
+research question: How can we scale LLM ranking to millions of candidates while using additional test-time
+computation to improve ranking quality? We focus on direct full-corpus ranking rather than the conventional
+retrieve-then-rerank cascade. A hard first-stage retrieval cut can drop relevant candidates before reranking,
+and the reranker sees only the shortlist; LRanker instead conditions on a compact summary of the whole
+candidate pool, with a prompt length that does not grow with the number of candidates. We discuss the
+relation to cascades in Section 5, but we do not evaluate an end-to-end cascade.
+Existing LLM-based rankers can be broadly distinguished by their input and output formats as shown in
+Table 1. In terms of input, prior approaches typically adopt one of four strategies: (1) query only (Li et al.,
+2023a), (2) query combined with a single candidate (Ma et al., 2024), (3) query–candidate pairs (Qin et al.,
+2023), or (4) the full candidate list (Pradeep et al., 2023; Feng et al., 2025; Sun et al., 2023a). While the last
+option quickly becomes infeasible due to the limited context length of LLMs, the first three do not explicitly
+condition on a summary of the full candidate pool and can therefore miss useful global candidate information.
+On the output side, most methods directly generate ranking results in the token space, which couples ranking
+quality with the LLM’s decoding latency and restricts scalability.
+Based on the above discussion, we argue that a promising approach to million-scale LLM ranking is to
+combine compact global candidate information with embedding-based scoring. Nevertheless, constructing such
+LLM rankers faces two key challenges. First, when the number of candidates is large, the limited context
+length of LLMs makes it difficult to model the global candidate information, which can lead to ranking
+inaccuracies. Second, relying on a single embedding to rank all candidates limits the expressive capacity of
+the model, thereby constraining its overall potential.
+To address these challenges, we propose LRanker, a framework for scaling LLM ranking to millions of
+candidates with test-time scaling. Its two components serve complementary roles. First, a candidate
+aggregation encoder clusters offline candidate embeddings using K-means and projects the resulting centroids
+into a compact soft prompt. Together with inner-product scoring over cached candidate embeddings, this
+design avoids placing every candidate’s text in the LLM context. Second, graph-based test-time scaling
+forms query embeddings conditioned on different candidate partitions and iteratively refines them through
+partitioning, pruning, and aggregation. The final ranking ensembles the scores from these query embeddings.
+Here, test-time scaling means allocating additional inference computation to query representation refinement,
+rather than increasing model size or generating longer reasoning traces. Candidate aggregation and cached
+scoring support large candidate pools, while the test-time ensemble provides an additional mechanism for
+improving ranking quality. For fixed centroid count, width, and depth, prompt length and the number of
+LLM forward passes do not grow with candidate count; total scoring, sorting, and candidate-processing costs
+still do.
+We evaluate LRanker on seven tasks across three scenarios in RBench. Against the strongest baseline reported
+for each task, the relative MRR improvements in RBench-Large are 27.5%, 3.9%, 0.9%, and 8.9% on Rec-Movie,
+Rec-Toy, MS MARCO, and ESCI, respectively. On RBench-Small, the reported task scores improve by 26.7%
+on Rec-Music and 6.1% on Routing-Balance; on the 6.8M-candidate Rec-Clothing task, the improvement over
+Tiger is 27.0%. These percentages are relative improvements, computed as (LRanker − baseline)/baseline
+using the rounded scores in Tables 3 and 4. The main million-scale evaluation is on Rec-Clothing. Component
+ablations isolate the effect of test-time ensembling on the four RBench-Large tasks; Table 17 separately
+reports its latency overhead at validation-selected configurations.
+
+
+                                                        2
+
+
+# PDF 第 3 页
+
+Published in Transactions on Machine Learning Research (10/2026)
+
+
+
+Table 1: Comparison of LRanker with existing LLM-based rankers across four dimensions: input,
+output, ranking latency, and maximum candidate scale. Unlike prior approaches, LRanker leverages
+aggregated candidate centroids within an efficient LLM-based ranking architecture, making the length
+of its input prompt independent of the number of candidates for a fixed number of centroids K (total
+computation still grows with the number of candidates; see Appendix F.3) and enabling efficient processing
+of the information of large-scale candidate sets.
+
+    LLM-based Ranker                           Input                      Output         Ranking Latency   Largest Candidate Scale
+    PRP (Qin et al., 2023)             Query+ Candidate Pair               Token             High                    100
+    RankGPT (Sun et al., 2023a)        Query + Candidate List              Token            Moderate                 100
+    IRanker (Feng et al., 2025)     Query + Partial Candidate List         Token            Moderate                  20
+    RankLLaMA (Ma et al., 2024)       Query+Single Candidate             Embedding           High                    200
+    LRanker                       Query + Aggregated Candidate info      Embedding            Low                  6.81M
+
+
+
+2      Problem Formulation
+Given a query q, the objective of a ranking task (Liu et al., 2009; Li, 2011; Cao et al., 2007) is to train a ranker
+f that orders a candidate set D = {c1 , c2 , . . . , cn } of size n. Typically, D can be separated into a positive
+subset Dp (items that the user truly interacted with, e.g., products actually purchased) and a negative
+subset Dn (items not chosen). To assess how accurately the ranker retrieves the positives, its performance is
+evaluated with ranking metrics E, such as Normalized Discounted Cumulative Gain (nDCG) (Järvelin &
+Kekäläinen, 2002) or Mean Reciprocal Rank (MRR) (Voorhees et al., 1999; Cremonesi et al., 2010).
+Formally, a ranker π maps the pair (q, D) into an ordered sequence
+
+                                      π : (q, D) ↦→ O = {cr11 , cr22 , . . . , crnn },   O ∈ Sn ,                               (1)
+
+where ri denotes the position assigned to candidate ci , and Sn is the space of all permutations over n elements.
+The learning objective is then to identify the optimal ranker π ∗ within a hypothesis class F that maximizes
+the expected evaluation score under the data distribution Z:
+
+                                            π ∗ = arg max E(q,D)∼Z [E(π(q, D))] .                                               (2)
+                                                        f ∈F
+
+
+3      LRanker: Million-Scale Ranking with Test-Time Scaling
+Building on the limitations of existing LLM rankers summarized in Figure 1, we introduce LRanker, an
+encoder–decoder framework designed to handle large-candidate ranking more effectively. LRanker improves
+ranking performance through two complementary components. First, a candidate aggregation encoder
+applies K-means clustering to offline candidate embeddings and uses a learnable projector to inject the
+resulting aggregated vector into the LLM as a soft prompt, enabling the query representation to condition
+on global candidate information while candidate representations are cached independently (Figure 1(b)).
+Second, a graph-based test-time scaling strategy iteratively partitions and prunes the candidate set, recomputes
+partition-specific query embeddings, and aggregates them across multiple candidate scales to enhance inference
+robustness (Figure 1(c)). We also describe the training procedure, including random partition sampling for
+robust query representations, and provide a motivating example to illustrate how these components work
+together.
+3.1     Framework of LRanker
+We design LRanker as an encoder–decoder framework consisting of two trainable components: a candidate
+aggregation encoder and an LLM decoder. The overall goal is to learn query-aware embeddings that integrate
+both user intent and global candidate information, thereby enabling more accurate passage ranking. Formally,
+let Pϕ denote the projection network (with parameters ϕ) and let fθ denote the LLM decoder (with parameters
+θ). Both ϕ and θ are optimized under the ranking loss described in Section 3.2. The overall pipeline corresponds
+to Stages 1 and 2 in Figure 1(b).
+Candidate Aggregation Encoder. Following Stage 1 (Data Preparation) in Figure 1(b), we first construct
+a compact representation of the global candidate set. Given a candidate set C = {c1 , c2 , . . . , cN } of size N , we
+
+
+                                                                     3
+
+
+# PDF 第 4 页
+
+Published in Transactions on Machine Learning Research (10/2026)
+
+
+
+                                                                                                            Stage 1. Data Preparation                                                     Stage 2. Training
+ User query Q Candidates                                                                Rank        Offline Candidate Splited Candidates
+                                                                                                    Embeddings                                                        Splited Candidates                          Query
+  What is the
+ longest river
+  in the world
+                    1.              (i) Q                                          ① 1.             1.                       1.         Random
+                                                                                                                                                 1.                   Embeddings
+                                                                                                                                                                                                LRanker           Embedding
+
+                                                                                                                                                                                                              🔥
+
+
+
+
+                                                                                                                                                           ...
+                                                                                                                                         Split
+                                                                                   ② n.
+   and where                                        Input                      Output                                                                                             Centroid
+
+
+
+
+                                                                                                                                  ...
+                                    (ii) Q+                                                                                                                                  j.
+                                                                                                                                                                                                  🔥
+
+
+
+
+                                                                                                         ...
+                                                                                                                 ❄️
+ does it start?     2.
+                                                                                                                                                 j.                               Embeddings                LLM              Score
+                                                                 LLM
+
+
+
+
+                                                                                                                                                                       ...
+                                                                                                                             j.                       3.                                       Projector
+
+
+
+
+                                                                                                                       ...
+                                                                                                    j.
+
+
+
+
+                                                                                          ...
+                          ...      (iii) Q+                                                                      LLM                                                      K-Means
+
+
+
+
+                                                                                                                                              ...
+
+                                                                                                                                                            ...
+                                                                                                                                  ...
+                                                                                   ⓝ 2.
+
+
+
+
+                                                                                                         ...
+                                                                                                                                                                                                                     ...
+                                                                                                                                                                                          User
+                    n.                                                                                                       n.                       j.
+                                   (iv) Q+    ...                                                   n.                                  Ground                                           Qeury Q            ALL Candidate
+                                                                                                                                         Truth                                                              Embeddings
+                           (a) Existing LLM rankers                                                                                                               (b) Training of LRanker
+ Candidates        Step 1. Get Query                                   Step 2. Get Partition                                                                       Step 3. Update               Step 4. Obtain Final Ranking
+ Embeddings           Embedding                                            Embedding                                                                              Query Embedding        d-th depth Query Embeddings Final Rank
+                                                                                    Retained
+                         Original Query
+                                                            1.                      Candidates                                                                      Updated Query
+                                                                                                                                                                    Embedding
+                                                                                                                                                                                                                            ① 1.
+                                                                        Retain                           Partition
+                                                                                                                                                                                                                            ② n.
+                         Embedding                                                                                                                               Average                                   Average    Rank
+           +Q                                               2.          Top                              Embedding
+                                                    Rank                                                                                  +
+     ...
+
+
+
+
+                  LRanker                                                                 LRanker
+
+                                                                 ...
+
+
+
+
+                                                                                                                                                                                                                                   ...
+                                                                                                                                                      ...
+                                                                                  ...
+                                                                         ...
+
+
+
+
+                                                                                                               ...
+                                                                                                                                                                                                                            ⓝ 2.
+
+
+
+
+                                                                                                                                                                                                   ...
+                                                            n.                                                                                                     Update d
+                                                                                                                                                                   Rounds
+
+                                                                                                (c) Testing of LRanker
+
+
+
+Figure 1: Compared with existing LLM rankers on large-candidate tasks, LRanker incorporates
+advanced designs in both the representation of candidate information and the inference strategies
+used during testing. Note that the spark icon denotes models that require fine-tuning, while
+the snowflake icon denotes models with frozen weights. (a) Existing LLM rankers generally adopt
+four input formats (highlighted in the red box): (i) query only, (ii) query with a single candidate, (iii) query
+with candidate pairs, and (iv) query with the complete candidate list. The (iv) setting is fundamentally
+constrained by the limited context length of LLMs in massive-candidate scenarios, while the first three
+fail to incorporate global candidate-level information, leading to systematic biases in ranking. (b) LRanker
+’s training pipeline. In Stage 1 (data preparation), offline candidate embeddings are randomly split and
+clustered by K-means to obtain centroid embeddings. In Stage 2 (training), these centroids are passed
+through the learnable projector and injected into the LLM decoder via a special placeholder token, yielding
+query embeddings that already condition on global candidate information and are optimized with a ranking
+                                                                                       (0)
+loss. (c) Graph-based test-time scaling. Step 1 obtains an initial query embedding Eq on the full candidate
+                   (0)
+set. Step 2 uses Eq to retain top-ranked candidates within each partition and recompute partition-specific
+embeddings. Step 3 updates the query embedding by averaging embeddings from multiple partitions and
+                                                                            (t)
+repeating this elimination-and-update process for d rounds, producing {Eq }dt=0 . Step 4 averages the scores
+computed from these embeddings to obtain the final ranking, enabling robust performance across diverse
+candidate scales.
+
+
+obtain offline base encoder embeddings e(ci ) for each candidate ci and cache them for reuse during training
+and testing. To capture the global distributional structure of candidates, we then apply K-means clustering
+on these embeddings:
+                              {G1 , G2 , . . . , GK } = KMeans({e(c1 ), . . . , e(cN )}),                 (3)
+where Gk represents the k-th cluster. Each cluster centroid is computed as
+
+                                                                                                     1 ∑︂
+                                                                                          gk =            e(ci ).                                                                                                                  (4)
+                                                                                                    |Gk |
+                                                                                                                     ci ∈Gk
+
+
+The K centroids are concatenated and then projected into the LLM embedding space by a learnable projector:
+
+                                                                          g = [g1 ; g2 ; . . . ; gK ],                            g̃ = Pϕ (g),                                                                                     (5)
+
+where Pϕ is implemented as a small MLP whose parameters ϕ are trained jointly with the LLM parameters
+θ. In Figure 1(b), this corresponds to the red-boxed “Centroid Embeddings” and “Projector” modules that
+transform offline candidate embeddings into a single aggregated vector. Appendix E.2 gives the motivation for
+using k-means centroids as a compressed summary of the candidate pool; this choice is supported empirically
+by the aggregation ablation (Appendix E.1) and the sensitivity study (Appendix E.3).
+
+
+                                                                                                                 4
+
+
+# PDF 第 5 页
+
+Published in Transactions on Machine Learning Research (10/2026)
+
+
+
+
+LLM as a Decoder. The LLM fθ serves as a decoder that jointly encodes the query and the aggregated
+candidate information. We design an input prompt that integrates the user query q with the projected
+aggregated candidate embedding g̃, as shown in Appendix A and Stage 2 of Figure 1(b). Concretely, we
+construct a discrete token sequence the in-context input (x1 , x2 , . . . , xL ) that includes system instructions,
+the textual query q, and a special placeholder token <|embedding|> at a fixed position p. Let Etok be the
+LLM token embedding matrix. We first map all tokens to embeddings and then replace the embedding at
+position p by the continuous vector g̃:
+
+                                                  Etok (xt ), t ̸= p,
+                                               {︄
+                                         xt =                                                                   (6)
+                                                  g̃,         t = p.
+
+The resulting sequence of input embeddings X0 = (x1 , . . . , xL ) is then fed into the LLM, producing the
+hidden representations (z1 , . . . , zL ) = fθ (X0 ), where zt denotes the final-layer hidden state at position t.
+Operationally, this is equivalent to using a single-token soft prompt: the placeholder position is occupied by a
+continuous vector g̃ rather than a discrete token embedding, and gradients flow back to both Pϕ and fθ . No
+additional modifications to intermediate layers are required.
+To define a query embedding, we explicitly append an end-of-sequence token <eos> to the prompt. For clarity,
+we use <eos> as a generic notation for the model-specific end-of-text token (e.g., the end-of-sequence token
+in Qwen-3). For a query q with Tq textual tokens, the full input also contains the instruction and injected
+soft-prompt positions. The pooling operation below uses only the Tq query-token positions and the <eos>
+position. Let zq,t denote the hidden state of the t-th query token and zq,eos the hidden state at the <eos>
+position returned by fθ . Because the <eos> position is used by the LLM to predict the next token, we refer
+to zq,eos as the “next-token” hidden state in the sequel. The final query embedding is obtained by averaging
+over all query-token hidden states and this next-token state:
+                                                    ⎛                   ⎞
+                                                                Tq
+                                                1 ⎝            ∑︂
+                                      hq =            zq,eos +     zq,t ⎠ .                               (7)
+                                             Tq + 1            t=1
+
+
+
+Similarly, for each candidate ci with length |ci |, we obtain an off-line candidate embedding by feeding its
+text (plus an <eos> token) into the same LLM fθ .1 Let zci ,j and zci ,eos denote the hidden states of the j-th
+candidate token and the <eos> position, respectively. We define
+                                                    ⎛                        ⎞
+                                                                |ci |
+                                               1                ∑︂
+                                    hci =           ⎝zci ,eos +       zci ,j ⎠ .                            (8)
+                                          |ci | + 1             j=1
+
+
+Note that hq and hci are produced by the same LLM fθ , with the only difference that hq additionally
+conditions on the injected global candidate vector g̃ at the placeholder position.
+Finally, we compute relevance scores and rank the candidates by inner product:
+
+                           s(q, ci ) = ⟨hq , hci ⟩, π(q) = argsort {s(q, ci )}N                                (9)
+                                                                  (︁             )︁
+                                                                              i=1 ,
+
+where ⟨·, ·⟩ denotes the inner product and π(q) represents the ordered sequence of candidates. This encoder–
+decoder design (visualized in Figure 1(b)) makes it explicit that both the projector Pϕ and the LLM fθ
+are trainable, and clarifies how the continuous aggregated embedding g̃ is injected into the discrete token
+sequence to obtain query and candidate representations.
+3.2   Training LRanker
+The overall training pipeline in Figure 1(b) contains two stages. Stage 1 (Data Preparation) constructs offline
+candidate embeddings and their K-means centroids, while Stage 2 (Training) feeds the aggregated vector
+into the LLM decoder together with the user query. During this stage, we optimize all trainable parameters
+  1 For efficiency, this step can be precomputed and cached.
+
+
+
+
+                                                               5
+
+
+# PDF 第 6 页
+
+Published in Transactions on Machine Learning Research (10/2026)
+
+
+
+
+Table 2: Detailed summarization of tasks used in our ranking experiments with varying candidate
+scales. The table lists seven main RBench tasks and two additional cross-domain evaluation datasets (Rec-
+Video and Rec-Software; Appendix C).
+
+                           Dataset                  Task          Candidate Size # Queries
+                       RBench-Small
+                         Rec-Music     Recommendation                       20          12,483
+                       Routing-Balance     Routing                          20           1,620
+                       RBench-Large
+                          Rec-Movie         Recommendation               3,884          4,167
+                           Rec-Toy          Recommendation              11,925         19,413
+                          Rec-Video         Recommendation              25,600         94,800
+                         Rec-Software       Recommendation              17,600         146,400
+                         MS MARCO            Passage ranking            24,697          3,038
+                            ESCI            Product searching            4,000          3,999
+                        RBench-Ultra
+                         Rec-Clothing       Recommendation            6,805,462        185,925
+
+
+Θ = {θ, ϕ} of the LLM decoder fθ and the projector Pϕ under a ranking objective with both positive and
+negative samples. For each query q, let c+ denote the ground-truth relevant candidate and C − = {c−             −
+                                                                                                   1 , . . . , cM }
+the set of sampled negative candidates. Given the relevance score s(q, c; Θ) defined in Eq. (9), the model is
+trained to assign a higher score to c+ than to any negative candidate c− ∈ C − . Concretely, the loss function
+is defined as a softmax cross-entropy:
+
+                                                                  exp(s(q, c+ ; Θ))
+                     L(q, c+ , C − ; Θ) = − log                                                   ,           (10)
+                                                  exp(s(q, c+ ; Θ)) +    c− ∈C − exp(s(q, c ; Θ))
+                                                                                           −
+                                                                      ∑︁
+
+where s(q, c; Θ) is the inner-product score between the query and candidate embeddings produced by LRanker.
+
+Random partition sampling. In Figure 1(b), the “Random Split” module reflects a key design for robust
+training: random partition sampling. To improve the robustness of the aggregated candidate representation
+and prepare the model for test-time scaling, we introduce this strategy during training. For each training
+instance with candidate set C = {c1 , . . . , cN }, we first randomly split C into M disjoint subsets:
+                                                                        ′
+                             C = C (1) ∪ · · · ∪ C (M ) ,   C (m) ∩ C (m ) = ∅ for m ̸= m′ .                  (11)
+
+At each optimization step, we then uniformly sample one index r ∈ {1, . . . , M } and compute the aggregated
+candidate vector
+                                       g̃(r) = Pϕ Aggregate(C (r) ) ,                                   (12)
+                                                 (︁                )︁
+
+where Aggregate(·) denotes the K-means-based centroid extraction described in Section 3.1. The sampled
+vector g̃(r) is injected into the prompt via the special placeholder token (Eqs. (4)–(5)), and the LLM decoder
+                                        (r)
+fθ produces the query embedding hq and candidate embeddings. These embeddings are then used to
+compute scores s(q, c; Θ) and update the parameters via the loss L(q, c+ , C − ; Θ).
+This random partition sampling serves as a form of data augmentation over candidate contexts: during
+training, the model sees each query with many different subsets of candidates and candidate scales. We
+emphasize that this partitioning is random by design rather than based on semantic, user, or temporal
+structure: a structured partition would tie every view to the same grouping, whereas random splits are
+intended to give the ensemble diverse views. We present this as a motivation; we do not claim that random
+partitioning makes the learned, pruned ensemble an unbiased or variance-reducing estimator. Because the final
+ranking score is still an inner product computed per candidate (Eq. (9)), random partitioning only diversifies
+the contexts in which the query embedding is formed and never severs a query–candidate relationship.
+Random partition sampling is intended to make the “Query Embedding” output in Figure 1(b) less sensitive
+
+
+                                                              6
+
+
+# PDF 第 7 页
+
+Published in Transactions on Machine Learning Research (10/2026)
+
+
+
+
+to the particular candidate context. Consequently, at test time, LRanker can naturally leverage multiple
+candidate partitions of different sizes and aggregate their contributions for improved ranking performance, as
+discussed in Section 3.3.
+3.3   Graph-Based Test-Time Scaling
+Our test-time scaling mechanism allocates additional LLM query encodings to partition-conditioned repre-
+sentations while holding model parameters fixed. Motivated by ensemble learning (Zhou, 2025; Breiman,
+1996; Freund & Schapire, 1997; Wolpert, 1992), it combines query embeddings and averages their ranking
+scores across refinement rounds (Figure 1(c)). This can improve ranking quality, but does not guarantee
+monotonic improvements as width or depth increases. With cached candidate embeddings and the linear
+scoring rule, averaging scores is algebraically equivalent to scoring with the average query embedding; the
+additional computation changes how that query representation is constructed.
+                                                                                                        (0)
+Concretely, for a ranking task with N candidates, we first obtain an initial query embedding Eq using
+the proposed encoder–decoder framework applied to the full candidate set (Step 1 in Figure 1(c)). Based
+      (0)
+on Eq , we perform an elimination step (Step 2): the candidates are partitioned into k disjoint subsets
+of size approximately N/k, and within each subset we retain only the top-ranked candidates according to
+  (0)
+Eq . This yields a reduced candidate pool C (1) that is still diverse but more focused on promising items.
+As in training, this partition into k subsets is drawn uniformly at random rather than by semantic, user, or
+temporal grouping, so that the views are not all tied to one grouping.
+For each of the k subsets in this reduced pool, we recompute the aggregated candidate information (via the
+same K-means-based encoder in Section 3.1) and obtain a new query embedding conditioned on that subset
+                                                                                (0)
+(Step 3). This yields k embeddings, which are then averaged with the original Eq to produce an updated
+              (1)
+embedding Eq :                                     (︄                )︄
+                                                            k
+                                               1          ∑︂
+                                     Eq =
+                                       (1)
+                                                     Eq +
+                                                      (0)        (0)
+                                                               Eq,m ,                                 (13)
+                                            k+1           m=1
+        (0)
+where Eq,m denotes the embedding obtained from the m-th partition in the first elimination round. Intuitively,
+ (1)
+Eq aggregates information from multiple “views” of the candidate set.
+Although the initial centroids are global, the pool retained in Step 2 is selected by the query-conditioned
+              (0)
+embedding Eq ; the centroids recomputed over this retained pool in subsequent rounds are therefore implicitly
+query-conditioned, giving LRanker a lightweight form of query-aware aggregation rather than relying on a
+single fixed global summary. This elimination-and-update process can be repeated for multiple iterations,
+                                       (0)   (1)      (d)
+producing a sequence of embeddings Eq , Eq , . . . , Eq . At test time (Step 4), the final ranking score for a
+candidate c is computed by averaging its scores across all embeddings in the sequence:
+                                                              d
+                                                         1 ∑︂
+                                       sfinal (q, c) =          s (t) (q, c),                                 (14)
+                                                       d + 1 t=0 Eq
+
+                                                                (t)
+where sE (t) (q, c) is the score computed with embedding Eq           using the same inner-product function as in
+         q
+Eq. (9).
+We refer to k (the number of partitions per elimination step) as the width of test-time scaling, and to
+d (the number of embedding update iterations) as its depth. Together, this forms a graph-based scaling
+procedure, where embeddings propagate along a graph of candidate partitions to refine query representations
+iteratively, as illustrated in Figure 1(c). Here “graph-based” refers to this induced structure—nodes are the
+partition-conditioned query embeddings produced at each round and edges are the averaging/propagation
+operations that combine them into the next embedding—rather than a graph neural network: there is no
+learned message passing and no explicit adjacency matrix is constructed. In practice, both width k and
+depth d are selected based on validation performance, and the best hyperparameters are directly applied at
+inference time. Test-time scaling adds d · k partition-conditioned query encodings to the initial one (1 + d · k
+query encodings per query), since each of the d rounds performs k partition encodings. These are logical
+
+
+                                                         7
+
+
+# PDF 第 8 页
+
+Published in Transactions on Machine Learning Research (10/2026)
+
+
+
+
+                                              10                         Query offsets ×3.5
+
+
+
+
+                                               5
+
+
+
+                         t-SNE dimension 2
+                                               0
+
+
+
+
+                                             −5
+
+
+
+
+                                             −10
+
+
+                                               −15   −10           −5            0            5       10    15
+                                                                        t-SNE dimension 1
+
+                                                           Candidates          Ground truth       Average
+                                                           100→1               50→1               25→1
+
+
+Figure 2: Qualitative visualization of partition-conditioned query embeddings and their average
+(query offsets from the average magnified 3.5× for clarity). In this example, the average is closer to the
+ground-truth item in the two-dimensional plot; distances in this visualization do not establish improvements
+in the original embedding space.
+
+
+encoding evaluations, not necessarily separate GPU invocations: partitions may be batched within a round,
+but the d refinement rounds are sequentially dependent. Each round also prunes candidates and recomputes
+per-partition centroids online from the cached offline embeddings (no re-encoding), and the final scores use all
+d + 1 query embeddings (Eq. (14)); unlike the number of LLM passes, the cost of these steps grows with the
+number of candidates. With the validation-selected k and d, Table 17 reports latency increases of 1.2–7.8%
+over direct ranking; these reported wall-clock measurements are distinct from the encoding count.
+3.4   Qualitative Illustration
+We provide a qualitative illustration in Figure 2 to show how LRanker ’s test-time scaling mechanism leverages
+multiple query embeddings to enhance representation quality compared to using a single embedding in a
+dual-tower setup. On a recommendation dataset with 100 candidates, we apply t-SNE to visualize candidate
+embeddings, the ground-truth item embedding, and the query embeddings produced at different N → 1 scales.
+The plots indicate that the averaged query embedding from test-time ensemble integrates complementary
+strengths from individual embeddings and qualitatively appears closer to the ground-truth, providing intuitive
+evidence for its potential to improve ranking performance.
+
+4     Experiments
+To explore the capability of LLMs for large-candidate ranking, we conduct a comprehensive training and
+evaluation of the proposed LRanker across seven interdisciplinary tasks in LLM ranking bench (RBench)
+with varying candidate scales. We then compare its performance against both general ranking baselines and
+domain-specific methods. We begin by introducing the tasks within the LLM ranking framework.
+Task description. The details of the tasks are summarized across three scenarios in Table 2.
+
+• RBench-Large. For the large-candidate ranking scenario, we employ four widely used datasets, where
+  the number of candidates ranges from several thousand to over ten thousand as shown in Table 2. We
+
+
+                                                                           8
+
+
+# PDF 第 9 页
+
+Published in Transactions on Machine Learning Research (10/2026)
+
+
+
+
+  begin our experiments with two sequential recommendation datasets, MovieLens ml-1m (Rec-Movie) (Hou
+  et al., 2024b) and Amazon Toys (Rec-Toy) (McAuley et al., 2015; Ni et al., 2019). For both tasks, following
+  prior studies (Geng et al., 2022; Hua et al., 2023), we construct each sample by extracting 20 consecutive
+  interactions as the historical sequence, while designating the 21st interaction as the ground-truth item. For
+  evaluation, we adopt the widely used leave-one-out strategy. In addition, we adopt datasets from passage
+  ranking and product search tasks, namely MS MARCO (Bajaj et al., 2016) and ESCI (Reddy et al., 2022),
+  respectively. For both datasets, we assign one positive sample to each query and construct the negative
+  sample set for each query by aggregating the negative samples from all queries. We split the data into
+  training, validation, and test sets using an 8:1:1 ratio.
+• RBench-Ultra. This scenario is designed to investigate the capability limits of the LLM-based LRanker
+  in addressing ultra-large ranking tasks with candidate pools at the million scale. To this end, we employ
+  the sequential recommendation dataset Amazon Clothing (Rec-Clothing) (McAuley et al., 2015; Ni et al.,
+  2019), which contains nearly 7 million candidate items as shown in Table 2. For this task, we follow the
+  same setting as in the RBench-Large setup, namely extracting 20 consecutive interactions as the historical
+  sequence and designating the 21st interaction as the ground-truth item. Evaluation is also conducted using
+  the widely adopted leave-one-out strategy.
+• RBench-Small. We design this scenario to explore the capability of LRanker in ranking scenarios with
+  relatively small candidate sets, such as the re-ranking stage in recommender systems. To this end, following
+  prior work (Feng et al., 2025; 2024), we adopt the sequential recommendation task Rec-Music and the
+  LLM routing task Routing-Balance, both with 20 candidates as shown in Table 2, which is fully consistent
+  with the setting in (Feng et al., 2025).
+
+Baselines and metrics. We evaluate a variety of baseline methods across three scenarios. The baselines
+are categorized into two groups: (a) General baselines that apply across tasks, and (b) Task-specific
+baselines tailored to each task. For all methods, we primarily use Mean Reciprocal Rank (MRR) (Voorhees
+et al., 1999; Cremonesi et al., 2010) and Normalized Discounted Cumulative Gain (NDCG@K) (Järvelin &
+Kekäläinen, 2002; Burges et al., 2005; Liu et al., 2009) with K = 10 to evaluate ranking performance in the
+main text.
+
+• General baselines. We consider two categories of general baselines: retrieval-based methods and LLM-
+  based methods. In retrieval-based methods, user queries or histories are treated as the query, while
+  candidates are regarded as the corpus. We employ both a classical probabilistic retrieval model and a
+  modern dense retrieval model: 1) BM25 (Robertson et al., 2009), a traditional probabilistic retrieval
+  function that leverages term frequency, inverse document frequency, and document length normalization. 2)
+  Contriever (Izacard et al., 2021), a state-of-the-art dense retrieval model trained with contrastive learning
+  and hard negatives.
+• Task-specific baselines. For the recommendation tasks in scenarios of RBench-Large and
+  RBench-Ultra, following prior work on large-scale recommendation (Rajput et al., 2023), we implemented
+  five sequential recommendation baselines: 1) FM (Rendle, 2010): A general predictive model that efficiently
+  captures all pairwise feature interactions, widely used as a strong baseline for recommendation and CTR
+  prediction. 2) BERT4Rec (Sun et al., 2019): A sequential recommender that applies the bidirectional
+  Transformer (BERT) architecture to user–item sequences, enabling effective modeling of complex item
+  dependencies. 3) GRU4Rec (Hidasi et al., 2015): A session-based recommendation model that leverages
+  gated recurrent units (GRUs) to capture sequential dependencies in user interaction data. 4) SASRec (Kang
+  & McAuley, 2018): A Transformer-based sequential recommender that employs self-attention to model
+  both short- and long-term user preferences. 5) Tiger (Rajput et al., 2023): A state-of-the-art generative
+  retrieval framework designed for large-scale recommendation, which encodes items into semantic IDs and
+  autoregressively generates them for efficient ranking under massive candidate sets.
+  For the recommendation tasks in RBench-Small scenario, we follow the baseline setup in (Feng et al.,
+  2025) and adopt three representative methods: 1) SASRec (Kang & McAuley, 2018): A self-attention-based
+  sequential recommender that models users’ sequential behavioral patterns using a Transformer architecture.
+  2) BPR (Rendle et al., 2012): A pairwise ranking method that optimizes sequential recommendation by
+
+
+                                                       9
+
+
+# PDF 第 10 页
+
+Published in Transactions on Machine Learning Research (10/2026)
+
+
+Table 3: Model performance comparison with general ranking baselines and task-specific baselines
+across four tasks on NDCG@10 and MRR. Left: Rec-Movie and Rec-Toy. Right: MS MARCO and ESCI.
+Bold and underline denote the best and second-best results. For a fair comparison, all learnable baselines
+are fine-tuned on the same per-dataset training splits as LRanker under an identical train/validation/test
+protocol; no baseline is evaluated zero-shot.
+
+                              Rec-Movie      Rec-Toy                                         MS MARCO           ESCI
+           Model             NDCG@10 MRR NDCG@10 MRR                     Model              NDCG@10 MRR NDCG@10 MRR
+ General Ranking Baselines                                      General Ranking Baselines
+           BM25                0.18   0.54   0.37   0.42                  BM25               34.77   26.28   33.70     23.77
+         Contriever            0.24   0.43   0.84   1.11                Contriever           44.36   33.29   29.41     26.17
+   Task-specific Baselines                                       Task-specific Baselines
+            FM                 2.35   2.01   0.95   0.98            RankBERT-110M            42.26   28.59   42.39     31.45
+         BERT4Rec              4.08   3.56   1.26   1.31          Multilingual-E5-560M       53.73   46.49   53.17     48.43
+         GRU4Rec               4.12   3.59   1.59   1.46         KaLM-mini-instruct-0.5B     50.57   40.07   55.21     50.28
+          SASRec               4.36   3.84   1.65   1.52         BGE-Rerank-v2-m3-568M       53.43   47.74   52.02     48.10
+           Tiger               7.37   6.12   2.99   2.33            RankLLaMA 8B             52.22   48.83   55.78     52.37
+
+          LRanker             8.02    7.80   3.21   2.42                 LRanker             54.80   49.28   58.80     57.01
+
+
+
+  encouraging observed items to be ranked higher than unobserved ones. 3) R1-Rec (Lin et al., 2025): A rein-
+  forcement learning-based framework that directly optimizes retrieval-augmented LLMs for recommendation
+  tasks using downstream feedback. As for the routing task, we compared three representative routers: 1)
+  RouterKNN (Hu et al., 2024): A simple yet effective routing baseline that assigns queries to models by
+  retrieving similar examples and applying majority voting. 2) RouterBERT (Ong et al., 2024): A lightweight
+  BERT model fine-tuned for routing decisions using classification over task labels. 3) GraphRouter (Feng
+  et al., 2024): A state-of-the-art graph-based router that balances performance and cost through structural
+  modeling.
+  Finally, for the passage ranking and product search tasks, we implemented five specialized ranking
+  baselines: 1) RankBERT-110M (Nogueira & Cho, 2019): A BERT-based passage reranker fine-tuned on MS
+  MARCO relevance judgments, treating ranking as a binary classification problem. 2) Multilingual-E5-560M
+  (Wang et al., 2022): A multilingual embedding model optimized for retrieval and ranking tasks, trained
+  with contrastive learning objectives to generate semantically meaningful embeddings across languages. 3)
+  KaLM-mini-instruct-0.5B (Hu et al., 2025): A 0.5B-parameter multilingual embedding model, instruction-
+  tuned for retrieval and ranking tasks. 4) BGE-Rerank-v2-m3-568M (Xiao et al., 2024): A state-of-the-art
+  reranker from the BGE series, fine-tuned on large-scale relevance datasets to enhance cross-encoder-based
+  ranking performance. 5) RankLLama-8B (Ma et al., 2024): A ranking-specialized version of Llama-2-8B
+  fine-tuned for passage ranking using pairwise and listwise objectives.
+
+We make the intended scale regime of each baseline explicit. The RBench-Small recommendation and
+routing baselines (e.g., SASRec, BPR, R1-Rec, GraphRouter) and the passage/product reranking baselines
+(RankBERT, Multilingual-E5, KaLM, BGE-Rerank-v2, RankLLaMA) are designed for small-to-moderate
+reranking and are accordingly evaluated in the RBench-Small and RBench-Large scenarios; they are not
+intended as million-scale competitors. Our million-scale evaluation instead compares against recommenders
+built for large candidate pools: on the 6.8M-candidate Rec-Clothing task (RBench-Ultra, Table 4) we use the
+sequential recommenders BERT4Rec, GRU4Rec, and SASRec together with the generative-retrieval model
+Tiger (Rajput et al., 2023), and the scalability study in Appendix D extends the LRanker–Tiger comparison
+to 48M candidates, where LRanker’s MRR degrades by roughly 25% from 6.8M to 48M versus around 50%
+for Tiger.
+4.1   LRanker Outperforms General Ranking Methods and Task-Specific Baselines
+In the RBench-Large scenario, we compare the 0.6B-sized LRanker across four tasks (Table 3). Relative to
+the strongest baseline in each MRR column, the improvements are 27.5% on Rec-Movie (7.80 vs. 6.12), 3.9%
+on Rec-Toy (2.42 vs. 2.33), 0.9% on MS MARCO (49.28 vs. 48.83), and 8.9% on ESCI (57.01 vs. 52.37). The
+corresponding NDCG@10 improvements are 8.8%, 7.4%, 2.0%, and 5.4%. Thus, the gains differ substantially
+by task and metric; LRanker has the highest reported point estimate in each column, but these comparisons
+do not establish statistical significance.
+
+
+                                                           10
+
+
+# PDF 第 11 页
+
+Published in Transactions on Machine Learning Research (10/2026)
+
+
+
+
+Table 4: Compared with state-of-the-art domain-specific baselines, LRanker consistently out-
+performs them across both ultra-long and ultra-short scenarios. Each task is evaluated with the
+task-specific metric described in Section 4; values are absolute (%), with the best in bold and the second
+best underlined. Rec-Music and Routing-Balance belong to the RBench-Small scenario, while Rec-Clothing
+belongs to the RBench-Ultra scenario. This table reports the same results previously shown as a normalized
+bar chart; absolute values are given here because the three tasks operate on very different scales.
+
+                     Task (Scenario)    Method                           Performance (%)
+                     Rec-Music — RBench-Small, 20 candidates
+                                      SASRec (Kang & McAuley, 2018)            22.0
+                                      BPR (Rendle et al., 2012)                23.7
+                                      R1-Rec (Lin et al., 2025)                17.2
+                                      IRanker (Feng et al., 2025)              29.2
+                                      LRanker                                  37.0
+                     Routing-Balance — RBench-Small, 20 candidates
+                                       GraphRouter (Feng et al., 2024)         21.7
+                                       RouterBert (Ong et al., 2024)           22.0
+                                       RouterKNN (Hu et al., 2024)             29.6
+                                       IRanker (Feng et al., 2025)             24.4
+                                       LRanker                                 31.4
+                     Rec-Clothing — RBench-Ultra, 6.8M candidates
+                                       BERT4Rec (Sun et al., 2019)             0.26
+                                       GRU4Rec (Hidasi et al., 2015)           0.25
+                                       SASRec (Kang & McAuley, 2018)           0.29
+                                       Tiger (Rajput et al., 2023)             0.37
+                                       LRanker                                 0.47
+
+
+
+4.2   LRanker Achieves Superior Results in Both RBench-Ultra and RBench-Small Scenarios
+In RBench-Small and RBench-Ultra, we compare the 0.6B-sized LRanker with the task-specific baselines in
+Table 4. On Rec-Music, the score increases from 29.2% for IRanker to 37.0% for LRanker: a 7.8-percentage-
+point increase, or 26.7% relative improvement. On Routing-Balance, it increases from 29.6% for RouterKNN
+to 31.4%: 1.8 percentage points, or 6.1% relative improvement. On Rec-Clothing, with 6,805,462 candidates,
+the score increases from 0.37% for Tiger to 0.47%: 0.10 percentage points, or 27.0% relative improvement.
+These are full-method comparisons; they do not isolate the contribution of test-time scaling on the million-scale
+task.
+4.3   Ablation Studies Confirm the Effectiveness of LRanker ’s Key Components
+To provide a comprehensive understanding of the key components of LRanker, we conduct a series of
+experiments to investigate the effect of different components.
+
+• w/o global info: Evaluates the contribution of incorporating global candidate information. This variant
+  removes the clustered embedding input and its associated projector from the LRanker framework.
+• w/o test-time ensemble: Assesses the impact of the test-time ensemble mechanism. In this setting,
+  LRanker performs ranking solely using the initial embedding generated by the LLM.
+• w/o LoRA: Examines the role of LoRA-based training. Here, the LLM parameters are frozen during
+  training, and only the projector is fine-tuned.
+
+We report the evaluation results on Rec-Movie, Rec-Toy, MS MARCO, and ESCI datasets in Figure 3. It can
+be observed that removing global candidate information causes a clear degradation across all tasks. Without
+clustered embeddings and the corresponding projector, the model fails to capture global context, which
+limits its ability to discriminate among candidates and lowers ranking accuracy. Removing the test-time
+ensemble mechanism also leads to reduced performance. Without the ensemble, the model relies solely on
+a single embedding from the LLM, which weakens its adaptability to task-specific variations and reduces
+robustness. Nevertheless, the results without this mechanism remain reasonably strong, suggesting that the
+
+
+                                                       11
+
+
+# PDF 第 12 页
+
+Published in Transactions on Machine Learning Research (10/2026)
+
+
+
+
+    Relative Performance (LRanker = 1)
+                                     1.2
+                                            w/o global info   w/o test-time ensemble        w/o lora           LRanker
+                                                  7.6% 7.4%   7.8%              2.3% 2.3%      2.4%                   47.7% 46.9% 49.3%           55.2% 54.0% 57.0%
+                                     1.0
+                                           6.9%                         2.1%                                  43.5%                       50.3%
+                                     0.8
+
+                                     0.6
+
+                                     0.4
+
+                                     0.2
+
+                                     0.0
+                                                  Rec-Movie                       Rec-Toy                             MS MARCO                       ESCI
+                                                                                                       Task
+Figure 3: Ablation studies confirm that each component of LRanker contributes positively to the
+overall performance. To further examine their roles, we evaluate three ablated settings: (i) w/o global info
+removes aggregated candidate information, excluding the clustered embedding input and its projector; (ii)
+w/o test-time ensemble disables the ensemble mechanism, relying only on the initial embedding from the
+LLM; and (iii) w/o LoRA freezes LLM parameters during training and only fine-tunes the projector. Bar
+heights are normalized to the full model; annotations give rounded absolute MRR in percent. As shown across
+Rec-Movie, Rec-Toy, MS MARCO, and ESCI, removing any component consistently leads to performance
+degradation.
+
+
+ensemble mainly serves as a performance booster. This indicates that while test-time ensemble can further
+improve ranking quality, users who prioritize inference efficiency may choose to omit it with only a modest
+loss in performance. This highlights the flexibility of LRanker in accommodating different application needs.
+Eliminating LoRA-based training likewise results in a performance drop. Freezing the LLM parameters and
+only fine-tuning the projector prevents the model from learning task-specific adaptations, making it harder
+to fully exploit the LLM’s representational capacity. Beyond these component ablations, LRanker is also
+robust to its main hyperparameters: it outperforms the strongest baseline at every number of centroids
+K ∈ {10, 20, 30, 40, 50} (Appendix E.3, Figure 5) and at every centroid dimensionality in {256, 512, 768, 1024}
+(Appendix E.4, Figure 6), while the validation-selected test-time width and depth add below 8% latency over
+direct ranking (Appendix F.4, Table 17).
+
+5         Additional Related Work
+
+Recent works have explored leveraging large language models (LLMs) for ranking under different paradigms.
+Token-space ranking methods treat LLMs as text rankers by converting queries and candidates into textual
+prompts, either through iterative elimination (IRanker (Feng et al., 2025), PRP (Qin et al., 2023)) or one-shot
+generation (DRanker (Feng et al., 2025), RankVicuna (Pradeep et al., 2023)). However, these approaches
+face efficiency and context length limitations for large candidate sets. Embedding-based paradigms address
+this: single-tower methods (RankLLaMA (Ma et al., 2024)) use neural scoring heads but require independent
+candidate scoring, while dual-tower methods improve efficiency through pre-computed embeddings but limit
+expressiveness with single query embeddings. Generative LLM approaches have shown strong performance
+across diverse ranking tasks (Liu et al., 2024a; Sun et al., 2023b; Yoon et al., 2024; Chen et al., 2025a; Hou
+et al., 2024c). Prompting-based methods (PRP (Qin et al., 2023), LLM4Rec (Hou et al., 2024b)) leverage
+LLM generalization with minimal modification, while instruction tuning approaches (GPT4Rec (Li et al.,
+2023a), RankRAG (Yu et al., 2024)) fine-tune models for domain-specific ranking signals. These works
+highlight LLMs’ potential as general-purpose rankers while exposing limitations in efficiency, scalability, and
+complex reasoning.
+Relation to two-stage retrieve-then-rerank pipelines. Production ranking systems often adopt a
+two-stage cascade: a lightweight first stage retrieves a shortlist and a heavier model reranks it. LRanker targets
+a different regime, direct full-corpus ranking, and the two designs make different trade-offs. A first-stage cut
+can drop relevant candidates before reranking, and the reranker sees only the shortlist. LRanker conditions
+
+
+                                                                                                  12
+
+
+# PDF 第 13 页
+
+Published in Transactions on Machine Learning Research (10/2026)
+
+
+
+
+on a summary of the whole pool given by K aggregated centroids, with a prompt length that is independent
+of the number of candidates for fixed K; it still scores every candidate and prunes candidates during test-time
+scaling (Section 3.3). The individual components of a standard cascade appear as separately evaluated
+baselines—dense and sparse retrievers (BM25, Contriever) and strong neural rerankers (RankLLaMA, BGE-
+Rerank-v2, Multilingual-E5)—against which LRanker ranks competitively or better (Table 3). We have not
+evaluated an end-to-end cascade, so we make no claim about how LRanker compares with one in accuracy or
+latency.
+Scope of the evaluation. All experiments use static benchmark snapshots. We did not evaluate streaming
+updates, deletions, long-tail or cold-start performance, or an end-to-end retrieve-then-rerank cascade; the
+discussion of these settings in this section and in Appendices C.4 and C.5 describes design considerations, not
+measured behavior.
+
+6   Conclusion
+We presented LRanker, a framework for scaling LLM ranking to millions of candidates with test-time scaling.
+Compact candidate aggregation and cached embedding-based scoring support large candidate pools, while
+partition-conditioned query refinement and score ensembling use additional inference computation to improve
+ranking quality. Experiments across the three RBench scenarios, including the recommendation task with
+more than 6.8M candidates, support the effectiveness of this combination against the evaluated baselines.
+Ablations demonstrate the contribution of test-time ensembling alongside candidate aggregation. These
+findings support million-scale ranking and the utility of additional test-time computation in the evaluated
+settings; they do not establish a universal compute–performance scaling law or superiority over end-to-end
+retrieve-then-rerank cascades. Future work will investigate broader ranking tasks and adaptive allocation of
+test-time computation under explicit latency budgets.
+
+References
+Payal Bajaj, Daniel Campos, Nick Craswell, Li Deng, Jianfeng Gao, Xiaodong Liu, Rangan Majumder,
+  Andrew McNamara, Bhaskar Mitra, Tri Nguyen, et al. Ms marco: A human generated machine reading
+  comprehension dataset. arXiv preprint arXiv:1611.09268, 2016.
+Leo Breiman. Bagging predictors. Machine learning, 24(2):123–140, 1996.
+Chris Burges, Tal Shaked, Erin Renshaw, Ari Lazier, Matt Deeds, Nicole Hamilton, and Greg Hullender.
+ Learning to rank using gradient descent. In Proceedings of the 22nd international conference on Machine
+ learning, pp. 89–96, 2005.
+Zhe Cao, Tao Qin, Tie-Yan Liu, Ming-Feng Tsai, and Hang Li. Learning to rank: from pairwise approach to
+  listwise approach. In Proceedings of the 24th international conference on Machine learning, pp. 129–136,
+  2007.
+Yang Chen, Min Zhang, Yiqun Wu, and Yanyan Liu. Rank-r1: Enhancing reasoning in llm-based document
+  reranking. arXiv preprint arXiv:2503.06034, 2025a.
+Yiqun Chen, Qi Liu, Yi Zhang, Weiwei Sun, Xinyu Ma, Wei Yang, Daiting Shi, Jiaxin Mao, and Dawei Yin.
+  Tourrank: Utilizing large language models for documents ranking with a tournament-inspired strategy. In
+  Proceedings of the ACM on Web Conference 2025, pp. 1638–1652, 2025b.
+Paolo Cremonesi, Yehuda Koren, and Roberto Turrin. Performance of recommender algorithms on top-n
+  recommendation tasks. In Proceedings of the fourth ACM conference on Recommender systems, pp. 39–46.
+  ACM, 2010.
+Tao Feng, Yanzhen Shen, and Jiaxuan You. Graphrouter: A graph-based router for llm selections. arXiv
+  preprint arXiv:2410.03834, 2024.
+Tao Feng, Zhigang Hua, Zijie Lei, Yan Xie, Shuang Yang, Bo Long, and Jiaxuan You. Iranker: Towards
+  ranking foundation model. arXiv preprint arXiv:2506.21638, 2025.
+
+
+                                                      13
+
+
+# PDF 第 14 页
+
+Published in Transactions on Machine Learning Research (10/2026)
+
+
+
+
+Yoav Freund and Robert E Schapire. A decision-theoretic generalization of on-line learning and an application
+  to boosting. Journal of computer and system sciences, 55(1):119–139, 1997.
+
+Shijie Geng, Shuchang Liu, Zuohui Fu, Yingqiang Ge, and Yongfeng Zhang. Recommendation as language
+  processing (rlp): A unified pretrain, personalized prompt & predict paradigm (p5). In Proceedings of the
+  16th ACM conference on recommender systems, pp. 299–315, 2022.
+
+Balázs Hidasi, Alexandros Karatzoglou, Linas Baltrunas, and Domonkos Tikk. Session-based recommendations
+  with recurrent neural networks. arXiv preprint arXiv:1511.06939, 2015.
+
+Yupeng Hou, Jiacheng Li, Zhankui He, An Yan, Xiusi Chen, and Julian McAuley. Bridging language and
+  items for retrieval and recommendation. arXiv preprint arXiv:2403.03952, 2024a.
+
+Yupeng Hou, Junjie Zhang, Zihan Lin, Hongyu Lu, Ruobing Xie, Julian McAuley, and Wayne Xin Zhao. Large
+  language models are zero-shot rankers for recommender systems. In European Conference on Information
+  Retrieval, pp. 364–381. Springer, 2024b.
+
+Yupeng Hou, Junjie Zhang, Zihan Lin, Hongyu Lu, Ruobing Xie, Julian McAuley, and Wayne Xin Zhao.
+  Large language models are zero-shot rankers for recommender systems. In Advances in Information
+ Retrieval: 46th European Conference on IR Research, ECIR 2024, Glasgow, UK, March 24–28, 2024,
+ Proceedings, Part II, volume 14685 of Lecture Notes in Computer Science, pp. 364–381. Springer, 2024c.
+  doi: 10.1007/978-3-031-56060-6\_24. URL https://arxiv.org/abs/2305.08845.
+
+Qitian Jason Hu, Jacob Bieker, Xiuyu Li, Nan Jiang, Benjamin Keigwin, Gaurav Ranganath, Kurt Keutzer,
+  and Shriyash Kaustubh Upadhyay. Routerbench: A benchmark for multi-llm routing system. arXiv preprint
+  arXiv:2403.12031, 2024.
+
+Xinshuo Hu, Zifei Shan, Xinping Zhao, Zetian Sun, Zhenyu Liu, Dongfang Li, Shaolin Ye, Xinyuan Wei, Qian
+  Chen, Baotian Hu, et al. Kalm-embedding: Superior training data brings a stronger embedding model.
+  arXiv preprint arXiv:2501.01028, 2025.
+
+Wenyue Hua, Shuyuan Xu, Yingqiang Ge, and Yongfeng Zhang. How to index item ids for recommendation
+ foundation models. In Proceedings of the Annual International ACM SIGIR Conference on Research and
+ Development in Information Retrieval in the Asia Pacific Region, pp. 195–204, 2023.
+
+Gautier Izacard, Mathilde Caron, Lucas Hosseini, Sebastian Riedel, Piotr Bojanowski, Armand Joulin,
+ and Edouard Grave. Unsupervised dense information retrieval with contrastive learning. arXiv preprint
+ arXiv:2112.09118, 2021.
+
+Dongfu Jiang, Xiang Ren, and Bill Yuchen Lin. Llm-blender: Ensembling large language models with pairwise
+  ranking and generative fusion. arXiv preprint arXiv:2306.02561, 2023.
+
+Kalervo Järvelin and Jaana Kekäläinen. Cumulated gain-based evaluation of ir techniques. ACM Transactions
+ on Information Systems (TOIS), 20(4):422–446, 2002.
+
+Wang-Cheng Kang and Julian McAuley. Self-attentive sequential recommendation. In 2018 IEEE international
+ conference on data mining (ICDM), pp. 197–206. IEEE, 2018.
+
+Hang Li. A short introduction to learning to rank. IEICE TRANSACTIONS on Information and Systems,
+ 94(10):1854–1862, 2011.
+
+Jinming Li, Wentao Zhang, Tian Wang, Guanglei Xiong, Alan Lu, and Gerard Medioni. Gpt4rec: A
+  generative framework for personalized recommendation and user interests interpretation. arXiv preprint
+  arXiv:2304.03879, 2023a.
+
+Lei Li, Yongfeng Zhang, and Li Chen. Prompt distillation for efficient llm-based recommendation. In
+  Proceedings of the 32nd ACM international conference on information and knowledge management, pp.
+  1348–1357, 2023b.
+
+
+                                                     14
+
+
+# PDF 第 15 页
+
+Published in Transactions on Machine Learning Research (10/2026)
+
+
+
+
+Jiacheng Lin, Tian Wang, and Kun Qian. Rec-r1: Bridging generative large language models and user-centric
+  recommendation systems via reinforcement learning. arXiv preprint arXiv:2503.24289, 2025.
+
+Xinyu Lin, Wenjie Wang, Yongqi Li, Shuo Yang, Fuli Feng, Yinwei Wei, and Tat-Seng Chua. Data-efficient
+  fine-tuning for llm-based recommendation. In Proceedings of the 47th international ACM SIGIR conference
+  on research and development in information retrieval, pp. 365–374, 2024.
+
+Qidong Liu, Xian Wu, Wanyu Wang, et al. Llmemb: Large language model can be a good embedding
+  generator for sequential recommendation. arXiv preprint arXiv:2409.19925, 2024a.
+
+Tie-Yan Liu et al. Learning to rank for information retrieval. Foundations and Trends® in Information
+  Retrieval, 3(3):225–331, 2009.
+
+Wenhan Liu, Xinyu Ma, Yutao Zhu, Ziliang Zhao, Shuaiqiang Wang, Dawei Yin, and Zhicheng Dou. Sliding
+ windows are not the end: Exploring full ranking with long-context large language models. arXiv preprint
+ arXiv:2412.14574, 2024b.
+
+Xueguang Ma, Liang Wang, Nan Yang, Furu Wei, and Jimmy Lin. Fine-tuning llama for multi-stage text
+ retrieval. In Proceedings of the 47th International ACM SIGIR Conference on Research and Development
+ in Information Retrieval, pp. 2421–2425, 2024.
+
+Julian McAuley, Christopher Targett, Qinfeng Shi, and Anton Van Den Hengel. Image-based recommendations
+  on styles and substitutes. In Proceedings of the 38th international ACM SIGIR conference on research and
+  development in information retrieval, pp. 43–52, 2015.
+
+Jianmo Ni, Jiacheng Li, and Julian McAuley. Justifying recommendations using distantly-labeled reviews
+  and fine-grained aspects. In Proceedings of the 2019 conference on empirical methods in natural language
+  processing and the 9th international joint conference on natural language processing (EMNLP-IJCNLP),
+  pp. 188–197, 2019.
+
+Rodrigo Nogueira and Kyunghyun Cho. Passage re-ranking with bert. In Proceedings of the 2019 Conference
+ of the North American Chapter of the Association for Computational Linguistics (NAACL), 2019. URL
+  https://arxiv.org/abs/1901.04085.
+
+Isaac Ong, Amjad Almahairi, Vincent Wu, Wei-Lin Chiang, Tianhao Wu, Joseph E Gonzalez, M Waleed
+  Kadous, and Ion Stoica. Routellm: Learning to route llms from preference data. In The Thirteenth
+  International Conference on Learning Representations, 2024.
+
+Ronak Pradeep, Sahel Sharifymoghaddam, and Jimmy Lin. Rankvicuna: Zero-shot listwise document
+ reranking with open-source large language models. arXiv preprint arXiv:2309.15088, 2023.
+
+Zhen Qin, Rolf Jagerman, Kai Hui, Honglei Zhuang, Junru Wu, Le Yan, Jiaming Shen, Tianqi Liu, Jialu Liu,
+  Donald Metzler, et al. Large language models are effective text rankers with pairwise ranking prompting.
+  arXiv preprint arXiv:2306.17563, 2023.
+
+Shashank Rajput, Nikhil Mehta, Anima Singh, Raghunandan Hulikal Keshavan, Trung Vu, Lukasz Heldt,
+  Lichan Hong, Yi Tay, Vinh Tran, Jonah Samost, et al. Recommender systems with generative retrieval.
+  Advances in Neural Information Processing Systems, 36:10299–10315, 2023.
+
+Muhammad Shihab Rashid, Jannat Ara Meem, Yue Dong, and Vagelis Hristidis. Ecorank: Budget-constrained
+ text re-ranking using large language models. arXiv preprint arXiv:2402.10866, 2024.
+
+Chandan K Reddy, Lluís Màrquez, Fran Valero, Nikhil Rao, Hugo Zaragoza, Sambaran Bandyopadhyay,
+ Arnab Biswas, Anlu Xing, and Karthik Subbian. Shopping queries dataset: A large-scale esci benchmark
+ for improving product search. arXiv preprint arXiv:2206.06588, 2022.
+
+Steffen Rendle. Factorization machines. In 2010 IEEE International conference on data mining, pp. 995–1000.
+  IEEE, 2010.
+
+
+                                                    15
+
+
+# PDF 第 16 页
+
+Published in Transactions on Machine Learning Research (10/2026)
+
+
+
+
+Steffen Rendle, Christoph Freudenthaler, Zeno Gantner, and Lars Schmidt-Thieme. Bpr: Bayesian personalized
+  ranking from implicit feedback. arXiv preprint arXiv:1205.2618, 2012.
+Stephen Robertson, Hugo Zaragoza, et al. The probabilistic relevance framework: Bm25 and beyond.
+  Foundations and Trends® in Information Retrieval, 3(4):333–389, 2009.
+Fei Sun, Jun Liu, Jian Wu, Changhua Pei, Xiao Lin, Wenwu Ou, and Peng Jiang. Bert4rec: Sequential
+  recommendation with bidirectional encoder representations from transformer. In Proceedings of the 28th
+  ACM international conference on information and knowledge management, pp. 1441–1450, 2019.
+Weiwei Sun, Lingyong Yan, Xinyu Ma, Shuaiqiang Wang, Pengjie Ren, Zhumin Chen, Dawei Yin, and
+ Zhaochun Ren. Is chatgpt good at search? investigating large language models as re-ranking agents. arXiv
+ preprint arXiv:2304.09542, 2023a.
+
+Yixin Sun, Yiqun Zhang, Jiaxin Ma, Yanyan Liu, Yanyan Shao, and Shaoping Zhou. Rankgpt: Enhancing
+  zero-shot ranking with instruction-finetuned large language models. arXiv preprint arXiv:2304.09542,
+  2023b.
+Ellen M Voorhees et al. The trec-8 question answering track report. In Trec, volume 99, pp. 77–82, 1999.
+Liang Wang, Nan Yang, Xiaolong Huang, Binxing Jiao, Linjun Yang, Daxin Jiang, Rangan Majumder, and
+  Furu Wei. Text embeddings by weakly-supervised contrastive pre-training. arXiv preprint arXiv:2212.03533,
+  2022.
+David H Wolpert. Stacked generalization. Neural networks, 5(2):241–259, 1992.
+Shitao Xiao, Zheng Liu, Peitian Zhang, Niklas Muennighoff, Defu Lian, and Jian-Yun Nie. C-pack: Packed
+  resources for general chinese embeddings. In Proceedings of the 47th international ACM SIGIR conference
+  on research and development in information retrieval, pp. 641–649, 2024.
+Jinhyuk Yoon, Minbyul Jeong, Chan Kim, and Minjoon Seo. Listt5: Listwise reranking with fusion-in-decoder.
+  arXiv preprint arXiv:2402.15838, 2024.
+Yue Yu, Wei Ping, Zihan Liu, Boxin Wang, Jiaxuan You, Chao Zhang, Mohammad Shoeybi, and Bryan
+  Catanzaro. Rankrag: Unifying context ranking with retrieval-augmented generation in llms. Advances in
+ Neural Information Processing Systems, 37:121156–121184, 2024.
+Yanzhao Zhang, Mingxin Li, Dingkun Long, Xin Zhang, Huan Lin, Baosong Yang, Pengjun Xie, An Yang,
+  Dayiheng Liu, Junyang Lin, et al. Qwen3 embedding: Advancing text embedding and reranking through
+  foundation models. arXiv preprint arXiv:2506.05176, 2025.
+
+Zhi-Hua Zhou. Ensemble methods: foundations and algorithms. CRC press, 2025.
+
+
+
+
+                                                    16
+
+
+# PDF 第 17 页
+
+Published in Transactions on Machine Learning Research (10/2026)
+
+
+
+
+A     Prompt Usage
+To unify the input format across different tasks, we design prompt templates that integrate the user query
+with the aggregated candidate information through the special token <|embedding|>. These templates
+guide the model to attend not only to the query but also to the global context of candidate representations.
+Specifically, we construct task-specific templates for four representative tasks: Recommendation (Table 5),
+Routing (Table 6), Passage Ranking (Table 7), and Product Searching (Table 8). Each template follows a
+unified structure but adapts the final instruction to match the objective of the corresponding task.
+
+                          Table 5: Prompt template for Recommendation task.
+
+            Task: Recommendation
+
+            Query: [USER QUERY]
+
+            <|embedding|> Based on the global context information (candidate items) and the
+            query above, recommend the most relevant item.
+
+
+                               Table 6: Prompt template for Routing task.
+
+            Task: Routing
+
+            Query: [USER QUERY]
+
+            <|embedding|> Based on the global context information (candidate LLMs/agents)
+            and the query above, select the most suitable route or model.
+
+
+                          Table 7: Prompt template for Passage Ranking task.
+
+            Task: Passage Ranking
+
+            Query: [USER QUERY]
+
+            <|embedding|> Based on the global context information (candidate passages) and the
+            query above, identify the most relevant passage.
+
+
+B     Implementation details
+We implement LRanker on top of the Qwen3-0.6B Embedding model2 using LoRA adaptation. Before
+training, we generate 1024-dimensional offline candidate embeddings for each candidate’s context via Qwen3-
+0.6B. For all compared baselines, to ensure a fair comparison, we use the same 1024-dimensional offline
+candidate embeddings as LRanker for their candidate representations. Moreover, all learnable baselines
+are fine-tuned on the same per-dataset training splits as LRanker under an identical train/validation/test
+protocol: an 8:1:1 train/validation/test split for MS MARCO and ESCI, and the leave-one-out protocol for
+the recommendation tasks. No baseline is evaluated in a zero-shot manner in Table 3. For each query, we
+construct 10 random splits of its associated candidate set and obtain the corresponding embeddings. During
+training, the split candidate embeddings are clustered using k-means implemented via scikit-learn3 , producing
+candidate centroid embeddings that serve as global structural features. These centroids are further projected
+through a Linear–BatchNorm–ReLU block to 1024 dimensions and fused with the base encoder’s textual
+embedding to form the final query representation. Training is performed with InfoNCE loss (temperature =
+    2 https://huggingface.co/Qwen/Qwen3-0.6B
+    3 https://scikit-learn.org/stable/getting_started.html
+
+
+
+
+                                                        17
+
+
+# PDF 第 18 页
+
+Published in Transactions on Machine Learning Research (10/2026)
+
+
+
+
+                        Table 8: Prompt template for Product Searching task.
+
+           Task: Product Searching
+
+           Query: [USER QUERY]
+
+           <|embedding|> Based on the global context information (candidate products) and
+           the query above, return the product that best matches the search intent.
+
+
+
+0.15), contrasting positives against sampled negatives. The model is trained for 15 epochs using the AdamW
+optimizer (β1 = 0.9, β2 = 0.999, weight decay = 0.01). We use a learning rate of 1 × 10−4 with a 10% linear
+warm-up followed by cosine decay, and a batch size of 20. LoRA is applied to both attention and feed-forward
+layers with rank = 32, α = 64, and dropout = 0.1. To further improve efficiency and stability, we enable BF16
+training, gradient checkpointing, and gradient clipping (norm = 0.5). For evaluation, we determine the best
+graph depth and width using the validation set, and fix these configurations when testing on the held-out test
+set. Note that, to ensure inference efficiency, we restrict the search depth to 0–5 and the search width to 0–10.
+The detailed graph despth and width settings can be seen in Table 17 of Appendix. Moreover, during training
+we carefully designed parallelized processing that allows multiple queries and multiple partition-embedding
+plans to run simultaneously, significantly reducing inference latency. All experiments are conducted on 1
+NVIDIA A6000 GPUs.
+To improve clustering efficiency under large-scale candidate pools, we adopt two optimizations. First, we use
+MiniBatchKMeans, which processes the full candidate set in small batches to accelerate convergence. Second,
+because Qwen3-Embedding is trained with Matryoshka Representation Learning (MRL) (Zhang et al., 2025),
+we can obtain most semantic information by truncating its embedding to the first 128 dimensions. We therefore
+compute cluster assignments using only the truncated 128-dimensional embeddings, and then compute the
+final centroid embeddings using the full 1024-dimensional vectors. These two strategies significantly accelerate
+clustering and make LRanker scalable in real-world large-candidate settings.
+
+C     Generalization Experiments
+
+C.1   Generalization to new datasets
+
+To evaluate the generalization ability of LRanker on datasets beyond RBench, we first train all methods on
+Rec-Toy and then perform zero-shot testing on the Video Games and Software datasets (McAuley et al., 2015;
+Ni et al., 2019) from amazon (see Table 2 for dataset details). We report the results in Table 9. As shown
+in the table, LRanker exhibits clear cross-domain generalization, outperforming both general-ranking and
+task-specific baselines by substantial margins. On Video Games, LRanker delivers roughly 20% improvements
+over the strongest task-specific baseline and well over 100% gains compared with general-ranking baselines.
+On Software, the zero-shot advantage remains positive, with LRanker surpassing the best task-specific method
+by 11.0% in NDCG@10 and 12.8% in MRR and general-ranking baselines by several-fold. These consistent
+percentage gains across two unseen domains demonstrate that the ranking patterns learned from Rec-Toy
+transfer effectively, highlighting the robust zero-shot generalization capability of LRanker.
+
+C.2   Performance analysis in scenarios with extremely irrelevant candidates
+
+We combine candidates from Rec-Movie, Rec-Toy, MS MARCO, and ESCI, and evaluate models trained on
+the original Rec-Toy and MS MARCO pools (Table 10). LRanker retains the highest reported NDCG@10
+and MRR. Relative to the original-pool scores in Table 3, its MRR drops by 14.9% on Rec-Toy versus 18.0%
+for Tiger, and by 5.8% on MS MARCO versus 9.8% for RankLLaMA. The NDCG@10 comparison is mixed:
+the relative drops are 24.3% versus 24.7% on Rec-Toy and 10.5% versus 10.2% on MS MARCO. Thus, higher
+absolute performance does not imply the smallest relative degradation in every metric.
+
+
+                                                       18
+
+
+# PDF 第 19 页
+
+Published in Transactions on Machine Learning Research (10/2026)
+
+
+
+Table 9: Model zero-shot performance comparison with general ranking baselines and task-
+specific baselines on Video Games and Software. Specifically, we evaluate the method trained on the
+Rec-Toy dataset in RBench in a zero-shot manner on the Video Games and Software datasets. Bold and
+underline denote the best and second-best results.
+
+                                                     Video Games               Software
+                          Model                   NDCG@10 MRR NDCG@10 MRR
+              General Ranking Baselines
+                           BM25                       0.39        0.36         0.56       0.51
+                         Contriever                   0.90        0.93         0.64       0.67
+                Task-specific Baselines
+                            FM                        1.03        1.09         3.15       3.77
+                         BERT4Rec                     1.18        1.38         2.97       2.31
+                         GRU4Rec                      1.15        1.27         4.89       4.31
+                          SASRec                      1.21        1.40         2.83       2.56
+                           Tiger                      1.93        2.17         4.58       3.94
+
+                          LRanker                     2.31        2.61         5.43       4.86
+Table 10: Performance comparison in scenarios with extremely irrelevant candidates across two
+scenarios on NDCG@10 and MRR. Left: Rec-Toy. Right: MS MARCO. Specifically, we train the
+models on the training sets of Rec-Toy and MS MARCO, where the candidates used during training are the
+original candidates of each dataset. During testing, however, we replace the candidates with a mixed pool
+that combines all candidates from Rec-Movie, Rec-Toy, MS MARCO, and ESCI. In addition, ∆ performance
+denotes the relative difference in each metric between the results obtained under the mixed-candidate setting
+and those obtained under the original candidate set, recomputed from the rounded scores in Table 3. Bold
+and underline denote the best and second-best results.
+
+                                      Rec-Toy                                             MS MARCO
+              Model             NDCG@10       MRR                  Model                NDCG@10      MRR
+ General Ranking Baselines                                General Ranking Baselines
+              BM25                  0.02      0.17                  BM25                  30.24      24.87
+            Contriever              0.12      0.21                Contriever              39.21      31.09
+      Task-specific Baselines                              Task-specific Baselines
+               FM                   0.37      0.34            RankBERT-110M               36.27      28.13
+            BERT4Rec                0.55      0.57          Multilingual-E5-560M          45.85      41.35
+            GRU4Rec                 0.56      0.60         KaLM-mini-instruct-0.5B        43.19      38.36
+             SASRec                 0.78      0.64         BGE-Rerank-v2-m3-568M          45.83      43.98
+              Tiger                 2.25      1.91            RankLLaMA 8B                46.91      44.04
+             LRanker               2.43       2.06                 LRanker                49.03      46.40
+         ∆ performance                                         ∆ performance
+             ∆ Tiger              −24.7%    −18.0%            ∆ RankLLaMA 8B             −10.2%     −9.8%
+            ∆ LRanker             −24.3%    −14.9%               ∆ LRanker               −10.5%     −5.8%
+
+
+C.3     Experiment under candidates distribution shift
+To evaluate the robustness of LRanker under candidate distribution shift, we construct two separate mixed
+candidate pools: one combining candidates from Rec-Movie and Rec-Toy, and the other combining candidates
+
+
+                                                     19
+
+
+# PDF 第 20 页
+
+Published in Transactions on Machine Learning Research (10/2026)
+
+
+
+Table 11: Performance comparison in scenarios under candidates distribution shift across two
+scenarios on NDCG@10 and MRR. Left: Rec-Toy. Right: MS MARCO. Specifically, we train the
+models on the training sets of Rec-Toy and MS MARCO, where the candidates used during training are
+the original candidates of each dataset. During testing, we replace the candidate set of Rec-Toy with a
+mixed candidate pool constructed from both Rec-Movie and Rec-Toy. Similarly, for MS MARCO and ESCI,
+we replace each candidate set with mixed candidate pools that combine candidates from MS MARCO and
+ESCI. In addition, ∆ performance denotes the relative difference in each metric between the results obtained
+under the mixed-candidate setting and those obtained under the original candidate set, recomputed from the
+rounded scores in Table 3. Bold and underline denote the best and second-best results.
+
+                                      Rec-Toy                                              MS MARCO
+              Model              NDCG@10       MRR                  Model               NDCG@10       MRR
+ General Ranking Baselines                                 General Ranking Baselines
+              BM25                   0.14      0.29                  BM25                  32.61      27.22
+            Contriever               0.54      0.52                Contriever              40.68      33.74
+      Task-specific Baselines                               Task-specific Baselines
+               FM                    0.71      0.48            RankBERT-110M               38.52      29.59
+            BERT4Rec                 1.22      1.28          Multilingual-E5-560M          47.95      45.21
+            GRU4Rec                  1.26      1.43         KaLM-mini-instruct-0.5B        45.73      39.48
+             SASRec                  1.39      1.34         BGE-Rerank-v2-m3-568M          47.06      46.59
+              Tiger                  2.34      2.27            RankLLaMA 8B                47.08      47.27
+             LRanker                2.54       2.36                LRanker                 51.41      49.01
+         ∆ performance                                          ∆ performance
+
+             ∆ Tiger               −21.7%     −2.6%            ∆ RankLLaMA 8B             −9.8%      −3.2%
+            ∆ LRanker              −20.9%     −2.5%               ∆ LRanker               −6.2%      −0.55%
+
+
+
+from MS MARCO and ESCI. We then compare all methods that are trained on the original candidate sets
+of Rec-Toy and MS MARCO but tested on their corresponding mixed candidate pools. The results are
+shown in Table 11. We can observe that most baselines experience substantial performance degradation
+when evaluated on the mixed candidate pools, indicating their limited robustness to candidate distribution
+shift. In contrast, LRanker consistently achieves the highest accuracy under both Rec-Toy and MS MARCO
+settings and exhibits a significantly smaller performance drop compared to strong task-specific baselines such
+as Tiger and RankLLaMA 8B. These results demonstrate that LRanker effectively leverages global candidate
+information and maintains stable ranking behavior even when the candidate distribution changes at test time.
+
+C.4     Design Considerations for Dynamic Corpora
+
+We did not evaluate LRanker on streaming corpora; this subsection describes design properties that are
+relevant when candidates are added or updated over time, not measured behavior. First, candidate embeddings
+e(ci ) are produced by the frozen base encoder and cached per item (Section 3.1), so in principle adding or
+updating an item only requires encoding that single item and leaves every other cached embedding untouched.
+Second, the global summary is computed with MiniBatchKMeans (Appendix B), whose centroids can in
+principle be refreshed incrementally from new mini-batches of item embeddings rather than by re-clustering
+the entire pool, so the cost of a refresh scales with the number of new items rather than with the total corpus
+size.
+Random partition sampling during training (Section 3.2) exposes the projector Pϕ and decoder fθ to many
+different subsets of a fixed candidate pool, which may help when the pool changes; however, subsets of a
+fixed pool are not the same as a drifting corpus. The closest evidence we have comes from static test-time
+changes to the candidate pool—mixed irrelevant candidates (Table 10) and candidate-distribution shift
+(Table 11)—not from streaming updates. Streaming operation, deletions, periodic re-clustering, and whether
+the projector needs retraining as the centroids drift remain unevaluated.
+
+
+                                                      20
+
+
+# PDF 第 21 页
+
+Published in Transactions on Machine Learning Research (10/2026)
+
+
+
+
+C.5     Behavior on Long-Tail and Cold-Start Candidates
+
+A natural question is whether summarizing the candidate pool into k centroids biases LRanker toward dense,
+popular regions at the expense of sparse, long-tail, or cold-start items. The aggregation step does not remove
+candidates: the centroid soft prompt is injected once at a fixed prompt position, every candidate still receives
+its own score ⟨hq , hci ⟩ (Eq. (9)), and only the graph-based elimination step (Section 3.3, Step 2) removes
+candidates, based on query-conditioned scores. This does not rule out popularity bias: the query embedding
+is conditioned on centroids that reflect dense regions of the pool, the scorer is learned from interaction data,
+and elimination can prune a relevant rare item. We have not evaluated performance on long-tail or cold-start
+items.
+
+
+D      Experiments on Scalability
+
+
+
+                0.55
+                                                                                             LRanker
+                0.50                                                                         Tiger
+                0.45
+                0.40
+      MRR (%)
+
+
+
+
+                0.35
+                0.30
+                0.25
+                0.20
+                0.15
+                       6.8 10.0   15.0   20.0      25.0     30.0      35.0      40.0      45.0 48.0
+                                                Candidate Size (M)
+Figure 4: The change in MRR performance of LRanker and Tiger as the candidate size increases.
+Candidate pool sizes are 6.8M, 10M, 15M, 20M, 25M, 30M, 35M, 40M, 45M, and 48M.
+
+
+To examine the limits of LRanker in handling extremely large candidate sets and to analyze how its performance
+changes under such conditions, we conduct experiments on the Amazon Reviews 2023 dataset (Hou et al.,
+2024a), which contains approximately 48.19 million items according to its published dataset statistics.
+Specifically, we take LRanker and Tiger trained on Rec-Clothing from RBench-Ultra and progressively expand
+the original 6.8M-candidate pool by randomly adding candidates. We evaluate MRR at candidate pool
+sizes of 6.8M, 10M, 15M, 20M, 25M, 30M, 35M, 40M, 45M, and 48M. We report the results in Figure 4.
+We can observe that both LRanker and Tiger exhibit consistent performance degradation as the candidate
+size increases, but LRanker maintains a noticeably slower relative decay. From 6.8M to 48M candidates,
+LRanker’s MRR decreases by roughly 25% relative to its initial value, whereas Tiger suffers a substantially
+larger relative drop of around 50%. In this experiment, the degradation curves flatten as the pool grows: once
+the candidate pool grows beyond a certain scale, the decline in ranking performance becomes progressively
+flatter rather than continuing linearly. This saturation effect likely occurs because, as the candidate pool
+grows, most newly added items are increasingly irrelevant to the query and therefore less confusable with the
+ground-truth item. This is a possible explanation rather than a measured property: we do not quantify the
+number of hard negatives or establish a general scaling law from these curves.
+
+
+                                                      21
+
+
+# PDF 第 22 页
+
+Published in Transactions on Machine Learning Research (10/2026)
+
+
+Table 12: Performance comparison of the possible candidate aggregation encoder variants across
+four tasks.
+
+                            Rec-Movie Rec-Toy                                        MS MARCO ESCI
+          Model                 MRR          MRR                   Model                   MRR          MRR
+       Set Encoder              6.20          1.95              Set Encoder                43.50        50.10
+           PCA                  6.70          2.05                  PCA                    45.50        52.40
+  Hierarchical Clustering       7.00          2.18         Hierarchical Clustering         46.80        53.80
+         LRanker                7.80          2.42                LRanker                 49.28         57.01
+
+
+E     Additional Ablation Studies
+E.1   Comparative Study of K-Means and Alternative Clustering Techniques
+In this section, we compare LRanker with other methods based on different candidate aggregation methods.
+To be specific, we design three baselines. To ensure a fair comparison between LRanker and the baselines, we
+constrain all methods such that the final candidate embeddings fed into the LLM occupy the same number of
+”tokens”.
+
+• Set Encoder: In this setting, we sample K candidates from the full candidate pool and pass their
+  embeddings through a cross-attention module. The resulting representations are then fed into the LLM.
+  Here, K is set to match the number of k-means cluster centroids used in LRanker.
+• PCA: In this setting, the offline embeddings of candidates are first reduced to 256 dimensions using PCA,
+  followed by k-means clustering.
+• Hierarchical Clustering: Compared with LRanker, in this setting, we replace k-means with hierarchical
+  clustering while keeping the number of clusters unchanged.
+
+As shown in Table 12, LRanker consistently surpasses all three aggregation baselines across all tasks. The
+Set Encoder performs the worst because it samples only a small subset of candidates and aggregates them
+through cross attention, inevitably discarding global information from the full candidate pool. The PCA
+baseline performs better than Set Encoder but still suffers from substantial information loss due to projecting
+1024-dimensional embeddings into a 256-dimensional space prior to clustering. Hierarchical Clustering
+achieves the strongest baseline performance and comes closest to LRanker, as it preserves more structural
+relationships and avoids sampling or dimensionality reduction. However, its computational cost is prohibitive:
+agglomerative hierarchical clustering requires O(n2 d) time and O(n2 ) memory to compute and store all
+pairwise distances, where n is the number of candidates and d is the embedding dimensionality, making it
+infeasible when n reaches millions. In contrast, k-means used in LRanker scales as O(nkdT ), where k is the
+number of clusters and T is the number of iterations, thus providing linear rather than quadratic scaling in n.
+As described in Appendix B, LRanker further improves the efficiency of k-means by using MiniBatchKMeans,
+which reduces the effective complexity to O(bkdT ) with a small batch size b ≪ n, and by exploiting the
+Matryoshka Representation Learning property of Qwen3-Embedding, which enables clustering on truncated
+embeddings of dimension d′ ≪ d (128 instead of 1024, as specified in Appendix B) to reduce clustering cost.
+These design choices allow LRanker to maintain strong ranking performance while enabling fast inference
+under extremely large candidate pools, making it practical for real-world deployment.
+E.2   Motivation for Centroid Aggregation
+We use k-means centroids as  ∑︁a ∑︁
+                                  compressed summary of the candidate pool. The k-means objective, the
+within-cluster squared error j ci ∈Gj ∥e(ci ) − gj ∥2 , is the distortion measure of a k-point vector quantizer,
+which makes centroids a standard way to summarize a set of embeddings with k vectors; Lloyd-style and
+mini-batch solvers find a local minimum of this objective. Low reconstruction error does not by itself imply
+better ranking, and we do not claim that centroid aggregation is optimal for ranking or that it preserves the
+order of candidates within a cluster. The centroids only condition the query embedding; every candidate is
+still scored with its own embedding (Eq. (9)).
+
+
+                                                      22
+
+
+# PDF 第 23 页
+
+Published in Transactions on Machine Learning Research (10/2026)
+
+
+
+
+Intuitively, the summary is more faithful when clusters are compact relative to their separation and less faithful
+when clusters are diffuse or overlap. This intuition is consistent with, but not established by, the empirical
+results: LRanker stays above the strongest baseline for every tested number of centroids (Figure 5), and
+k-means outperforms the alternative aggregators in Table 12, including hierarchical clustering, while scaling
+as O(nkdT ) rather than O(n2 d). We therefore present centroid aggregation as an empirically supported
+compression strategy.
+E.3     Impact of the Choice of K on Performance
+
+                          Rec-Movie                              2.7                Rec-Toy
+       8.0                                LRanker                                                 LRanker
+                                          Best Baseline                                           Best Baseline
+                                                                 2.6
+       7.5
+MRR
+
+
+
+
+                                                           MRR
+       7.0                                                       2.5
+
+       6.5                                                       2.4
+
+       6.0                                                       2.3
+             10     20         30         40         50                10    20        30         40         50
+                   Number of Centroids (k)                                  Number of Centroids (k)
+      49.5               MS MARCO                                58                   ESCI
+      49.4                                LRanker                                                 LRanker
+                                          Best Baseline          57                               Best Baseline
+      49.3
+      49.2                                                       56
+MRR
+
+
+
+
+                                                           MRR
+
+
+
+
+      49.1                                                       55
+      49.0                                                       54
+      48.9
+      48.8                                                       53
+      48.7                                                       52
+             10     20         30         40         50                10    20        30         40         50
+                   Number of Centroids (k)                                  Number of Centroids (k)
+Figure 5: Effect of the number of centroids (K) on MRR across four tasks. The horizontal-axis
+label k in the plot denotes centroid count K, not test-time partition width. All plotted settings exceed the
+displayed baseline. The best tested centroid count is task-dependent: 20 for Rec-Movie, 30 for Rec-Toy, 40
+for MS MARCO, and 10 for ESCI.
+
+We vary the number of centroids K over {10, 20, 30, 40, 50} (Figure 5). These are the five tested values, rather
+than an evaluation of every integer in the interval. The best plotted value is K = 20 for Rec-Movie, K = 30
+for Rec-Toy, K = 40 for MS MARCO, and K = 10 for ESCI. Performance is therefore task-dependent and not
+monotonic in centroid count. All plotted configurations remain above the displayed baseline. The experiment
+concerns centroid count, which is distinct from the partition width k used in test-time scaling.
+E.4     Effect of Centroid Dimensionality on Model Performance
+We vary centroid dimensionality over {256, 512, 768, 1024} (Figure 6). Among these settings, Rec-Movie and
+ESCI peak at 768 dimensions, Rec-Toy at 512, and MS MARCO at 1024. Thus, increasing dimensionality
+does not uniformly improve MRR, and the best tested dimensionality is task-dependent. This experiment
+varies the retained centroid representation; it is distinct from the 128-dimensional vectors used to compute
+cluster assignments in Appendix B.
+
+
+                                                          23
+
+
+# PDF 第 24 页
+
+Published in Transactions on Machine Learning Research (10/2026)
+
+
+
+
+                         Rec-Movie                               2.7                  Rec-Toy
+       8.0                                LRanker                                                     LRanker
+                                          Best Baseline                                               Best Baseline
+                                                                 2.6
+       7.5
+MRR
+
+
+
+
+                                                           MRR
+       7.0                                                       2.5
+
+       6.5                                                       2.4
+
+       6.0                                                       2.3
+             256      512           768             1024               256      512             768             1024
+                   Centroid Dimensionality                                   Centroid Dimensionality
+      49.5               MS MARCO                                58                    ESCI
+      49.4                                LRanker                                                     LRanker
+                                          Best Baseline          57                                   Best Baseline
+      49.3
+      49.2                                                       56
+MRR
+
+
+
+
+      49.1                                                 MRR   55
+      49.0                                                       54
+      48.9
+      48.8                                                       53
+      48.7                                                       52
+             256      512           768             1024               256      512             768             1024
+                   Centroid Dimensionality                                   Centroid Dimensionality
+Figure 6: Effect of centroid dimensionality on MRR across four tasks. Performance is not uniformly
+monotonic: Rec-Movie and ESCI peak at 768 dimensions, Rec-Toy at 512, and MS MARCO at 1024 among
+the tested settings. All plotted settings exceed the displayed baseline.
+
+
+E.5     Analysis of Backbone LLM Influence
+In addition to comparing against general and task-specific baselines, we further evaluate the ranking capability
+of the backbone models used in LRanker by directly applying two Qwen3 variants (0.6B and 4B) to the
+Rec-Movie and Rec-Toy tasks in a zero-shot manner. As shown in Table 13, the 0.6B model performs
+substantially worse than most task-specific baselines, indicating that a small LLM backbone lacks sufficient
+inductive bias for effective item ranking. The larger 4B model shows noticeable improvement, yet still lags
+behind the strongest baselines (e.g., Tiger), demonstrating that simply scaling the backbone model size does
+not close the gap. These results highlight that directly using a pretrained Qwen3 model to solve ranking
+tasks does not inherently provide performance gains. In contrast, LRanker achieves substantial improvements
+by combining a carefully designed training objective with graph-based test-time scaling, which equips the
+LLM with candidate aggregation encoder and enables robust ranking behavior far beyond what the backbone
+alone can offer.
+
+F      Computation and runtime analysis
+F.1     Evaluation of Computational Cost and Runtime Against Best Baselines
+As shown in Table 14, we compare the computation time and memory usage of LRanker against the strongest
+task-specific baselines on Rec-Movie and MS MARCO under identical hardware settings. On Rec-Movie,
+LRanker completes training in only 52 minutes, representing more than a 24× reduction in training time
+compared with Tiger (21 h 36 m), while also achieving lower test-time latency (15 min vs. 20 min). A
+
+
+                                                          24
+
+
+# PDF 第 25 页
+
+Published in Transactions on Machine Learning Research (10/2026)
+
+
+Table 13: Evaluating the direct task-solving capability of Qwen3 backbones of different sizes
+against general and task-specific baselines on Rec-Movie and Rec-Toy. Bold and underline denote
+the best and second-best results.
+
+                                                         Rec-Movie               Rec-Toy
+                      Model                             NDCG@10 MRR NDCG@10 MRR
+                      General Ranking Baselines
+                      BM25                                0.18        0.54      0.37       0.42
+                      Contriever                          0.24        0.43      0.84       1.11
+                           Backbone Models
+                      Qwen3 0.6B                          0.61        0.84      1.56       1.52
+                      Qwen3 4B                            0.84        1.29      2.52       2.11
+                        Task-specific Baselines
+                      FM                                  2.35        2.01      0.95       0.98
+                      BERT4Rec                            4.08        3.56      1.26       1.31
+                      GRU4Rec                             4.12        3.59      1.59       1.46
+                      SASRec                              4.36        3.84      1.65       1.52
+                      Tiger                               7.37        6.12      2.99       2.33
+
+                      LRanker                            8.02         7.80      3.21       2.42
+
+
+   Table 14: Computation time and memory usage for different models on Rec-Movie and MS MARCO.
+
+          Scenario            Model        Train Time     Train Memory        Test Time     Test Memory
+          Rec-Movie          Tiger          21 h 36 m            10.8 GB        20 min            200 MB
+                            LRanker          52 min              24.5 GB        15 min            17.2 GB
+          MS MARCO       RankLLaMA 8B      6 h 33 min            188 GB        21.67 min      71.28 GB
+                            LRanker          21 min              25.0 GB        10 min         17.5 GB
+
+
+
+similar trend appears on MS MARCO: LRanker requires just 21 minutes to train, in stark contrast to
+RankLLaMA 8B, which takes 6 h 33 m. Test-time latency is also reduced by more than half (10 min vs. 21.67
+min). The memory trade-off differs by baseline: LRanker uses more training and inference memory than
+Tiger on Rec-Movie (24.5 GB vs. 10.8 GB; 17.2 GB vs. 200 MB), but less than RankLLaMA on MS MARCO
+(25.0 GB vs. 188 GB; 17.5 GB vs. 71.28 GB). These results highlight that LRanker achieves substantial
+improvements in computational efficiency and latency without sacrificing effectiveness. Overall, LRanker
+provides a practical and scalable solution for real-world retrieval and ranking systems, where fast training
+and low-latency inference are essential.
+
+F.2   Scenario-Wise Memory Usage of LRanker
+
+
+                            Table 15: Memory Requirements of RBench Scenarios.
+
+                         Scenario            Train Memory            Inference Memory
+                         Rec-Music                24.4 GB                    16.9 GB
+                         Routing-Balance          24.4 GB                    16.9 GB
+                         Rec-Movie                24.5 GB                    17.2 GB
+                         ESCI                     24.5 GB                    17.2 GB
+                         Rec-Toy                  25.0 GB                    17.5 GB
+                         MS MARCO                 25.0 GB                    17.5 GB
+                         Rec-Clothing             37.2 GB                    29.2 GB
+
+
+                                                         25
+
+
+# PDF 第 26 页
+
+Published in Transactions on Machine Learning Research (10/2026)
+
+
+
+
+Table 15 reports training and inference memory for seven RBench tasks. The six non-million-scale tasks use
+24.4–25.0 GB for training and 16.9–17.5 GB for inference. Rec-Clothing uses more memory: 37.2 GB and
+29.2 GB, respectively. These measurements do not imply memory usage independent of candidate count, and
+the table does not report memory for the 48M-candidate extension.
+
+F.3   Latency comparison in Table 1
+
+Table 16: Per-query inference latency comparison across different models on Rec-Music and MS
+MARCO. Reported times are the online, per-query cost. For LRanker, the time is for direct ranking (Step 1
+in Section 3.3): projecting the centroids, one LLM forward pass, inner-product scoring of all candidates
+with their cached embeddings (Eq. (9)), and sorting; the added latency of test-time scaling is reported in
+Table 17. The base-encoder candidate embedding pass, the candidate embeddings hci used for scoring, and
+the K-means centroid construction are one-time offline preprocessing that is amortized across all queries
+and is not included. For the baselines, the time covers each method’s full per-query ranking procedure. The
+compared methods span different operating regimes—several baselines are not designed for million-scale
+pools—so this table characterizes the asymptotic scaling gap rather than a same-regime head-to-head.
+
+             Scenario                             Model        Online Per-query Inference Time
+             Rec-Music (20 candidates)            PRP                        38.3 s
+                                                 IRanker                      6.5 s
+                                                RankGPT                       3.8 s
+                                                 LRanker                     15 ms
+             MS MARCO (24,697 candidates)     RankLLaMA 8B                  21.67 min
+                                                 LRanker                      20 ms
+
+
+Table 16 shows that LRanker delivers consistently low per-query latency across both small and large candidate
+pools. On Rec-Music (20 candidates), models such as PRP, IRanker, and RankGPT require seconds of
+computation, while LRanker responds in only 15 ms. The gap widens on MS MARCO, where RankLLaMA 8B
+needs over 21 minutes per query due to full-candidate scoring, whereas LRanker maintains a 20 ms latency
+because its LLM reads precomputed centroids rather than candidate text, while every candidate is still scored
+with a cached embedding (Eq. (9)). These are reported measurements for the listed configurations; they
+do not establish production latency or performance at million-scale candidate counts. To be precise about
+the source of this efficiency, we distinguish prompt length from total computation. For a fixed number of
+centroids K, the prompt length is independent of the candidate count N , which is the sense in which Table 1
+describes LRanker’s input prompt as independent of candidate size; for a fixed width k and depth d, so is the
+number of LLM forward passes (1 + d · k; the selected k and d differ by task, Table 17). Total computation
+still grows with N . Online, LRanker projects the centroids, runs the LLM forward pass(es), scores all N
+candidates by inner product with their cached embeddings (Eq. (9)), and sorts them; with test-time scaling it
+also prunes candidates and recomputes per-partition centroids in each round. The 15–20 ms in Table 16 cover
+direct ranking (projection, one forward pass, scoring, and sorting), and Table 17 reports the additional latency
+of test-time scaling. Offline, LRanker encodes all N candidates (both e(ci ) and hci ), runs MiniBatchKMeans
+at a cost of O(bKDT ) for mini-batch size b, K centroids, embedding dimension D, and T iterations, and
+assigns all N candidates to their clusters (Appendix B); these steps are linear in N and are amortized across
+all subsequent queries.
+
+F.4   Impact of Widths and Depths on the Computational Efficiency of LRanker
+
+As shown in Table 17, the additional latency introduced by the graph-based test-time scaling module is
+surprisingly small across all scenarios. Even when the best-performing configurations require moderate
+widths and depths (e.g., width = 9, depth = 6 on MS MARCO), the relative latency increase over direct
+ranking remains below 8%, and is often as low as 1–3% on the smaller RBench tasks. This demonstrates
+that LRanker achieves substantial ranking improvements with minimal overhead. Moreover, when viewed in
+absolute terms, LRanker remains extremely fast. As reported in Appendix F.3, its per-query inference latency
+is already orders of magnitude lower than that of strong LLM-based rankers (e.g., RankLLaMA 8B), and
+remains competitive even against lightweight models such as RankGPT. This high efficiency is enabled by the
+
+
+                                                      26
+
+
+# PDF 第 27 页
+
+Published in Transactions on Machine Learning Research (10/2026)
+
+
+
+
+Table 17: Optimal width/depth settings of LRanker and their relative latency overhead compared
+to direct ranking. Direct ranking is the setting timed in Table 16 (one LLM forward pass on the full
+candidate set, scoring, and sorting). The latency increase is the additional per-query latency of the d test-time
+scaling rounds, each with k partition encodings, per-partition centroid recomputation, and pruning.
+
+    Scenario            Best Width       Best Depth         Latency Increase vs. Direct Ranking (%)
+                                               RBench-Small
+    Rec-Music                  3                3                                1.2%
+    Routing-Balance            3                3                                1.5%
+                                               RBench-Large
+    Rec-Movie                  5                4                                3.2%
+    Rec-Toy                    5                6                                3.8%
+    MS MARCO                   9                6                                6.5%
+    ESCI                       6                5                                5.2%
+                                                RBench-Ultra
+    Rec-Clothing              10                6                                7.8%
+
+
+test-time design described in Appendix B: MiniBatchKMeans for scalable centroid construction, Matryoshka
+Representation Learning (MRL) for low-dimensional clustering, and centroid-only aggregation for compact
+LLM input. Together, these optimizations ensure that LRanker maintains both strong performance and low
+latency, even when operating under larger width/depth configurations.
+
+G    Broader Impact
+LRanker improves the efficiency and scalability of LLM-based ranking, which can reduce the computational
+cost of large-scale search and recommendation. Two considerations merit attention. First, because the global
+summary is formed by averaging candidate embeddings into centroids, the aggregated representation reflects
+the dominant structure of the candidate pool; in applications where the pool is already skewed toward popular
+content, deployments should ensure that this does not amplify popularity bias. Importantly, LRanker’s
+final decision is not made by the aggregated vector: every candidate is scored by an explicit, inspectable
+inner product ⟨hq , hci ⟩ (Eq. (9)), and the elimination step operates on these query-conditioned scores rather
+than on item popularity directly, although popularity can still enter through the learned scores, and we
+have not evaluated long-tail or cold-start performance (Appendix C.5). Second, the injected soft prompt
+g̃ is a continuous vector rather than human-readable text, which reduces the direct interpretability of the
+conditioning signal; the transparency of the per-candidate scoring function nonetheless supports post-hoc
+inspection of why a candidate was ranked highly. In high-stakes retrieval settings such as hiring, legal, or
+medical search, we recommend pairing LRanker with domain-appropriate auditing of ranked outputs.
+
+H    LLM Writing Usage Disclosure
+An LLM was applied as a writing aid to enhance the clarity and linguistic quality of this paper, specifically
+by correcting grammatical errors and polishing sentence flow. No part of the research design, data analysis,
+or interpretation relied on the use of the LLM.
+
+
+
+
+                                                       27
