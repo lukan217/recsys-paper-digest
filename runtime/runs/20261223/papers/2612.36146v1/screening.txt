@@ -1,0 +1,1322 @@
+# PDF 第 1 页
+
+                                         Published as a conference paper at ICLR 2027
+
+
+
+
+                                         S CALE - AWARE I DENTIFIERS FOR G ENERATIVE R EC -
+                                         OMMENDATION
+
+                                           Peiyao Xiao1∗, Juan Zha2 , Zheng Li2 , Huiyuan Chen2 , Chaosheng Dong2 , Xiaoyu Lu2 ,
+                                          Kaiyi Ji1 , Haiyang Zhang2
+                                          1                          2
+                                            University at Buffalo      Amazon
+                                          {peiyaoxi,kaiyiji}@buffalo.edu
+                                          {zhajuanv,amzzhe,huiyuach,chaosd,luxiaoyu,hhaiz}@amazon.com
+
+
+
+                                                                                         A BSTRACT
+arXiv:2612.36146v1 [cs.IR] 22 Dec 2026
+
+
+
+
+                                                      Generative recommendation predicts the next item by autoregressively generating
+                                                      its semantic identifier (SID), making SID construction critical to recommendation
+                                                      performance. Existing hierarchical SID methods commonly use residual quanti-
+                                                      zation (RQ), where each level selects a codeword and directly subtracts it from
+                                                      the residual. This update ignores the projection magnitude along the selected
+                                                      codeword and can produce non-orthogonal, non-minimum-norm residuals, lead-
+                                                      ing to redundant decomposition across levels. Therefore, we propose Scale-aware
+                                                      Residual Quantization (SRQ), which computes projection magnitudes and sub-
+                                                      tracts the selected codeword with its corresponding scale, yielding an orthogonal,
+                                                      minimum-norm residual. To use the continuous magnitudes for autoregressive
+                                                      generation, we discretize them into quantile-based magnitude tokens. Together
+                                                      with codeword tokens, they form Scale-aware Identifiers for Generative Recom-
+                                                      mendation (SIGER). Moreover, SIGER can be integrated into two-stage training,
+                                                      unified tokenizer–recommender training, and LLM-based post-training. Analy-
+                                                      sis shows that SIGER improves residual orthogonality and codebook utilization,
+                                                      reducing SID collision from 5.26% to 2.99% with codeword tokens alone and
+                                                      to 0.04% with 128 magnitude bins. These identifier-level improvements translate
+                                                      into stronger recommendation performance: SIGER improves two-stage baselines
+                                                      by up to 9.6% Recall@5 and 9.9% NDCG@5, improves over unified baselines
+                                                      by up to 2.4% NDCG@5 on Beauty and 8.0% Recall@10 on Pet, and achieves
+                                                      the best performance on Office in the LLM-based setting. Further ablations on
+                                                      2-level and code-only variants show that SIGER encodes semantic information
+                                                      more compactly and demonstrate the effectiveness of scale-aware decomposition.
+
+
+                                         1       I NTRODUCTION
+                                         Generative recommendation (GR) has recently emerged as a promising paradigm for modern recom-
+                                         mender systems (Geng et al., 2022; Rajput et al., 2023; Liu et al., 2025b; Wang et al., 2024c; Zhou
+                                         et al., 2025; Li et al., 2026; Kong et al., 2025). Unlike traditional recommenders that retrieve or rank
+                                         items from a large candidate set using learned user–item matching scores (Hidasi et al., 2016; Tang
+                                         & Wang, 2018; Kang & McAuley, 2018; Sun et al., 2019), generative recommenders directly gener-
+                                         ate the target item in a tokenized output space. Specifically, each item is represented by a sequence
+                                         of discrete semantic identifiers (SIDs) via a tokenizer, and the next item is predicted autoregressively
+                                         by a recommender generating its SID conditioned on the user’s interaction history. As such, rec-
+                                         ommendation is cast as a sequence-to-sequence generation task, replacing massive item-embedding
+                                         tables with a compact, shared vocabulary (Rajput et al., 2023).
+                                         Since generative recommenders encode interaction histories and prediction targets in the SID space,
+                                         the quality of SID construction is central to their performance. Hierarchical SIDs are typically
+                                         obtained by discretizing item embeddings with residual quantization (RQ) methods, including RQ-
+                                         KMeans (Luo et al., 2025; Liu et al., 2026) and RQ-VAE (Rajput et al., 2023). RQ-KMeans is
+                                         simple but often suffers from high identifier collision. Its variant, RK-Means, reduces the collision
+                                             ∗
+                                                 Work done during an internship at Amazon.
+
+
+                                                                                              1
+
+
+# PDF 第 2 页
+
+Published as a conference paper at ICLR 2027
+
+
+
+
+by uniformly assigning the same number of codewords in each cluster. However, this constraint can
+disrupt the natural semantic structure. Meanwhile, the most standard approach, RQ-VAE, learns
+codebooks with reconstruction objectives. Nevertheless, both methods update the residual by di-
+rectly subtracting the selected codeword. This implicitly assumes that the residual contains exactly
+one unit of the selected direction, which generally does not hold. Specifically, given the residual
+vl at level l and the selected codeword el , standard residual quantization updates the residual as
+vl+1 = vl − el . As a result, vl+1 is not necessarily orthogonal to el and does not attain the min-
+imum residual norm (Section 3.1). The next quantization level may therefore still need to encode
+information from the same semantic direction, leading to redundant decomposition across levels.
+Motivated by this observation, we propose Scale-aware Residual Quantization (SRQ), which
+records not only which codeword but also how much of the selected codeword direction is present.
+At each level, SRQ computes the projection magnitude for each codeword, selects the codeword
+that minimizes the scaled residual, and stores the selected codeword index together with its cor-
+responding magnitude. This yields an orthogonal, minimum-norm residual and reduces redundant
+decomposition across levels. Since SRQ modifies only the residual update, it can be applied to
+different RQ-based tokenizers regardless of how their codebooks are constructed. However, while
+the projection magnitudes are continuous, predicting them through regression would also introduce
+a separate optimization target beyond standard token generation. We therefore discretize the mag-
+nitudes into level-wise quantile bins and represent them as additional magnitude tokens. Together
+with the codeword tokens, these form our Scale-aware Identifiers for Generative Recommendation
+(SIGER), which preserve both semantic direction and magnitude while remaining fully compatible
+with autoregressive generation. As a tokenizer-level method, SIGER can be integrated into differ-
+ent GR paradigms, including two-stage training, unified tokenizer–recommender training (Li et al.,
+2026), and LLM-based post-training (Kong et al., 2025). Our contributions are summarized:
+
+      • We identify a geometric limitation of residual-quantization-based SID construction. Stan-
+        dard RQ directly subtracts the selected codeword with a unit coefficient, which can leave a
+        non-orthogonal and non-minimum-norm residual. Across different Amazon Beauty, Toys,
+        and Sports datasets, RQ-VAE leaves clear residual-codeword correlation, with average ab-
+        solute cosine values around 0.15–0.26 across quantization levels.
+      • We propose SIGER, a scale-aware SID framework instantiated by a scale-aware residual
+        quantization (SRQ) tokenizer. It records both semantic direction and projection magnitude,
+        improving codebook usage and identifier resolution. On Beauty, first-level codebook usage
+        increases from 158/256 to 256/256 and entropy improves from H = 6.97 to H = 7.73; on
+        Toys and Sports, first-level usage also improves from 117/256 and 134/256 to full usage.
+        With B = 32 magnitude bins, raw SID collision drops from 5.26% to 0.21% on Beauty,
+        9.62% to 0.48% on Toys, and 9.48% to 0.69% on Sports.
+      • We evaluate SIGER across three GR training paradigms: two-stage training, unified
+        tokenizer-recommender training, and LLM-based SFT-then-RL post-training. SIGER im-
+        proves two-stage performance by up to 9.6% Recall@5 and 9.9% NDCG@5, improves
+        over UniGRec by up to 2.4% NDCG@5 on Beauty and 8.0% Recall@10 on Pet, and
+        achieves all the best metrics on the Office in the LLM-based setting, with gains of 5.9%
+        HR@3, 4.2% NDCG@3, and 2.4% NDCG@10 over MiniOneRec.
+      • We provide detailed ablations showing that scale-aware identifiers capture more compact
+        item information. A two-level SIGER variant maintains low collision rates of ≤ 3.28%
+        across datasets, while two-level RQ-VAE suffers from up to 53.47% collision rates. Code-
+        only SIGER variants, which use the same SID length as RQ-VAE, still improve over RQ-
+        VAE, indicating that scaled residual decomposition improves the codeword itself. Adding
+        magnitude tokens further increases identifier resolution and leads to stronger accuracy.
+
+
+2   R ELATED W ORK
+
+Sequential recommendation. Sequential recommendation aims to predict a user’s next item of
+interest by modeling the chronological order and evolving dynamics of their historical interactions.
+Earlier studies model user behavior with Markov chains, recurrent neural networks, or convolu-
+tional networks (Hidasi et al., 2016; Tang & Wang, 2018), while recent methods commonly adopt
+
+
+                                                 2
+
+
+# PDF 第 3 页
+
+Published as a conference paper at ICLR 2027
+
+
+
+
+ (a) Motivation                                   (b) Scale-aware residual decomposition
+                                                                                     Semantic                                                                             Reconstructed
+    𝜆 < 1: RQ-VAE over-subtracts                                                    embedding                                                                              embedding
+         𝑣                  𝑣: residual                                                                                      SRQ-VAE tokenizer
+                            𝑒! /𝑒" : codewords
+
+
+
+
+                                                                   Item Embedding
+                  𝑣 − 𝑒!    𝜆: magnitude           Item                                                                For 𝑙 = 1, … , 𝐿; 𝑘 = 1, … , 𝐾
+    𝑣 − 𝜆𝑒!
+
+
+
+
+                                                                                                                                                                               Decoder
+                                                                                                           Encoder
+                                                                                                                                            ⟨$! ,&!" ⟩               𝒄𝟏 𝒃𝟏
+                                                                                                                           Compute 𝜆"! =            #
+                                                                                                                                              &!"
+                                                                                                                                                             (       𝒄𝟐 𝒃𝟐
+                                                                                                                           𝑐! = arg min 𝑣! − 𝜆"! 𝑒!"
+                                                                                                                                      "
+                                                                                                                                                                     𝒄𝟑 𝒃𝟑
+    𝜆 > 1: RQ-VAE under-subtracts                                                                                                                        +   +
+                                                                                                                           Update 𝑣!)* = 𝑣! − 𝜆! ! 𝑒! !
+               𝑣
+                                                                                                                                                    +                Codebook token
+                                                                                                                           Quantile 𝑏! = 𝑄! (𝜆! ! )
+                                                                                                                                                                     Magnitude token
+                       𝑣 − 𝜆𝑒!
+             𝑣 − 𝑒!
+                                                                                     𝑧 ∈ ℝ!                                                                                         𝑧̃ ∈ ℝ!
+                                                                                                                                                                 %
+                                                  Quantile function 𝑄! (⋅)                                                 ℒ"#$ = 𝑧 − 𝑧̃
+ Ø Orthogonal residual Ø Smaller norm
+
+
+ (c) Autoregressive recommender training (fits 2-stage, unified, SFT-then-RL trainings)
+     Interaction history                                                                   Token sequence 𝑿                                                                              Target 𝒀
+                                  Embeddings
+
+
+
+
+                                                                                         𝒄𝟏𝟏 𝒃𝟏𝟏     𝒄𝟐𝟏 𝒃𝟐𝟏             𝒄𝑻𝟏 𝒃𝑻𝟏                                                          𝒄𝑻𝟏 𝒃𝑻𝟏
+                   …                            SRQ-VAE                                              𝒄𝟐𝟐   𝒃𝟐𝟐       … 𝒄𝑻𝟐 𝒃𝑻𝟐                Recommender                                 𝒄𝑻𝟐 𝒃𝑻𝟐
+                                                                                         𝒄𝟏𝟐   𝒃𝟏𝟐
+                                               Tokenizer                                                                                         model
+                                                                                         𝒄𝟏𝟑 𝒃𝟏𝟑     𝒄𝟐𝟑 𝒃𝟐𝟑             𝒄𝑻𝟑 𝒃𝑻𝟑                                                          𝒄𝑻𝟑 𝒃𝑻𝟑
+    𝑖&       𝑖%            𝑖'                                                                                                                                                             ℒ()
+
+
+Figure 1: Overview of SIGER. (a) Standard residual quantization can leave a non-orthogonal, non-
+minimal residual. (b) The SRQ-VAE tokenizer constructs scale-aware identifiers by selecting code-
+word directions, quantizing projection magnitudes, and reconstructing item embeddings for training.
+(c) The tokenizer converts user histories into scale-aware SID sequences, and the generative recom-
+mender predicts the next target SID autoregressively.
+
+
+self-attention mechanisms or variant Transformer architectures to effectively capture complex, long-
+range dependencies across interaction sequences (Kang & McAuley, 2018; Sun et al., 2019; Chen
+et al., 2022; Jin et al., 2024). Typically, these approaches learn continuous, dense item embeddings
+and rank candidate items by measuring similarity against the learned user representation. Although
+effective in practice, they still follow the conventional discriminative recommendation paradigm,
+which requires scoring or retrieving items from a large candidate set at inference time. In con-
+trast, generative recommendation directly predicts the target item by autoregressively generating its
+discrete semantic identifier conditioned on prior history.
+Generative recommendation. Generative recommendation has recently emerged as a promising al-
+ternative to conventional retrieve-and-rank systems. P5 (Geng et al., 2022) and M6-Rec (Cui et al.,
+2022) formulate multiple recommendation tasks as text generation with pretrained language models,
+but they usually rely on textual prompts or item IDs. TIGER (Rajput et al., 2023) introduces seman-
+tic identifiers generated by residual quantization and trains an autoregressive model to generate the
+next item’s identifier. Following TIGER, several works improve generative recommendation from
+different perspectives. LETTER (Wang et al., 2024a) enhances language-model-based recommen-
+dation with learnable token representations, while EAGER (Wang et al., 2024d) studies efficient and
+effective generative retrieval. RDRec (Wang et al., 2024b) explores knowledge distillation by trans-
+ferring LLM-generated rationales into compact recommendation models. CARE (Lin et al., 2026)
+introduces cascaded reasoning to mitigate bias amplification during autoregressive generation.
+OneRec (Deng et al., 2025) further introduces supervised fine-tuning and reinforcement-learning-
+based post-training. More recent methods focus on improving the alignment between tokenizer
+and recommender. ETEG-Rec (Liu et al., 2025b) explores end-to-end generative recommendation,
+and UniGRec (Li et al., 2026) proposes soft identifiers to enable unified tokenizer–recommender
+optimization. MiniOneRec (Kong et al., 2025) scales this paradigm with open-source LLM
+backbones and recommendation-oriented post-training. ReSID (Liang et al., 2026) introduces
+recommendation-aware representation learning and quantization to improve information preserva-
+tion and sequential predictability. These studies advance generative recommendation through dif-
+ferent modeling and optimization strategies, while highlighting the importance of effective item
+representations and identifiers for downstream recommendation.
+
+
+                                                                                     3
+
+
+# PDF 第 4 页
+
+Published as a conference paper at ICLR 2027
+
+
+
+
+3     P RELIMINARY
+We formulate the next-item prediction as an autoregressive sequence generation task, which com-
+prises two components: a tokenizer T and a recommender R. Let I be the item set and S =
+[i1 , . . . , iT ] denote a user’s interaction items with length T . It tokenizes all items via T and predicts
+the next item tokens via R conditioning on the tokenized history, rather than retrieving and then
+reranking from the full candidate set.
+
+3.1    R ESIDUAL -Q UANTIZATION - BASED I TEM T OKENIZATION
+
+The tokenizer T maps each item’s semantic embedding z, obtained from pretrained text encoders
+such as Sentence-T5 (Ni et al., 2022) and BERT (Devlin et al., 2019), to a sequence of L discrete
+tokens, referred to as the item’s semantic identifier (SID). A broad class of existing SID tokenizers
+constructs hierarchical identifiers using residual quantization (RQ). Let r denote the representation
+to be quantized, which can be either the original item embedding or a learned transformation of it.
+At each level l ∈ [L], RQ maintains a codebook C l = {ekl }K   k=1 with K codewords. Starting from
+v1 = r, the nearest codeword is selected and directly subtracted from the current residual:
+                              cl = arg min∥vl − ekl ∥2 ,               vl+1 = vl − ecl l .                         (1)
+                                            k
+                                                                                                          ∑︁L      cl
+This produces the hierarchical identifier [c1 , . . . , cL ] and the quantized representation r̃ =            l=1 el .
+Different RQ-based tokenizers instantiate this procedure differently. RQ-VAE (Rajput et al., 2023)
+first maps the semantic embedding to r = EncoderT (z) and reconstructs z̃ = DecoderT (r̃). Its
+                                                                                                                   2
+tokenizer
+∑︁L (︂
+           is optimized with a reconstruction  )︂ and quantization objective, LToken = ∥z̃ − z∥ +
+                     cl 2                cl 2
+   l=1 ∥sg(vl ) − el ∥ + β∥vl − sg(el )∥ , where sg(·) denotes stop-gradient and β balances the
+encoder and codebook updates. RQ-KMeans (Luo et al., 2025) constructs the codebooks through
+residual clustering instead, but uses the same residual update in eq. (1). Applying T to every item
+in S flattens the interaction history into a token sequence X = [c11 , . . . , c1L , . . . , cT1 , . . . , cTL ], while
+the target item iT +1 is represented by Y = [cT1 +1 , . . . , cTL +1 ].
+Limitation from a decomposition perspective. The residual quantization above is suboptimal as
+shown in Figure 1(a). At each level, RQ selects a codeword direction but subtracts it with a fixed
+unit coefficient. This implicitly assumes that the current residual vl contains exactly one unit of the
+selected codeword ecl l , which generally does not hold. As a result, the updated residual may still
+contain a component along the selected direction. Specifically,
+                            ⟨vl+1 , ecl l ⟩ = ⟨vl − ecl l , ecl l ⟩ = ⟨vl , ecl l ⟩ − ∥ecl l ∥2 ,                  (2)
+which is generally nonzero unless the projection of vl onto ecl l has exactly unit coefficient. There-
+fore, information along the selected direction can remain in the residual and be re-encoded by later
+quantization levels. Moreover, it does not minimize the residual norm along the selected direc-
+tion. For any nonzero codeword e, consider approximating v by λe. The optimal coefficient solves
+λ∗ = arg minλ ∥v − λe∥2 = ⟨v,e⟩∥e∥2 and we have
+
+           ∥v − e∥2 − ∥v − λ∗ e∥2 = ∥v∥2 − 2λ∗ ∥e∥2 + ∥e∥2 − ∥v∥2 − (λ∗ )2 ∥e∥2
+                                        (︁                        )︁ (︁                   )︁
+
+          =∥e∥2 (1 − λ∗ )2 ≥ 0.                                                                                    (3)
+This shows that the standard update can leave a larger-than-necessary residual. Both issues arise
+because the tokenizer records only the selected codeword index while discarding the magnitude of
+vl along that codeword direction. Such redundancy may also make tokenizer optimization less stable
+in practice. This motivates our scale-aware residual quantization (SRQ) in Section 4.1.
+
+3.2    AUTOREGRESSIVE R ECOMMENDER
+
+The recommender R generates the identifiers Y of the target item autoregressively from the tok-
+enized history X, and is instantiated as either a Transformer encoder–decoder or a decoder-only
+language model. Existing generative recommenders differ in how R is trained, following one of
+three paradigms. Two-stage training (Rajput et al., 2023) learns the tokenizer and the recommender
+
+
+                                                             4
+
+
+# PDF 第 5 页
+
+Published as a conference paper at ICLR 2027
+
+
+
+
+separately from scratch. Unified training (Kong et al., 2025) optimizes the tokenizer and the rec-
+ommender jointly under the recommendation objective. SFT-then-RL training (Deng et al., 2025)
+finetunes R from a pretrained model, then sharpens its ranking ability via RL.
+Across these paradigms, the supervised objective is the cross-entropy of the target identifier,
+           ∑︁L
+LCE = − l=1 log Pθ (Yl | X, Y<l ). The RL stage refines R by maximizing an expected reward
+r over generated identifiers, maxθ EY ∼πθ (·|X) [r(X, Y )] , where πθ is the recommender’s genera-
+tion policy parameterized by θ. We study our method under all three paradigms.
+
+4     M ETHOD
+The limitation in Section 3.1 stems from discarding the magnitude of the residual along each se-
+lected direction. We therefore make this magnitude explicit at every level, we retain not only which
+codeword is selected but also how much of it is present. We call the resulting method SIGER (Scale-
+aware Identifiers for GEnerative Recommendation). SIGER computes and stores the per-level SIDs
+plus the magnitudes in the tokenizer T (Section 4.1), trains the recommender R to predict the SIDs
+together with their quantized magnitudes (Section 4.2), and is instantiated under all three training
+paradigms (Section 4.3). The overview of the method is shown in Figure 1.
+
+4.1   S CALE - AWARE R ESIDUAL Q UANTIZATION (SRQ)
+
+SRQ generalizes residual quantization by subtracting, at each level, the selected codeword scaled by
+its projection coefficient rather than at a unit coefficient. It measures how much of the residual lies
+along each codeword and retains the most dominant direction together with its magnitude. For the
+residual vl (with v1 = r), the portion of vl lying along a codeword ekl is the projection coefficient
+λkl = ⟨vl , ekl ⟩/∥ekl ∥2 , whose scaled codeword λkl ekl is the component of vl along that direction. We
+select the codeword that accounts for the largest such component and subtract it:
+                                             ⃦2
+                  cl = arg min ⃦vl − λkl ekl ⃦ ,       λl = λcl ,     vl+1 = vl − λl ecl .
+                                  ⃦
+                                                               l                           l           (4)
+                          k∈[K]
+The retained magnitude λl minimizes the level-l residual and leaves it orthogonal to the selected
+codeword, ⟨vl+1 , ecl l ⟩ = ⟨vl , ecl l ⟩ − λl ∥ecl l ∥2 = 0, resolving both deficiencies of Section 3.1.
+Besides, equation 4 recovers RQ as the special case λl ≡ 1.
+When SRQ is applied to a VAE-based tokenizer, yielding SRQ-VAE, each item is thereby decom-
+posed into L discrete directions [c1 , . . . , cL ] and L continuous magnitudes [λ1 , . . . , λL ], with quan-
+                   ∑︁L
+tized latent r̃ = l=1 λl ecl l and reconstruction z̃ = DecoderT (r̃). SRQ-VAE is trained with the
+RQ-VAE objective over the scaled codewords,
+                                       ∑︂L (︂                                                  )︂
+                LToken = ∥z − z̃∥2 +            ∥sg(vl ) − λl ecl l ∥2 + β∥vl − sg(λl ecl l )∥2 ,          (5)
+                                        l=1
+where sg(·) is the stop-gradient and a straight-through estimator passes gradients through the
+arg min selection. Consequently, SRQ-VAE stores each item i ∈ I as its identifier together with the
+corresponding magnitudes, i.e., the sequence of per-level pairs [c1 , c2 . . . , cL , λ1 , λ2 , ..., λL ].
+
+4.2   G ENERATIVE R ECOMMENDER
+
+Under SIGER, the recommender predicts, for the target item iT +1 , both its codewords [c1 , . . . , cL ]
+and its magnitudes [λ1 , . . . , λL ]. The codewords are discrete and are generated autoregressively as in
+standard generative recommendation (Rajput et al., 2023). The magnitudes, however, are continuous
+and do not fit this discrete generation as they cannot be emitted from the identifier vocabulary.
+Predicting them by regression is also unsuitable, as a squared-error objective is scale-sensitive and
+dominated by the levels of larger magnitude.
+Quantile binning. To reconcile codewords and magnitudes, we discretize each magnitude λl into
+B bins with a quantile function Q(·). Cutting the level-l magnitudes of the N = |I| catalogue items
+at their 1/B, 2/B, . . . , (B − 1)/B quantiles gives boundaries τl,1 < · · · < τl,B−1 , and an item’s
+bin is the interval containing its magnitude,
+                        bl = Ql (λcl l ) = #{ k : λcl l ≥ τl,k } ∈ {0, . . . , B − 1}.            (6)
+
+
+                                                      5
+
+
+# PDF 第 6 页
+
+Published as a conference paper at ICLR 2027
+
+
+
+
+Each bin stores the mean magnitude of its members, λ̄l,b , so that a bin decodes back to a scalar. By
+construction every bin holds about N/B items, so the boundaries are denser where λl is concen-
+trated. Each item thus becomes a homogeneous sequence of 2L discrete tokens,
+                        SIGER-ID = (c1 , . . . , cL , b1 , . . . , bL ) ∈ [K]L × [B]L ,                 (7)
+where magnitude tokens naturally reduce item collision rate as a side-effect.
+Recommender training. The SIGER-ID is homogeneous: codewords and magnitude bins are
+both discrete tokens, differing only in the vocabulary attached to each position. Writing it as
+t = (t1 , . . . , t2L ), this vocabulary is Vj = {1, . . . , K} if 1 ≤ j ≤ L, Vj = {0, . . . , B − 1} if L <
+j ≤ 2L, so R is a K-way classifier at the codeword positions and a B-way classifier at the mag-
+nitude positions. It predicts magnitudes through the same autoregressive mechanism as codewords
+and without architectural change. The history X is flattened into these tokens, and R generates the
+target identifier: at step j it forms a hidden state dj from X and t<j , and assigns
+                                                     exp(wv⊤ dj )
+                      P (tj = v | t<j , X) = ∑︁                ⊤
+                                                                     ,         v ∈ Vj ,                 (8)
+                                                    u∈Vj exp(wu dj )
+
+where wv is the output embedding of token v. No regression head or auxiliary magnitude loss(︁is re-
+                                                                                     ∑︁2L
+quired: training minimizes a single cross-entropy over the 2L positions, LCE = − j=1 log P tj =
+t∗j | t<j , X , with t∗ the ground-truth identifier from the tokenizer. At inference, constrained beam
+             )︁
+search over valid identifiers retrieves the next item, matching both its codewords and its magnitudes.
+Trade-offs. Quantile binning first introduces a representation trade-off. Discretization sacrifices
+the precision of λl , and recovering it requires a larger bin count B, which monotonically reduces
+both the quantization error εd (B) = (E[(λl − λ̄l,bl )2 ])1/2 and the identifier collision rate (Figure 2).
+The remaining two trade-offs stem from the identifier doubling to 2L tokens: the history X and the
+generation target occupy extra positions, which incurs overhead. Besides, R must emit L additional
+tokens correctly, which raises the prediction difficulty. The former is modest, since L is short in
+practice (L = 3); for the latter, we show that the standard backbone retains sufficient capacity to
+predict the magnitude tokens. We analyze all three effects in Section 5.1.
+
+4.3   E XTENSION TO OTHER PARADIGMS
+
+SIGER can be plugged-and-played into both unified and LLM-based post-training paradigms.
+Unified training. In unified training, we relax the hard codeword selection into a differentiable
+assignment distribution. Different from the soft identifier formulation in (Li et al., 2026), where
+the assignment probability is computed from the distance between the residual and each codeword,
+SIGER uses the distance to the corresponding scaled codeword. Specifically, for each level l, af-
+ter computing the coefficient λkl for each codeword ekl , we define the assignment probability, and
+relaxed scale-aware quantized residual with temperature τ as
+                     (︁                    )︁              K
+         k       exp −∥vl − λkl ekl ∥2 /τ                 ∑︂
+        pl = ∑︁         (︂                     )︂ ; q̄l =     pkl λkl ekl , vl+1 = vl − q̄l .    (9)
+                K                    j j 2
+                j=1 exp    −∥v l − λ  e
+                                     l l ∥  /τ            k=1
+
+This relaxation allows the codeword assignment to be optimized jointly with the recommender with
+suitable recommendation objectives. For the magnitude tokens, they are obtained after the scale
+coefficients are computed and assigned to quantile bins using the fixed bin boundaries. Therefore,
+we keep the magnitude-bin indices deterministic and do not apply a soft relaxation to them.
+SFT-then-RL training. The SFT-then-RL paradigm finetunes pre-trained models, and we replace
+the original SID tokenizer with our scale-aware tokenizer while keeping the LLM post-training
+procedure unchanged. In the SFT stage, the LLM is trained with the standard next-token pre-
+diction objective over the target SIGER identifier. In the RL stage, given a user prompt x, the
+policy generates a group of G valid candidate identifiers {y (i) }G
+                                                                  i=1 with constrained decoding.
+Each candidate is mapped to an item and assigned a reward Ri , and the group-normalized ad-
+vantage is Âi = Riσ−µ   1:G
+                       1:G
+                             , where µ1:G and σ1:G are the mean and standard deviation of re-
+wards in the group. The model is optimized with the clipped GRPO objective (Guo et al.,
+
+
+                                                      6
+
+
+# PDF 第 7 页
+
+Published as a conference paper at ICLR 2027
+
+
+
+
+                                                                                                                                                                                                                                                             20
+                                RQ-KMeans collision rate=12.40%                                                                             15     RQ-KMeans collision rate=16.92%                                                                                  RQ-KMeans collision rate=19.39%
+                         10                                                                                                                                                                                                                                  15
+                                                                                                                                            10     RQ-VAE collision rate=9.62% (λ ≡ 1)
+                                RQ-VAE collision rate=5.26% (λ ≡ 1)                                                                                                                                                                                          10     RQ-VAE collision rate=9.48% (λ ≡ 1)
+                          5
+                                SRQ-VAE (codes only) collision rate=2.99%                                                                    5     SRQ-VAE (codes only) collision rate=4.51%                                                                        SRQ-VAE (codes only) collision rate=6.54%
+                         0.6                                                                                                                                                                     0.14
+                                                                                 0.12                                                       1.0                                                                                                             1.50   1.36                                           0.12
+                               0.50            ρ(B) codes+λ-bins      ε2(B)                                                                       0.89            ρ(B) codes+λ-bins      ε2(B)                                                                                     ρ(B) codes+λ-bins      ε2(B)
+
+
+
+
+                                                                                        quantization error εd(B)
+
+
+
+
+                                                                                                                                                                                                        quantization error εd(B)
+
+
+
+
+                                                                                                                                                                                                                                                                                                                         quantization error εd(B)
+                                                                                                                                                                                                 0.12
+SID collision ρ(B) (%)
+
+
+
+
+                                                                                                                   SID collision ρ(B) (%)
+
+
+
+
+                                                                                                                                                                                                                                   SID collision ρ(B) (%)
+                         0.5                   ε1(B)                  ε3(B)                                                                                       ε1(B)                  ε3(B)                                                                                     ε1(B)                  ε3(B)
+                                                                                 0.10                                                                                                                                                                       1.25                                                  0.10
+                                                                                                                                            0.8
+                                                                                                                                                                                                 0.10
+                         0.4                                                     0.08                                                                                                                                                                                                                             0.08
+                                                                                                                                                                                                                                                            1.00
+                                                                                                                                            0.6                                                  0.08
+                                                                                                                                                          0.48                                                                                                             0.69
+                         0.3                                                     0.06                                                                                                                                                                                                                             0.06
+                                                                                                                                                                                                                                                            0.75
+                                       0.21                                                                                                                                                      0.06
+                                                                                                                                            0.4                       0.29
+                         0.2                                                     0.04                                                                                                                                                                                                  0.43                       0.04
+                                                                                                                                                                                0.24      0.22 0.04                                                         0.50                                 0.34
+                                                                                                                                                                                                                                                                                                           0.28
+                         0.1                        0.05                                                                                    0.2
+                                                             0.04          0.03 0.02                                                                                                             0.02                                                       0.25                                                  0.02
+
+                         0.0                                                                                                                0.0                                                                                                             0.00
+                               16       32             64       128        256                                                                    16       32             64       128     256                                                                     16       32             64       128     256
+                                             bins per layer B                                                                                                   bins per layer B                                                                                                 bins per layer B
+
+
+
+
+Figure 2: SID collision rate ρ(B) and magnitude quantization error ϵd (B) under different
+magnitude-bin budgets on Beauty, Toys, and Sports, comparing RQ-KMeans, RQ-VAE, and code-
+only SRQ-VAE. Magnitude-bin tokens further reduce ρ(B) and ϵd (B).
+                                                                      [︂         ∑︁G            (︂                                         )︂                    ]︂
+                                                                           1
+2025): JGRPO (θ) = E                                                       G            i=1 min    w i Â i , clip(wi , 1 − ϵ, 1 + ϵ) Â i    − β KL(πθ ∥π ref )    , where
+                                              (i)
+wi = πθπθ (y(y(i)|x)
+                   |x)
+                       . We use the same hybrid reward as MiniOneRec (Kong et al., 2025), combining
+         old
+a rule-based reward for generating the ground-truth item and a rank-aware reward that penalizes
+high-ranked negative candidates, which is (More details are provided in Appendix A.2):
+
+                                                                                   R(ik , it ) = Rrule (ik , it ) + Rrank (ik , it ),                                                                                                                                                                             (10)
+
+where ik and it are the generated item and ground-truth, respectively. In the current method, we have
+not introduced additional rewards design for magnitude-bin tokens, and leave it for future work.
+
+
+ 5                             E XPERIMENTS
+
+Evaluation protocols and datasets. We evaluate SIGER under three representative generative rec-
+ommendation settings, using the corresponding public sequential recommendation benchmarks from
+prior work. Following GRID (Ju et al., 2025), we first conduct a modular SID-tokenizer com-
+parison on three Amazon Review categories, Beauty, Toys, and Sports (Hou et al., 2026), where
+the downstream generative recommender is fixed and only the identifier construction method is
+changed. Following UniGRec (Li et al., 2026), we then evaluate SIGER in the unified tokenizer–
+recommender optimization setting with the same preprocessing and data splits. Following Min-
+iOneRec (Kong et al., 2025), we further evaluate SIGER in the LLM-based generative recommen-
+dation pipeline on the Industrial and Office datasets from Amazon Reviews, with supervised fine-
+tuning and recommendation-oriented post-training. Across all settings, user interactions are ordered
+chronologically, and the task is next-item prediction from historical interaction sequences.
+Baselines. We compare SIGER with both traditional sequential recommenders and recent genera-
+tive recommenders. Traditional baselines include Caser (Tang & Wang, 2018), GRU4Rec (Hidasi
+et al., 2016), SASRec (Kang & McAuley, 2018), and BERT4Rec (Sun et al., 2019). For gen-
+erative recommendation, we compare with TIGER (Rajput et al., 2023), LETTER (Wang et al.,
+2024a), EAGER (Wang et al., 2024d), OneRec (Deng et al., 2025), DiscRec (Liu et al., 2025a), Un-
+iGRec (Li et al., 2026), and MiniOneRec (Kong et al., 2025). In the tokenizer-level comparison, we
+additionally compare different identifier construction methods, including RK-Means, R-VQ, and
+RQ-VAE (Zeghidour et al., 2022). All baselines are evaluated under their corresponding original
+protocols when available, and SIGER is inserted into the same pipeline by replacing the standard
+SID tokenizer with our scale-aware tokenizer.
+Models and metrics. For the two-stage experiments, we use Flan-T5-XL to extract item seman-
+tic embeddings and an encoder-decoder Transformer as the generative recommender, following the
+default GRID configuration with 4 encoder layers, 4 decoder layers, 6 attention heads, 128 hidden
+dimensions, and 1024 MLP dimensions (Ju et al., 2025). For the unified experiments, we use the
+same backbone and training configuration as UniGRec (Li et al., 2026). For the SFT-RL experi-
+ments, we use Qwen2.5-1.5B-Instruct as the LLM backbone following MiniOneRec (Kong et al.,
+2025). We report Recall@3/5/10 and NDCG@3/5/10 and all trainings are conducted on a machine
+with 8 NVIDIA A100 GPUs.
+
+
+                                                                                                                                                                          7
+
+
+# PDF 第 8 页
+
+Published as a conference paper at ICLR 2027
+
+
+
+
+Table 1: Performance of GR models with SIDs generated by different tokenization algorithms. The
+top-1/2/3 results are highlighted in red, yellow, and green, respectively.
+                       Codebook                   Recommendation Performance (Recall@5/Recall@10/NDCG@5/NDCG@10)
+ Method
+                         level                 Beauty                             Toys                       Sports
+ RK-Means                         0.0422   0.0639   0.0277   0.0347       0.0376           0.0577         0.0243         0.0308           0.0236           0.0353   0.0153    0.0191
+ R-VQ                             0.0422   0.0638   0.0282   0.0351       0.0327           0.0493         0.0209         0.0262           0.0234           0.0352   0.0151    0.0189
+ RQ-VAE                   3       0.0404   0.0593   0.0268   0.0329       0.0342           0.0514         0.0224         0.0280           0.0205           0.0312   0.0132    0.0166
+ SRQ-VAE                          0.0426   0.0642   0.0295   0.0365       0.0383           0.0552         0.0252         0.0308           0.0240           0.0359   0.0155    0.0194
+ SRQ-VAE (code-only)              0.0433   0.0632   0.0291   0.0355       0.0390           0.0581         0.0265         0.0326           0.0237           0.0353   0.0160    0.0198
+ RQ-VAE                           0.0365   0.0527   0.0252   0.0304       0.0335           0.0489         0.0226         0.0276           0.0218           0.0325   0.0142    0.0177
+ SRQ-VAE                  2       0.0444   0.0647   0.0310   0.0369       0.0412           0.0600         0.0263         0.0323           0.0241           0.0363   0.0162    0.0198
+ SRQ-VAE (code-only)              0.0415   0.0593   0.0287   0.0344       0.0365           0.0528         0.0250         0.0302           0.0220           0.0341   0.0148    0.0187
+
+
+
+
+5.1    C ODEBOOK A NALYSIS
+
+Decomposition Quality and Coverage. Figure 4(a) in the appendix directly verifies the geometric
+limitation discussed in Section 3.1. Across Beauty, Toys, and Sports, RQ-VAE leaves non-negligible
+correlation between the selected codeword and the next residual, with mean absolute cosine values
+around 0.15–0.26 across layers and maximum values up to 0.89. In contrast, SRQ-VAE subtracts the
+projected component λl ecl l , making the residual orthogonal to the selected codeword for every item
+by construction. Figure 4(b) further shows that SRQ-VAE improves codebook coverage. At the first
+level, RQ-VAE uses only 158/256, 117/256, and 134/256 codewords on Beauty, Toys, and Sports,
+respectively, while SRQ-VAE uses all 256 codewords at every level on all three datasets. Finally,
+Figure 2 shows that better decomposition and magnitude tokens lead to lower identifier collision.
+With codeword tokens only, SRQ-VAE reduces the collision rate: 5.26% → 2.99% on Beauty,
+9.62% → 4.51% on Toys, and 9.48% → 6.54% on Sports. Adding magnitude-bin tokens further
+reduces the collision rate consistently: at B = 32, the collision rates drop to 0.207%, 0.478%, and
+0.686% on Beauty, Toys, and Sports, respectively. The collision rate continues to decrease as B
+increases, while the magnitude quantization error also becomes smaller, suggesting that scale-aware
+identifiers improve item resolution with a moderate bin budget.
+Geometry and usage. Moreover, we inspect
+the geometry and usage of the learned code-                                                                RQ-VAE                                 SRQ-VAE (ours)
+books in Figure 3. The left-column projects the                                                   Codebook PCA                                               Codeword usage
+ℓ2 -normalized codewords of each level resid-                               0.6      Layer 1                                                                                  H = 6.97
+                                                                                                                                                10 2                          H = 7.73
+                                                                                                                                  usage frac.
+
+
+
+
+ual into two dimensions with PCA, which high-
+                                                                      PC2
+
+
+
+
+                                                                            0.0
+lights directional diversity. At the first level,                                                                                               10 3
+RQ-VAE forms a compact cluster, indicating                                  -0.6
+that many codewords represent similar direc-                                       -0.4             0.0            0.4                                 0       80       160         240
+tions, while SRQ-VAE spreads more broadly                                                                 PC1                                                   Code Index
+across the projection space. The right-column                               0.6      Layer 2                                                    10 2                          H = 7.74
+                                                                                                                                                                              H = 7.86
+                                                                                                                                  usage frac.
+
+
+
+
+usage curves show the same pattern quantita-
+                                                                      PC2
+
+
+
+
+                                                                            0.0
+tively: RQ-VAE exhibits a sharp usage fraction
+                                                                                                                                                10 3
+cliff at rank 158, leaving 98 of 256 codewords                              -0.6
+unused and reaching entropy H = 6.97 bits,                                          -0.8                  0.0               0.8                        0       80       160         240
+whereas SRQ-VAE has a flatter usage distri-                                                               PC1                                                   Code Index
+bution with entropy H = 7.73 bits. This im-                                 0.6
+                                                                                     Layer 3                                                    10 2                          H = 7.74
+                                                                                                                                                                              H = 7.96
+proved coverage helps explain why SRQ-VAE
+                                                                                                                                  usage frac.
+                                                                      PC2
+
+
+
+
+                                                                            0.0
+already reduces identifier collisions with code-                                                                                                10 3
+word tokens alone in Figure 2. At deeper levels,                            -0.6
+the two tokenizers show more similar geometry                                              -0.6           0.0             0.6                          0       80       160         240
+and usage, suggesting that the main utilization                                                           PC1                                                   Code Index
+gap is concentrated at the first residual level.
+                                                  Figure 3: Codebook geometry and usage compar-
+Magnitude distribution and binning. Fig-
+                                                  ison between RQ-VAE and SRQ-VAE. Left: 2D
+ure 5 in the appendix shows that λl has non-
+                                                  PCA of ℓ2 -normalized codewords. Right: sorted
+uniform, level-dependent distributions: λ1 is
+                                                  codeword usage in log scale, with entropy H.
+mostly positive, while λ2 and λ3 are more cen-
+tered around zero. Quantile binning is therefore
+a natural choice, as it places more bin boundaries in dense regions of the distribution and provides
+finer resolution where most magnitudes occur.
+
+
+                                                                      8
+
+
+# PDF 第 9 页
+
+Published as a conference paper at ICLR 2027
+
+
+
+
+Table 2: The overall performance comparisons between the baselines and SIGER-U. The top-1/2/3
+results are highlighted in red, yellow, and green, respectively.
+                                            Beauty                                                Pet
+ Method                Recall@5   Recall@10    NDCG@5         NDCG@10      Recall@5   Recall@10     NDCG@5       NDCG@10
+                                                     Traditional Methods
+ Caser                  0.0252     0.0415        0.0155          0.0208     0.0210     0.0369           0.0132    0.0183
+ GRU4Rec                0.0397     0.0601        0.0270          0.0336     0.0300     0.0504           0.0188    0.0254
+ SASRec                 0.0403     0.0589        0.0271          0.0331     0.0237     0.0425           0.0142    0.0202
+ BERT4Rec               0.0322     0.0478        0.0219          0.0270     0.0199     0.0337           0.0124    0.0169
+                                                     Generative Methods
+ LETTER                 0.0444     0.0699        0.0288          0.0370     0.0357     0.0590           0.0231    0.0306
+ EAGER                  0.0399     0.0536        0.0289          0.0333     0.0282     0.0404           0.0191    0.0230
+ OneRec                 0.0375     0.0567        0.0251          0.0312     0.0334     0.0539           0.0216    0.0282
+ ETEG-Rec               0.0525     0.0809        0.0357          0.0448     0.0450     0.0693           0.0292    0.0370
+ DiscRec-T              0.0513     0.0765        0.0346          0.0427     0.0390     0.0624           0.0257    0.0333
+ UniGRec                0.0548     0.0825        0.0368          0.0457     0.0470     0.0701           0.0315    0.0389
+ SIGER-U                0.0555     0.0826        0.0377          0.0464     0.0484     0.0757           0.0312    0.0399
+ SIGER-U-2lvl           0.0544     0.0828        0.0357          0.0463     0.0476     0.0738           0.0317    0.0401
+ SIGER-U (code-only)    0.0560     0.0834        0.0375          0.0463     0.0443     0.0716           0.0294    0.0381
+
+
+
+
+5.2   M AIN R ESULTS
+
+Two-stage training. Table 1 compares different SID construction methods using Flan-T5-XL item
+embeddings and an 8-layer Transformer encoder–decoder recommender (Ju et al., 2025). Overall,
+SRQ variants consistently outperform the baseline tokenizers across Beauty, Toys, and Sports. Com-
+pared with the strongest RQ baseline, the best SRQ variant improves Recall@5 by 5.2%, 9.6%, and
+2.1% on Beauty, Toys, and Sports, respectively. For NDCG@5, the relative gains are 9.9%, 9.1%,
+and 5.9%, respectively. Similar gains are observed on Recall@10 and NDCG@10, showing that
+scale-aware identifiers provide stronger item representations.
+Compact Codebooks. A key advantage of SRQ is that it remains effective with fewer codebook
+levels. As shown in Table 4, RQ-VAE with 2-level codebooks has very high collision rates: 43.44%
+on Beauty, 49.83% on Toys, 53.47% on Sports. This severe collision increase is reflected in Table 1,
+where RQ-VAE-2lvl performs worse than 3-level RQ-VAE on most metrics. In contrast, 2-level
+SRQ-VAE keeps the collision rate much lower, with only 1.68%, 2.31%, and 3.28% with B=32.
+It also outperforms 3-level SRQ-VAE on all metrics, suggesting that scale-aware magnitude tokens
+preserve item resolution while the shorter target sequence makes generation easier.
+When Do Magnitude Tokens Help? We further investigate the effect of magnitude tokens (MT) by
+varying their number while keeping the codebook levels fixed, as shown in Table 3. The results
+reveal a trade-off between identifier resolution and autoregressive prediction difficulty. With 2-level
+codebooks, code-only SRQ-VAE has a high average collision rate of 34.22%, which decreases to
+7.84% with one magnitude token and 2.42% with two magnitude tokens. Correspondingly, Re-
+call@5 improves from 0.0415 to 0.0444 on Beauty and from 0.0365 to 0.0412 on Toys. In contrast,
+with 3-level codebooks, the initial collision rate is already relatively low at 4.68%. Although adding
+magnitude tokens further reduces collisions, it does not consistently improve recommendation per-
+formance. This is because SID matching requires all tokens to be correctly predicted, and additional
+magnitude tokens increase the difficulty of autoregressive generation. These results suggest that
+magnitude tokens are particularly beneficial for shallow codebook hierarchies with high collision
+rates, while code-only SIDs can be preferable when identifier resolution is already sufficient.
+Efficiency and Ablations. Table 4 further compares token length and training cost. Adding magni-
+tude tokens increases the number of tokens per item from 3 to 5 in the 2-level setting and from 4
+to 7 in the 3-level setting, with relative training time increasing to 1.17× and 1.28×, respectively.
+To isolate the effect of scale-aware decomposition without extra magnitude tokens, we also evaluate
+code-only SRQ variants, which use the same number of tokens as RQ-VAE. In the 2-level setting,
+code-only SRQ-VAE improves over RQ-VAE-2lvl on all datasets. For example, Recall@5 increases
+from 0.0365 to 0.0415 on Beauty, from 0.0335 to 0.0365 on Toys, and from 0.0218 to 0.0220 on
+Sports. The 3-level code-only variant is stronger, achieving the best NDCG@5/10 on Toys and the
+
+
+                                                             9
+
+
+# PDF 第 10 页
+
+Published as a conference paper at ICLR 2027
+
+
+
+
+Table 3: Ablation study on the number of magnitude tokens. CT and MT denote codeword tokens
+and magnitude tokens, respectively. Average Collision denotes the mean SID collision rate (%)
+across Beauty and Toys (lower is better). We vary the number of MTs while keeping the CT length
+fixed to investigate the trade-off between identifier resolution and recommendation performance.
+                     Codebook   Average     Recommendation Performance (Recall@5/Recall@10/NDCG@5/NDCG@10)
+ Method
+                       level    Collision              Beauty                               Toys
+ RQ-VAE                 3         8.12      0.0404   0.0593   0.0268   0.0329   0.0342   0.0514   0.0224   0.0280
+ SRQ-VAE (3CT)                    4.68      0.0433   0.0632   0.0291   0.0355   0.0390   0.0581   0.0265   0.0326
+ SRQ-VAE (3CT+1MT)                1.82      0.0437   0.0641   0.0297   0.0361   0.0401   0.0585   0.0258   0.0322
+                        3
+ SRQ-VAE (3CT+2MT)                0.84      0.0420   0.0638   0.0291   0.0359   0.0395   0.0554   0.0249   0.0307
+ SRQ-VAE (3CT+3MT)                0.46      0.0426   0.0642   0.0295   0.0365   0.0383   0.0552   0.0252   0.0308
+ SRQ-VAE (2CT)                   34.22      0.0415   0.0593   0.0287   0.0344   0.0365   0.0528   0.0250   0.0302
+ SRQ-VAE (2CT+1MT)      2         8.64      0.0429   0.0622   0.0299   0.0351   0.0371   0.0540   0.0251   0.0299
+ SRQ-VAE (2CT+2MT)                2.42      0.0444   0.0647   0.0310   0.0369   0.0412   0.0600   0.0263   0.0323
+
+
+
+best NDCG@10 on Sports. These results indicate that scaled residual decomposition improves the
+codeword hierarchy itself, while magnitude tokens provide higher accuracy.
+Unified training. We next evaluate SIGER under the unified tokenizer–recommender training set-
+ting. Table 2 reports the results on Beauty and Pet, where SIGER-U denotes SIGER integrated
+into the unified training pipeline. On Beauty, the best SIGER-U variant improves over UniGRec by
+2.2% in Recall@5, 1.1% in Recall@10, 2.4% in NDCG@5, and 1.5% in NDCG@10. On Pet, the
+best SIGER-U variant improves over UniGRec by 3.0% in Recall@5, 8.0% in Recall@10, 0.6% in
+NDCG@5, and 3.1% in NDCG@10. The gains are moderate because the SASRec teacher mainly
+supervises codeword token prediction, without directly guiding the additional magnitude-bin tokens.
+Nevertheless, the consistent improvements suggest that scale-aware identifiers are compatible with
+unified training and can provide complementary gains beyond soft identifier optimization.
+LLM-based SFT-then-RL training. We further evaluate SIGER under the LLM-based SFT-
+then-RL setting in Table 6. On Industrial, SIGER achieves the best Recall@5, Recall@10, and
+NDCG@10, while remaining competitive on the other metrics. On Office, SIGER achieves the best
+performance across all six metrics, improving over MiniOneRec by 5.9%, 4.2%, 1.3%, 2.0%, 2.5%,
+and 2.4% on Recall@3, NDCG@3, Recall@5, NDCG@5, Recall@10, and NDCG@10, respec-
+tively. The gap between SIGER-SFT and SIGER with RL+SFT also shows that RL post-training is
+important for aligning generated identifiers with the final recommendation objective.
+Generalization to RQ methods. We also apply the scale-aware residual update to RQ-KMeans,
+yielding SRQ-KMeans. As shown in Table 4 and Table 5 in the appendix, SRQ-KMeans achieves a
+much lower collision rate and competitive performance, suggesting that scale-aware decomposition
+can generalize to other residual-quantization tokenizers beyond VAE-based SIDs.
+
+6   C ONCLUSION
+We propose SIGER, a scale-aware semantic identifier framework for generative recommendation.
+By recording both the selected codeword direction and its projection magnitude, SIGER improves
+residual decomposition and produces more informative item identifiers. Experiments across two-
+stage, unified, and LLM-based training settings show that SIGER improves identifier quality, re-
+duces SID collisions, and consistently enhances recommendation performance.
+
+ACKNOWLEDGMENT
+The work of P. Xiao and K. Ji was partially supported by NSF grants CCF-2311274, ECCS-2326592
+and CAREER2442418.
+
+
+
+
+                                                      10
+
+
+# PDF 第 11 页
+
+Published as a conference paper at ICLR 2027
+
+
+
+
+AI USE STATEMENT
+In this work, we used generative AI tools only for language editing and revision of author-written
+text, including improving grammar, clarity, and presentation. We did not use generative AI tools for
+developing research ideas or designing the methodology. All AI-assisted language revisions were
+carefully reviewed by the authors to ensure that they preserved the intended technical meaning and
+did not introduce unsupported claims or inaccuracies. We take full responsibility for the final content
+of this work, including any text revised with the aid of generative AI.
+
+R EFERENCES
+Huiyuan Chen, Yusan Lin, Menghai Pan, Lan Wang, Chin-Chia Michael Yeh, Xiaoting Li, Yan
+  Zheng, Fei Wang, and Hao Yang. Denoising self-attentive sequential recommendation. In Pro-
+  ceedings of the 16th ACM conference on recommender systems, 2022.
+Zeyu Cui, Jianxin Ma, Chang Zhou, Jingren Zhou, and Hongxia Yang. M6-rec: Gener-
+  ative pretrained language models are open-ended recommender systems. arXiv preprint
+  arXiv:2205.08084, 2022.
+Jiaxin Deng, Shiyao Wang, Kuo Cai, Lejian Ren, Qigen Hu, Weifeng Ding, Qiang Luo, and Guorui
+   Zhou. Onerec: Unifying retrieve and rank with generative recommender and iterative preference
+   alignment. CoRR, abs/2502.18965, 2025.
+Jacob Devlin, Ming-Wei Chang, Kenton Lee, and Kristina Toutanova. Bert: Pre-training of deep
+  bidirectional transformers for language understanding. In Proceedings of the 2019 conference of
+  the North American chapter of the association for computational linguistics: human language
+  technologies, volume 1 (long and short papers), pp. 4171–4186, 2019.
+Shijie Geng, Shuchang Liu, Zuohui Fu, Yingqiang Ge, and Yongfeng Zhang. Recommendation as
+  language processing (RLP): A unified pretrain, personalized prompt & predict paradigm (P5). In
+  RecSys, 2022.
+Daya Guo, Dejian Yang, Haowei Zhang, Junxiao Song, Peiyi Wang, Qihao Zhu, Runxin Xu, Ruoyu
+  Zhang, Shirong Ma, Xiao Bi, et al. Deepseek-r1: Incentivizing reasoning capability in llms via
+  reinforcement learning. arXiv preprint arXiv:2501.12948, 2025.
+Balázs Hidasi, Alexandros Karatzoglou, Linas Baltrunas, and Domonkos Tikk. Session-based rec-
+  ommendations with recurrent neural networks. In ICLR, 2016.
+Yupeng Hou, Jiacheng Li, Xiangjun Fu, Zhankui He, An Yan, Xiusi Chen, and Julian McAuley.
+  Bridging language and items for retrieval and recommendation: Benchmarking llms as seman-
+  tic encoders. In Proceedings of the 64th Annual Meeting of the Association for Computational
+  Linguistics (Volume 1: Long Papers), pp. 3251–3265, 2026.
+Hongye Jin, Xiaotian Han, Jingfeng Yang, Zhimeng Jiang, Zirui Liu, Chia-Yuan Chang, Huiyuan
+  Chen, and Xia Hu. LLM maybe longLM: Selfextend LLM context window without tuning. In
+  Forty-first International Conference on Machine Learning, 2024.
+Clark Mingxuan Ju, Liam Collins, Leonardo Neves, Bhuvesh Kumar, Louis Yufeng Wang, Tong
+  Zhao, and Neil Shah. Generative recommendation with semantic ids: A practitioner’s handbook.
+  In Proceedings of the 34th ACM International Conference on Information and Knowledge Man-
+  agement, pp. 6420–6425, 2025.
+Wang-Cheng Kang and Julian J. McAuley. Self-attentive sequential recommendation. In ICDM,
+ 2018.
+Xiaoyu Kong, Leheng Sheng, Junfei Tan, Yuxin Chen, Jiancan Wu, An Zhang, Xiang Wang, and
+  Xiangnan He. Minionerec: An open-source framework for scaling generative recommendation.
+  arXiv preprint arXiv:2510.24431, 2025.
+Jialei Li, Yang Zhang, Yimeng Bai, Shuai Zhu, Ziqi Xue, Xiaoyan Zhao, Dingxian Wang, Frank
+   Yang, Andrew Rabinovich, and Xiangnan He. Unigrec: Unified generative recommendation with
+   soft identifiers for end-to-end optimization. arXiv preprint arXiv:2601.17438, 2026.
+
+
+                                                  11
+
+
+# PDF 第 12 页
+
+Published as a conference paper at ICLR 2027
+
+
+
+
+Yu Liang, Zhongjin Zhang, Yuxuan Zhu, Kerui Zhang, Zhiluohan Guo, Wenhang Zhou, Zonqi
+  Yang, Kangle Wu, Yabo Ni, Anxiang Zeng, et al. Rethinking generative recommender to-
+  kenizer: Recsys-native encoding and semantic quantization beyond llms. arXiv preprint
+  arXiv:2602.02338, 2026.
+Xinyu Lin, Pengyuan Liu, Wenjie Wang, Yicheng Hu, Chen Xu, Fuli Feng, Qifan Wang, and Tat-
+  Seng Chua. Bringing reasoning to generative recommendation through the lens of cascaded rank-
+  ing. In Proceedings of the ACM Web Conference 2026, pp. 8939–8949, 2026.
+Chang Liu, Yimeng Bai, Xiaoyan Zhao, Yang Zhang, Fuli Feng, and Wenge Rong. Discrec:
+  Disentangled semantic-collaborative modeling for generative recommendation. arXiv preprint
+  arXiv:2506.15576, 2025a.
+Enze Liu, Bowen Zheng, Cheng Ling, Lantao Hu, Han Li, and Wayne Xin Zhao. Generative rec-
+  ommender with end-to-end learnable item tokenization. In Proceedings of the 48th International
+  ACM SIGIR Conference on Research and Development in Information Retrieval, 2025b.
+Yuqing Liu, Huiyuan Chen, Yibo Wang, Wooseong Yang, and Philip S. Yu. Rethinking semantic
+  ID construction for generative recommendation: Simhash with parallel decoding and semantic
+  alignment. In The Fortieth Annual Conference on Neural Information Processing Systems, 2026.
+Xinchen Luo, Jiangxia Cao, Tianyu Sun, Jinkai Yu, Rui Huang, Wei Yuan, Hezheng Lin, Yichen
+  Zheng, Shiyao Wang, Qigen Hu, et al. Qarm: Quantitative alignment multi-modal recommenda-
+  tion at kuaishou. In Proceedings of the 34th ACM International Conference on Information and
+  Knowledge Management, pp. 5915–5922, 2025.
+Jianmo Ni, Gustavo Hernandez Abrego, Noah Constant, Ji Ma, Keith Hall, Daniel Cer, and Yinfei
+   Yang. Sentence-t5: Scalable sentence encoders from pre-trained text-to-text models. In Findings
+   of the association for computational linguistics: ACL 2022, pp. 1864–1874, 2022.
+Shashank Rajput, Nikhil Mehta, Anima Singh, Raghunandan Hulikal Keshavan, Trung Vu, Lukasz
+  Heldt, Lichan Hong, Yi Tay, Vinh Q. Tran, Jonah Samost, Maciej Kula, Ed H. Chi, and Ma-
+  hesh Sathiamoorthy. Recommender systems with generative retrieval. In Advances in Neural
+  Information Processing Systems, 2023.
+Fei Sun, Jun Liu, Jian Wu, Changhua Pei, Xiao Lin, Wenwu Ou, and Peng Jiang. Bert4rec: Sequen-
+  tial recommendation with bidirectional encoder representations from transformer. In Proceedings
+  of the 28th ACM international conference on information and knowledge management, 2019.
+Jiaxi Tang and Ke Wang. Personalized top-n sequential recommendation via convolutional sequence
+   embedding. In WSDM, 2018.
+Wenjie Wang, Honghui Bao, Xinyu Lin, Jizhi Zhang, Yongqi Li, Fuli Feng, See-Kiong Ng, and
+ Tat-Seng Chua. Learnable item tokenization for generative recommendation. In Proceedings of
+ the 33rd ACM International Conference on Information and Knowledge Management, 2024a.
+Xinfeng Wang, Jin Cui, Yoshimi Suzuki, and Fumiyo Fukumoto. Rdrec: Rationale distillation for
+  llm-based recommendation. In Proceedings of the 62nd Annual Meeting of the Association for
+  Computational Linguistics (Volume 2: Short Papers), pp. 65–74, 2024b.
+Ye Wang, Jiahao Xun, Minjie Hong, Jieming Zhu, Tao Jin, Wang Lin, Haoyuan Li, Linjun Li,
+  Yan Xia, Zhou Zhao, and Zhenhua Dong. EAGER: two-stream generative recommender with
+  behavior-semantic collaboration. In Proceedings of the 30th ACM SIGKDD Conference on
+  Knowledge Discovery and Data Mining, 2024c.
+Ye Wang, Jiahao Xun, Minjie Hong, Jieming Zhu, Tao Jin, Wang Lin, Haoyuan Li, Linjun Li,
+  Yan Xia, Zhou Zhao, et al. Eager: Two-stream generative recommender with behavior-semantic
+  collaboration. In Proceedings of the 30th ACM SIGKDD Conference on Knowledge Discovery
+  and Data Mining, pp. 3245–3254, 2024d.
+Neil Zeghidour, Alejandro Luebs, Ahmed Omran, Jan Skoglund, and Marco Tagliasacchi. Sound-
+  stream: An end-to-end neural audio codec. IEEE ACM Trans. Audio Speech Lang., 2022.
+
+                                               12
+
+
+# PDF 第 13 页
+
+Published as a conference paper at ICLR 2027
+
+
+
+
+Guorui Zhou, Jiaxin Deng, Jinghao Zhang, Kuo Cai, Lejian Ren, Qiang Luo, Qianqian Wang, Qigen
+  Hu, Rui Huang, Shiyao Wang, Weifeng Ding, Wuchao Li, Xinchen Luo, Xingmei Wang, Zexuan
+  Cheng, Zixing Zhang, Bin Zhang, Boxuan Wang, Chaoyi Ma, Chengru Song, Chenhui Wang,
+  Di Wang, Dongxue Meng, Fan Yang, Fangyu Zhang, Feng Jiang, Fuxing Zhang, Gang Wang,
+  Guowang Zhang, Han Li, Hengrui Hu, Hezheng Lin, Hongtao Cheng, Hongyang Cao, Huanjie
+  Wang, Jiaming Huang, Jiapeng Chen, Jiaqiang Liu, Jinghui Jia, Kun Gai, Lantao Hu, Liang Zeng,
+  Liao Yu, Qiang Wang, Qidong Zhou, Shengzhe Wang, Shihui He, Shuang Yang, Shujie Yang, Sui
+  Huang, Tao Wu, Tiantian He, Tingting Gao, Wei Yuan, Xiao Liang, Xiaoxiao Xu, Xugang Liu,
+  Yan Wang, Yi Wang, Yiwu Liu, Yue Song, Yufei Zhang, Yunfan Wu, Yunfeng Zhao, and Zhanyu
+  Liu. Onerec technical report. CoRR, abs/2506.13695, 2025.
+
+
+
+
+                                               13
+
+
+# PDF 第 14 页
+
+       Published as a conference paper at ICLR 2027
+
+
+
+
+                              (a1) BEAUTY residual         codeword? (per item) (a2) TOYS residual           codeword? (per item)         (a3) SPORTS residual     codeword? (per item)
+                                               RQ-VAE              SRQ-KMeans
+                        0.8                    SRQ-VAE
+                                               RQ-KMeans
+                                                                   mean         0.8                                                 0.8
+  |cos(ed, rd + 1)|     0.6                                                     0.6                                                 0.6
+
+                        0.4                                                     0.4                                                 0.4
+
+                        0.2                                                     0.2                                                 0.2
+
+                        0.0                                                     0.0                                                 0.0
+                                 layer 1    layer 2    layer 3                          layer 1    layer 2    layer 3                         layer 1     layer 2    layer 3
+                                        residual layer                                         residual layer                                         residual layer
+                            (b1) BEAUTY codebook coverage                           (b2) TOYS codebook coverage                           (b3) SPORTS codebook coverage
+                        300                                                     300                                                 300
+                                                             255                                                 254                                                255
+                        250                                                     250                                                 250
+codewords used (/256)
+
+
+
+
+                        200                                                     200                                                 200
+                               158
+                        150                                                     150                                                 150    134
+                                                                                      117
+                        100                                                     100                                                 100
+                         50          RQ-VAE     RQ-KMeans            unused      50                                                  50
+                                     SRQ-VAE    SRQ-KMeans
+                          0                                                       0                                                   0
+                                 layer 1       layer 2         layer 3                  layer 1    layer 2         layer 3                   layer 1     layer 2       layer 3
+
+       Figure 4: Codebook decomposition quality comparison among RQ-VAE, SRQ-VAE, RQ-KMeans,
+       and SRQ-KMeans. (a) SRQ-VAE yields orthogonal residuals, while RQ-VAE and RQ-KMeans
+       leave nonzero residual–codeword correlation. (b) SRQ-VAE fully uses the codebook at every level,
+       whereas RQ-VAE collapses, especially at level 1.
+
+
+       A                       E XPERIMENTAL DETAILS
+       A.1                      H YPERPARAMETER C HOICES
+
+       We summarize the main hyperparameter choices used in our experiments. For two-stage training,
+       item embeddings are extracted with a frozen Flan-T5-XL encoder with dimension 2048. The SID
+       tokenizer is trained from scratch using an MLP autoencoder with a 64-dimensional latent space,
+       codebook size 256 per level, and either two or three codebook levels. For SRQ-VAE, we select the
+       magnitude-bin size B ∈ {16, 32, 64, 128}. The tokenizer is trained for 15,000 steps with learning
+       rate 10−3 . The two-stage recommender is a TIGER-style encoder–decoder model trained from
+       scratch with hidden size 128, 4 encoder layers, 4 decoder layers, 6 attention heads, dropout 0.15,
+       learning rate 10−3 , and weight decay 10−4 . We train it for 50,000 steps and use constrained beam
+       search over valid SID sequences for evaluation.
+       For unified tokenizer–recommender training, we first pretrain the SRQ-VAE tokenizer and then
+       jointly optimize it with the recommender. The tokenizer uses Sentence-T5-base item embeddings,
+       codebook size 256 per level, latent dimension 32; the main setting uses three codebook levels,
+       while two-level variants are used for compactness analysis. The tokenizer is pretrained with Adam
+       using learning rate 10−3 and batch size 1024. The unified recommender uses a T5 encoder–decoder
+       backbone with 6 encoder layers, 6 decoder layers, hidden size 128, feed-forward dimension 512,
+       4 attention heads, and dropout 0.1. For SIGER, the identifier contains three codeword tokens and
+       three magnitude-bin tokens with B = 32 quantile bins. During joint training, we use batch size 512,
+       T5 learning rate 5 × 10−3 , tokenizer learning rate 2 × 10−8 , and early stopping based on validation
+       NDCG@10. Evaluation is performed with constrained beam search using beam size 30.
+
+       A.2                      R EWARD F ORMULATION FOR SFT- THEN -RL T RAINING
+
+       In the SFT-then-RL experiments, we use the same item-level hybrid reward as MiniOneRec (Kong
+       et al., 2025). Given the ground-truth item it and a generated candidate item ik , the reward is defined
+       as
+                                     R(ik , it ) = Rrule (ik , it ) + Rrank (ik , it ),                   (11)
+       where the rule-based reward measures whether the generated item matches the ground truth:
+                                                         {︃
+                                                            1, ik = it ,
+                                      Rrule (ik , it ) =                                                                                                                         (12)
+                                                            0, otherwise.
+
+                                                                                                    14
+
+
+# PDF 第 15 页
+
+Published as a conference paper at ICLR 2027
+
+
+
+
+Table 4: Raw SID collision rate (%, lower is better) on three Amazon datasets. Tokens/item
+includes the deduplication token. Training time is relative per-batch time normalized by 3-level RQ-
+VAE. SRQ-VAE and SRQ-KMeans are with magnitude token uses B=32 quantile bins.
+                                                            Collision Rate (%)
+   Tokenizer                  Levels Tokens/item                                    Training time
+                                                         Beauty Toys Sports
+  RQ-VAE                                                     43.44      49.83   53.47
+                                                3                                        0.86×
+  SRQ-VAE (codes only)           2                           28.41      32.61   41.64
+  SRQ-VAE (B=32)                                5             1.68       2.31    3.28    1.17×
+  RQ-KMeans                                                  12.40      16.92   19.39
+  SRQ-KMeans (B = 32)                                        0.12        0.39    0.45
+                                                4                                        1.00×
+  RQ-VAE                         3                           5.26        9.62    9.48
+  SRQ-VAE (codes only)                                       2.99        4.51    6.54
+  SRQ-VAE (B=32)                                7            0.21        0.48    0.69    1.28×
+
+
+The rank-aware component penalizes high-ranked negative candidates. Let ρk denote the
+generation-probability rank of candidate item ik , where ρk = 1 is the highest-ranked candidate.
+We first compute                               {︄
+                                                  0,              ik = it ,
+                           R̃rank (ik , it ) =                                              (13)
+                                                  − log(ρ1k +1) , otherwise,
+and normalize it within the generated candidate group:
+                                                       R̃rank (ik , it )
+                               Rrank (ik , it ) = − ∑︁G                     .                     (14)
+                                                      j=1 R̃rank (ij , it )
+
+In our current implementation, we have not introduced additional rewards for magnitude-bin tokens.
+
+
+A.3   A DDITIONAL RESULTS
+
+Residual orthogonality and codebook coverage. Figure 4 compares the decomposition qual-
+ity and codebook usage of RQ-VAE, SRQ-VAE, RQ-KMeans and its scale-aware variant, SRQ-
+KMeans. For residual orthogonality, RQ-VAE leaves clear residual–codeword correlation, with
+average absolute cosine values of 0.153/0.252/0.217 on Beauty, 0.157/0.248/0.219 on Toys, and
+0.148/0.259/0.217 on Sports across levels 1–3. In contrast, SRQ-VAE reduces these values to
+nearly 0 by construction, indicating that the selected codeword direction is effectively removed from
+the residual. Meanwhile, RQ-KMeans could not result in complete orthogonal residuals either. For
+codebook coverage, RQ-VAE uses only 158/256, 117/256, and 134/256 first-level codewords on
+Beauty, Toys, and Sports, respectively, while SRQ-VAE uses all 256/256 codewords at every level.
+These results show that scale-aware decomposition improves both residual quality and codebook
+utilization.
+Collision rate and training cost. Table 4 shows that SRQ-VAE substantially reduces SID collisions
+with moderate overhead. In the two-level setting, RQ-VAE has high collision rates of 43.44%–
+53.47%, while SRQ-VAE with B=32 reduces them to 1.68%–3.28%. In the three-level setting,
+SRQ-VAE further lowers collisions to below 0.7% on all datasets. Code-only SRQ-VAE also im-
+proves over RQ-VAE with the same token length, indicating that scaled residual decomposition
+improves the codeword hierarchy itself, while magnitude tokens provide additional identifier reso-
+lution at a moderate training-cost increase.
+Magnitude distribution and quantile binning. Figure 5 visualizes the learned projection coeffi-
+cients λ on Beauty and the corresponding quantile bin boundaries. The distributions vary across
+residual levels: first-level coefficients are mostly positive, while deeper-level coefficients are more
+centered around zero. This suggests that different levels capture different residual patterns, mak-
+ing fixed-width binning less suitable. Quantile binning adapts to the empirical distribution at each
+level by allocating more bins to dense regions, which provides finer magnitude resolution and helps
+reduce SID collisions as the bin budget B increases.
+
+
+                                                    15
+
+
+# PDF 第 16 页
+
+Published as a conference paper at ICLR 2027
+
+
+
+
+                                      Per-layer λ distribution and quantile binning (SRQ-VAE)
+                           layer 1    (λ1)                           layer 2     (λ2)                                layer 3    (λ3)
+                                                       1.0                                         1.50
+                SID+λ-bin collision = 0.50%
+          0.8
+                                                       0.8                                         1.25
+
+          0.6                                                                                      1.00
+density
+B = 16
+
+
+                                                       0.6
+                                                                                                   0.75
+          0.4
+                                                       0.4
+                                                                                                   0.50
+          0.2                                          0.2
+                                                                                                   0.25
+
+          0.0                                          0.0                                         0.00
+                                                       1.0                                         1.50
+                SID+λ-bin collision = 0.21%
+          0.8
+                                                       0.8                                         1.25
+
+          0.6                                                                                      1.00
+density
+B = 32
+
+
+
+
+                                                       0.6
+                                                                                                   0.75
+          0.4
+                                                       0.4
+                                                                                                   0.50
+          0.2                                          0.2
+                                                                                                   0.25
+
+          0.0                                          0.0                                         0.00
+                                                       1.0                                         1.50
+                SID+λ-bin collision = 0.05%
+          0.8
+                                                       0.8                                         1.25
+
+          0.6                                                                                      1.00
+density
+B = 64
+
+
+
+
+                                                       0.6
+                                                                                                   0.75
+          0.4
+                                                       0.4
+                                                                                                   0.50
+          0.2                                          0.2
+                                                                                                   0.25
+
+          0.0                                          0.0                                         0.00
+                                                       1.0                                         1.50
+                SID+λ-bin collision = 0.04%
+          0.8
+                                                       0.8                                         1.25
+
+          0.6
+B = 128
+
+
+
+
+                                                                                                   1.00
+density
+
+
+
+
+                                                       0.6
+                                                                                                   0.75
+          0.4
+                                                       0.4
+                                                                                                   0.50
+          0.2                                          0.2
+                                                                                                   0.25
+
+          0.0                                          0.0                                         0.00
+                    2          3          4        5         −1.0   −0.5   0.0      0.5    1.0        −1.0    −0.5        0.0          0.5      1.0
+
+
+
+Figure 5: Per-level λ distributions and quantile binning on Beauty. Columns correspond to residual
+levels l = 1, 2, 3, and rows use bin budgets B ∈ {16, 32, 64, 128}. Blue vertical lines denote
+quantile bin boundaries. The first-level magnitudes are mostly positive, while deeper levels are
+more centered around zero. Quantile binning allocates finer resolution to dense regions of the λ
+distribution and reduces identifier collisions as B increases.
+
+
+Table 5: Generalization of scale-aware decomposition to different residual-quantization tokenizers.
+All methods use 3 codebook levels.
+                                            Recommendation Performance (Recall@5/Recall@10/NDCG@5/NDCG@10)
+  Method
+                                         Beauty                             Toys                       Sports
+  RQ-VAE                 0.0404      0.0593   0.0268   0.0329   0.0342     0.0514       0.0224   0.0280   0.0205     0.0312     0.0132       0.0166
+  SRQ-VAE                0.0426      0.0642   0.0295   0.0365   0.0383     0.0552       0.0252   0.0308   0.0240     0.0359     0.0155       0.0194
+  RQ-KMeans              0.0416      0.0635   0.0275   0.0346   0.0382     0.0572       0.0241   0.0302   0.0226     0.0346     0.0147       0.0186
+  SRQ-KMeans             0.0430      0.0660   0.0293   0.0364   0.0396     0.0589       0.0265   0.0327   0.0233     0.0364     0.0155       0.0197
+
+
+
+
+Generalization to other residual-quantization tokenizers. To examine whether scale-aware de-
+composition is specific to RQ-VAE, we also apply the same projection-based update to RQ-KMeans,
+resulting in SRQ-KMeans. As shown in Table 5, SRQ-KMeans consistently improves over RQ-
+KMeans across all datasets and metrics. On Beauty, NDCG@5 increases from 0.0275 to 0.0293
+and NDCG@10 from 0.0346 to 0.0364; on Toys, the improvements are more pronounced, with
+NDCG@5 increasing from 0.0241 to 0.0265 and NDCG@10 from 0.0302 to 0.0327. Similar gains
+are observed on Sports, where Recall@10 improves from 0.0346 to 0.0364 and NDCG@10 from
+0.0186 to 0.0197. Overall, SRQ-KMeans improves all 12 reported metrics over its RQ-KMeans
+
+
+                                                                         16
+
+
+# PDF 第 17 页
+
+Published as a conference paper at ICLR 2027
+
+
+
+
+Table 6: Performance comparison under the LLM-based SFT-then-RL setting. The top-1/2/3 results
+are highlighted in red, yellow, and green, respectively.
+       Dataset      Methods          Recall@3   NDCG@3 Recall@5      NDCG@5   Recall@10   NDCG@10
+                                                       Traditional
+                    GRU4Rec          0.0638     0.0542     0.0774    0.0598   0.0999      0.0669
+                    Caser            0.0618     0.0514     0.0717    0.0555   0.0942      0.0628
+                    SASRec           0.0790     0.0700     0.0909    0.0748   0.1088      0.0806
+                                                       Generative
+                    HSTU             0.0927     0.0885     0.1037    0.0918   0.1163      0.0958
+                    TIGER            0.0852     0.0742     0.1010    0.0807   0.1321      0.0908
+       Industrial
+                    LCRec            0.0915     0.0805     0.1057    0.0862   0.1332      0.0952
+                                                       LLM-based
+                    BIGRec           0.0931     0.0841     0.1092    0.0907   0.1370      0.0997
+                    D3               0.1024     0.0991     0.1213    0.0989   0.1500      0.1082
+                    S-DPO            0.1032     0.0906     0.1238    0.0991   0.1524      0.1082
+                                                          Ours
+                    MiniOneRec       0.1125     0.0988     0.1255    0.1042   0.1508      0.1123
+                    SIGER (SFT)      0.0933     0.0844     0.1092    0.0909   0.1432      0.1017
+                    SIGER (RL+SFT)   0.1099     0.0974     0.1262    0.1041   0.1538      0.1131
+                                                       Traditional
+                    GRU4Rec          0.0629     0.0528     0.0789    0.0595   0.1019      0.0669
+                    Caser            0.0748     0.0615     0.0865    0.0664   0.1093      0.0737
+                    SASRec           0.0861     0.0769     0.0949    0.0805   0.1120      0.0858
+                                                       Generative
+                    HSTU             0.1134     0.1031     0.1252    0.1079   0.1400      0.1126
+                    TIGER            0.0986     0.0852     0.1163    0.0960   0.1408      0.1002
+         Office
+                    LCRec            0.0921     0.0807     0.1048    0.0859   0.1237      0.0920
+                                                       LLM-based
+                    BIGRec           0.1069     0.0961     0.1204    0.1017   0.1434      0.1091
+                    D3               0.1204     0.1055     0.1406    0.1139   0.1634      0.1213
+                    S-DPO            0.1169     0.1033     0.1356    0.1110   0.1587      0.1255
+                                                          Ours
+                    MiniOneRec       0.1217     0.1088     0.1420    0.1172   0.1634      0.1242
+                    SIGER (SFT)      0.1171     0.1033     0.1348    0.1106   0.1630      0.1196
+                    SIGER (RL+SFT)   0.1289     0.1134     0.1439    0.1195   0.1675      0.1272
+
+
+
+counterpart, indicating that the benefit of scale-aware residual decomposition is not specific to RQ-
+VAE and can generalize to other residual-quantization tokenizers.
+
+
+
+
+                                                    17

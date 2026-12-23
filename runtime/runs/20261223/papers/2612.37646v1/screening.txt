@@ -1,0 +1,995 @@
+# PDF 第 1 页
+
+                                          Supernova: Scaling Vector Search Evaluation to 10
+                                                           Billion Vectors
+                                               Seth Ockerman1 , Nathan LeRoy2 , Athos Georgiou3 , Marco Vasquez4 , Seth Wolfgang5 , Kyle Chard7,6 ,
+                                              Matthieu Dorier6 , Ian Foster6,7 , Amal Gueroudji6 , Robert Latham6 , Tanwi Mallick6 , Alexis Musaelyan2 ,
+                                                Brian O’Grady2 , Song Young Oh7 , Robert Ross6 , Robert Underwood6 , Shivaram Venkataraman8
+                                                            1
+                                                             University of Wisconsin–Madison, 2 Qdrant Labs, 3 Vultr, 4 Independent AI Research Engineer,
+                                                    5
+                                                        Indiana University Bloomington, 6 Argonne National Laboratory, 7 University of Chicago, 8 ETH Zurich
+
+
+                                            Abstract—Vector database (VDB) benchmarks have not kept                                         Pes2o-VE (k=1000)
+                                         pace with the scale and complexity of modern retrieval work-
+                                                                                                                         1200    Network limit: 25 Gb/s (290 s)           1122 s
+arXiv:2612.37646v1 [cs.IR] 22 Dec 2026
+
+
+
+
+                                         loads. Many lack filtered, sparse, or multi-vector retrieval;
+                                         payloads and metadata; and ground-truth results for recall eval-
+                                         uation. Constructing more representative benchmarks, however,
+                                         is challenging. Embedding generation must scale across diverse
+                                                                                                                         1000
+                                         models and frameworks, while nearest-neighbor search (NN-
+                                         search) must process billions of vectors that exceed the storage                 800
+                                                                                                                                                      667 s
+                                                                                                              Time (s)
+                                         capacity of a single node. To address these needs, we present
+                                         Supernova, an open-source toolkit for distributed embedding
+                                         generation and scalable NN-search. Using Supernova, we release                   600
+                                         three benchmarks, including Qdrant-FineWeb-10B (Q-FineWeb-
+                                         10B), a 50+ TiB benchmark with 10 billion dense and 10
+                                         billion sparse vectors alongside FineWeb text and metadata.
+                                                                                                                          400    307 s
+                                         Across dense, sparse, multi-vector, and filtered search, Supernova
+                                         matches or exceeds existing baselines, outperforming FAISS’s                     200
+                                         and cuVS’s dense search by up to 2.17× and 3.65×, respectively.
+                                         Furthermore, we compute exact ground truth for 120,000 dense,
+                                         sparse, and filtered queries over Q-FineWeb-10B in 41.6 minutes                    0    nova-bf               FAISS                cuVS
+                                         using 20 EC2 instances for only $32.41. Together, these results
+                                         establish Supernova as a practical tool for large-scale benchmark
+                                                                                                               Fig. 1. Ground-truth search performance (median of three runs with min/-
+                                         generation and a high-performance baseline for exact search           max bar) on Pes2o-VE on an EC2 instance with an NVIDIA A10G GPU
+                                         across diverse retrieval workloads.                                   (g5.8xlarge) for FAISS, cuVS, and nova-bf, our brute-force search tool.
+                                            Index Terms—similarity search, nearest neighbor search,            The dotted line shows the theoretical minimum search time. Each system uses
+                                         benchmarking, vector databases                                        the same S3 reader, performs a single-file warm-up, tunes hyperparameters
+                                                                                                               prior to search, and overlaps data movement, search, and result merging (see
+                                                                 I. I NTRODUCTION                              Section V-B).
+
+                                            Vector databases (VDBs) have become essential infrastruc-          omit the source content associated with each embedding,
+                                         ture for modern artificial intelligence (AI) applications [1].        hindering evaluation of how retrieval affects end-to-end ap-
+                                         By representing unstructured data (e.g., text and images) as          plication performance, or lack the ground-truth results needed
+                                         embeddings [2], [3], VDBs enable generative and agentic               to assess retrieval accuracy [8], [11], [23], [24]. Ground-
+                                         systems to retrieve semantically relevant information from            truth results are particularly important because VDBs employ
+                                         large corpora [4]–[7]. The scale of these retrieval workloads         different approximate nearest-neighbor (ANN) search methods
+                                         continues to grow, with embedding collections reaching bil-           that trade search performance for accuracy [25], [26]. These
+                                         lions of vectors [8]–[11]. Simultaneously, search methods are         shortcomings reflect a broader challenge: no single benchmark
+                                         becoming more diverse, incorporating sparse and multi-vector          can fully capture the breadth of existing and emerging retrieval
+                                         representations [12]–[14], as well as filtering over metadata         paradigms. Therefore, while individual benchmarks can ad-
+                                         attributes (filtered search) [15]–[17]. Realistic VDB evaluation      dress specific gaps, a longer-term solution requires reusable
+                                         therefore requires benchmarks that reflect both the scale and         infrastructure that makes their construction scalable and cost-
+                                         diversity of modern retrieval workloads.                              effective.
+                                            Existing open-source VDB benchmarks, defined as an em-                The cost of benchmark construction primarily stems from
+                                         bedding corpus paired with a query set, fall short of these           two tasks: embedding generation and ground-truth NN-search.
+                                         requirements. Many benchmarks contain fewer than 10 million           While options to optimize embedding generation vary across
+                                         vectors [18], limiting their ability to expose performance            models, scalable ground-truth computation is a shared prob-
+                                         challenges at scale [19]. Most benchmarks focus on dense              lem. Existing libraries such as FAISS [27] and cuVS [28]
+                                         search, with limited support for filtered, sparse, or multi-          provide optimized GPU primitives for NN-search. However,
+                                         vector retrieval [10], [20]–[22]; furthermore, benchmarks often       treating each batch as an independent search overlooks oppor-
+
+
+# PDF 第 2 页
+
+tunities for substantial end-to-end performance improvements               the largest publicly available VDB benchmark with both
+for large-scale search. As shown in Figure 1, FAISS and                    queries and ground-truth results, while PubMed-MV is
+cuVS take 2.3× and 3.87× the theoretical lower bound [29]                  the largest publicly available multi-vector benchmark.
+set by the network bandwidth, respectively, on an 88 million
+2560-D embedding dataset from prior work (Pes2o-VE [20]).                       II. BACKGROUND AND R ELATED W ORK
+Furthermore, neither library provides a unified solution for             To contextualize Supernova’s contributions, we first review
+dense, sparse, multi-vector, and filtered search.                     VDB fundamentals in Section II-A. We then examine existing
+   To address these challenges, we present Supernova, an open-        benchmarks in Section II-B. Finally, we survey existing tools
+source toolkit for constructing large-scale vector search bench-      for generating vector benchmarks, with a focus on NN-search
+marks. Supernova exploits the natural parallelism of embed-           libraries in Section II-C.
+ding generation through distributed execution and preserves
+source content and metadata alongside the generated embed-            A. Modern Retrieval and Modeling Realistic Queries
+dings. Its embedding tool, nova-embed, exposes a simple,                 At the core of modern vector retrieval [43]–[45] are embed-
+extensible interface for integrating embedding backends, with         dings: vectorized representations of data that map unstructured
+current support for SentenceTransformers [30], vLLM [31],             data into a semantic space where similar items lie near one
+OpenAI [32], FastEmbed [33], OpenCLIP [34], PyLate [35],              another [2], [3], [30], [46]. Retrieval therefore becomes a
+and ColPali [36]. Supernova also provides a ground-truth              NN-search problem [47]–[49]: given a query vector, search
+engine, nova-bf, that combines specialized GPU kernels                identifies the k closest embeddings under a chosen distance
+for dense, sparse, and multi-vector search; work sharing;             metric, where these results are commonly referred to as the
+and numerically safe pruning to accelerate exact NN-search.           top-k. This formulation spans multiple types of vector repre-
+These capabilities enable nova-bf to operate within 5.8% of           sentations: 1) dense vectors, which compress an item into a
+the theoretical network-bandwidth lower bound on Pes2o-VE             single learned semantic representation [37], 2) sparse vectors,
+(fig. 1), substantially outperforming existing libraries.             which encode weighted lexical features in a high-dimensional
+   To evaluate ground-truth generation at billion-vector scale,       space [12], and 3) multi-vector representations [50]. Multi-
+we generate and release Q-FineWeb-10B, a benchmark ex-                vectors capture finer-grained information by representing each
+ceeding 50 TiB with over 10 billion web documents, dense              item as a variable-length set of vectors—often one per token,
+and sparse embeddings, source content, and metadata. Using            where a token is a model-defined unit of text such as a word
+nova-bf, we compute top-1000 ground-truth results for                 or subword. Let Q = {q1 , . . . , q|Q| } denote the set of query-
+120,000 dense, sparse, and filtered queries in under 45 minutes       token embeddings and D = {d1 , . . . , d|D| } denote the set
+for only $32.41 on Amazon EC2, demonstrating that ground-             of token-level embeddings for a single item. Similarity is then
+truth generation at this scale is practical using readily available   commonly computed using the MaxSim scoring function [50],
+cloud infrastructure. We also generate Coyo-VE [37], [38],            defined as:
+                                                                                                   |Q|
+a 15-million-vector multimodal benchmark, and PubMed-                                             ∑︂
+                                                                                       s(Q, D) =         max q⊤   i dj .            (1)
+MV [14], [39], a 23-million-record benchmark with dense,                                                1≤j≤|D|
+                                                                                                  i=1
+sparse, and multi-vector representations that comprise over 8
+billion token-level embeddings. In summary, this paper makes             As shown in Equation (1), q⊤      i dj measures the similar-
+the following contributions:                                          ity between the i-th query-token embedding and the j-th
+  • We present Supernova,1 a tool for constructing large-             document-token embedding, while max1≤j≤|D| selects each
+                                                                                                                                ∑︁|Q|
+    scale vector search benchmarks that supports distributed          query token’s strongest match in the document and            i=1
+    embedding generation, ground-truth computation, and               aggregates this evidence into an overall query–document score.
+    retrieval evaluation.                                             This structure preserves fine-grained matching signals that
+  • We develop nova-bf, a GPU-accelerated ground-truth                single-vector models compress into a single representation,
+    engine with specialized kernels for dense, sparse, multi-         trading a larger storage footprint and greater computational
+    vector, and filtered search. It demonstrates competitive          cost for greater detail [13], [51], [52]. However, regardless of
+    performance across the four evaluated workloads, with             the representation, exhaustive comparison against every stored
+    speedups of up to 2.17×, 7.1×, 3.14×, and 3.82× for               item becomes prohibitively expensive as the corpus grows.
+    dense, sparse, multi-vector, and filtered search, respec-            To search large embedding collections efficiently, VDBs
+    tively, compared to the best-performing baseline.                 use indexes that reduce the number of candidates evaluated,
+  • We release three benchmarks spanning diverse retrieval            trading some accuracy for speed through ANN search [53]–
+    workloads: Q-FineWeb-10B,2 Coyo-VE,3 and PubMed-                  [55]. ANN accuracy is commonly measured using recall:
+    MV.4 To the best of our knowledge, Q-FineWeb-10B is                                      |Resultsk ∩ GroundT ruthk |
+                                                                               Recall@k =                                          (2)
+                                                                                                            k
+   1 https://github.com/qdrant-labs/supernova
+   2 https://huggingface.co/datasets/Qdrant/FineWeb-10B               Recall captures the fraction of true nearest neighbors obtained
+   3 https://huggingface.co/datasets/Qdrant/Coyo-VE                   through exhaustive search (ground truth) that also appear
+   4 https://huggingface.co/datasets/Qdrant/PubMed-MV                 in the approximate top-k results, enabling users to measure
+
+
+# PDF 第 3 页
+
+                                                             TABLE I
+    S UMMARY OF COMMON OPEN - SOURCE BENCHMARKS AND THOSE INTRODUCED IN THIS WORK ( BOLDED ). “V ECTOR S IZE ” DENOTES ONLY
+ EMBEDDINGS ; “M ETADATA & PAYLOAD S IZE ” DENOTES ASSOCIATED SOURCE / METADATA . S IZES ARE BEST- EFFORT ESTIMATES ( SEE S ECTION II-B).
+
+                                                                  Vector                  Vector       Metadata &                                            # Multi-       Provided k-NN
+       Benchmark                    Model           Modality               Precision                                      # Dense         # Sparse
+                                                                   Dim                      Size       Payload Size                                      Vectors (Tokens)   Ground Truth
+      YFCC-10M [40]                   CLIP            image        192      uint8        1.79 GiB        0.88 GiB       10,000,000            ✗                 ✗           Dense, Filtered
+                             SPLADE cocondenser-
+  MSMARCO-Sparse [23]                                  text        N/A     float32      132.68 GiB      40.38 GiB            ✗           138,363,364            ✗               Sparse
+                                 ensembledistil
+       Deep1B [41]                 GoogLeNet          image        96      float32      357.63 GiB          ✗          1,000,000,000          ✗                 ✗               Dense
+                                answerai-colbert-
+ MSMARCO-AnswerAI [24]                                 text        96      float32      213.83 GiB       2.93 GiB            ✗                ✗            597,909,930       Multi-Vector
+                                    small-v1
+                                CLIP-ViT-bigG-
+     YFCC-100M [42]                                   image       1280     float32      470.81 GiB          ✗           98,735,605            ✗                 ✗               Dense
+                             14-laion2B-39B-b160k
+                                Se-ResNext-101,        text,
+      Yandex-T2I      [21]                                         200     float32      745.06 GiB          ✗          1,000,000,000          ✗                 ✗               Dense
+                                     DSSM             image
+                                    Qwen3-
+      Pes2o-VE [20]                                    text       2560     float32      843.56 GiB          ✗           88,453,763            ✗                 ✗               Dense
+                                 Embedding-4B
+    DINO10B [9], [27]          DINOv3-ViT-L/16        image       1024      uint8        9,574 GiB          ✗          10,000,000,000         ✗                 ✗               Dense
+    DataComp-XL [11]               CLIP L/14        image, text    768     float16     36,618.24 GiB   ≈422,000 GiB    25,598,002,338         ✗                 ✗                 ✗
+                                                       text,
+         Coyo-VE               Qwen3-VL-E-2B                      2048     float32      117.54 GiB     5,952.05 GiB     15,380,795            ✗                 ✗               Dense
+                                                      image
+                                                                                                                                                                            Dense, Sparse,
+       PubMed-MV                   BGE-M3              text       1024     float32     32,105.19 GiB    64.35 GiB       23,898,701       23,898,701       8,370,222,287
+                                                                                                                                                                             Multi-Vector
+                                   GTE-                                                                                                                                     Dense, Sparse,
+     Q-FineWeb-10B                                     text        768     float16     25,057.94 GiB   29,350.90 GiB   10,074,324,060   10,074,324,060          ✗
+                                 Multilingual                                                                                                                                  Filtered
+
+
+
+
+the tradeoff between efficiency and accuracy. However, as                                      support for distributed inference. However, these frameworks
+retrieval workloads become more complex, so do their ground-                                   primarily focus on model execution, leaving orchestration,
+truth requirements. Searches may include metadata or text                                      output management, and metadata preservation to the user.
+predicates, requiring systems to integrate vector search with                                  Supernova provides a common, extensible interface to these
+filter evaluation [16], [56], [57]. Retrieval pipelines may also                               frameworks that handles these responsibilities and simpli-
+combine representations, using dense or sparse search to gen-                                  fies distributed execution. VIBE [22], building on ANN-
+erate candidates before reranking them with higher-precision                                   Benchmarks [18], also provides tools for embedding and
+multi-vectors [58]–[60]. Realistic benchmarks must therefore                                   ground-truth generation. However, its primary focus is the
+provide the data needed to evaluate multiple vector represen-                                  comparison of ANN indexes rather than the efficiency and
+tations, filtered search, and multistage retrieval pipelines.                                  scalability of benchmark construction.
+                                                                                                  For NN-search, FAISS [27] and cuVS [28] provide efficient
+B. Existing Benchmarks
+                                                                                               GPU implementations of exhaustive dense search, while cuVS
+   Table I summarizes large-scale VDB benchmarks alongside                                     and SPARe [62] support sparse search and PyLate [35] sup-
+the new benchmarks introduced in this work.56 Sizes are best-                                  ports multi-vector search. However, these libraries primarily
+effort estimates normalized to the narrowest representation                                    provide optimized search primitives, leaving the efficient or-
+that reproduces the released values losslessly (see the “Pre-                                  chestration of large-scale, distributed search to the user. Addi-
+cision” column in Table I), reducing variation caused solely                                   tionally, while libraries such as cuVS support filtering through
+by serialization choices. Although the listed sizes should be                                  vector identifiers or bitmaps, they lack native evaluation of
+viewed as approximate, the broader patterns highlight gaps                                     structured and textual metadata predicates.
+in the current benchmark landscape. The largest billion-scale                                     Concurrent work with ours accelerates NN-search using
+benchmarks focus predominantly on dense retrieval and omit                                     conservative error bounds for low-precision tensor core arith-
+the source data/metadata associated with each embedding.                                       metic [63], with some approaches additionally relying on
+Sparse and multi-vector benchmarks are substantially smaller                                   precomputed corpus projections [64], [65]. Supernova em-
+and typically cover only a single representation type, often                                   ploys similar pruning principles but targets streaming search
+without corresponding ground-truth values. Finally, because                                    over large corpora without offline preprocessing, while also
+most corpora are released with only one vector representation,                                 extending pruning to multi-vector scoring. These approaches
+they do not support controlled evaluation of hybrid retrieval                                  are complementary, and future work could explore the use of
+methods.                                                                                       projection-based pruning within Supernova’s execution model.
+C. Tools for Benchmark Construction
+                                                                                                                    III. S UPERNOVA : S YSTEM D ESIGN
+  A variety of existing frameworks support individual stages
+of benchmark construction through embedding generation or                                         We introduce Supernova (Figure 2), a toolkit for
+NN-search. Existing embedding backends [30]–[36] support a                                     constructing large-scale vector search benchmarks.
+growing range of embedding models, with varying degrees of                                     Supernova provides specialized tools for embedding
+                                                                                               generation (nova-embed) and ground-truth computation
+      5 Citations in Table I refer to the original publication when it provides
+                                                                                               (nova-brute-force/nova-bf), alongside tools for
+access to the embeddings; otherwise, we cite a secondary host.                                 evaluating VDBs through their ingestion (nova-load)
+      6 LAION-5B, among the largest open-source vector benchmarks reported
+in the literature [8], is omitted because its complete original embedding set                  and query APIs (nova-storm, nova-sweep). To enable
+is, to the best of our knowledge, no longer publicly accessible [61].                          distributed execution, Supernova provides nova-dist, a
+
+
+# PDF 第 4 页
+
+                                                                                  Complete benchmark                     Load
+                                                      Query                                                              Query
+                                                    embeddings                     Brute-force exact
+                                                                                    search results                        Test
+                    Queries                                                                                             nova-load
+                     id url text                                                      id query hits
+                       id query                                       nova-bf                 [1, 5, 8]
+                                                                                              [9, 4, 10]
+                                      nova-embed                                              [11, 3, 1]
+                                                                                                                        nova-storm
+
+                    id url text                                                      idid url    text       embd
+                                                                                              url text
+                                                                                        ididurl              embd
+                      id url text
+                        id url text
+                                                                                            ididurl
+                                                                                                    text
+                                                                                                     text
+                                                                                                  url text
+                                                                                                 url   text
+                                                                                                              embd
+                                                                                                               embd
+                                                                                                                embd
+                                                                                                                 embd
+                                                                                                                                     Vector
+                                                                                                                        nova-sweep
+                                                                                                                                      DB
+                    Raw data                          Corpus
+                                                    embeddings                   Corpus w/ embeddings
+                                                                                     and payloads
+
+
+                                                                                                                         Report
+
+Fig. 2. Supernova tools, unified through shared input/output conventions and YAML-driven configuration files, enable users to generate complete vector
+benchmarks, including ground truth; load them into a target vector database; and test various VDB configurations while measuring query speed and recall.
+
+
+controller-only orchestration layer built on SkyPilot [66] that              from all queries. nova-bf then reorganizes corpus vectors
+manages provisioning, scheduling, and fault tolerance across                 into token-major posting lists and constructs a dense table
+AWS, Slurm, Google Cloud, Azure, and Kubernetes.                             of corpus weights for the most frequently queried tokens
+    While embedding generation is dependent on the bench-                    (hot tokens). During search, each GPU thread block scores
+mark’s embedding model, large-scale NN-search presents a                     one query against a group of 512 documents. First, each
+common systems challenge across benchmarks. We there-                        thread block accumulates the contributions of hot tokens using
+fore focus our technical contributions on nova-bf, which                     contiguous memory loads and register-level operations. It then
+searches corpora exceeding available memory by streaming                     processes the remaining query tokens (cold tokens) sequen-
+data from storage and maintaining running top-k results. Dur-                tially, traversing each token’s posting list in parallel and adding
+ing the search, data retrieval, decoding, and GPU computation                its contributions to the stored scores. This approach enables
+are overlapped to improve GPU utilization (Figure 3). To                     contiguous memory access for hot tokens while avoiding
+scale data movement and computation, the corpus is par-                      unnecessary computation for cold tokens.
+titioned across workers, which execute independently while                      3) Multi-Vector Search: To efficiently support variable-
+exchanging pruning thresholds through shared storage. Upon                   length multi-vectors, nova-bf represents each item as a
+completion, worker-local top-k results are merged into global                flattened token matrix with an offset array. Token similarities
+rankings. Building on this distributed architecture, nova-bf                 are computed using cuBLAS matrix multiplication, followed
+addresses three challenges in benchmark ground-truth genera-                 by a fused Triton kernel that computes MaxSim scores without
+tion: efficiently supporting heterogeneous retrieval workloads,              intermediate per-document max tensors or extra reduction ker-
+avoiding redundant data movement and computation across                      nels. Additionally, rather than using a fixed slice size like the
+searches, and reducing search costs without sacrificing FP32                 dense and sparse paths, multi-vector slices are automatically
+accuracy.                                                                    sized by token-level work. Together, the dense, sparse, and
+                                                                             multi-vector paths improve each representation’s performance
+A. Supporting Heterogeneous Execution                                        without fragmenting the broader streaming, batching, and top-
+   To support diverse workloads within a common streaming                    k execution model.
+architecture, nova-bf provides specialized execution paths                      4) Filtered Search: In addition to representation-specific
+for different vector representations and filtering operations.               scoring, nova-bf integrates filtering directly into its
+   1) Dense Search: nova-bf processes dense vectors in                       search pipeline. Supernova supports equality, set-membership,
+batches, referred to as slices, with a default size of 8,192.                numeric-range, and tokenized-text predicates, including arbi-
+Vectors are fetched and decoded by a Rust reader module                      trary Boolean combinations. For uniform filters, where all
+ahead of GPU execution, keeping the GPU supplied with                        queries share the same predicate, nova-bf evaluates the
+data and minimizing I/O stalls. Each slice is scored using                   predicate on the CPU and discards nonmatching rows before
+dense matrix multiplication. Fused Triton kernels [67] then                  GPU transfer. For per-query filters, nova-bf uses a hybrid
+perform slice-local top-k selection and merge the results into               CPU-GPU pipeline. Text predicates are evaluated on the CPU,
+the running top-k. This reduces intermediate data movement                   which is well suited to processing variable-length strings, to
+and kernel-launch overhead while preserving correctness.                     produce reusable bitmaps and avoid transferring raw text to the
+   2) Sparse Search: Sparse vectors are processed in slices of               GPU. Structured predicates and Boolean bitmap operations are
+8,192 documents by default. To reduce scoring costs, vectors                 evaluated on the GPU to exploit its data-parallel execution,
+are decoded into compressed sparse row (CSR) format and                      constructing query-specific masks as needed during scoring.
+remapped to the query vocabulary, discarding tokens absent                   This hybrid design exploits the complementary strengths of
+
+
+# PDF 第 5 页
+
+                                            FP16 bound/prune; rescore survivors;
+                                                  prune by top-k threshold
+                                                                                                                      Merge into
+                                                                                                                     running top-k
+
+                                         GPU         FP16 Prune                FP32 Prune FP32
+ Data Store                                                                                                                                       Data sink
+                                           Proceed to next batch or file until complete
+
+Fig. 3. Simplified representation of the nova-bf workflow. Data is streamed at file granularity from a data store, processed by the GPU, and merged into
+the running top-k. Once the entire corpus has been scanned, the result is written to durable storage.
+
+CPUs and GPUs while overlapping predicate evaluation, I/O,                            To compute bounds for dense and multi-vector search, we
+and vector scoring.                                                                select FP16 arithmetic on Tensor Cores to balance pruning
+                                                                                   effectiveness and computational cost. On NVIDIA A10G
+B. Shared Execution Across Searches                                                GPUs, Tensor Cores offer approximately 4× and 8× the
+   Although retrieval workloads benefit from specialized exe-                      peak throughput of FP32 arithmetic for FP16 and INT8,
+cution paths, benchmark construction often involves perform-                       respectively. However, we find that the greater numerical
+ing several searches of different types (e.g., dense and filtered)                 error of INT8 limits pruning opportunities, requiring additional
+over the same corpus. Executing these searches independently                       FP32 scoring that outweighs its computational savings. For
+repeats data retrieval, decoding, and potentially computation.                     example, on a one-million-vector sample of PubMed-MV’s
+To avoid this redundancy, nova-bf enables users to perform                         dense vectors, after scanning 90% of the sample, FP16 is able
+multiple searches concurrently; nova-bf reads the required                         to safely prune 87.4% of the remaining query–block pairs,
+columns for all searches in a single pass, decoding and                            compared to 52.9% with INT8.
+transferring each vector representation only once per batch.                          1) FP16 Pruning: For dense search, we partition each slice
+Query representations are similarly loaded and prepared once                       into blocks of 128 vectors. A corpus block B is pruned for
+for reuse across compatible searches. Beyond data movement,                        query q when
+searches over the same representation and metric share com-                                            max s̃(q, c) + εq < τq ,                 (3)
+                                                                                                          c∈B
+putation, while searches with different filters share a batch
+                                                                                   where s̃(q, c) is the score between query q and corpus vector
+containing the union of their eligible rows. Together, these
+                                                                                   c computed using the FP16 scoring path, and τq is the
+mechanisms reduce redundant I/O and computation without
+                                                                                   lowest FP32 score in the query’s current top-k. The term εq
+sacrificing the performance of specialized search paths.
+                                                                                   bounds the worst-case numerical error between s̃(q, c) and
+C. Numerically Safe Pruning                                                        the corresponding FP32 score s(q, c), satisfying |s̃(q, c) −
+                                                                                   s(q, c)| ≤ εq under the assumed arithmetic model. We derive
+   FP32 is the standard full-precision representation for vec-                     εq by accounting for error from FP16 input conversion, tensor-
+tor search [27], [28], [68], and as nova-bf is designed                            core accumulation, FP32 arithmetic, and FP16 underflow. For
+to compute ground truth, we require that it preserve FP32                          cosine similarity, the dominant contributions to the error bound
+scoring accuracy. To reduce computational costs without sac-                       can be summarized as
+rificing accuracy, nova-bf employs two levels of numerically
+safe pruning. First, at the slice granularity introduced above,                      εq ≈      uq + uc + ⏞κ⏟⏟
+                                                                                                           d u⏞ +                   du
+                                                                                                                                   ⏞⏟⏟⏞          + Ψq         (4)
+                                                                                               ⏞ ⏟⏟ ⏞                                              ⏞⏟⏟⏞
+nova-bf skips top-k selection and merging for any query                                      FP16 conversion    tensor cores   FP32 arithmetic    underflow
+whose highest score falls below the query’s running top-k                            where d is the vector dimension, u = 2                 −24
+                                                                                                                                     is the FP32
+threshold. Second, at a finer granularity that we refer to as                      unit roundoff [71], and uq , uc ∈ {0, 2−11 } account for FP16
+a block, nova-bf uses analytically derived upper bounds                            conversion of the query and corpus vectors, respectively [71],
+on candidate scores to prune them before FP32 scoring.                             [72]. The term Ψq accounts for FP16 underflow and depends
+For dense and multi-vector data, these bounds are derived                          on the vector norms, while κ = 4 is the per-product error
+using lower-precision arithmetic, whereas for sparse vectors,                      coefficient for tensor-core accumulation established based on
+they are derived using block-max pruning [69], [70]. In all                        numerical analysis. This simplified expression captures the
+cases, candidates are pruned only when they provably7 cannot                       main sources of numerical error, following standard floating-
+improve the running top-k.                                                         point error analysis and the Cauchy–Schwarz inequality [71],
+    7 While complete, the full numerical derivations and correctness proofs of
+                                                                                   [73]. In practice, the full bound also accounts for smaller
+our pruning bounds are currently being revised for clarity and presentation.       rounding effects and errors in computed norms, with the final
+We plan to release the full written proofs in a subsequent version of this work.   value rounded upward for safety.
+
+
+# PDF 第 6 页
+
+   2) Extending FP16 Pruning to Multi-Vectors: For multi-            of query–block pairs are pruned. These defaults were selected
+vector search, we treat each document as a block and extend          based on empirical tuning across multiple benchmarks, and
+the numerical error bound derived for dense search to MaxSim         YAML configuration files enable users to adjust the thresholds
+scoring. The key observation is that taking the maximum of           to their specific workload.
+a set of scores does not increase their worst-case error, i.e., if      To complement our analytical guarantees, nova-bf veri-
+each token-level similarity score has an error of at most ε, the     fies the hardware and input assumptions underlying its pruning
+maximum score also has an error of at most ε. Since MaxSim           bounds, falling back to unpruned FP32 scoring when these
+sums these maximum scores across the nQ query tokens,                assumptions cannot be established or runtime violations are
+the total error is bounded by nQ ε, plus an additional term          detected. We validated FP16 pruning across NVIDIA T4, L4,
+accounting for rounding during summation. This bound allows          A10G, V100, and A100 GPUs using seven ANN-Benchmarks
+us to safely prune a multi-vector when the upper bound on its        datasets [18] and adversarial inputs, observing no incorrect
+MaxSim score is below the query’s running top-k threshold.           pruning. Similarly, we validated sparse block-max pruning
+   3) Sparse Block-Max Pruning: For nonnegative sparse               through adversarial tests and comparisons against unpruned
+vectors, nova-bf adapts block-max pruning [69], [70] to              execution, obtaining identical top-k results across 100 million
+GPU-parallel exhaustive search. Rather than approximating            returned hits.
+individual scores, nova-bf partitions each corpus slice into
+blocks of 64 vectors and computes the maximum weight Mt,B            D. Supporting Benchmarking Components
+of each token t within each block B. Given a query q with m             nova-embed provides a unified pipeline for generating
+nonzero tokens, where qt denotes the weight of token t, the          dense, sparse, and multi-vector embeddings from text, im-
+dot-product score of any corpus vector c ∈ B is bounded by           ages, and multimodal data. A lightweight interface allows
+                            m
+                           ∑︂                                        new embedding backends to be easily integrated while pre-
+               s(q, c) ≤         qt Mt,B = U (q, B),          (5)    serving their model-specific optimizations. To scale across
+                           t=1                                       cloud and HPC environments, nova-embed uses stateless
+                                                                     workers that independently partition data without inter-worker
+where U (q, B) is the upper bound on the score of any vector         communication, while also overlapping I/O with inference
+in block B. Since each query typically contains few nonzero          to sustain GPU utilization. Finally, unlike many embedding
+tokens, evaluating this bound is cheaper than scoring every          frameworks, nova-embed preserves the associated source
+vector in the block. To preserve correctness under FP32              data and metadata alongside each embedding, simplifying
+arithmetic, we conservatively inflate the computed bound to          downstream analysis and filtered query construction.
+account for rounding errors in both bound evaluation and exact          In addition to dataset generation and ground-truth computa-
+scoring, including underflow.                                        tion, Supernova provides VDB evaluation tools: nova-load
+   4) Distributed Pruning: In distributed runs, workers in-          inserts data through native APIs, nova-storm runs query
+dependently scan their assigned shards, but their collective         workloads, and nova-sweep evaluates configurations across
+results can be leveraged to tighten pruning thresholds more          recall, latency, and throughput. These tools currently support
+quickly. To exploit this, nova-bf workers periodically share         Qdrant, Milvus, OpenSearch, and Elasticsearch, intentionally
+their top-k scores for each query. Each worker then updates          using each system’s standard execution paths to expose both
+their local τq to the k-th highest score across its own and          its capabilities and limitations. These tools are designed to be
+its peers’ candidates, reduced by a small slack to account for       extensible through a common API, enabling the community to
+floating-point differences across devices. Because these scores      improve support for existing VDBs and integrate new ones.
+correspond to actual corpus candidates, the resulting threshold
+is a lower bound on the global k-th highest score, preserving               IV. G ENERATING R EAL -W ORLD R ETRIEVAL
+exact pruning.                                                                           B ENCHMARKS
+   5) Activation Thresholds, Runtime Safeguards, and Vali-
+                                                                         To evaluate Supernova’s abilities as a benchmark generator,
+dation: To avoid unnecessary overhead, nova-bf enables
+                                                                     we conduct three case studies, collectively testing embedding
+pruning based on its estimated effectiveness. For dense and
+                                                                     generation and dense, sparse, multimodal, multi-vector, and
+multi-vector search, it tracks the fraction of query–block pairs
+                                                                     filtered search. Each case study characterizes the dataset
+whose maximum score falls below the query’s current k-th
+                                                                     produced, including its composition, scale, query workload,
+best score. This value estimates the amount of data likely to
+                                                                     and end-to-end construction cost. We seek to address two key
+be pruned. By default, pruning activates when the estimated
+                                                                     questions:
+fraction reaches 80% for dense search and 70% for multi-
+vector search. Crucially, estimating this value adds minimal             • Q1: Can Supernova support a range of embedding mod-
+
+overhead, requiring only one block-wise maximum reduction                  els, vector representations, and query types?
+over existing FP32 scores per file. For sparse search, pruning           • Q2: Can nova-bf perform NN-search at scales ranging
+
+is initially enabled; a lightweight bound kernel identifies                from millions to billions of vectors, and at what cost?
+blocks that can be skipped by the scoring kernel, and by             Section IV-B1 demonstrates multimodal embedding and
+default, pruning is disabled for 16 slices if fewer than 15%         benchmark construction (Q1), while Section IV-B2 evaluates
+
+
+# PDF 第 7 页
+
+whether Supernova can support multi-vector embedding gen-                   the PubMed corpus. PubMed is a large collection of biomed-
+eration (Q1) and large-scale late-interaction retrieval (Q2).               ical and life sciences literature. To generate embeddings, we
+Finally, Section IV-B3 focuses on generating ground-truth                   use BGE-M3 [14], an embedding model that generates a
+values using a 10B-vector corpus, testing Supernova’s ability               dense, sparse, and multi-vector representation per document.
+to perform search at scale (Q2), as well as support sparse and              For queries, we embed 10,000 bioRxiv titles [78]11 in dense,
+filtered retrieval (Q1). Together, these case studies establish             sparse, and multi-vector form, modeling a literature-review
+Supernova’s generality and efficiency.                                      scenario where a user aims to retrieve related work.
+                                                                               Using Supernova, we generated dense, sparse, and multi-
+A. Methodology
+                                                                            vector embeddings for just under 24 million abstracts; across
+   To account for variability in EC2 instance availability, we              64 parallel g5.2xlarge instances, embedding consumed 143.1
+report GPU-hours and compute cost as our primary efficiency                 active GPU-hours, producing over 8 billion token-level em-
+metrics. GPU hours are measured over active execution,                      beddings for $173 in compute costs. We use 16 g5.8xlarge
+defined as the period from the start of corpus reads to the                 instances to compute ground truth for 10,000 source queries,
+completion of result writing. Compute cost is calculated using              yielding a total of 30,000 dense, sparse, and multi-vector
+the active runtime of each instance and its hourly rate on the              queries/results at k = 1000. NN-search completed in just
+day of execution. For nova-bf, we also report end-to-end                    under two hours, consuming 28.30 GPU hours at a cost of
+runtime measured as the runtime of the slowest rank plus the                $69.34. These results demonstrate that Supernova can generate
+distributed merge time, excluding startup time. Additionally,               heterogeneous datasets and compute their ground truth at an
+to account for lazy disk initialization,8 each node reads the               accessible cost, lowering the barrier to constructing future
+benchmark environment’s libraries once before timed execu-                  multi-vector and hybrid search benchmarks.
+tion.                                                                          3) Q-FineWeb-10B: Extreme Scale, Heterogeneous Search:
+B. Proposed Benchmarks                                                      Unlike the previous two datasets, Q-FineWeb-10B’s embed-
+                                                                            dings were generated by Vultr using NVIDIA DGX-B200s.
+   1) Coyo-VE: Multimodal Embeddings: Coyo-Vector-
+                                                                            As such, this section focuses on the process of calculating
+Embeddings (Coyo-VE) is a dense embedding benchmark
+                                                                            ground truth rather than embedding generation. Q-FineWeb-
+designed to represent modern multimodal retrieval workloads.
+                                                                            10B consists of 10 billion float16 768-D dense vectors and 10
+It is built from the Coyo subset of the LLaVA-OneVision-
+                                                                            billion sparse vectors, both generated using GTE-Multilingual-
+1.5-Mid-Training-85M dataset [74],9 which is derived from
+                                                                            Base [79] on the FineWeb text corpus [80]. FineWeb is a col-
+Coyo-700M [38] and contains paired images and textual
+                                                                            lection of cleaned, deduplicated English web text derived from
+captions. We embed each image-caption pair using Qwen3-
+                                                                            Common Crawl, covering a variety of web domains and topics.
+VL-Embedding-2B [37], which jointly encodes image and
+                                                                            To build on FineWeb’s strengths, we release the embeddings
+text inputs into a single 2,048-dimensional vector. We selected
+                                                                            alongside the original text and metadata (e.g., URL, Common
+25,000 joint image-text pairs from the ImageNet [75] subset
+                                                                            Crawl dump, crawl date, language, and language-confidence
+of LLaVA as queries, mimicking a social-media retrieval
+                                                                            score), extending FineWeb into a reusable large-scale corpus
+scenario in which a user searches for posts related to a given
+                                                                            for dense, sparse, hybrid, and filtered retrieval.
+image-text query.
+   Supernova generated the Coyo-VE embeddings using 10                         We use 100k dense, 10k sparse, and 10k filtered queries
+parallel g5.4xlarge instances, each equipped with a single                  drawn from MS MARCO [81], a collection of web search
+NVIDIA A10G GPU. The embedding pipeline consumed                            queries well suited to retrieval over FineWeb. The filtered
+approximately 347 GPU-hours at a total compute cost of $563.                workload contains 5,000 structured queries over scalar meta-
+In contrast, we computed ground truth at k = 1000 in 145.1 s                data and 5,000 text-based queries that combine content key-
+using a single g5.8xlarge instance for less than $0.10. While               words with domain restrictions. Text-based filters are pro-
+Supernova provides the distributed harness, I/O, and orchestra-             grammatically generated, audited by an LLM, and manually
+tion for embedding generation, its computational cost is largely            reviewed where necessary.
+determined by the embedding model. Once embeddings are                         To generate ground truth at k=1000, we use 20 g5.8xlarge
+available, Supernova enables ground-truth computation at a                  instances, each with an NVIDIA A10G GPU. End-to-end
+small fraction of the embedding generation cost, making large-              execution completes in 41.6 minutes, including 40.5 minutes
+scale benchmark construction more practical.                                for the slowest worker’s search and 1.1 minutes for cross-
+   2) PubMed-MV: Heterogeneous Representations: We use                      worker merging. In total, the run consumes 13.24 GPU-hours
+Supernova to generate PubMed-Multi-Vector (PubMed-MV), a                    at an EC2 cost of $32.41. This efficiency is driven by pruning:
+benchmark made up of 23.9 million abstracts [76], [77]10 from               after scanning just 2% of rank-0’s partition, fewer than 6% of
+                                                                            query–slice pairs require top-k updates and fewer than 0.1%
+     8 EBS volumes restored from a snapshot load each block from
+                                                                            of query–block pairs require FP32 rescoring. These fractions
+S3 on first access; see https://docs.aws.amazon.com/ebs/latest/userguide/   decrease to 2% and 0.03% after 5% of the search, and converge
+initalize-volume.html.
+     9 https://huggingface.co/datasets/mvp-lab/LLaVA-OneVision-1.           to approximately 0.1% and 0.002% by the search’s end. These
+5-Mid-Training-85M
+    10 https://huggingface.co/datasets/MedRAG/pubmed                          11 https://huggingface.co/datasets/mteb/raw biorxiv
+
+
+# PDF 第 8 页
+
+                         TABLE II                                  MaxSim scoring that preserves FP32 accuracy. As our objec-
+    H YPERPARAMETERS TUNED FOR N O V A - B F AND ITS BASELINES .   tive is ground-truth generation, we restrict baselines to tools
+ Search Type     System        Parameters Tuned                    that preserve FP32 search accuracy, the standard full-precision
+ Dense           FAISS         Scratch memory size                 representation [27], [28], [68]. All experiments use k = 1000.
+ Dense           cuVS          Memory pool size                        To enable out-of-core search over S3, we develop a shared
+ Dense           nova-bf       Query batch size                    streaming harness that incrementally processes the corpus
+ Sparse          SPARe         Memory budget
+ Sparse          cuVS          Query and corpus batch size         using each library’s native search method and merges per-
+ Sparse          nova-bf       Query batch size                    file results into a global top-k.12 The harness uses the same
+ Multi-vector    PyLate        Chunk size, memory budget, query    S3 reader as Supernova, with settings tuned once per dataset
+                               length groups                       and shared across systems, except for filtered search, where
+ Multi-vector    nova-bf       Memory budget                       differences in memory usage and filtering strategy motivate
+ Filtered        Baselines     DuckDB threads per file
+                                                                   per-system, per-search tuning. To verify that we capture search
+ Filtered        nova-bf       Query batch size
+                                                                   performance rather than harness overhead, we measure per-
+                                                                   stage execution times across all experiments. On every unfil-
+results show that nova-bf makes NN-search practical even           tered workload, non-search time (I/O wait, batching wrappers,
+at scales exceeding the majority of public embedding sets.         and harness bookkeeping) accounts for at most 1.93% of each
+                                                                   baseline’s runtime. On filtered workloads, we observe negligi-
+                  V. E VALUATING N OVA - BF                        ble harness overhead, with runtime dominated by search and
+                                                                   filter evaluation or, when computational costs are sufficiently
+  To demonstrate nova-bf’s contributions to NN-search, we
+                                                                   low, by I/O.
+examine its three design principles—heterogeneous search,
+                                                                       We evaluate each system over three rounds, rotating the
+work sharing, and pruning—and test its scalability. For het-
+                                                                   system order and executing each run in a fresh process.
+erogeneous search, Section V-B compares the performance of
+                                                                   To isolate steady-state performance, each run consists of an
+each search path against prior work. Section V-C measures the
+                                                                   untimed warm-up over a single file followed by a timed pass
+benefits of work sharing and pruning, ablating each feature.
+                                                                   over the full corpus. We report median runtime, with error
+Finally, Section V-D evaluates nova-bf’s strong scaling.
+                                                                   bars indicating the minimum and maximum across rounds in
+A. Methodology                                                     figures. Setup costs, such as kernel compilation, are excluded
+                                                                   from timing. Search timing ends once the final top-k results
+   All experiments run on AWS g5.8xlarge instances, equipped       reside in host memory, excluding the time spent writing results
+with one NVIDIA A10G GPU (Ampere, 24 GB GDDR6),                    to storage.
+32 vCPUs (AMD EPYC), 128 GiB of RAM, and 25 Gbit/s
+                                                                       1) Dense: We compare nova-bf’s dense search performance
+of network bandwidth. We maintain a consistent software
+                                                                   against cuVS and FAISS using Coyo-VE and 25,000 dense
+environment with Python 3.12, CUDA 13.2 (cuBLAS 13.4.1.3,
+                                                                   queries. Figure 4 shows that nova-bf achieves speedups
+cuSPARSE 12.7.10.12), PyTorch 2.15.0, Triton 3.9.0, and
+                                                                   of 1.29× and 1.95× over FAISS and cuVS, respectively.
+PyArrow 26.0.1, selected to support the latest versions of the
+                                                                   While nova-bf outperforms both baselines, these speedups
+NN-search baselines at the time of testing. For reproducibility,
+                                                                   are smaller than the 2.17× and 3.65× achieved on Pes2o-
+we publish scripts to reproduce our environment. Prior to each
+                                                                   VE (Figure 1). Analysis shows that although both datasets
+test run, we sweep engine and I/O hyperparameters on a subset
+                                                                   use FP16 pruning for over 95% of the scan, the pruning rate
+of the data (Table II), selecting the best-performing configura-
+                                                                   differs substantially. By the midpoint of processing Pes2o-VE,
+tion. The selected configurations are released alongside the
+                                                                   only 11% of queries in a slice require any FP32 rescoring, and
+Supernova code, and users can reproduce our experiments
+                                                                   only 0.19% of score blocks require rescoring. On the smaller
+on EC2 using the following command: bench launch
+                                                                   Coyo-VE corpus, these proportions increase to 64% and 1.7%,
+<target_exp.yaml>.
+                                                                   respectively.
+B. Performance Across Heterogeneous Search Workloads                   This illustrates an important property of nova-bf’s design:
+                                                                   pruning becomes more effective with larger corpora. Assuming
+   We evaluate nova-bf’s individual search paths against ex-
+                                                                   rows arrive in random order, after scanning n rows, a new row
+isting GPU-accelerated NN-search implementations: FAISS
+                                                                   has approximately a k/n probability of entering the running
+(v1.16.0) and cuVS (v26.10) for dense search; cuVS and
+                                                                   top-k. For a slice containing m rows, the probability that no
+SPARe (commit e7f4ad1) for sparse search; PyLate (v1.6.0)
+                                                                   row enters the top-k is approximately (1 − k/n)m ≈ e−km/n .
+for multi-vector search; and DuckDB (v1.5.3) in combination
+                                                                   Applying this model to Coyo-VE and Pes2o-VE (15.4M
+with FAISS and cuVS for filtered search. FAISS and cuVS are
+                                                                   and 88.4M vectors, respectively, with k = 1000) predicts
+well-established libraries for GPU-accelerated vector search.
+SPARe and PyLate complement these baselines: SPARe pro-
+                                                                       12 To merge results, we selected FAISS’s CPU-based implementation. We
+vides GPU-optimized sparse retrieval with demonstrated per-
+                                                                   also evaluated a non-blocking version of the GPU-resident merge strategy used
+formance advantages over established sparse retrieval systems,     in NVIDIA’s ground-truth generation tool, but found the CPU-based approach
+while PyLate provides a PyTorch-based implementation of            faster.
+
+
+# PDF 第 9 页
+
+                                                                                                                 Filtered: FineWeb-100M
+                      Dense                     Sparse                Multi-Vector            Shared-Struct             PQ-Struct                    PQ-Text
+                       Coyo                FineWeb-100M                PubMed-300k
+                              195s 2000         1853s                         4243s                      102s                    102s      1000            871s
+           200                                                 4000                     100                       100
+                      129s                                                                                                 63s
+Time (s)
+
+
+
+
+           100 100s                1000                                                       52s 54s                                       500
+                                                               2000   1351s              50                        50
+                                                        330s                                                                                        228s
+                                          46s
+             0                        0                           0                       0                         0                         0
+                                                        nova-bf        FAISS          cuVS        SPARe           PyLate
+  Fig. 4. nova-bf versus baselines in dense, sparse, multi-vector search, and filtered search (k=1000). Shared-Struct refers to the experiment with a single
+  structured (attribute) predicate applied to all queries; PQ-Struct and PQ-Text refer to the experiments with a different structured or text predicate per query
+  (PQ = per-query).
+
+  substantially higher pruning rates for Pes2o-VE, consistent                          tuning PyLate’s length bucketing, padding still accounts for
+  with our empirical observations.                                                     18% of its matrix multiplication work, whereas nova-bf
+     2) Sparse: Using a 100M subset of Q-FineWeb-10B and its                           scores token sets at their original lengths. The majority of
+  10,000 sparse queries, we compare against cuVS and SPARe                             the speedup, however, comes from pruning. After activation,
+  [62], which provides both matrix-based and term-wise GPU                             pruning eliminates 98.7% of query-document pairs from FP32
+  scoring algorithms. As SPARe’s open-source implementation                            scoring, reducing per-file search time from 35 s to 12.4 s.
+  only supports single-query execution, we extend it to enable                             4) Filtered: Using a 100M subset of Q-FineWeb-10B, we
+  batched search. We additionally incorporate nova-bf’s query-                         compare nova-bf, FAISS, and cuVS, pairing the baselines
+  vocabulary projection optimization into both baselines to im-                        with DuckDB to evaluate text and Boolean filters. While cuVS
+  prove their performance. Based on preliminary experiments,                           supports shared and per-query bitmaps, to our knowledge,
+  we select batched matrix scoring as SPARe’s scoring algorithm                        FAISS’s GPU brute-force interface13 does not support filtering.
+  and enable vocabulary projection for both SPARe and cuVS.                            To enable filtered search, we gather matching vectors before
+     Figure 4 shows that nova-bf achieves speedups of 7.1×                             passing them to FAISS’s standard search path. We evaluate
+  and 39.9× over SPARe and cuVS, respectively. This gap                                three scenarios, each with 5,000 queries: a single shared filter
+  primarily stems from their different scoring approaches. Both                        with 50.7% selectivity, per-query structured filters with a mean
+  baselines process every document nonzero against every query.                        selectivity of 34.6%, and per-query text filters with less than
+  In contrast, nova-bf constructs posting lists for each slice                         1% mean selectivity. We use cuVS as a baseline for per-query
+  and, except for the most frequent 64 query tokens, only com-                         filters, as FAISS would require separate search calls for each
+  putes scores for queries and documents with token overlap.                           distinct filter. For fairness, both baselines incorporate general-
+  Profiling with 32 files shows that our approach reduces scoring                      purpose optimizations: we parallelize filter evaluation across
+  time from 532 s and 74 s for cuVS and SPARe, respectively,                           readers, overlap it with search, and tune DuckDB’s thread
+  to 4.5 s for nova-bf, including posting-list construction.                           count. Each distinct filter is evaluated once per file, and queries
+  Additionally, pruning eliminates scoring for 73% of query-                           and files without matching vectors are skipped.
+  block pairs. However, as shown in Section V-C, these savings                             Under a single structured filter, nova-bf achieves runtime
+  do not translate into an end-to-end speedup for this workload.                       comparable to FAISS and outperforms cuVS by 1.96× (see
+     3) Multi-Vector: Using a 300k subset of PubMed-MV                                 Figure 4). Profiling shows that both FAISS and nova-bf are
+  (104M token-level embeddings) and 10,000 multi-vector                                I/O-bound, reading the corpus near the bandwidth limit while
+  queries, we compare nova-bf against PyLate, a library for                            the GPU remains idle approximately 50% of the time. In con-
+  ColBERT-style multi-vector retrieval. For fairness, we extend                        trast, cuVS is GPU-bound, with the majority of its GPU time
+  PyLate’s scoring function to support batched search across                           (74%) spent in top-k selection. Both FAISS and nova-bf
+  both queries and documents. PyLate requires token sets to be                         use threshold-based selection, discarding most scores with a
+  padded to a common length within each batch, introducing                             single comparison; in contrast, cuVS performs radix-based
+  redundant computation. To minimize overhead, we group                                top-k selection over all candidate scores, leading to higher
+  queries and documents by token count and process the corpus                          GPU computation. This also holds for per-query structured
+  in blocks, tuning the final grouping strategy. Together, modifi-                     filters, where filter evaluation is not the primary bottleneck
+  cations and tuning reduce PyLate’s runtime by approximately                          (cuVS’s GPU is idle 8% of the time) and nova-bf achieves
+  20× (3,660 s− →184 s) on a four-file subset of PubMed-MV.                            a 1.61× speedup.
+                                                                                           For per-query text filters, nova-bf’s 3.82× speedup stems
+     Figure 4 shows that nova-bf achieves a 3.14× speedup
+                                                                                       from more efficient filter evaluation. In cuVS’s search, the
+  over PyLate. Profiling attributes this speedup to a combination
+                                                                                       GPU spends 98% of its runtime waiting for DuckDB to eval-
+  of multi-vector pruning and specialized kernels that eliminate
+  the need for padding. Even before pruning takes effect, nova-                          13 https://github.com/facebookresearch/faiss/blob/v1.16.0/faiss/gpu/
+  bf’s MaxSim path is 1.2× faster than PyLate’s. Despite                               GpuDistance.h#L32-L113
+
+
+# PDF 第 10 页
+
+                            TABLE III
+  I MPACT OF WORK SHARING AND PRUNING ON END - TO - END SEARCH
+                                                                                                Q-FineWeb-1B
+     RUNTIME , WITH RUNTIME ROUNDED TO THE NEAREST SECOND .
+
+                                                                                   90   1.00×                             Linear scaling
+                                                                                                1.95×
+
+
+
+
+                                                                  Time (minutes)
+    Feature                            Runtime (s)     Speedup
+                                        Off      On
+    Work sharing                      719 s    624 s     1.15×
+                                                                                   30                     3.79×
+    Dense pruning                   1,019 s    464 s     2.20×
+    Multi-vector pruning            3,524 s  1,352 s     2.61×                                                         7.04×
+    Sparse pruning (10k queries)
+    Sparse pruning (100k queries)
+                                       46 s
+                                      278 s
+                                                47 s
+                                               213 s
+                                                         0.99×
+                                                         1.31×
+                                                                                   10                                              12.81×
+uate text filters. Whereas DuckDB tokenizes entire documents                        3
+before discarding irrelevant words, nova-bf scans each doc-                              1       2          4             8           16
+ument once, retaining only words within the query vocabulary.                                              GPUs
+Microbenchmarking shows that nova-bf generates identical
+                                                                     Fig. 5. Strong scaling with 1–16 GPUs on a billion-row subset of Q-FineWeb-
+word-match bitmaps 8.4× faster than DuckDB (1.5 s vs.                10B with 120k queries (100k dense, 10k sparse, and 10k filtered).
+12.6 s). Together, these results highlight the importance of
+optimizing both filter evaluation and GPU search.                    favorable but sublinear scaling. This behavior is largely due
+C. Ablation: Work Sharing and Pruning                                to merge costs, which account for a larger fraction of runtime
+                                                                     as the number of GPUs increases. With 2 GPUs, merging
+   To understand the impact of work sharing and pruning, we
+                                                                     accounts for only 1.5% of the runtime (37.3 s), increasing
+perform an ablation study using a 100M-vector subset of Q-
+                                                                     to 9.4% (36.3 s) with 16 GPUs. If we exclude merge costs,
+FineWeb-10B. We first compare executing Q-FineWeb-10B’s
+                                                                     nova-bf’s scaling improves, with speedups of 2.0×, 3.91×,
+dense (100k queries), sparse (10k queries), and filtered (10k
+                                                                     7.46×, and 14.2× on 2, 4, 8, and 16 GPUs, respectively.
+queries) searches separately versus as a single unified run.
+                                                                        Beyond merging, scaling is limited primarily by the initial
+We then compare the runtime of dense and sparse search
+                                                                     S3 read and top-k threshold convergence. Although exchang-
+with/without pruning. Finally, using a 300k-document subset
+                                                                     ing top-k thresholds in larger clusters accelerates convergence,
+of PubMed-MV (≈104M token-level vectors) and its 10k
+                                                                     the pre-convergence period accounts for a larger proportion
+query set, we measure the impact of multi-vector pruning.
+                                                                     of per-worker runtime. For example, reaching 90% pruning of
+For pruning experiments, we reuse the configurations found
+                                                                     dense query–slice pairs takes 513 s on one GPU and a median
+by tuning in Section V-B. For work-sharing experiments, we
+                                                                     of 77.7 s on 16 GPUs, accounting for 10% and 22% of search
+use the same I/O configuration across all searches, selected to
+                                                                     time, respectively. Future work could explore more frequent
+stay within the memory limits of the unified run.
+                                                                     threshold exchanges early in the search.
+   As shown in Table III, work sharing provides a 1.15×
+speedup, improving runtime by reducing redundant I/O. Sim-
+                                                                                                VI. C ONCLUSION
+ilarly, Table III shows that dense and multi-vector pruning
+provide 2.20× and 2.61× speedups, respectively, while sparse            This work presented Supernova, an open-source frame-
+pruning with 10k queries appears to have no impact. Profiling        work for constructing large-scale vector search benchmarks,
+shows that the benefits of pruning depend on the proportion          alongside three benchmarks to support future retrieval re-
+of runtime spent on query-dependent operations, primarily            search. Supernova supports distributed embedding genera-
+scoring and top-k selection. With 10k sparse queries, scoring        tion, ground-truth computation, and VDB evaluation across
+and top-k selection account for 44% of runtime (17% and              dense, sparse, multi-vector, and filtered workloads. Using
+27%). As a result, although sparse pruning reduces kernel time,      Supernova, we constructed Coyo-VE and PubMed-MV and
+end-to-end runtime is largely unaffected (46.4 s vs. 46.8 s).        released Q-FineWeb-10B, containing 10 billion dense and
+We reran the sparse ablation test with 100k queries, increasing      10 billion sparse vectors with associated text and metadata.
+the proportional cost of scoring and top-k selection. In this        For Q-FineWeb-10B, Supernova computed results for 120,000
+setting, pruning reduces end-to-end runtime from 278.3 s to          queries (k=1000) in under 45 minutes for $32.41 in EC2
+213.1 s, illustrating that pruning can improve performance           compute costs. In summary, Supernova makes large-scale
+for compute-bound sparse searches. Together, these results           benchmark generation more accessible, enabling researchers to
+demonstrate the effectiveness of nova-bf’s work-sharing and          develop new benchmarks as vector search workloads evolve.
+pruning mechanisms.                                                     Several directions remain for future work. Better CPU-GPU
+                                                                     overlap could improve embedding generation. Future work
+D. Scaling
+                                                                     could explore combining projection-based approaches with
+  To study nova-bf’s scaling, we measure end-to-end runtime          Supernova’s pruning. Finally, our work highlights the need
+on a billion-vector subset of Q-FineWeb-10B with 120k dense,         for specialized FP32 multi-vector search kernels.14
+sparse, and filtered queries. We use 1, 2, 4, 8, and 16 A10G
+GPUs (g5.8xlarge instances), excluding warm-up and write                14 ChatGPT [82] was used to improve the grammar and phrasing of this
+costs from runtime. Figure 5 shows that nova-bf achieves             work.
+
+
+# PDF 第 11 页
+
+                        ACKNOWLEDGMENTS                                               in Advances in Neural Information Processing Systems, A. Oh,
+                                                                                      T. Naumann, A. Globerson, K. Saenko, M. Hardt, and S. Levine,
+   This material is based upon work supported by the U.S.                             Eds., vol. 36. Curran Associates, Inc., 2023, pp. 27 092–27 112.
+Department of Energy (DOE), Office of Science, Office of Ad-                          [Online]. Available: https://proceedings.neurips.cc/paper files/paper/
+vanced Scientific Computing Research, including the TIDES                             2023/file/56332d41d55ad7ad8024aac625881be7-Paper-Datasets and
+                                                                                      Benchmarks.pdf
+project at Argonne National Laboratory, under Contract No.                       [12] T. Formal, C. Lassance, B. Piwowarski, and S. Clinchant, “Splade v2:
+DE-AC02-06CH11357. This research also used resources of                               Sparse lexical and expansion model for information retrieval,” 2021.
+the Argonne Leadership Computing Facility, a DOE Office of                            [Online]. Available: https://arxiv.org/abs/2109.10086
+                                                                                 [13] K. Santhanam, O. Khattab, J. Saad-Falcon, C. Potts, and M. Zaharia,
+Science user facility. Additionally, this material is based upon                      “Colbertv2: Effective and efficient retrieval via lightweight late
+work supported by the National Science Foundation Gradu-                              interaction,” 2022. [Online]. Available: https://arxiv.org/abs/2112.01488
+ate Research Fellowship Program under Grant No. 2137424.                         [14] J. Chen, S. Xiao, P. Zhang, K. Luo, D. Lian, and Z. Liu, “Bge
+                                                                                      m3-embedding: Multi-lingual, multi-functionality, multi-granularity text
+Any opinions, findings, and conclusions or recommendations                            embeddings through self-knowledge distillation,” 2024.
+expressed in this material are those of the author(s) and                        [15] P. Iff, P. Bruegger, M. Chrapek, D. Kochergin, M. Besta, and T. Hoefler,
+do not necessarily reflect the views of the National Science                          “Benchmarking filtered approximate nearest neighbor search algorithms
+                                                                                      on transformer-based embedding vectors,” 2026. [Online]. Available:
+Foundation.                                                                           https://arxiv.org/abs/2507.21989
+                                                                                 [16] S. Gollapudi, N. Karia, V. Sivashankar, R. Krishnaswamy, N. Begwani,
+                              R EFERENCES                                             S. Raz, Y. Lin, Y. Zhang, N. Mahapatro, P. Srinivasan, A. Singh, and
+ [1] J. J. Pan, J. Wang, and G. Li, “Survey of vector database management             H. V. Simhadri, “Filtered-diskann: Graph algorithms for approximate
+     systems,” 2023. [Online]. Available: https://doi.org/10.48550/arXiv.             nearest neighbor search with filters,” in Proceedings of the ACM Web
+     2310.14021                                                                       Conference 2023, ser. WWW ’23. New York, NY, USA: Association
+ [2] T. Mikolov, K. Chen, G. Corrado, and J. Dean, “Efficient estimation              for Computing Machinery, 2023, p. 3406–3416. [Online]. Available:
+     of word representations in vector space,” 2013. [Online]. Available:             https://doi.org/10.1145/3543507.3583552
+     https://doi.org/10.48550/arXiv.1301.3781                                    [17] Tian        Min,      “Announcing        VDBBench           1.0:     open-
+ [3] J. Pennington, R. Socher, and C. Manning, “GloVe: Global vectors                 source      vector    database     benchmarking      with     your    real-
+     for word representation,” in Proceedings of the 2014 Conference                  world          production        workloads,”        https://milvus.io/blog/
+     on Empirical Methods in Natural Language Processing (EMNLP),                     vdbbench-1-0-benchmarking-with-your-real-world-production-workloads.
+     A. Moschitti, B. Pang, and W. Daelemans, Eds. Doha, Qatar:                       md, July 2025, milvus Blog; accessed 2026-03.
+     Association for Computational Linguistics, Oct. 2014, pp. 1532–1543.        [18] M. Aumüller, E. Bernhardsson, and A. Faithfull, “ANN-Benchmarks: a
+     [Online]. Available: https://doi.org/10.3115/v1/D14-1162                         benchmarking tool for approximate nearest neighbor algorithms,” 2018.
+ [4] S. Y. Oh, A. Khan, I. Foster, and K. Chard, “SMURF: federated                    [Online]. Available: https://doi.org/10.48550/arXiv.1807.05614
+     multimodal retrieval for scientific data via embedding alignment,” in       [19] W. Fan, Y. Ding, L. Ning, S. Wang, H. Li, D. Yin, T.-S.
+     2025 IEEE International Conference on eScience (eScience), 2025, pp.             Chua, and Q. Li, “A survey on RAG meeting LLMs: Towards
+     452–459, https://doi.org/10.1109/eScience65000.2025.00091.                       retrieval-augmented large language models,” 2024. [Online]. Available:
+ [5] B. Sarmah, B. Hall, R. Rao, S. Patel, S. Pasquali, and D. Mehta,                 https://doi.org/10.1145/3637528.3671470
+     “HybridRAG: integrating knowledge graphs and vector retrieval               [20] S. Ockerman, S. Y. Oh, A. Gueroudji, R. Chaturvedi, P. Carns,
+     augmented generation for efficient information extraction,” 2024.                N. Chia, M. Dorier, R. Latham, T. Mallick, S. Perarnau, R. Underwood,
+     [Online]. Available: https://doi.org/10.1145/3677052.3698671                     K. Chard, I. Foster, R. Ross, and S. Venkataraman, “When more cores
+ [6] W. Zhong, L. Guo, Q. Gao, H. Ye, and Y. Wang, “MemoryBank:                       hurts: The vector database scaling paradox in hpc,” 2026. [Online].
+     Enhancing large language models with long-term memory,” 2023.                    Available: https://arxiv.org/abs/2606.08950
+     [Online]. Available: https://doi.org/10.48550/arXiv.2305.10250              [21] D. Baranchuk and A. Babenko, “Text-to-image dataset for
+ [7] P. Lewis, E. Perez, A. Piktus, F. Petroni, V. Karpukhin, N. Goyal,               billion-scale similarity search,” Yandex Research, April 2021,
+     H. Küttler, M. Lewis, W.-t. Yih, T. Rocktäschel, S. Riedel, and                1B vectors; image and text embeddings for nearest-neighbor
+     D. Kiela, “Retrieval-augmented generation for knowledge-intensive                search. [Online]. Available: https://research.yandex.com/datasets/
+     NLP tasks,” Proceedings of NIPS’20, pp. 9459–9474, 2020. [Online].               text-to-image-dataset-for-billion-scale-similarity-search
+     Available: https://doi.org/10.48550/arXiv.2005.11401                        [22] E. Jääsaari, V. Hyvönen, M. Ceccarello, T. Roos, and M. Aumüller,
+ [8] C. Schuhmann, R. Beaumont, R. Vencu, C. Gordon, R. Wightman,                     “Vibe: Vector index benchmark for embeddings,” 2026. [Online].
+     M. Cherti, T. Coombes, A. Katta, C. Mullis, M. Wortsman,                         Available: https://arxiv.org/abs/2505.17810
+     P. Schramowski, S. Kundurthy, K. Crowson, L. Schmidt,                       [23] S. Bruch, F. M. Nardini, C. Rulli, R. Venturini, and L. Venuta,
+     R. Kaczmarczyk, and J. Jitsev, “LAION-5B: An open large-scale                    “Investigating the scalability of approximate sparse retrieval algorithms
+     dataset for training next generation image-text models,” 2022. [Online].         to massive datasets,” 2025. [Online]. Available: https://arxiv.org/abs/
+     Available: https://arxiv.org/abs/2210.08402                                      2501.11628
+ [9] Meta AI (FAIR), “DINO10B: Ten billion DINOv3 ViT-L/16                       [24] W. Zhu, “MS MARCO ColBERT Embeddings,” https://huggingface.co/
+     patch embeddings of YFCC100M images,” Dataset release, dl.                       datasets/WenxingZhu/msmarco answerai colbert small embeddings,
+     fbaipublicfiles.com/large_objects/dino_vitl_10B/;                                2025, accessed: 2026-08-04.
+     loader DatasetDINO10B in FAISS contrib/datasets.py,                         [25] Y. A. Malkov and D. A. Yashunin, “Efficient and robust approxi-
+     introduced in commit 08fd6eca, 2025, created by S. Bessa and                     mate nearest neighbor search using hierarchical navigable small world
+     M. Douze. CC BY-NC 4.0. Accessed 2026-08-05.                                     graphs,” 2018, https://doi.org/10.48550/arXiv.1603.09320.
+[10] H. V. Simhadri, G. Williams, M. Aumüller, M. Douze, A. Babenko,            [26] S. J. Subramanya, Devvrit, R. Kadekodi, R. Krishaswamy, and H. V.
+     D. Baranchuk, Q. Chen, L. Hosseini, R. Krishnaswamy, G. Srinivasa,               Simhadri, “Diskann: Fast accurate billion-point nearest neighbor search
+     S. J. Subramanya, and J. Wang, “Results of the NeurIPS’21 challenge on           on a single node,” in NeurIPS 2019, November 2019. [Online].
+     billion-scale approximate nearest neighbor search,” in Proceedings of the        Available: https://dl.acm.org/doi/abs/10.5555/3454287.3455520
+     NeurIPS 2021 Competitions and Demonstrations Track, ser. Proceedings        [27] M. Douze, A. Guzhva, C. Deng, J. Johnson, G. Szilvasy, P.-E. Mazaré,
+     of Machine Learning Research, vol. 176. PMLR, 2022, pp. 177–189.                 M. Lomeli, L. Hosseini, and H. Jégou, “The faiss library,” arXiv preprint
+[11] S. Y. Gadre, G. Ilharco, A. Fang, J. Hayase, G. Smyrnis, T. Nguyen,              arXiv:2401.08281, 2024.
+     R. Marten, M. Wortsman, D. Ghosh, J. Zhang, E. Orgad, R. Entezari,          [28] NVIDIA Corporation, “cuVS: Vector search and clustering on the gpu,”
+     G. Daras, S. Pratt, V. Ramanujan, Y. Bitton, K. Marathe, S. Mussmann,            https://github.com/rapidsai/cuvs, 2026.
+     R. Vencu, M. Cherti, R. Krishna, P. W. Koh, O. Saukh, A. J.                 [29] S. Williams, A. Waterman, and D. Patterson, “Roofline: an insightful
+     Ratner, S. Song, H. Hajishirzi, A. Farhadi, R. Beaumont, S. Oh,                  visual performance model for multicore architectures,” Commun.
+     A. Dimakis, J. Jitsev, Y. Carmon, V. Shankar, and L. Schmidt,                    ACM, vol. 52, no. 4, pp. 65–76, Apr. 2009. [Online]. Available:
+     “Datacomp: In search of the next generation of multimodal datasets,”             https://doi.org/10.1145/1498765.1498785
+
+
+# PDF 第 12 页
+
+[30] N. Reimers and I. Gurevych, “Sentence-bert: Sentence embeddings                   Conference on Very Large Data Bases, ser. VLDB ’99. San Francisco,
+     using siamese bert-networks,” 2019. [Online]. Available: https:                   CA, USA: Morgan Kaufmann Publishers Inc., 1999, p. 518–529.
+     //arxiv.org/abs/1908.10084                                                        [Online]. Available: https://dl.acm.org/doi/10.5555/645925.671516
+[31] W. Kwon, Z. Li, S. Zhuang, Y. Sheng, L. Zheng, C. H. Yu, J. E.               [49] P. N. Yianilos, “Data structures and algorithms for nearest neighbor
+     Gonzalez, H. Zhang, and I. Stoica, “Efficient memory management                   search in general metric spaces,” in Proceedings of the Fourth Annual
+     for large language model serving with pagedattention,” 2023. [Online].            ACM-SIAM Symposium on Discrete Algorithms, ser. SODA ’93. USA:
+     Available: https://arxiv.org/abs/2309.06180                                       Society for Industrial and Applied Mathematics, 1993, pp. 311–321.
+[32] A. Neelakantan, T. Xu, R. Puri, A. Radford, J. M. Han, J. Tworek,                 [Online]. Available: https://dl.acm.org/doi/10.5555/313559.313789
+     Q. Yuan, N. Tezak, J. W. Kim, C. Hallacy, J. Heidecke, P. Shyam,             [50] O. Khattab and M. Zaharia, “Colbert: Efficient and effective passage
+     B. Power, T. E. Nekoul, G. Sastry, G. Krueger, D. Schnurr, F. P. Such,            search via contextualized late interaction over bert,” 2020. [Online].
+     K. Hsu, M. Thompson, T. Khan, T. Sherbakov, J. Jang, P. Welinder,                 Available: https://arxiv.org/abs/2004.12832
+     and L. Weng, “Text and code embeddings by contrastive pre-training,”         [51] J. Lee, Z. Dai, S. M. K. Duddu, T. Lei, I. Naim, M.-W. Chang, and
+     2022. [Online]. Available: https://arxiv.org/abs/2201.10005                       V. Y. Zhao, “Rethinking the role of token retrieval in multi-vector
+[33] Qdrant, “Fastembed,” https://qdrant.tech/documentation/fastembed/, ac-            retrieval,” 2024. [Online]. Available: https://arxiv.org/abs/2304.01982
+     cessed: 2026-07-20.                                                          [52] R. Jayaram, “Multi-vector embeddings are provably more expressive
+[34] G. Ilharco, M. Wortsman, R. Wightman, C. Gordon, N. Carlini,                      than single vector embeddings,” in The 2nd Workshop on Vector
+     R. Taori, A. Dave, V. Shankar, H. Namkoong, J. Miller, H. Hajishirzi,             Databases, 2026. [Online]. Available: https://openreview.net/forum?id=
+     A. Farhadi, and L. Schmidt, “Openclip,” Jul. 2021, if you                         GkIJlB0Ctk
+     use this software, please cite it as below. [Online]. Available:             [53] P. Indyk and R. Motwani, “Approximate nearest neighbors: towards
+     https://doi.org/10.5281/zenodo.5143773                                            removing the curse of dimensionality,” in Proceedings of the Thirtieth
+[35] A. Chaffin and R. Sourty, “Pylate: Flexible training and retrieval                Annual ACM Symposium on Theory of Computing, ser. STOC ’98.
+     for late interaction models,” 2025. [Online]. Available: https:                   New York, NY, USA: Association for Computing Machinery, 1998, pp.
+     //arxiv.org/abs/2508.03555                                                        604–613. [Online]. Available: https://doi.org/10.1145/276698.276876
+[36] M. Faysse, H. Sibille, T. Wu, B. Omrani, G. Viaud, C. Hudelot, and           [54] A. Guttman, “R-trees: a dynamic index structure for spatial searching,”
+     P. Colombo, “ColPali: Efficient document retrieval with vision language           in Proceedings of the 1984 ACM SIGMOD International Conference
+     models,” in International Conference on Learning Representations,                 on Management of Data, ser. SIGMOD ’84. New York, NY, USA:
+     2025.                                                                             Association for Computing Machinery, 1984, pp. 47–57. [Online].
+[37] M. Li, Y. Zhang, D. Long, C. Keqin, S. Song, S. Bai, Z. Yang, P. Xie,             Available: https://doi.org/10.1145/602259.602266
+     A. Yang, D. Liu, J. Zhou, and J. Lin, “Qwen3-vl-embedding and qwen3-         [55] J. Mackenzie, S. MacAvaney, A. Mallia, and M. Siedlaczek, “Efficient
+     vl-reranker: A unified framework for state-of-the-art multimodal retrieval        in-memory inverted indexes: Theory and practice,” in Proceedings
+     and ranking,” arXiv preprint arXiv:2601.04720, 2026.                              of the 48th International ACM SIGIR Conference on Research and
+[38] M. Byeon, B. Park, H. Kim, S. Lee, W. Baek, and S. Kim,                           Development in Information Retrieval, ser. SIGIR ’25. New York, NY,
+     “COYO-700M: Image-text pair dataset,” https://github.com/kakaobrain/              USA: Association for Computing Machinery, 2025, pp. 4102–4105.
+     coyo-dataset, 2022.                                                               [Online]. Available: https://doi.org/10.1145/3726302.3731688
+[39] U.S. National Library of Medicine, “PubMed citation records,” https:         [56] M. Wang, L. Lv, X. Xu, Y. Wang, Q. Yue, and J. Ni, “An efficient and
+     //huggingface.co/datasets/ncbi/pubmed, 2026, hugging Face dataset, re-            robust framework for approximate nearest neighbor search with attribute
+     vision accessed July 20, 2026.                                                    constraint,” in Advances in Neural Information Processing Systems,
+[40] H. V. Simhadri, M. Aumüller, A. Ingber, M. Douze, G. Williams,                   A. Oh, T. Naumann, A. Globerson, K. Saenko, M. Hardt, and S. Levine,
+     M. D. Manohar, D. Baranchuk, E. Liberty, F. Liu, B. Landrum,                      Eds., vol. 36. Curran Associates, Inc., 2023, pp. 15 738–15 751.
+     M. Karjikar, L. Dhulipala, M. Chen, Y. Chen, R. Ma, K. Zhang, Y. Cai,             [Online]. Available: https://proceedings.neurips.cc/paper files/paper/
+     J. Shi, Y. Chen, W. Zheng, Z. Wan, J. Yin, and B. Huang, “Results                 2023/file/32e41d6b0a51a63a9a90697da19d235d-Paper-Conference.pdf
+     of the big ann: Neurips’23 competition,” 2024. [Online]. Available:          [57] L. Patel, P. Kraft, C. Guestrin, and M. Zaharia, “Acorn: Performant
+     https://arxiv.org/abs/2409.17424                                                  and predicate-agnostic search over vector embeddings and structured
+[41] A. Babenko and V. Lempitsky, “Efficient indexing of billion-scale                 data,” 2024. [Online]. Available: https://arxiv.org/abs/2403.04871
+     datasets of deep descriptors,” in 2016 IEEE Conference on Computer           [58] S. Martinico, F. M. Nardini, C. Rulli, and R. Venturini, “Multivector
+     Vision and Pattern Recognition (CVPR), 2016, pp. 2055–2063. [Online].             reranking in the era of strong first-stage retrievers,” 2026. [Online].
+     Available: https://doi.org/10.1109/CVPR.2016.226                                  Available: https://arxiv.org/abs/2601.05200
+[42] S. J. Subramanya and Big-ANN Benchmarks contributors, “YFCC-                 [59] S. MacAvaney, A. Mallia, and N. Tonellotto, “Efficient constant-space
+     Images: A 98.7M-point vector search benchmark from YFCC100M,”                     multi-vector retrieval,” 2025. [Online]. Available: https://arxiv.org/abs/
+     Dataset release note, big-ann-benchmarks repository, dataset_                     2504.01818
+     preparation/yfccimages_dataset.md, commit 452e508,                           [60] M. Li, S.-C. Lin, X. Ma, and J. Lin, “Slim: Sparsified late interaction for
+     2025, https://github.com/harsha-simhadri/big-ann-benchmarks; embed-               multi-vector retrieval with inverted indexes,” in Proceedings of the 46th
+     dings licensed CDLA-2.0; accessed 2026-08-04.                                     International ACM SIGIR Conference on Research and Development in
+[43] T. Taipalus, “Vector database management systems: Fundamental                     Information Retrieval, ser. SIGIR ’23. ACM, July 2023, p. 1954–1959.
+     concepts, use-cases, and current challenges,” Cognitive Systems                   [Online]. Available: http://dx.doi.org/10.1145/3539618.3591977
+     Research, vol. 85, p. 101216, 2024. [Online]. Available: https:              [61] LAION, “Releasing re-laion-5b: transparent iteration on laion-5b with
+     //doi.org/10.48550/arXiv.2309.11322                                               additional safety fixes,” https://laion.ai/blog/relaion-5b/, 2024, accessed:
+[44] S. Li, Y. Zhou, Y. Xu, K. Chen, D. Waddington, S. Sundararaman,                   30 aug, 2024.
+     H. Franke, and J. Huang, “RAGPerf: An end-to-end benchmarking                [62] T. Almeida and S. Matos, “Spare: Supercharged lexical retrievers on gpu
+     framework for retrieval-augmented generation systems,” 2026. [Online].            with sparse kernels,” in Advances in Information Retrieval, N. Goharian,
+     Available: https://doi.org/10.48550/arXiv.2603.10765                              N. Tonellotto, Y. He, A. Lipani, G. McDonald, C. Macdonald, and
+[45] D. Jiang, Y. Li, G. Li, and B. Li, “MAGMA: a multi-graph based                    I. Ounis, Eds. Cham: Springer Nature Switzerland, 2024, pp. 413–
+     agentic memory architecture for AI agents,” 2026. [Online]. Available:            421.
+     https://doi.org/10.48550/arXiv.2601.03236                                    [63] D. H. D. Nguyen, Y. Lin, C. Nolet, and X. Yu, “Vector joins in a gpu
+[46] C. Lee, R. Roy, M. Xu, J. Raiman, M. Shoeybi, B. Catanzaro,                       sql engine,” 2026. [Online]. Available: https://arxiv.org/abs/2612.06699
+     and W. Ping, “NV-Embed: Improved techniques for training LLMs                [64] D. Zhao, “Certex: Exact visual retrieval at scale by certified exclusion,”
+     as generalist embedding models,” 2025. [Online]. Available: https:                2026. [Online]. Available: https://arxiv.org/abs/2610.21325
+     //doi.org/10.48550/arXiv.2405.17428                                          [65] ——, “Zarc: Exact nearest neighbors over a billion vectors in
+[47] M. Muja and D. G. Lowe, “Scalable nearest neighbor algorithms                     seconds,” 2026. [Online]. Available: https://zenodo.org/doi/10.5281/
+     for high dimensional data,” IEEE Transactions on Pattern Analysis                 zenodo.23674583
+     and Machine Intelligence, vol. 36, pp. 2227–2240, 2014. [Online].            [66] Z. Yang, Z. Wu, M. Luo, W.-L. Chiang, R. Bhardwaj, W. Kwon,
+     Available: https://doi.org/10.1109/TPAMI.2014.2321376                             S. Zhuang, F. S. Luan, G. Mittal, S. Shenker, and I. Stoica, “SkyPilot:
+[48] A. Gionis, P. Indyk, and R. Motwani, “Similarity search in high                   An intercloud broker for sky computing,” in 20th USENIX Symposium
+     dimensions via hashing,” in Proceedings of the 25th International                 on Networked Systems Design and Implementation (NSDI 23). Boston,
+
+
+# PDF 第 13 页
+
+     MA: USENIX Association, Apr. 2023, pp. 437–455. [Online]. Available:
+     https://www.usenix.org/conference/nsdi23/presentation/yang-zongheng
+[67] P. Tillet, H. T. Kung, and D. Cox, “Triton: An intermediate language
+     and compiler for tiled neural network computations,” in Proceedings of
+     the 3rd ACM SIGPLAN International Workshop on Machine Learning
+     and Programming Languages, 2019, pp. 10–19.
+[68] L. Caspari, M. Dinzinger, K. G. Dastidar, C. Fellicious, J. Mitrović,
+     and M. Granitzer, “Corect: A framework for evaluating embedding
+     compression techniques at scale,” 2026. [Online]. Available: https:
+     //arxiv.org/abs/2510.19340
+[69] S. Ding and T. Suel, “Faster top-k document retrieval using
+     block-max indexes,” in Proceedings of the 34th International ACM
+     SIGIR Conference on Research and Development in Information
+     Retrieval, ser. SIGIR ’11. New York, NY, USA: Association
+     for Computing Machinery, 2011, p. 993–1002. [Online]. Available:
+     https://doi.org/10.1145/2009916.2010048
+[70] A. Mallia, T. Suel, and N. Tonellotto, “Faster learned sparse
+     retrieval with block-max pruning,” 2024. [Online]. Available: https:
+     //arxiv.org/abs/2405.01117
+[71] N. J. Higham, Accuracy and Stability of Numerical Algorithms, 2nd ed.
+     Philadelphia, PA: Society for Industrial and Applied Mathematics, 2002.
+[72] “Ieee standard for floating-point arithmetic,” IEEE Std 754-2019 (Revi-
+     sion of IEEE 754-2008), pp. 1–84, 2019.
+[73] T. Mary and M. Mikaitis, “Error analysis of matrix multiplication with
+     narrow range floating-point arithmetic,” SIAM Journal on Scientific
+     Computing, vol. 47, no. 4, pp. B785–B800, 2025.
+[74] X. An, Y. Xie, K. Yang, W. Zhang, X. Zhao, Z. Cheng, Y. Wang,
+     S. Xu, C. Chen, C. Wu, H. Tan, C. Li, J. Yang, J. Yu, X. Wang,
+     B. Qin, Y. Wang, Z. Yan, Z. Feng, Z. Liu, B. Li, and J. Deng, “Llava-
+     onevision-1.5: Fully open framework for democratized multimodal
+     training,” 2025. [Online]. Available: https://arxiv.org/abs/2509.23661
+[75] J. Deng, W. Dong, R. Socher, L.-J. Li, K. Li, and L. Fei-Fei, “Imagenet:
+     A large-scale hierarchical image database,” in 2009 IEEE Conference on
+     Computer Vision and Pattern Recognition, 2009, pp. 248–255.
+[76] E. W. Sayers, E. E. Bolton, J. R. Brister, K. Canese, J. Chan, D. C.
+     Comeau, R. Connor, K. Funk, C. Kelly, S. Kim, T. Madej, A. Marchler-
+     Bauer, C. Lanczycki, S. Lathrop, Z. Lu, F. Thibaud-Nissen, T. Murphy,
+     L. Phan, Y. Skripchenko, T. Tse, J. Wang, R. Williams, B. W. Trawick,
+     K. D. Pruitt, and S. T. Sherry, “Database resources of the National Center
+     for Biotechnology Information,” Nucleic Acids Research, vol. 50, no. D1,
+     pp. D20–D26, 2022.
+[77] G. Xiong, Q. Jin, Z. Lu, and A. Zhang, “Benchmarking retrieval-
+     augmented generation for medicine,” arXiv preprint arXiv:2402.13178,
+     2024.
+[78] N. Muennighoff, N. Tazi, L. Magne, and N. Reimers, “MTEB:
+     massive text embedding benchmark,” 2023. [Online]. Available:
+     https://doi.org/10.48550/arXiv.2210.07316
+[79] X. Zhang, Y. Zhang, D. Long, W. Xie, Z. Dai, J. Tang, H. Lin,
+     B. Yang, P. Xie, F. Huang et al., “mgte: Generalized long-context text
+     representation and reranking models for multilingual text retrieval,” in
+     Proceedings of the 2024 Conference on Empirical Methods in Natural
+     Language Processing: Industry Track, 2024, pp. 1393–1412.
+[80] G. Penedo, H. Kydlı́ček, L. B. allal, A. Lozhkov, M. Mitchell, C. Raffel,
+     L. V. Werra, and T. Wolf, “The fineweb datasets: Decanting the web for
+     the finest text data at scale,” in The Thirty-eight Conference on Neural
+     Information Processing Systems Datasets and Benchmarks Track, 2024.
+     [Online]. Available: https://openreview.net/forum?id=n6SCkn2QaG
+[81] T. Nguyen, M. Rosenberg, X. Song, J. Gao, S. Tiwary, R. Majumder,
+     and L. Deng, “MS MARCO: A human generated machine reading
+     comprehension dataset,” CoRR, vol. abs/1611.09268, 2016. [Online].
+     Available: http://arxiv.org/abs/1611.09268
+[82] OpenAI, “ChatGPT,” https://chat.openai.com, 2026, large language
+     model, accessed 2026.
