@@ -8,6 +8,7 @@
 
 每日检查，有符合标准的新内容才出刊。
 
+- [2026-12-23｜Etsy MINT：轻量建模活跃与新购物意图 · 字节 MERGE：让流式推荐索引自己生长 等（5 篇）](digests/2026-12-23/README.md)
 - [2026-12-22｜快手 S2T-PO：把会话收益分到生成 Token · 美团 CEOS：把未点击订单补回 CVR 监督 等（3 篇）](digests/2026-12-22/README.md)
 - [2026-12-21｜Meta LLM2VM：把 LLM 排序判断蒸馏成价值模型 · Google Regional Sandbox：用区域图做推荐实验（2 篇）](digests/2026-12-21/README.md)
 - [2026-12-18｜腾讯元宝：用统一效用对齐召回、排序与选文 · Pinterest：VLM 教师蒸馏跨编码相关性 等（3 篇）](digests/2026-12-18/README.md)
