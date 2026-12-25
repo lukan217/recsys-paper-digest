@@ -41,5 +41,7 @@ prepared checkpoint 同样提供 `--prepared` 与精确 `--remote-state`。有�
 
 ## 通知
 
+以发布回读的本轮记录为准。用 `coverage_status` 看当日来源，用 `delivery_status` 看是否出刊。累计待核实 `pending_total` 含人工复核 `manual_pending`，两者之差是累计自动重试量。`pending_retries` 只统计本轮。筛选页按同一套规则展示本轮与累计待核实量。历史挂起可能让总状态保持 `partial`，不要据此判定本轮执行失败。
+
 仅发布结果 `new_delivery=true` 时发送阅读概览和日报链接；`already_complete=true` 表示恢复已完成运行，不重复交付。正常零入选默认静默，任务必须回复时仅一句。来源获取失败、覆盖不足和需要处理的未决问题按实际范围说明，不报“今日无论文”。已知历史缺口继续保存在记录中，有变化或需要处理时再提示；相同挂起原因不每日重复通知。
 

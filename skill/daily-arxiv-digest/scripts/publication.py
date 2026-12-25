@@ -276,6 +276,8 @@ def verify_plan(root: Path, plan: dict, tree: dict, commit: str) -> dict:
         run_id = Path(plan["prepared"]).parent.name
         record = state["completed_runs"][run_id]
         atomic_write_bytes(root / "runtime/state.json", planned["runtime/state.json"])
+        result.update({key: record[key] for key in ("coverage_status", "screening_status", "pending_total",
+                                                     "manual_pending", "pending_retries") if key in record})
         result.update(digest_path=record["digest_path"], counts=record["counts"],
                       delivery_status="published" if record["digest_path"] else "not_needed",
                       new_delivery=bool(record["digest_path"]) and not result["already_complete"])

@@ -118,6 +118,52 @@ class DurableRunTests(unittest.TestCase):
                     digest_path=manifest["digest_path"], manifest_hash="different",
                     completed_at="2026-10-01T06:00:00+00:00")
 
+    def test_screening_matches_committed_queue_at_retry_limit_and_after_wake(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            run, digest, _, _ = fixture_run(root)
+            prepared = d.load_json(run / "prepared.json", {})
+            paper = prepared["candidates"][-1]
+            key = paper["versioned_id"]
+            selections = (run / "selected.json").read_bytes()
+            prior = d.new_state()
+            prior["pending_versions"]["2609.99999v1"] = {
+                "paper": {"versioned_id": "2609.99999v1"}, "decision": {"retry": "manual"}}
+            for attempts, wake, manual in ((2, False, 1), (3, False, 2), (4, True, 1)):
+                with self.subTest(attempts=attempts, wake=wake):
+                    prior["pending_versions"][key] = {
+                        "paper": paper, "retry": "manual" if wake else "automatic", "attempts": attempts}
+                    prepared.update(state_sha256=d.json_hash(prior), intake={key: {}} if wake else {})
+                    d.atomic_write_json(run / "prepared.json", prepared)
+                    d.atomic_write_json(run / "state-before.json", prior)
+                    d.atomic_write_json(root / "runtime/state.json", prior)
+                    d.assemble(run / "prepared.json", digest, run / "selected.json")
+                    manifest = d.publication_manifest(root, run / "prepared.json", run / "selected.json", digest)
+                    state, report = self.transition(root, run, d.load_json(manifest, {}))
+                    self.assertEqual((2, manual), (report["pending_total"], report["manual_pending"]))
+                    text = (run / "SCREENING.md").read_text(encoding="utf-8")
+                    self.assertEqual(text, (digest.parent / "SCREENING.md").read_text(encoding="utf-8"))
+                    self.assertIn("本轮待核实：1 篇", text)
+                    self.assertIn(f"累计待核实：2 篇（自动重试 {2-manual} 篇，人工复核 {manual} 篇）", text)
+                    self.assertIn("后续处理：" + state["pending_versions"][key]["retry"], text)
+                    self.assertEqual(manual == 2, "连续 4 次" in text)
+                    self.assertEqual(selections, (run / "selected.json").read_bytes())
+
+    def test_reject_stale_reader_screening_and_wrong_state_snapshot(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            run, digest, _, _ = fixture_run(root)
+            public = digest.parent / "SCREENING.md"
+            d.atomic_write_text(public, "stale")
+            for missing in (False, True):
+                if missing:
+                    public.unlink()
+                with self.assertRaisesRegex(ValueError, "Screening record missing or stale"):
+                    d.publication_manifest(root, run / "prepared.json", run / "selected.json", digest)
+            d.atomic_write_json(run / "state-before.json", dict(d.new_state(), wrong=True))
+            with self.assertRaisesRegex(ValueError, "State snapshot differs"):
+                d.assemble(run / "prepared.json", digest, run / "selected.json")
+
     def test_zero_selected_saves_screening_without_digest_or_index(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td); run, _, _, _ = fixture_run(root)

@@ -12,6 +12,44 @@ from state_store import json_hash, validate_state
 MAX_AUTOMATIC_ATTEMPTS = 4
 
 
+def project_pending(state: dict, prepared: dict, decisions: dict, *, completed_at: str | None = None) -> dict:
+    """Resolve the full queue once by the same rules for rendering and commit."""
+    pending = deepcopy(state["pending_versions"])
+    for paper in prepared.get("candidates", []):
+        key = paper["versioned_id"]
+        if decisions[key]["status"] != "pending":
+            pending.pop(key, None)
+            continue
+        decision = deepcopy(decisions[key])
+        previous = pending.get(key) or state["screened_versions"].get(key, {})
+        retry = decision.get("retry", "automatic")
+        if retry not in ("automatic", "manual"):
+            raise ValueError(f"{key}: pending retry must be automatic or manual")
+        automatic_attempts = None
+        if retry == "automatic":
+            # An explicit enqueue restarts the budget; otherwise count consecutive failures.
+            woken = key in prepared.get("intake", {})
+            automatic_attempts = 1 if woken else previous.get(
+                "automatic_attempts", previous.get("attempts", 0)) + 1
+            if automatic_attempts >= MAX_AUTOMATIC_ATTEMPTS:
+                retry = "manual"
+                decision["retry_escalated"] = (
+                    f"automatic retry stopped after {automatic_attempts} attempts; enqueue to retry")
+        decision["retry"] = retry
+        pending[key] = {
+            "paper": deepcopy(paper), "decision": decision, "retry": retry,
+            "last_attempt_at": completed_at, "attempts": previous.get("attempts", 0) + 1,
+        }
+        if automatic_attempts is not None:
+            pending[key]["automatic_attempts"] = automatic_attempts
+    return pending
+
+
+def count_manual(pending: dict) -> int:
+    return sum(item.get("retry", item.get("decision", {}).get("retry", "automatic")) == "manual"
+               for item in pending.values())
+
+
 def complete_run(state: dict[str, Any], prepared: dict[str, Any], decisions: dict[str, Any],
                  *, run_id: str, digest_path: str | None, manifest_hash: str,
                  completed_at: str) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -42,39 +80,19 @@ def complete_run(state: dict[str, Any], prepared: dict[str, Any], decisions: dic
         raise ValueError("Run has no valid completion time")
 
     result = deepcopy(state)
+    result["pending_versions"] = project_pending(state, prepared, decisions, completed_at=completed_at)
     retry_counts = {"automatic": 0, "manual": 0}
     for paper in candidates:
         key = paper["versioned_id"]
-        decision = deepcopy(decisions[key])
+        decision = decisions[key]
         previous = state["pending_versions"].get(key) or state["screened_versions"].get(key, {})
         if decision["status"] == "pending":
-            retry = decision.get("retry", "automatic")
-            if retry not in retry_counts:
-                raise ValueError(f"{key}: pending retry must be automatic or manual")
-            automatic_attempts = None
-            if retry == "automatic":
-                # An explicit enqueue restarts the budget; otherwise count consecutive failures.
-                woken = key in prepared.get("intake", {})
-                automatic_attempts = 1 if woken else previous.get(
-                    "automatic_attempts", previous.get("attempts", 0)) + 1
-                if automatic_attempts >= MAX_AUTOMATIC_ATTEMPTS:
-                    retry = "manual"
-                    decision["retry_escalated"] = (
-                        f"automatic retry stopped after {automatic_attempts} attempts; enqueue to retry")
-            decision["retry"] = retry
             result["screened_versions"].pop(key, None)
-            result["pending_versions"][key] = {
-                "paper": deepcopy(paper), "decision": decision, "retry": retry,
-                "last_attempt_at": completed_at, "attempts": previous.get("attempts", 0) + 1,
-            }
-            if automatic_attempts is not None:
-                result["pending_versions"][key]["automatic_attempts"] = automatic_attempts
-            retry_counts[retry] += 1
+            retry_counts[result["pending_versions"][key]["retry"]] += 1
         else:
-            result["pending_versions"].pop(key, None)
             result["screened_versions"][key] = {
                 "title": paper["title"], "screened_at": completed_at,
-                "decision": decision, "run_id": run_id,
+                "decision": deepcopy(decision), "run_id": run_id,
             }
         requested_at = prepared.get("intake", {}).get(key, {}).get("requested_at") or previous.get("intake_requested_at")
         if requested_at:
@@ -103,8 +121,7 @@ def complete_run(state: dict[str, Any], prepared: dict[str, Any], decisions: dic
         result["last_rss_batch"] = max(rss_batch, previous or rss_batch).isoformat()
     coverage_status = coverage.get("status", "limited")
     pending_total = len(result["pending_versions"])
-    manual_pending = sum(item.get("retry", item.get("decision", {}).get("retry", "automatic")) == "manual"
-                         for item in result["pending_versions"].values())
+    manual_pending = count_manual(result["pending_versions"])
     run = {
         "run_id": run_id,
         "status": "success" if not pending_total and coverage_status == "covered" else "partial",

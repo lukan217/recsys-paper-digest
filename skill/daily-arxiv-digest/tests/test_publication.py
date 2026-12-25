@@ -128,6 +128,9 @@ class PublicationTests(unittest.TestCase):
         result = p.publish(self.repo, run / "prepared.json")
         self.assertTrue(result["state_saved"])
         self.assertTrue(result["new_delivery"])
+        self.assertEqual(("covered", 1, 0), (result["coverage_status"], result["pending_total"],
+                                             result["manual_pending"]))
+        self.assertEqual({"automatic": 1, "manual": 0}, result["pending_retries"])
         final = self.repo.fetch()
         self.assertEqual("1", git(self.root, "rev-list", "--count", f"{initial}..{final}"))
         remote_state = json.loads(self.repo.state(final))

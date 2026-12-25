@@ -7,7 +7,8 @@ import re
 from datetime import datetime
 from pathlib import Path
 from typing import Any
-from state_store import blob_sha, make_publication_manifest, release_identity, repository_path
+from run_state import count_manual, project_pending
+from state_store import blob_sha, json_hash, make_publication_manifest, read_state, release_identity, repository_path
 from common import SHANGHAI, Paths, UTC, atomic_write_json, markdown_headings, atomic_write_text, load_json
 from review import lint_markdown_math, read_screening, read_selected, sources_unchanged, validate_figures, validate_paper_metadata, validate_review_depth, validate_review_structure
 
@@ -135,18 +136,29 @@ def assemble(prepared_path: Path, output: Path | None, selected_path: Path) -> P
 
 
 def format_screening(prepared_path: Path, selected_path: Path, prepared: dict, decisions: dict) -> str:
+    state = read_state(prepared_path.parent / "state-before.json")
+    if json_hash(state) != prepared["state_sha256"]:
+        raise ValueError("State snapshot differs from prepared input")
+    pending = project_pending(state, prepared, decisions)
+    manual = count_manual(pending)
+    current = sum(item["status"] == "pending" for item in decisions.values())
     lines = [f"# {prepared_path.parent.name} 来源覆盖与筛选记录", "",
              f"- 来源覆盖：{prepared.get('coverage', {}).get('status', 'unknown')}",
              *([f"- 覆盖说明：{prepared['coverage']['note']}"] if prepared.get("coverage", {}).get("note") else []),
              f"- 历史未补齐缺口：{len(prepared.get('open_coverage_gaps', []))}",
-             f"- 挂起待核实：{len(prepared.get('deferred_pending', []))}",
+             f"- 本轮待核实：{current} 篇",
+             f"- 累计待核实：{len(pending)} 篇（自动重试 {len(pending) - manual} 篇，人工复核 {manual} 篇）",
              f"- Skill：{prepared.get('skill', {}).get('version', 'unknown')}", ""]
     evidence = load_json(selected_path, {}).get("evidence", {})
     for paper in prepared.get("candidates", []):
         key = paper["versioned_id"]; item = decisions[key]
         lines += [f"- `{key}`｜{item['status']}｜{item['reason']}"]
         if item["status"] == "pending":
-            lines += [f"  - 后续处理：{item.get('retry', 'automatic')}"]
+            entry = pending[key]
+            detail = ""
+            if item.get("retry", "automatic") == "automatic" and entry["retry"] == "manual":
+                detail = f"（连续 {entry['automatic_attempts']} 次未能核实，转人工复核）"
+            lines += [f"  - 后续处理：{entry['retry']}{detail}"]
         if item.get("source"):
             lines += [f"  - 证据位置：{item['source']['locator']}"]
         if key in evidence:
@@ -193,13 +205,15 @@ def publication_manifest(workspace: Path, prepared_path: Path, selected_path: Pa
     if digest_path and digest_path.read_text(encoding="utf-8") != format_digest(prepared, prepared_path.parent.name, rows, reviews, decisions):
         raise ValueError("Digest changed or is stale; assemble again before publication")
     screening_path = prepared_path.parent / "SCREENING.md"
-    if not screening_path.is_file() or screening_path.read_text(encoding="utf-8") != format_screening(prepared_path, selected_path, prepared, decisions):
+    expected_screening = format_screening(prepared_path, selected_path, prepared, decisions).encode("utf-8")
+    records = [screening_path]
+    if digest_path:
+        records.append(digest_path.parent / "SCREENING.md")
+    if any(not path.is_file() or path.read_bytes() != expected_screening for path in records):
         raise ValueError("Screening record missing or stale; assemble again before publication")
-    paths = [prepared_path, selected_path, prepared_path.parent / "state-before.json", screening_path]
+    paths = [prepared_path, selected_path, prepared_path.parent / "state-before.json", *records]
     if digest_path:
         paths.append(digest_path)
-        if (digest_path.parent / "SCREENING.md").is_file():
-            paths.append(digest_path.parent / "SCREENING.md")
     for folder in ("sources", "reviews"):
         paths += [p for p in (prepared_path.parent / folder).glob("*") if p.is_file()]
     paths += [workspace / path for path in prepared.get("source_paths", [])]
