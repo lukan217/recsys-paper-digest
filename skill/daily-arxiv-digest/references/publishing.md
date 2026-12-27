@@ -1,6 +1,10 @@
 # 保存结果与发布
 
-`<发布脚本>` 为 `scripts/publication.py`。从远端同一 commit 恢复状态与输入；原生 Git 和 Connector 共用计划生成及回读校验。
+`<发布脚本>` 为 `scripts/publication.py`。从私有远端同一 commit 恢复状态与输入，原生 Git 和 Connector 共用计划生成及回读校验。
+
+## 读者版导出
+
+从私有仓库根目录执行 `python skill/daily-arxiv-digest/scripts/export_public.py <仓库外的新目录>`。脚本只读本地 HEAD，导出首页、已有成刊的解读、Skill、许可证及必要 CI 文件。用原文链接代替论文图片和整段摘要译文，不复制筛选记录、`runtime/`、内部文档或 Git 历史。检查导出内容和授权后，使用独立仓库发布。后续更新仍从私库导出到新目录，经核对后把读者文件同步到独立仓库，不合并私库历史。
 
 ## 固定命令
 
@@ -10,7 +14,7 @@ python "<发布脚本>" --workspace "<工作区>" checkpoint --prepared "<prepar
 python "<发布脚本>" --workspace "<工作区>" publish --prepared "<prepared.json>"
 ```
 
-Git 默认使用 origin/main，可用 `--remote`、`--branch` 指定目标。checkpoint 保存公告或运行输入，不推进筛选状态；prepared checkpoint 包含已有 shortlist、selected、草稿及引用的筛选文本，不上传 PDF 缓存。
+Git 默认使用 origin/main，可用 `--remote`、`--branch` 指定私有目标。checkpoint 保存公告、已准备输入、候选清单、判定和草稿，不推进筛选状态。publish 保留来源定位、哈希和复核记录。PDF、首页、逐页文本和含本机路径的中间文件留在私有工作目录。证据说明写机构、页码和实验结论，不要写邮箱。上传前仍须用本地原文核对哈希。
 
 首页使用 `## 论文解读` 索引区，发布脚本兼容并转换旧的 `## 日报与周报` 标题。入口只展示日期、论文主题和篇数，不附筛选记录链接；索引区外的介绍、复用说明和已列出的历史入口均保留。未列在首页的历史成刊不会被重新加入。
 

@@ -62,14 +62,6 @@ def retention_deletions(root: Path, state: dict, remote: dict,
         if name in available:
             for item in metadata(name)["files"]:
                 protect(root / item["path"])
-        name = prefix + "selected.json"
-        if name in available:
-            selection = metadata(name)
-            sources = [v["source"] for v in selection.get("decisions", {}).values() if v.get("source")]
-            sources += [v[field] for v in selection.get("evidence", {}).values()
-                        for field in ("company_source", "online_ab_source") if v.get(field)]
-            for source in sources:
-                protect(root / prefix / source["path"])
 
     held = {key for key, item in state["pending_versions"].items()
             if item.get("retry", item.get("decision", {}).get("retry", "automatic")) == "manual"}

@@ -20,7 +20,7 @@ from common import (
 from sources import (
     announcement_coverage, backfill, capture, enqueue,
     init_state, parse_rss, prepare, repair_coverage,
-    replay_snapshot, request_bytes, unfinished_runs,
+    replay_snapshot, request_bytes, run_status, unfinished_runs,
 )
 from review import (
     approve_visual_review, ensure_pdf, extract_figure, extract_pdf_text,
@@ -152,7 +152,7 @@ def main() -> int:
             "last_discovery_at": state.get("last_discovery_at"), "last_rss_batch": state.get("last_rss_batch"),
             "last_covered_at": state.get("last_covered_at"), "open_gaps": len(state["coverage_gaps"]),
             "pending": len(state["pending_versions"]), "digested": len(state["digested_versions"]),
-            "unfinished_runs": unfinished_runs(workspace, state),
+            **run_status(workspace, state),
             "migration": state.get("migration")}, ensure_ascii=False))
         return 0
     elif args.command == "capture":

@@ -1,4 +1,5 @@
 """Offline transport tests against a real bare Git remote; papers are synthetic."""
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
@@ -243,9 +244,70 @@ class PublicationTests(unittest.TestCase):
         self.assertIn(batch.relative_to(self.root).as_posix(), tree)
         self.assertIn(f"runtime/runs/{run.name}/selected.json", tree)
         self.assertIn(f"runtime/runs/{run.name}/reviews/2609.00001v1.md", tree)
-        self.assertIn(f"runtime/runs/{run.name}/papers/2609.00001v1/first-page.txt", tree)
+        self.assertFalse(any("/papers/" in name for name in tree))
         self.assertNotIn(f"runtime/runs/{run.name}/papers/2609.00001v1/source.pdf", tree)
         self.assertEqual({}, json.loads(self.repo.state(result["commit"]))["completed_runs"])
+
+    def test_local_paper_evidence_never_enters_checkpoint_or_complete(self):
+        run, report = self.fixture()
+        prepared = run / "prepared.json"
+        local = run / "papers/2609.00002v1/screening.txt"
+        d.atomic_write_text(local, "Private full text")
+        selected = p.read_json(run / "selected.json")
+        selected["decisions"]["2609.00002v1"] = {
+            "status": "excluded", "stage": "fulltext", "gate": "company",
+            "reason": "University authors", "read_status": "available",
+            "source": {"path": local.relative_to(run).as_posix(), "locator": "p.1",
+                       "sha256": hashlib.sha256(local.read_bytes()).hexdigest()}}
+        d.atomic_write_json(run / "selected.json", selected)
+        d.assemble(prepared, report, run / "selected.json")
+        first = p.transact(self.repo, "checkpoint", prepared=prepared)
+        final = p.publish(self.repo, prepared)
+        for item in (first, final):
+            paths = p.entries(self.repo.tree(item["commit"]), item["commit"])
+            self.assertFalse(any("/papers/" in x and not x.endswith("/review-evidence.json") for x in paths))
+        manifest = p.read_json(run / "publication-manifest.json")
+        self.assertFalse(any(x["path"].endswith(".txt") for x in manifest["files"]))
+        self.assertTrue(local.exists())
+        clone, repo = self.clone()
+        restored = clone / prepared.relative_to(self.root)
+        self.assertTrue(p.publish(repo, restored)["already_complete"])
+        d.restore_review_evidence(clone, restored, restored.with_name("selected.json"))
+        self.assertTrue((restored.parent / "papers/2609.00001v1/manifest.json").is_file())
+        d.atomic_write_json(restored.with_name("selected.json"), {"paper_ids": []})
+        with self.assertRaises(ValueError):
+            d.restore_review_evidence(clone, restored, restored.with_name("selected.json"))
+
+    def test_checkpoint_rejects_explicit_and_indirect_private_inputs(self):
+        run, _ = self.fixture()
+        base = self.repo.fetch()
+        for name in ("first-page.txt", "screening.txt", "source.pdf", "screening.json", "manifest.json"):
+            cache = run / "papers/2609.00001v1" / name
+            if not cache.exists():
+                d.atomic_write_text(cache, "private")
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                p.make_plan(self.root, "checkpoint", base, self.repo.tree(base), paths=[cache])
+        prepared = p.read_json(run / "prepared.json")
+        prepared["source_paths"] = [(run / "papers/2609.00001v1/first-page.txt").relative_to(self.root).as_posix()]
+        d.atomic_write_json(run / "prepared.json", prepared)
+        for phase in ("checkpoint", "complete"):
+            with self.subTest(phase=phase), self.assertRaises(ValueError):
+                p.make_plan(self.root, phase, base, self.repo.tree(base),
+                            remote_state=self.repo.state(base), remote_readme=(self.root / "README.md").read_bytes(),
+                            prepared=run / "prepared.json")
+
+    def test_contacts_in_review_notes_block_both_transports(self):
+        run, report = self.fixture()
+        selected = p.read_json(run / "selected.json")
+        selected["evidence"]["2609.00001v1"]["company_evidence"] = "Page 1: fixture@example.invalid"
+        d.atomic_write_json(run / "selected.json", selected)
+        d.assemble(run / "prepared.json", report, run / "selected.json")
+        base = self.repo.fetch()
+        for phase in ("checkpoint", "complete"):
+            with self.subTest(phase=phase), self.assertRaisesRegex(ValueError, "email"):
+                p.make_plan(self.root, phase, base, self.repo.tree(base),
+                            remote_state=self.repo.state(base), remote_readme=(self.root / "README.md").read_bytes(),
+                            prepared=run / "prepared.json")
 
     def test_index_uses_exact_remote_readme_when_local_readme_is_missing(self):
         history = ("# Existing digest archive\n\nScope must remain.\n\n## 日报与周报\n\n"

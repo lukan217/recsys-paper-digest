@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 from typing import Any
 
-VERSION = "3.5.6"
+VERSION = "3.6.0"
 SCHEMA = 3
 
 
@@ -95,12 +95,33 @@ def repository_path(path: Path, root: Path) -> str:
         raise ValueError(f"Publication file is outside repository: {path}") from exc
 
 
+EMAIL = re.compile(rb"[\w.+%-]+@[\w.-]+\.[a-z]{2,}", re.I)
+
+
+def publication_input(root: Path, path: Path) -> tuple[str, bytes]:
+    """Only these inputs may cross the checkpoint or final manifest boundary."""
+    name = repository_path(path, root)
+    if not re.fullmatch(
+        r"digests/\d{4}-\d{2}-\d{2}/(?:README\.md|SCREENING\.md|assets/[^/]+\.png)|"
+        r"runtime/(?:batches/[^/]+/(?:batch\.json|rss\.xml)|backfills/[^/]+/(?:history\.json|api-\d+\.xml)"
+        r"|inbox/[^/]+\.json|runs/\d{8}(?:-r\d+)?/(?:prepared\.json|state-before\.json|shortlist\.json"
+        r"|selected\.json|SCREENING\.md|reviews/\d{4}\.\d{4,5}v\d+\.(?:md|json)|papers/[^/]+/review-evidence\.json))",
+        name,
+    ):
+        raise ValueError(f"Private or unsupported publication input: {name}")
+    data = path.read_bytes()
+    if path.suffix == ".md" or path.name in {"selected.json", "review-evidence.json"} or "/reviews/" in name:
+        if EMAIL.search(data):
+            raise ValueError(f"Remove email addresses from publication input: {name}")
+    return name, data
+
+
 def make_publication_manifest(root: Path, digest: Path | None, paths: list[Path],
                               run_id: str, skill: dict) -> dict:
     files = []
     for path in sorted(set(p.resolve() for p in paths)):
-        data = path.read_bytes()
-        files.append({"path": repository_path(path, root), "size": len(data), "sha": blob_sha(data)})
+        name, data = publication_input(root, path)
+        files.append({"path": name, "size": len(data), "sha": blob_sha(data)})
     digest_path = repository_path(digest, root) if digest is not None else None
     if digest_path is not None and digest_path not in {f["path"] for f in files}:
         raise ValueError("Publication manifest omits digest")

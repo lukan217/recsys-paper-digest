@@ -20,7 +20,7 @@ from edition import publication_manifest
 from review import read_screening
 from retention import deletion_path, retention_deletions, sync_deleted_files
 from run_state import complete_run
-from state_store import blob_sha, json_hash, repository_path, validate_state, verify_publication
+from state_store import blob_sha, json_hash, publication_input, repository_path, validate_state, verify_publication
 
 
 def read_json(path: Path) -> dict:
@@ -72,16 +72,8 @@ def checkpoint_paths(root: Path, prepared: Path | None, batch: Path | None,
             raise ValueError("This run has a publication manifest; resume publish")
         files += [prepared, run / "state-before.json"]
         files += [root / value for value in read_json(prepared).get("source_paths", [])]
-        files += [p for p in (run / "sources").glob("*") if p.is_file()]
         files += [p for p in (run / "reviews").glob("*") if p.is_file()]
-        files += [p for name in ("first-page.txt", "screening.txt") for p in (run / "papers").glob(f"*/{name}")]
         files += [run / name for name in ("shortlist.json", "selected.json") if (run / name).is_file()]
-        if (run / "selected.json").is_file():
-            selection = read_json(run / "selected.json")
-            sources = [item["source"] for item in selection.get("decisions", {}).values() if item.get("source")]
-            sources += [item[field] for item in selection.get("evidence", {}).values()
-                        for field in ("company_source", "online_ab_source") if item.get(field)]
-            files += [run / source["path"] for source in sources]
     for path in files:
         name = repository_path(path, root)
         if not name.startswith(("runtime/batches/", "runtime/backfills/", "runtime/inbox/", "runtime/runs/")):
@@ -173,7 +165,7 @@ def make_plan(root: Path, phase: str, commit: str, tree: dict, *,
             state = check_state(prepared, tree, remote_state)
             if prepared.parent.name in state["completed_runs"]:
                 raise ValueError("This run is complete; use publish to verify its existing commit")
-        descriptions = [describe(root, path) for path in files]
+        descriptions = [describe_bytes(*publication_input(root, path)) for path in files]
         for item in descriptions:
             if (item["path"].startswith("runtime/batches/") and item["path"] in remote
                     and item["sha"] != remote[item["path"]]["sha"]):

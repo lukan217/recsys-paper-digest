@@ -43,7 +43,7 @@ Facebook Marketplace 的浏览流依赖用户历史互动做个性化，容易�
 
 先看整体信息流：左侧用户多样性建模产生桶对应的倍率，倍率进入每一路召回，在内容分组之后控制各类目候选上限，经过多路聚合的候选再交给原排序阶段。
 
-![PCap 在 Facebook Marketplace 召回阶段的个性化多样性控制框架](assets/2609.16452v1-architecture.png)
+[PCap 在 Facebook Marketplace 召回阶段的个性化多样性控制框架（原文第 3 页，图 1）](https://arxiv.org/pdf/2609.16452v1#page=3)
 
 图中 Source A/B 各自保留原本调好的 fetch count；PCap 没有替换召回器，而是在每路候选内按 Facebook Product Taxonomy 分组，并用用户倍率缩放各组 cap。这样改动集中在候选过滤边界，下游 ranking stage 无需理解用户桶，也不需要重训排序模型。
 

@@ -27,7 +27,7 @@ def render_paper_card(paper: dict[str, Any], metadata: dict[str, Any]) -> str:
         f"> - 🏢 **组织**：{affiliations}",
         f"> - 🧭 **方向**：{metadata['direction']}",
         f"> - 🔑 **关键词**：{keywords}",
-        f"> - 📝 **摘要**：{metadata['abstract_translation'].strip()}",
+        "> - 📝 **摘要**：" + " ".join(metadata["abstract_translation"].strip().splitlines()),
     ])
 
 
@@ -214,12 +214,8 @@ def publication_manifest(workspace: Path, prepared_path: Path, selected_path: Pa
     paths = [prepared_path, selected_path, prepared_path.parent / "state-before.json", *records]
     if digest_path:
         paths.append(digest_path)
-    for folder in ("sources", "reviews"):
-        paths += [p for p in (prepared_path.parent / folder).glob("*") if p.is_file()]
+    paths += [p for p in (prepared_path.parent / "reviews").glob("*") if p.is_file()]
     paths += [workspace / path for path in prepared.get("source_paths", [])]
-    for evidence in load_json(selected_path, {}).get("evidence", {}).values():
-        paths += [prepared_path.parent / evidence[field]["path"]
-                  for field in ("company_source", "online_ab_source")]
     for paper in selected:
         paper_dir = prepared_path.parent / "papers" / paper["versioned_id"]
         manifest = load_json(paper_dir / "manifest.json", {})
@@ -231,10 +227,6 @@ def publication_manifest(workspace: Path, prepared_path: Path, selected_path: Pa
                                         for x in manifest.get("selected_figures", [])]
         atomic_write_json(paper_dir / "review-evidence.json", evidence)
         paths.append(paper_dir / "review-evidence.json")
-    # Preserve source text for auditable exclusions without uploading every PDF.
-    for decision in load_json(selected_path, {}).get("decisions", {}).values():
-        if decision.get("source"):
-            paths.append(prepared_path.parent / decision["source"]["path"])
     value = make_publication_manifest(workspace, digest_path, paths, prepared_path.parent.name, prepared.get("skill", {}))
     path = prepared_path.parent / "publication-manifest.json"
     atomic_write_json(path, value)
@@ -279,8 +271,16 @@ def finish(workspace: Path, prepared_path: Path, digest_path: Path | None, selec
 def restore_review_evidence(workspace: Path, prepared_path: Path, selected_path: Path) -> Path:
     prepared = load_json(prepared_path, {})
     publication = load_json(prepared_path.parent / "publication-manifest.json", {})
+    # A completed run is anchored by state. Local PDF extracts are not archived.
+    state = read_state(workspace / "runtime/state.json")
+    record = state["completed_runs"].get(prepared_path.parent.name, {})
+    if record.get("publication_manifest_sha256") != json_hash(publication):
+        raise ValueError("Expected the committed publication manifest")
     files = {x["path"]: x for x in publication.get("files", [])}
-    for paper in read_selected(prepared, selected_path, require_evidence=True):
+    for path in (prepared_path, selected_path):
+        if files.get(repository_path(path, workspace), {}).get("sha") != blob_sha(path.read_bytes()):
+            raise ValueError("Review inputs differ from the published manifest")
+    for paper in read_selected(prepared, selected_path):
         directory = prepared_path.parent / "papers" / paper["versioned_id"]
         path = directory / "review-evidence.json"
         expected = files.get(repository_path(path, workspace), {})

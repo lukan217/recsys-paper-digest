@@ -454,6 +454,29 @@ def unfinished_runs(workspace: Path, state: dict[str, Any]) -> list[str]:
                    and not load_json(path.parent / "prepared.json", {}).get("replay")})
 
 
+def run_status(workspace: Path, state: dict, *, now: datetime | None = None) -> dict:
+    """Read-only checks after capture. Never start a run or certify a gap."""
+    now = (now or datetime.now(UTC)).astimezone(UTC)
+    previous = now.astimezone(SHANGHAI).date() - timedelta(days=1)
+    while previous.weekday() >= 5:
+        previous -= timedelta(days=1)
+    day = previous.strftime("%Y%m%d")
+    completed = state["completed_runs"]
+    missing = bool(completed) and not any(key[:8] == day for key in completed)
+    batches, missing_files = [], []
+    for path in sorted((workspace / "runtime/batches").glob("*/batch.json")):
+        if not path.with_name("rss.xml").is_file():
+            missing_files.append(path.parent.name)
+        else:
+            batches.append(load_json(path, None))
+    warning = announcement_coverage(batches, state, now, now).get("note")
+    if missing_files:
+        warning = "Missing rss.xml: " + ", ".join(missing_files)
+    return {"unfinished_runs": unfinished_runs(workspace, state),
+            "previous_workday_missing": day if missing else None,
+            "source_warning": warning}
+
+
 def init_state(workspace: Path, published_index: Path | None, new_history: bool) -> Path:
     path = Paths(workspace, "").state
     if path.exists():

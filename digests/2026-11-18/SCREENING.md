@@ -2,11 +2,12 @@
 
 - 来源覆盖：covered
 - 历史未补齐缺口：7
-- 挂起待核实：4
+- 本轮待核实：2 篇
+- 累计待核实：6 篇（自动重试 1 篇，人工复核 5 篇）
 - Skill：3.5.5
 
 - `2511.16543v3`｜pending｜精确版本 v3 PDF 在 arxiv.org 与 export.arxiv.org 均返回 404，无法核验首页机构及生产线上 A/B。
-  - 后续处理：automatic
+  - 后续处理：manual（连续 4 次未能核实，转人工复核）
 - `2611.21974v1`｜excluded｜研究通用多语言 LLM 在 Blackwell 上的混合精度量化与内存/延迟/生成质量约束，不直接研究查询理解、召回、排序、推荐或广告任务。
 - `2611.22079v1`｜excluded｜首页有 Ant Group 作者；第 VI 节仅在 Quora、SciDocs、NQ、HotpotQA、LoTTE 离线基准比较召回、QPS 和建索引时间，集成 VSAG 不构成生产随机 A/B。
   - 证据位置：第 VI 节实验设置、RQ1–RQ4及实验总结，第 VIII 节结论

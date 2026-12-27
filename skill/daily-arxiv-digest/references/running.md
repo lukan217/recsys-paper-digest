@@ -10,6 +10,8 @@
 
 ## 抓取与接续
 
+首次从读者版建立自己的项目时，在独立私有仓库执行一次 `init-state --new-history`，保存初始 `runtime/state.json`。既有日更任务必须恢复原状态。
+
 从任务指定的精确远端 commit 恢复 `runtime/state.json`、已有批次、补查结果、inbox 和未完成运行，不能用对话记忆或另一个临时目录代替。状态缺失或损坏时报告；仅明确建立新历史才用 `init-state --new-history`。只剩已发布索引时，`init-state --published-index` 可恢复已交付去重，不能恢复历史排除和覆盖。
 
 ```text
@@ -21,7 +23,9 @@ python "<脚本>" --workspace "<工作区>" status
 
 `capture` 只取得官方 cs.IR RSS，将原始响应及解析结果存入 `runtime/batches/<公告日期>/`，不读取日报状态、不调用历史 API，也不要求 PDF、图片或公式依赖。即使旧日报尚未完成，也先保存当前公告，避免源刷新后丢失。原生 Git 不可用时按发布说明使用 Connector 完成同一 checkpoint。
 
-`status.unfinished_runs` 包含只有 prepared 的早期中断。按日期接续已有输入；同日已经完成时，重复 `publish` 只校验该轮远端结果，以 `already_complete=true` 结束，不重新筛选或重复通知。没有未完成运行且当天尚未准备时才准备新一轮：
+`status` 在保存公告后离线检查。看 `unfinished_runs` 接续旧 checkpoint，`previous_workday_missing` 给出按北京时间回溯到上一个周一至周五、但未找到完成记录的日期。`source_warning` 提示 RSS 缺批次或空源，按 UTC 公告日核对节假日及上游停发通知。检查不改状态、不补跑，保留既有缺口。
+
+从全新检出接续未完成轮次时，按已保存的 `shortlist.json` 重新执行 `screen`，恢复本地原文。核对 `selected.json` 的来源哈希和位置。字节不一致时重新核实判定，有入选项还要完成材料准备和视觉复核。已完成轮次重复执行 `publish` 只校验已提交结果，以 `already_complete=true` 结束，无需重新筛选。没有未完成运行且当天尚未准备时才准备新一轮。
 
 ```text
 python "<脚本>" --workspace "<工作区>" prepare

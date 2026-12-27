@@ -25,6 +25,8 @@ class RetentionTests(unittest.TestCase):
                 "runtime/runs/20261001/shared.txt": "shared evidence",
                 "runtime/runs/20261002/prepared.json": {"source_paths": ["runtime/batches/used/batch.json"]},
                 "runtime/runs/20261002/publication-manifest.json": {"files": [{"path": "runtime/runs/20261001/shared.txt"}]},
+                "runtime/runs/20261002/selected.json": {"evidence": {"paper": {
+                    "company_source": {"path": "papers/paper/first-page.txt"}}}},
                 "runtime/runs/20261003/prepared.json": {"source_paths": ["runtime/batches/pending/batch.json"]},
                 "runtime/runs/20261003/draft.txt": "unfinished",
             }
@@ -40,6 +42,8 @@ class RetentionTests(unittest.TestCase):
                 else:
                     d.atomic_write_text(root / name, value)
             remote = {name: p.describe(root, root / name) for name in data}
+            # An exact tree is sufficient even without the retained run's private extracts.
+            (root / "runtime/runs/20261002/selected.json").unlink()
             deletes = retention_deletions(root, state, remote)
             self.assertEqual({"runtime/runs/20261001/old.txt", "runtime/batches/expired/batch.json",
                               "runtime/batches/expired/rss.xml"}, {x["path"] for x in deletes})

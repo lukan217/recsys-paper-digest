@@ -2,11 +2,12 @@
 
 - 来源覆盖：covered
 - 历史未补齐缺口：7
-- 挂起待核实：5
+- 本轮待核实：1 篇
+- 累计待核实：6 篇（自动重试 0 篇，人工复核 6 篇）
 - Skill：3.5.5
 
 - `2610.15285v2`｜pending｜本轮精确版本PDF在arxiv.org与export.arxiv.org仍返回404，无法核验当前版本作者与实验；保留候选等待原文。
-  - 后续处理：automatic
+  - 后续处理：manual（连续 4 次未能核实，转人工复核）
 - `2611.26919v1`｜excluded｜Google作者已核实；实验是5个BEIR公开数据集的离线检索、路由评测，以及JAX组件计时和真实API往返计时推算端到端延迟，没有生产流量control/treatment业务A/B。
   - 证据位置：§4.1–4.5、表5、§5
 - `2611.26921v1`｜excluded｜两名作者均为Shahid Beheshti University，无大型科技平台作者；线上门槛未继续检查。

@@ -14,6 +14,32 @@ NOW = datetime(2026, 9, 14, 6, tzinfo=UTC)
 
 
 class CaptureFlowTests(unittest.TestCase):
+    def test_status_warns_about_previous_weekday_and_empty_feed_without_writing(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            batch = self.capture(root)
+            state = d.new_state()
+            state["completed_runs"]["20260910"] = {}
+            state["last_rss_batch"] = "2026-09-10T04:00:00+00:00"
+            d.atomic_write_json(root / "runtime/runs/20260911/prepared.json", {"candidates": []})
+            result = sources.run_status(root, state, now=NOW)
+            self.assertEqual(["20260911"], result["unfinished_runs"])
+            self.assertEqual("20260911", result["previous_workday_missing"])
+            self.assertIn("2026-09-11", result["source_warning"])
+            self.assertFalse((root / "runtime/state.json").exists())
+            state["completed_runs"]["20260911"] = {}
+            state["last_rss_batch"] = "2026-09-11T04:00:00+00:00"
+            healthy = sources.run_status(root, state, now=NOW)
+            self.assertEqual([], healthy["unfinished_runs"])
+            self.assertIsNone(healthy["previous_workday_missing"])
+            self.assertIsNone(healthy["source_warning"])
+            data = d.load_json(batch, {})
+            data["papers"] = []
+            d.atomic_write_json(batch, data)
+            self.assertIn("no items", sources.run_status(root, state, now=NOW)["source_warning"])
+            batch.with_name("rss.xml").unlink()
+            self.assertIn("Missing rss.xml", sources.run_status(root, state, now=NOW)["source_warning"])
+
     def capture(self, root):
         with patch.object(sources, "request_bytes", return_value=(RSS_ITEM, d.RSS_URL, "rss")):
             return d.capture(root, now=NOW)
