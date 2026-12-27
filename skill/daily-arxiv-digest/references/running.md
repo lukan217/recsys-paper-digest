@@ -10,7 +10,7 @@
 
 ## 抓取与接续
 
-首次从读者版建立自己的项目时，在独立私有仓库执行一次 `init-state --new-history`，保存初始 `runtime/state.json`。既有日更任务必须恢复原状态。
+本仓库的日更从已有 `runtime/state.json` 接续。自行运行时请另建仓库和独立工作区，首次建立自己的历史才执行一次 `init-state --new-history` 并保存初始状态。
 
 从任务指定的精确远端 commit 恢复 `runtime/state.json`、已有批次、补查结果、inbox 和未完成运行，不能用对话记忆或另一个临时目录代替。状态缺失或损坏时报告；仅明确建立新历史才用 `init-state --new-history`。只剩已发布索引时，`init-state --published-index` 可恢复已交付去重，不能恢复历史排除和覆盖。
 

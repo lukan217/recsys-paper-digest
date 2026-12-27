@@ -5,7 +5,7 @@ description: 从 arXiv cs.IR 公告中筛选大型科技平台作者且已核实
 
 # 每日搜广推论文解读
 
-在私有工作区运行，checkpoint 和 publish 只发往私有仓库。对外分享使用[读者版导出](references/publishing.md)，不要把运行仓库直接转为公开。
+日更的 `checkpoint` 和 `publish` 都发往本仓库。PDF、论文首页文本和逐页提取文本只留在运行机的本地工作目录，不提交到仓库。判定、草稿和筛选说明不写邮箱。
 
 1. 按 [运行说明](references/running.md) 从任务指定分支的精确 commit 加载并校验本轮 release，恢复完整状态。先 `capture` 并 `checkpoint` 保存公告，再用 `status` 找出未完成运行，按日期接续。没有未完成运行才执行离线 `prepare`；同日已完成但尚未出刊时，从变化的公告快照用 `prepare --retry-new` 补筛新增候选，不覆盖旧快照、旧运行或日报。
 2. 按 [选题规则](references/selection-policy.md) 用标题摘要宽召回，执行 `screen` 核验作者机构与生产 A/B，完成 `selected.json`。用 `screening-audit` 复核全部摘要排除项。读取失败保留 pending：临时失败可自动重试，需要额外材料或明确核验的项挂起。保存本阶段 checkpoint。

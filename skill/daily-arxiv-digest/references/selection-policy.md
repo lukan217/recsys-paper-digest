@@ -23,7 +23,7 @@
 
 ## 记录决定
 
-机构证据用机构名称和原文页码，不抄邮箱、电话或通讯地址。原文路径和哈希用于私有工作区核对，不将全文或首页写入判定和草稿。
+机构证据用机构名称和原文页码，不抄邮箱、电话或通讯地址。原文路径和哈希用于本地核对，不将全文或首页写入判定和草稿。
 
 `selected.json` 的 `decisions` 以完整版本 ID 为键覆盖全部候选，每项记录 `status`（selected/excluded/pending）、`stage`（abstract/fulltext）及具体 `reason`。`paper_ids` 与 selected 决定完全对应；入选必须经过 fulltext 核验。
 
