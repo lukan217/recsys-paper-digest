@@ -272,11 +272,65 @@ class PublicationTests(unittest.TestCase):
         clone, repo = self.clone()
         restored = clone / prepared.relative_to(self.root)
         self.assertTrue(p.publish(repo, restored)["already_complete"])
-        d.restore_review_evidence(clone, restored, restored.with_name("selected.json"))
+        selection = restored.with_name("selected.json")
+        d.restore_review_evidence(clone, restored, selection)
         self.assertTrue((restored.parent / "papers/2609.00001v1/manifest.json").is_file())
-        d.atomic_write_json(restored.with_name("selected.json"), {"paper_ids": []})
+        self.assertFalse(list((restored.parent / "papers").rglob("*.txt")))
+        digest = clone / report.relative_to(self.root)
+        before = (clone / "runtime/state.json").read_bytes()
+        preview = d.finish(clone, restored, digest, selection, preview=True)
+        self.assertFalse(p.read_json(preview)["published"])
+        self.assertEqual(digest, d.assemble(restored, None, selection))
+        self.assertEqual(report.read_bytes(), digest.read_bytes())
+        self.assertEqual(before, (clone / "runtime/state.json").read_bytes())
+        d.atomic_write_json(selection, {"paper_ids": []})
         with self.assertRaises(ValueError):
-            d.restore_review_evidence(clone, restored, restored.with_name("selected.json"))
+            d.restore_review_evidence(clone, restored, selection)
+        with self.assertRaises(ValueError):
+            d.assemble(restored, None, selection)
+
+    def test_restored_preview_uses_the_published_release_and_rechecks_its_receipt(self):
+        from unittest.mock import patch
+        run, _ = self.fixture()
+        p.publish(self.repo, run / "prepared.json")
+        root, _ = self.clone()
+        prepared = root / run.relative_to(self.root) / "prepared.json"
+        selected = prepared.with_name("selected.json")
+        d.restore_review_evidence(root, prepared, selected)
+        # A later validator can preview the old edition, but cannot publish it again.
+        with patch("edition.release_identity", return_value={"version": "99.0.0", "fingerprint": "other"}):
+            digest = d.assemble(prepared, None, selected)
+            report = d.finish(root, prepared, digest, selected, preview=True)
+            self.assertEqual(p.read_json(prepared)["skill"], p.read_json(report)["skill"])
+        manifest = prepared.parent / "papers/2609.00001v1/manifest.json"
+        evidence = manifest.with_name("review-evidence.json")
+        state = root / "runtime/state.json"
+        for path in (prepared, selected, manifest, evidence, state, prepared.with_name("publication-manifest.json")):
+            with self.subTest(path=path.name):
+                saved = path.read_bytes()
+                data = p.read_json(path)
+                if path == state:
+                    data["completed_runs"][run.name]["publication_manifest_sha256"] = "0" * 64
+                else:
+                    data["unexpected_edit"] = True
+                d.atomic_write_json(path, data)
+                with self.assertRaises(ValueError):
+                    d.assemble(prepared, None, selected)
+                path.write_bytes(saved)
+
+    def test_uncommitted_restoration_flag_cannot_skip_local_byte_checks(self):
+        run, _ = self.fixture()
+        paper = run / "papers/2609.00001v1"
+        manifest = paper / "manifest.json"
+        d.atomic_write_json(manifest, {**p.read_json(manifest), "restored_from_verified_run": True})
+        (paper / "source.pdf").write_bytes(b"unreviewed bytes")
+        with self.assertRaises(ValueError):
+            d.assemble(run / "prepared.json", None, run / "selected.json")
+        with self.assertRaises(ValueError):
+            p.publish(self.repo, run / "prepared.json")
+        (paper / "first-page.txt").unlink()
+        with self.assertRaises(ValueError):
+            d.assemble(run / "prepared.json", None, run / "selected.json")
 
     def test_checkpoint_rejects_explicit_and_indirect_private_inputs(self):
         run, _ = self.fixture()

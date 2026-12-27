@@ -25,7 +25,13 @@ python "<脚本>" --workspace "<工作区>" status
 
 `status` 在保存公告后离线检查。看 `unfinished_runs` 接续旧 checkpoint，`previous_workday_missing` 给出按北京时间回溯到上一个周一至周五、但未找到完成记录的日期。`source_warning` 提示 RSS 缺批次或空源，按 UTC 公告日核对节假日及上游停发通知。检查不改状态、不补跑，保留既有缺口。
 
-从全新检出接续未完成轮次时，按已保存的 `shortlist.json` 重新执行 `screen`，恢复本地原文。核对 `selected.json` 的来源哈希和位置。字节不一致时重新核实判定，有入选项还要完成材料准备和视觉复核。已完成轮次重复执行 `publish` 只校验已提交结果，以 `already_complete=true` 结束，无需重新筛选。没有未完成运行且当天尚未准备时才准备新一轮。
+换机接续未完成轮次时，先用 `check --stage review` 核对 `pdf_text_backend`，尽量与原机器保持一致。Poppler 和 PyMuPDF 提取同一份 PDF，也可能得到不同的文本字节。按以下顺序接续。
+
+1. 按已保存的 `shortlist.json` 重跑 `screen`，恢复本地首页和全文。
+2. 对照 `selected.json` 核对来源位置及哈希。若字节有变化，重新核实原文和判定，再用新提取结果同步更新对应 `source`、`company_source` 和 `online_ab_source` 的 `sha256`。
+3. 执行 `screening-audit`。有入选项时继续准备材料和视觉复核。
+
+已完成轮次重复执行 `publish` 只校验已提交结果，以 `already_complete=true` 结束，无需重新筛选。没有未完成运行且当天尚未准备时才准备新一轮。
 
 ```text
 python "<脚本>" --workspace "<工作区>" prepare
@@ -58,7 +64,11 @@ python "<脚本>" extract-figure --manifest "<manifest.json>" --page 4 --clip "9
 python "<脚本>" approve-visual-review --manifest "<manifest.json>" --checked-pages "1,4,7" --note "实际查看后的核对结论"
 ```
 
-页码从 1 开始，clip 为 PDF 左、上、右、下坐标；上述页码仅是示例。查看首页及实际引用的公式、表格、裁图页，确认身份和提取质量后批准。HTML 与 PDF 路径均需视觉核对，缓存和审阅绑定当前来源哈希。已发布产物按发布清单恢复审阅证据，无需重新下载与裁图。
+页码从 1 开始，clip 为 PDF 左、上、右、下坐标。查看首页及实际引用的公式、表格、裁图页，确认身份和提取质量后批准。HTML 与 PDF 路径均需视觉核对，缓存和审阅绑定当前来源哈希。
+
+已完成轮次如需离线预览，在隔离检出中执行 `restore-review-evidence --prepared <prepared.json> --selected <selected.json>`，再运行 `finish --preview` 或 `assemble`。须保留完成记录、发布清单、判定输入、审阅记录和原图。核对通过后无需恢复本地提取文本。首次发布仍需原文字节校验。
+
+完整发布通过远端回读后，工具会清理已归档旧轮次的本地 PDF、提取文本、审阅缓存及渲染页。最新日期的各轮、未完成轮次、仍跟踪的文件及自写笔记保留。需要长期留存的原文请另存到运行目录以外。
 
 ## 来源覆盖与补查
 

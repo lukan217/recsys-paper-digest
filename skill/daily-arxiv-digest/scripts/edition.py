@@ -72,17 +72,32 @@ def render_overview_row(paper: dict[str, Any], metadata: dict[str, Any]) -> str:
     return f"| [{title}]({paper['abs_url']}) | " + " | ".join(cells) + " |"
 
 
-def validated_inputs(prepared_path: Path, selected_path: Path, digest_dir: Path):
+def validated_inputs(prepared_path: Path, selected_path: Path, digest_dir: Path, *, allow_restored: bool = False):
     prepared = load_json(prepared_path, {})
-    selected = read_selected(prepared, selected_path, require_evidence=True)
-    decisions = read_screening(prepared, selected_path)
+    run = prepared_path.parent
+    verified = None
+    if allow_restored and (run / "publication-manifest.json").is_file():
+        verified = committed_reviews(run.resolve().parents[2], prepared_path, selected_path)
+    # A local flag by itself is not a receipt. Compare every restored review
+    # against the exact reconstruction before relaxing any source-byte check.
+    restored = verified is not None
+    if restored:
+        for key, evidence in verified.items():
+            local = load_json(run / "papers" / key / "manifest.json", {})
+            if local.get("restored_from_verified_run") is not True:
+                restored = False
+                break
+            if local != evidence:
+                raise ValueError(f"{key}: restored review differs from the committed evidence")
+    selected = read_selected(prepared, selected_path, require_evidence=True, archived=restored)
+    decisions = read_screening(prepared, selected_path, archived=restored)
     rows, reviews, order = [], [], []
     for paper in selected:
         key = paper["versioned_id"]
-        manifest = load_json(prepared_path.parent / "papers" / key / "manifest.json", {})
+        manifest = verified[key] if restored else load_json(run / "papers" / key / "manifest.json", {})
         if manifest.get("status") != "visual_review_passed":
             raise ValueError(f"{key} requires visual review")
-        if not manifest.get("restored_from_verified_run") and (
+        if not restored and (
             not sources_unchanged(manifest) or
             manifest.get("visual_review", {}).get("source_hashes") != manifest.get("source_hashes")
         ):
@@ -105,7 +120,7 @@ def validated_inputs(prepared_path: Path, selected_path: Path, digest_dir: Path)
         raise ValueError("; ".join(errors))
     ranked = priority_order(order)
     rows, reviews = [rows[i] for i in ranked], [reviews[i] for i in ranked]
-    return prepared, selected, decisions, rows, reviews
+    return prepared, selected, decisions, rows, reviews, restored
 
 
 def validate_edition(priorities: list[int]) -> list[str]:
@@ -125,7 +140,8 @@ def priority_order(priorities: list[int]) -> list[int]:
 def assemble(prepared_path: Path, output: Path | None, selected_path: Path) -> Path | None:
     if output is None:
         output = Paths(prepared_path.parents[3], prepared_path.parent.name).digest
-    prepared, selected, decisions, rows, reviews = validated_inputs(prepared_path, selected_path, output.parent)
+    prepared, selected, decisions, rows, reviews, _ = validated_inputs(
+        prepared_path, selected_path, output.parent, allow_restored=True)
     screening = format_screening(prepared_path, selected_path, prepared, decisions)
     atomic_write_text(prepared_path.parent / "SCREENING.md", screening)
     if not selected:
@@ -196,7 +212,7 @@ def format_digest(prepared: dict[str, Any], date: str, overview_rows: list[str],
 
 def publication_manifest(workspace: Path, prepared_path: Path, selected_path: Path, digest_path: Path | None) -> Path:
     digest_dir = digest_path.parent if digest_path else Paths(workspace, prepared_path.parent.name).digest.parent
-    prepared, selected, decisions, rows, reviews = validated_inputs(prepared_path, selected_path, digest_dir)
+    prepared, selected, decisions, rows, reviews, _ = validated_inputs(prepared_path, selected_path, digest_dir)
     if prepared.get("replay"):
         raise ValueError("A replay is preview-only")
     require_current_release(prepared)
@@ -247,14 +263,15 @@ def finish(workspace: Path, prepared_path: Path, digest_path: Path | None, selec
     if not preview:
         raise ValueError("finish is preview-only; complete runs through the verified publisher")
     digest_dir = digest_path.parent if digest_path else Paths(workspace, prepared_path.parent.name).digest.parent
-    prepared, selected, decisions, rows, reviews = validated_inputs(prepared_path, selected_path, digest_dir)
+    prepared, selected, decisions, rows, reviews, restored = validated_inputs(
+        prepared_path, selected_path, digest_dir, allow_restored=True)
     if bool(selected) != bool(digest_path):
         raise ValueError("Selected papers require a completed digest; an empty run cannot publish a digest")
     if digest_path and (not digest_path.is_file() or digest_path.read_text(encoding="utf-8") !=
                         format_digest(prepared, prepared_path.parent.name, rows, reviews, decisions)):
         raise ValueError("digest differs from current inputs; run assemble again")
     # An isolated historical preview may use current validators without publishing.
-    identity = prepared.get("skill", {}) if prepared.get("replay") else require_current_release(prepared)
+    identity = prepared.get("skill", {}) if restored or prepared.get("replay") else require_current_release(prepared)
     report = prepared_path.parent / "preview-run.json"
     atomic_write_json(report, {
         "status": "validated_preview", "published": False, "state_updated": False,
@@ -268,18 +285,22 @@ def finish(workspace: Path, prepared_path: Path, digest_path: Path | None, selec
     return report
 
 
-def restore_review_evidence(workspace: Path, prepared_path: Path, selected_path: Path) -> Path:
+def committed_reviews(workspace: Path, prepared_path: Path, selected_path: Path) -> dict | None:
     prepared = load_json(prepared_path, {})
     publication = load_json(prepared_path.parent / "publication-manifest.json", {})
     # A completed run is anchored by state. Local PDF extracts are not archived.
     state = read_state(workspace / "runtime/state.json")
-    record = state["completed_runs"].get(prepared_path.parent.name, {})
-    if record.get("publication_manifest_sha256") != json_hash(publication):
+    run_id = prepared_path.parent.name
+    record = state["completed_runs"].get(run_id)
+    if record is None:
+        return None
+    if publication.get("run_id") != run_id or record.get("publication_manifest_sha256") != json_hash(publication):
         raise ValueError("Expected the committed publication manifest")
     files = {x["path"]: x for x in publication.get("files", [])}
     for path in (prepared_path, selected_path):
         if files.get(repository_path(path, workspace), {}).get("sha") != blob_sha(path.read_bytes()):
             raise ValueError("Review inputs differ from the published manifest")
+    verified = {}
     for paper in read_selected(prepared, selected_path):
         directory = prepared_path.parent / "papers" / paper["versioned_id"]
         path = directory / "review-evidence.json"
@@ -295,5 +316,14 @@ def restore_review_evidence(workspace: Path, prepared_path: Path, selected_path:
             if repository_path(target, workspace) != figure["path"]:
                 raise ValueError("Unsafe evidence asset path")
             figure["path"] = str(target.resolve())
-        atomic_write_json(directory / "manifest.json", {**evidence, "paper": paper, "restored_from_verified_run": True})
+        verified[paper["versioned_id"]] = {**evidence, "paper": paper, "restored_from_verified_run": True}
+    return verified
+
+
+def restore_review_evidence(workspace: Path, prepared_path: Path, selected_path: Path) -> Path:
+    verified = committed_reviews(workspace, prepared_path, selected_path)
+    if verified is None:
+        raise ValueError("Cannot restore an uncommitted run")
+    for key, evidence in verified.items():
+        atomic_write_json(prepared_path.parent / "papers" / key / "manifest.json", evidence)
     return prepared_path.parent

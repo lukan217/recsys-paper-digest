@@ -7,10 +7,36 @@ import unittest
 
 from test_durable_runs import fixture_run
 from test_publication import d, git, p
-from retention import deletion_path, retention_deletions, sync_deleted_files
+from retention import clean_paper_caches, deletion_path, retention_deletions, sync_deleted_files
 
 
 class RetentionTests(unittest.TestCase):
+    def test_only_untracked_generated_files_of_old_completed_runs_are_cleaned(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            git(root, "init", "-b", "main")
+            runs = root / "runtime/runs"
+            state = d.new_state()
+            state["completed_runs"] = {"20260927": {}, "20260928": {}, "20260929": {}, "20260929-r01": {}}
+            paper = "papers/2609.12345v1"
+            old = runs / "20260927" / paper
+            for name in ("2609.12345v1.pdf", "screening.txt", "first-page.txt", "screening.json",
+                         "paper.md", "paper-html-unverified.md", "page-1.png", "manifest.json"):
+                d.atomic_write_text(old / name, "regenerable")
+            keep = [runs / day / paper / "screening.txt" for day in
+                    ("20260926", "20260928-r01", "20260929", "20260929-r01")]
+            keep += [runs / "20260928" / paper / name for name in
+                     ("review-evidence.json", "notes.md", "first-page.txt", "page-2.png", "manifest.json")]
+            for path in keep:
+                d.atomic_write_text(path, "keep me")
+            git(root, "add", "-f", keep[-1].relative_to(root).as_posix())
+            remote = {keep[-2].relative_to(root).as_posix(): {}}
+            modified = [keep[-3].relative_to(root).as_posix()]
+            self.assertEqual(8, clean_paper_caches(root, state, remote, modified))
+            self.assertFalse(old.exists())
+            self.assertTrue(all(path.read_bytes() == b"keep me" for path in keep))
+            self.assertEqual(0, clean_paper_caches(root, state, remote, modified))
+
     def test_keeps_latest_unfinished_references_and_unconsumed_sources(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -107,6 +133,14 @@ class RetentionPublicationTests(unittest.TestCase):
                            prepared=self.run / "prepared.json")
 
     def test_publish_deletes_old_snapshot_in_same_commit_and_retries_without_redelivery(self):
+        old_papers = self.old.parent / "papers/2609.00001v1"
+        cache = old_papers / "screening.txt"
+        d.atomic_write_text(cache, "private extraction")
+        note = old_papers / "notes.md"
+        d.atomic_write_text(note, "keep my notes")
+        unfinished = self.root / "runtime/runs/20260927/papers/2609.00001v1/first-page.txt"
+        d.atomic_write_text(unfinished, "needed for a pending checkpoint")
+        d.atomic_write_json(unfinished.parents[2] / "prepared.json", {"candidates": []})
         plan = self.plan()
         self.assertEqual([self.old.relative_to(self.root).as_posix()], [x["path"] for x in plan["deletions"]])
         # A tree with all writes but a missed deletion must not advance local state.
@@ -117,11 +151,16 @@ class RetentionPublicationTests(unittest.TestCase):
             p.verify_plan(self.root, plan, bad_tree, "b" * 40)
         self.assertNotIn(self.run.name, d.read_state(self.root / "runtime/state.json")["completed_runs"])
         self.assertTrue(self.old.is_file())
+        self.assertTrue(cache.exists())
         commit = self.repo.send(plan)
         result = p.verify_plan(self.root, plan, self.repo.confirm(commit), commit)
         self.assertTrue(result["new_delivery"])
         self.assertEqual(1, result["removed_files"])
         self.assertFalse(self.old.exists())
+        self.assertFalse(cache.exists())
+        self.assertTrue(note.exists())
+        self.assertTrue(unfinished.exists())
+        self.assertTrue((self.run / "papers/2609.00001v1/first-page.txt").exists())
         self.assertIn(self.run.name, json.loads(self.repo.state(commit))["completed_runs"])
         retried = p.publish(self.repo, self.run / "prepared.json")
         self.assertEqual(commit, retried["commit"])
@@ -129,6 +168,8 @@ class RetentionPublicationTests(unittest.TestCase):
         self.assertFalse(retried["new_delivery"])
 
     def test_failed_push_does_not_remove_previous_runtime_or_advance_state(self):
+        cache = self.old.parent / "papers/2609.12345v1/screening.txt"
+        d.atomic_write_text(cache, "still needed")
         plan = self.plan()
         d.atomic_write_text(self.root / "new-note.txt", "concurrent work")
         git(self.root, "add", "new-note.txt")
@@ -137,6 +178,7 @@ class RetentionPublicationTests(unittest.TestCase):
         with self.assertRaises(subprocess.CalledProcessError):
             self.repo.send(plan)
         self.assertTrue(self.old.is_file())
+        self.assertTrue(cache.is_file())
         state = json.loads(self.repo.state(self.repo.fetch()))
         self.assertNotIn(self.run.name, state["completed_runs"])
 

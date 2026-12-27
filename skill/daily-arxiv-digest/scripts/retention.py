@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import re
+import subprocess
 
 from common import base_arxiv_id, parse_time
 from state_store import blob_sha, repository_path
@@ -105,6 +106,20 @@ def retention_deletions(root: Path, state: dict, remote: dict,
     return deletions
 
 
+def _remove_local_file(root: Path, path: Path) -> None:
+    path.unlink()
+    parent = path.parent
+    boundary = root.resolve() / "runtime"
+    while parent.resolve() != boundary:
+        if not parent.resolve().is_relative_to(boundary):
+            raise ValueError("Runtime cleanup escaped its workspace")
+        try:
+            parent.rmdir()
+        except OSError:
+            break
+        parent = parent.parent
+
+
 def sync_deleted_files(root: Path, deletions: list[dict]) -> dict:
     """After remote verification, remove only unchanged copies of deleted blobs."""
     removed, modified = [], []
@@ -115,16 +130,42 @@ def sync_deleted_files(root: Path, deletions: list[dict]) -> dict:
         if not path.is_file() or blob_sha(path.read_bytes()) != item["sha"]:
             modified.append(item["path"])
             continue
-        path.unlink()
+        _remove_local_file(root, path)
         removed.append(item["path"])
-        parent = path.parent
-        boundary = root.resolve() / "runtime"
-        while parent.resolve() != boundary:
-            if not parent.resolve().is_relative_to(boundary):
-                raise ValueError("Runtime cleanup escaped its workspace")
-            try:
-                parent.rmdir()
-            except OSError:
-                break
-            parent = parent.parent
     return {"local_removed": len(removed), "local_modified_kept": modified}
+
+
+PAPER_CACHE_FILES = {"screening.txt", "first-page.txt", "screening.json", "manifest.json",
+                     "paper.md", "paper-html-unverified.md"}
+
+
+def clean_paper_caches(root: Path, state: dict, remote: dict, modified: list[str]) -> int:
+    """After verified completion, drop only regenerable files in older completed runs."""
+    root = root.resolve()
+    completed = state["completed_runs"]
+    latest = max(run[:8] for run in completed)
+    caches = []
+    for papers in (root / "runtime/runs").glob("*/papers"):
+        run = papers.parent.name
+        if run not in completed or run[:8] >= latest or papers.resolve() != papers:
+            continue
+        if f"runtime/runs/{run}/prepared.json" in remote:
+            continue
+        for path in papers.glob("*/*"):
+            if (path.name not in PAPER_CACHE_FILES and path.name != f"{path.parent.name}.pdf"
+                    and not re.fullmatch(r"page-\d+\.png", path.name)):
+                continue
+            if path.is_file() and path.resolve() == path:
+                caches.append(path)
+    if not caches:
+        return 0
+    keep = set(remote) | set(modified)
+    if (root / ".git").exists():
+        tracked = subprocess.check_output(["git", "-C", str(root), "ls-files", "-z", "--", "runtime/runs"])
+        keep.update(tracked.decode().split("\0"))
+    removed = 0
+    for path in caches:
+        if path.relative_to(root).as_posix() not in keep:
+            _remove_local_file(root, path)
+            removed += 1
+    return removed

@@ -18,7 +18,7 @@ import tempfile
 from common import UTC, atomic_write_bytes, atomic_write_json, atomic_write_text
 from edition import publication_manifest
 from review import read_screening
-from retention import deletion_path, retention_deletions, sync_deleted_files
+from retention import clean_paper_caches, deletion_path, retention_deletions, sync_deleted_files
 from run_state import complete_run
 from state_store import blob_sha, json_hash, publication_input, repository_path, validate_state, verify_publication
 
@@ -274,6 +274,8 @@ def verify_plan(root: Path, plan: dict, tree: dict, commit: str) -> dict:
                       delivery_status="published" if record["digest_path"] else "not_needed",
                       new_delivery=bool(record["digest_path"]) and not result["already_complete"])
     result.update(sync_deleted_files(root, plan.get("deletions", [])))
+    if plan["phase"] == "complete":
+        result["local_cache_removed"] = clean_paper_caches(root, state, remote, result["local_modified_kept"])
     return result
 
 

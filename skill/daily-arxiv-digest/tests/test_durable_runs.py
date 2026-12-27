@@ -363,6 +363,27 @@ class DurableRunTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "hash"):
                 d.read_screening(d.load_json(run / "prepared.json", {}), path)
 
+    def test_archived_exclusions_still_require_scoped_paths_locators_and_valid_hashes(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "selected.json"
+            key = "2609.00003v1"
+            prepared = {"candidates": [{"versioned_id": key}]}
+            source = {"path": f"papers/{key}/first-page.txt", "locator": "page 1", "sha256": "a" * 64}
+            decision = {"status": "excluded", "stage": "fulltext", "gate": "company",
+                        "read_status": "partial", "reason": "University authors", "source": source}
+            value = {"paper_ids": [], "decisions": {key: decision}}
+            d.atomic_write_json(path, value)
+            self.assertEqual(value["decisions"], d.read_screening(prepared, path, archived=True))
+            with self.assertRaises(ValueError):
+                d.read_screening(prepared, path)
+            for bad in ({"path": "papers/2609.00002v1/screening.txt"},
+                        {"path": f"papers/{key}/../other/paper.txt"}, {"locator": "  "},
+                        {"sha256": "b" * 63}, {"sha256": "z" * 64}):
+                decision["source"] = {**source, **bad}
+                d.atomic_write_json(path, value)
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    d.read_screening(prepared, path, archived=True)
+
     def test_unknown_math_macro_is_rejected_by_parser(self):
         self.assertTrue(d.lint_markdown_math(r"$\thisMacroDoesNotExist{x}$"))
         self.assertEqual([], d.lint_markdown_math(r"$\frac{x}{1+\exp(-x)}$"))

@@ -297,6 +297,7 @@ def resolve_selected(prepared: dict[str, Any], requested: Iterable[str]) -> list
 
 def read_selected(
     prepared: dict[str, Any], selected_path: Path, *, require_evidence: bool = False,
+    archived: bool = False,
 ) -> list[dict[str, Any]]:
     payload = load_json(selected_path, {})
     values = payload.get("paper_ids")
@@ -322,7 +323,7 @@ def read_selected(
                 if len(str(item.get(field, "")).strip()) < 6:
                     raise ValueError(f"{versioned_id}: selection evidence field is missing: {field}")
             for field in ("company_source", "online_ab_source"):
-                validate_evidence_source(selected_path.parent, versioned_id, item.get(field, {}))
+                validate_evidence_source(selected_path.parent, versioned_id, item.get(field, {}), archived=archived)
     return selected
 
 
@@ -797,14 +798,23 @@ def validate_figures(review: str, manifest: dict[str, Any], digest_dir: Path) ->
     return errors
 
 
-def validate_evidence_source(run_dir: Path, versioned_id: str, source: dict) -> Path:
-    path = (run_dir / source.get("path", "")).resolve()
-    paper_dir = (run_dir / "papers" / versioned_id).resolve()
-    if not path.is_relative_to(paper_dir) or not path.is_file() or not source.get("locator"):
+def validate_evidence_source(run_dir: Path, versioned_id: str, source: dict, *, archived: bool = False) -> None:
+    if not isinstance(source, dict):
+        raise ValueError(f"{versioned_id}: evidence must identify its source")
+    name, locator, expected = source.get("path"), source.get("locator"), source.get("sha256")
+    if (not isinstance(name, str) or not name.startswith(f"papers/{versioned_id}/")
+            or "\\" in name or any(part in {"", ".", ".."} for part in name.split("/"))
+            or not isinstance(locator, str) or not locator.strip()):
         raise ValueError(f"{versioned_id}: evidence requires a paper-specific source and locator")
-    if source.get("sha256") != hashlib.sha256(path.read_bytes()).hexdigest():
+    if not isinstance(expected, str) or not re.fullmatch(r"[a-fA-F0-9]{64}", expected):
+        raise ValueError(f"{versioned_id}: invalid evidence source hash")
+    if archived:
+        return
+    path = (run_dir / name).resolve()
+    if not path.is_relative_to((run_dir / "papers" / versioned_id).resolve()) or not path.is_file():
+        raise ValueError(f"{versioned_id}: evidence requires a local paper-specific source")
+    if expected.lower() != hashlib.sha256(path.read_bytes()).hexdigest():
         raise ValueError(f"{versioned_id}: evidence source hash missing or mismatched")
-    return path
 
 
 def screening_audit(prepared_path: Path, selected_path: Path) -> list[dict]:
@@ -817,7 +827,7 @@ def screening_audit(prepared_path: Path, selected_path: Path) -> list[dict]:
     return [{"paper": candidates[key], "decision": decisions[key]} for key in sample]
 
 
-def read_screening(prepared: dict[str, Any], selected_path: Path) -> dict[str, Any]:
+def read_screening(prepared: dict[str, Any], selected_path: Path, *, archived: bool = False) -> dict[str, Any]:
     payload = load_json(selected_path, {})
     decisions = payload.get("decisions", {})
     ids = {p["versioned_id"] for p in prepared.get("candidates", [])}
@@ -850,5 +860,5 @@ def read_screening(prepared: dict[str, Any], selected_path: Path) -> dict[str, A
                     raise ValueError(f"{key}: fulltext exclusion requires a readable gate source; otherwise pending")
                 if readable == "partial" and gate != "company":
                     raise ValueError(f"{key}: incomplete experiment text cannot establish no online A/B")
-                validate_evidence_source(selected_path.parent, key, source)
+                validate_evidence_source(selected_path.parent, key, source, archived=archived)
     return decisions
