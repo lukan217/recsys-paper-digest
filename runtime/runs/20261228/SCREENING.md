@@ -1,9 +1,0 @@
-# 20261228 来源覆盖与筛选记录
-
-- 来源覆盖：limited
-- 覆盖说明：Official RSS snapshot had no items (feed not yet populated): 2026-12-28
-- 历史未补齐缺口：10
-- 本轮待核实：0 篇
-- 累计待核实：9 篇（自动重试 0 篇，人工复核 9 篇）
-- Skill：3.6.2
-
